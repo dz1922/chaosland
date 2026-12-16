@@ -1,0 +1,13 @@
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync, rmSync } from 'node:fs';
+const db = 'fl-node.db'; for (const p of [db, db + '-wal', db + '-shm']) rmSync(p, { force: true });
+const c = new DatabaseSync(db);
+console.log('node:sqlite version', c.prepare('select sqlite_version() v').get().v, '| secure_delete default =', c.prepare('PRAGMA secure_delete').get().secure_delete);
+c.exec('PRAGMA journal_mode=WAL; CREATE TABLE capture(id INTEGER PRIMARY KEY, account_id INT, payload TEXT)');
+c.exec('BEGIN'); const ins = c.prepare('INSERT INTO capture(account_id,payload) VALUES(?,?)');
+for (let i = 0; i < 300; i++) ins.run(7, 'PINGAN-ACCT-6222 qty=2000 MINISO');
+for (let i = 0; i < 300; i++) ins.run(8, 'other-account-row-xxxxxxxxxxxxxxxx');
+c.exec('COMMIT'); c.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+c.exec('DELETE FROM capture WHERE account_id=7'); c.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+const hits = (readFileSync(db).toString('latin1').match(/PINGAN-ACCT-6222/g) || []).length;
+console.log('sql rows left:', c.prepare('SELECT count(*) n FROM capture WHERE account_id=7').get().n, '| raw hits in db file after purge+checkpoint:', hits);

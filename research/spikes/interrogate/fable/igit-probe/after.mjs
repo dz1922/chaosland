@@ -1,0 +1,10 @@
+import fs from 'node:fs';
+import git from 'isomorphic-git';
+const dir = process.argv[2];
+const tryit = async (name, f) => { try { console.log(name, '->', await f()); } catch (e) { console.log(name, '-> THROWS', e.code ?? e.name, String(e.message).slice(0, 120)); } };
+await tryit('log (历史版本列表)', async () => (await git.log({ fs, dir })).length + ' commits');
+await tryit('status NVDA.md', () => git.status({ fs, dir, filepath: 'theses/NVDA.md' }));
+fs.writeFileSync(`${dir}/theses/NVDA.md`, 'next save\n');
+await tryit('next save: add', () => git.add({ fs, dir, filepath: 'theses/NVDA.md' }));
+await tryit('next save: commit', () => git.commit({ fs, dir, message: 'save', author: { name: 'chaosland', email: 'local@invalid' } }));
+await tryit('log after next save', async () => (await git.log({ fs, dir })).length + ' commits');

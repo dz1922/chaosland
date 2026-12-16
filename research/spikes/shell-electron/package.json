@@ -1,0 +1,36 @@
+{
+  "name": "chaosland-shell-spike",
+  "version": "1.0.0",
+  "description": "throwaway",
+  "main": "main.mjs",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "type": "module",
+  "devDependencies": {
+    "dbus-next": "^0.10.2",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  },
+  "author": "spike",
+  "build": {
+    "appId": "xyz.chaosland.spike",
+    "productName": "chaosland-spike",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.mjs",
+      "preload-*.cjs",
+      "ui.html",
+      "ui.js",
+      "tray.png",
+      "feature/**",
+      "package.json"
+    ],
+    "linux": {
+      "target": "dir"
+    }
+  }
+}

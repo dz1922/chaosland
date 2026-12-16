@@ -1,0 +1,5 @@
+body { font: 14px sans-serif; margin: 16px; background: #fffdf6; }
+table { border-collapse: collapse; }
+td, th { border: 1px solid #bbb; padding: 4px 10px; text-align: right; }
+pre { background: #f0f0f0; padding: 8px; font-size: 11px; white-space: pre-wrap; }
+.pass { color: #0a7a3a; } .fail { color: #b00020; }
