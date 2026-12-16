@@ -54,12 +54,7 @@ function authorize(req: IncomingMessage, sessions: Map<string, string>): string 
   return match?.[1] ? sessions.get(digest(match[1])) : undefined;
 }
 
-async function serveMcp(
-  req: IncomingMessage,
-  res: ServerResponse,
-  sessionId: string,
-  readLedger: () => unknown,
-): Promise<void> {
+async function serveMcp(req: IncomingMessage, res: ServerResponse, sessionId: string, readLedger: () => unknown): Promise<void> {
   const server = new McpServer({ name: "chaosland", version: "0.0.0" });
   server.registerTool(
     "health",

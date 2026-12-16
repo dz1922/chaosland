@@ -4,7 +4,11 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": { "source": "./src/server.ts", "types": "./dist/server.d.ts", "default": "./dist/server.js" },
+    ".": {
+      "source": "./src/server.ts",
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
     "./process": "./dist/process.js"
   },
   "dependencies": {

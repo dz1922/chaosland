@@ -31,6 +31,8 @@ function start<T>(serviceName: string, entry: string, args: string[]): Promise<R
   });
 }
 
+const TRAY_SYMBOL = Symbol.for("chaosland.desktop.tray");
+
 let tray: Tray | undefined;
 let window: BrowserWindow | undefined;
 let quitting = false;
@@ -90,6 +92,7 @@ async function boot(): Promise<void> {
   });
 
   tray = createTray();
+  (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
   showWindow();
 }
 
@@ -99,6 +102,9 @@ if (!app.requestSingleInstanceLock()) {
   app.on("second-instance", showWindow);
   app.on("before-quit", () => {
     quitting = true;
+    tray?.destroy();
+    tray = undefined;
+    delete (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL];
   });
   app.on("window-all-closed", () => {
     // Stay in the menu bar.

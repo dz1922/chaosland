@@ -26,11 +26,7 @@ export function isHostCommand(value: unknown): value is HostCommand {
 }
 
 /** One request per connection over newline-delimited JSON. */
-export function requestHost<C extends HostCommand>(
-  socketPath: string,
-  cmd: C,
-  timeoutMs = 5000,
-): Promise<HostCommands[C]> {
+export function requestHost<C extends HostCommand>(socketPath: string, cmd: C, timeoutMs = 5000): Promise<HostCommands[C]> {
   return new Promise((resolve, reject) => {
     const socket = connect(socketPath);
     let buffer = "";

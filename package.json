@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@12.15.0",
   "engines": {
-    "node": ">=24.12"
+    "node": ">=22.13"
   },
   "scripts": {
     "build": "tsc -b",
@@ -13,7 +13,7 @@
     "format": "biome check --write .",
     "test": "vitest run",
     "verify": "vitest run --reporter=default --reporter=./packages/testkit/src/check-reporter.ts",
-    "smoke": "pnpm build && xvfb-run -a dbus-run-session -- vitest run --config apps/desktop/vitest.smoke.config.ts",
+    "smoke": "pnpm build && node apps/desktop/test/run-smoke.mjs",
     "start": "pnpm build && electron apps/desktop"
   },
   "devDependencies": {

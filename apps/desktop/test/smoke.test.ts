@@ -11,17 +11,22 @@ import { startStatusNotifierWatcher } from "./status-notifier-watcher.js";
 
 const APP_DIR = join(import.meta.dirname, "..");
 const electronPath = createRequire(import.meta.url)("electron") as string;
+const isLinux = process.platform === "linux";
 
-let watcher: Awaited<ReturnType<typeof startStatusNotifierWatcher>>;
+let watcher: Awaited<ReturnType<typeof startStatusNotifierWatcher>> | undefined;
 let app: ElectronApplication;
 let dataDir: string;
 
 beforeAll(async () => {
-  watcher = await startStatusNotifierWatcher();
+  if (isLinux) {
+    watcher = await startStatusNotifierWatcher();
+  }
   dataDir = mkdtempSync(join(tmpdir(), "chaosland-smoke-"));
+  const launchArgs =
+    isLinux && (process.env.CI || process.env.CHAOSLAND_ELECTRON_NO_SANDBOX === "1") ? ["--no-sandbox", APP_DIR] : [APP_DIR];
   app = await _electron.launch({
     executablePath: electronPath,
-    args: [APP_DIR],
+    args: launchArgs,
     env: { ...process.env, CHAOSLAND_DATA_DIR: dataDir },
   });
 });
@@ -31,6 +36,19 @@ afterAll(async () => {
   watcher?.close();
   if (dataDir) rmSync(dataDir, { recursive: true, force: true });
 });
+
+const inspectTray = () =>
+  app.evaluate(({ Tray }) => {
+    const tray = (globalThis as Record<symbol, unknown>)[Symbol.for("chaosland.desktop.tray")];
+    if (!(tray instanceof Tray)) {
+      return { exists: false, destroyed: true, bounds: { x: 0, y: 0, width: 0, height: 0 } };
+    }
+    return {
+      exists: true,
+      destroyed: tray.isDestroyed(),
+      bounds: tray.getBounds(),
+    };
+  });
 
 const utilityProcesses = () =>
   app.evaluate(({ app }) =>
@@ -44,7 +62,14 @@ const socketPath = () => join(dataDir, "host.sock");
 
 describe("desktop shell", () => {
   it("shows a tray icon", async () => {
-    await expect.poll(() => watcher.registered.length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await expect.poll(inspectTray, { timeout: 15_000 }).toMatchObject({ exists: true, destroyed: false });
+    if (isLinux) {
+      await expect.poll(() => watcher?.registered.length ?? 0, { timeout: 15_000 }).toBeGreaterThan(0);
+    } else if (process.platform === "darwin") {
+      const state = await inspectTray();
+      expect(state.bounds.width).toBeGreaterThan(0);
+      expect(state.bounds.height).toBeGreaterThan(0);
+    }
   });
 
   it("runs host and mcp as live utility processes", async () => {

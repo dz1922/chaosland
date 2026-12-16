@@ -1,6 +1,6 @@
 import type { Brand, ParseError } from "./brand.js";
-import { err, ok, type Result } from "./result.js";
 import type { Decimal } from "./decimal.js";
+import { err, ok, type Result } from "./result.js";
 
 /** Upper-case currency or asset code: ISO 4217 (`USD`) and crypto (`USDT`, `1INCH`). */
 export type Currency = Brand<string, "Currency">;

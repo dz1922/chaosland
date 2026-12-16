@@ -1,0 +1,106 @@
+export type CheckLocation = "CI" | "Mac" | "Human";
+
+export type CheckStatus = "PASS" | "FAIL" | "STUB";
+
+export type CheckDefinition = {
+  readonly id: string;
+  readonly description: string;
+  readonly location: CheckLocation;
+  readonly stub?: boolean;
+  readonly matchModule: (relativeModuleId: string) => boolean;
+  readonly matchTestName?: (fullName: string) => boolean;
+};
+
+export type CheckRow = {
+  readonly id: string;
+  readonly description: string;
+  readonly status: CheckStatus;
+  readonly location: CheckLocation;
+  readonly note?: string;
+};
+
+export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
+  {
+    id: "P0-KERNEL",
+    description: "核心值类型（Decimal / Instant / Currency）",
+    location: "CI",
+    matchModule: (id) => id.startsWith("packages/kernel/test/"),
+  },
+  {
+    id: "P0-DB",
+    description: "SQLite 能力核验（WAL / 只读 / 触发器 / FTS5 / 备份）",
+    location: "CI",
+    matchModule: (id) => id === "packages/host/test/db.test.ts",
+  },
+  {
+    id: "P0-TESTKIT",
+    description: "检查框架、模拟连接器与脱敏示例数据",
+    location: "CI",
+    matchModule: (id) => id === "packages/testkit/test/testkit.test.ts",
+  },
+  {
+    id: "V1",
+    description: "只追加真的不可改（P0 空壳，待 P1 账本核心实现）",
+    location: "CI",
+    stub: true,
+    matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
+    matchTestName: (name) => name.includes("[V1]"),
+  },
+  {
+    id: "V2",
+    description: "每日变化的各项之和精确等于总额变化（P0 空壳，待 P1 账本核心实现）",
+    location: "CI",
+    stub: true,
+    matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
+    matchTestName: (name) => name.includes("[V2]"),
+  },
+];
+
+function displayWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const isWide =
+      (code >= 0x1100 && code <= 0x115f) ||
+      (code >= 0x2e80 && code <= 0xa4cf) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6);
+    width += isWide ? 2 : 1;
+  }
+  return width;
+}
+
+function padEndDisplay(text: string, targetWidth: number): string {
+  const gap = Math.max(0, targetWidth - displayWidth(text));
+  return `${text}${" ".repeat(gap)}`;
+}
+
+export function formatCheckTable(rows: readonly CheckRow[]): string {
+  const headers = ["检查编号", "检查项说明", "状态", "运行地点"] as const;
+  const cells = rows.map((row) => [row.id, row.description, row.status, row.location] as const);
+  const widths = headers.map((header, columnIndex) =>
+    Math.max(displayWidth(header), ...cells.map((row) => displayWidth(row[columnIndex] ?? ""))),
+  );
+
+  const renderRow = (values: readonly string[]) =>
+    `| ${values.map((value, i) => padEndDisplay(value, widths[i] ?? 0)).join(" | ")} |`;
+  const separator = `|-${widths.map((w) => "-".repeat(w)).join("-|-")}-|`;
+
+  const counts = { PASS: 0, FAIL: 0, STUB: 0 };
+  for (const row of rows) counts[row.status] += 1;
+
+  const lines = [
+    "",
+    "chaosland 检查报告 (pnpm verify)",
+    renderRow(headers),
+    separator,
+    ...cells.map((row) => renderRow(row)),
+    `汇总：PASS ${counts.PASS} | FAIL ${counts.FAIL} | STUB ${counts.STUB}`,
+    "",
+  ];
+  return lines.join("\n");
+}

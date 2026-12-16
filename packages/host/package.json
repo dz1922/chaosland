@@ -4,9 +4,21 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./protocol": { "source": "./src/protocol.ts", "types": "./dist/protocol.d.ts", "default": "./dist/protocol.js" },
-    "./db": { "source": "./src/db.ts", "types": "./dist/db.d.ts", "default": "./dist/db.js" },
-    "./mcp-link": { "source": "./src/mcp-link.ts", "types": "./dist/mcp-link.d.ts", "default": "./dist/mcp-link.js" },
+    "./protocol": {
+      "source": "./src/protocol.ts",
+      "types": "./dist/protocol.d.ts",
+      "default": "./dist/protocol.js"
+    },
+    "./db": {
+      "source": "./src/db.ts",
+      "types": "./dist/db.d.ts",
+      "default": "./dist/db.js"
+    },
+    "./mcp-link": {
+      "source": "./src/mcp-link.ts",
+      "types": "./dist/mcp-link.d.ts",
+      "default": "./dist/mcp-link.js"
+    },
     "./process": "./dist/process.js"
   },
   "devDependencies": {
