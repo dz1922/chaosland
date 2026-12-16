@@ -28,4 +28,15 @@ describe("parseDecimal", () => {
     expect(["0", "-1.5", "10"].every(isDecimal)).toBe(true);
     expect(["-0", "01", "1.50", "1.", ".1"].some(isDecimal)).toBe(false);
   });
+
+  it("handles long decimals with tens of thousands of trailing zeros in linear time", () => {
+    const start = performance.now();
+    const thirtyThousandZeros = "0".repeat(30_000);
+    expect(parsed(`1.${thirtyThousandZeros}`)).toBe("1");
+    expect(parsed(`0.${thirtyThousandZeros}`)).toBe("0");
+    expect(parsed(`-0.${thirtyThousandZeros}`)).toBe("0");
+    expect(parsed(`123.456${thirtyThousandZeros}`)).toBe("123.456");
+    expect(parsed(`${thirtyThousandZeros}7.89${thirtyThousandZeros}`)).toBe("7.89");
+    expect(performance.now() - start).toBeLessThan(500);
+  });
 });

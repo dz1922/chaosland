@@ -18,8 +18,13 @@ process.parentPort.on("message", ({ data, ports }: { data: { type: string }; por
   const [port] = ports;
   if (data.type !== "host.attach" || !port) return;
   port.on("message", ({ data: message }: { data: HostToMcp }) => {
-    server.addSession(message.sessionId, message.token);
-    port.postMessage({ type: "session.added", sessionId: message.sessionId } satisfies McpToHost);
+    if (message.type === "session.add") {
+      const expiresAt = server.addSession(message.sessionId, message.token, message.ttlMs);
+      port.postMessage({ type: "session.added", sessionId: message.sessionId, expiresAt } satisfies McpToHost);
+    } else if (message.type === "session.remove") {
+      server.removeSession(message.sessionId);
+      port.postMessage({ type: "session.removed", sessionId: message.sessionId } satisfies McpToHost);
+    }
   });
   port.start();
 });

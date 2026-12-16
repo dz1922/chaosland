@@ -42,12 +42,12 @@ chaosland 是纯本机 macOS 桌面应用（Electron 45），采用多进程隔�
 | # | 要求 | `node:sqlite` 实测结果（macOS arm64 + Electron 45） | `better-sqlite3` 对比 |
 |---|---|---|---|
 | 1 | WAL 模式（`PRAGMA journal_mode = WAL`） | **通过**：`PRAGMA journal_mode` 返回 `"wal"` | 支持 |
-| 2 | 第二进程只读打开（`mode=ro` + `PRAGMA query_only = ON`） | **通过**：第二个 `utilityProcess` 并发可读；尝试 `INSERT` 抛 `ERR_SQLITE_ERROR`（`errcode: 8`, `attempt to write a readonly database`） | 支持（`{ readonly: true }` + `PRAGMA query_only = ON`） |
-| 3 | `PRAGMA recursive_triggers = ON` 与 `PRAGMA secure_delete = ON` | **通过**：两项均返回 `1`；`INSERT OR REPLACE` 被 `BEFORE DELETE` 触发器拦截；删除后金丝雀字节从 `.db` 清零 | 支持 |
+| 2 | 第二进程只读打开（`mode=ro` + `PRAGMA query_only = ON`） | **通过**：第二个 `utilityProcess` 并发可读；尝试 `INSERT` 抛 `ERR_SQLITE_ERROR`（`errcode: 8`, `attempt to write a readonly database`）；即便将 `PRAGMA query_only` 设为 `OFF`，底层 `mode=ro` + `readOnly: true` 仍阻断写入 | 支持（`{ readonly: true }` + `PRAGMA query_only = ON`） |
+| 3 | `PRAGMA recursive_triggers = ON` 与 `PRAGMA secure_delete = ON` | **通过**：两项均返回 `1`；`INSERT OR REPLACE` 被 `BEFORE DELETE` 触发器拦截；普通表 `.db` 样本经 `wal_checkpoint(TRUNCATE)` 后金丝雀字节清零（WAL / FTS5 / 备份全量擦除留待 P1 V14 验收） | 支持 |
 | 4 | FTS5 的 `trigram` 分词 | **通过**：建表成功，中文子串 `"现金流"` 与英文子串 `"arg"` 均准确命中 | 支持 |
 | 5 | 在线备份（`backup()` 与 `VACUUM INTO`） | **通过**：`VACUUM INTO` 与 `node:sqlite` 原生 `backup()`（实测拷贝 9 页）均成功，备份库逐行一致 | 支持（`db.backup()` 与 `VACUUM INTO`） |
 | 6 | Electron 45 `utilityProcess` 内运行 | **通过**：双 `utilityProcess`（writer pid 24221 / reader pid 24222）零配置直接运行 | 需确保与 Electron 45 对应的 `NODE_MODULE_VERSION` 预编译或重编 |
-| 7 | macOS arm64 构建与打包成本 | **零原生编译**：无 `node-gyp`、无 Python/Xcode 工具链依赖、无 Electron ABI 漂移、无额外 `.node` 二进制签名负担 | 每次升级 Electron 大版本都面临预编译滞后或本地 `electron-rebuild`、且需额外对 `.node` 签名公证 |
+| 7 | macOS arm64 构建与打包成本 | **零原生编译**：无 `node-gyp`、无 Python/Xcode 工具链依赖、无 Electron ABI 漂移、无额外 `.node` 二进制签名负担（注：零原生编译降低构建成本，但**不替代** P7 正式签名公证包的验收） | 每次升级 Electron 大版本都面临预编译滞后或本地 `electron-rebuild`、且需额外对 `.node` 签名公证 |
 
 ### 3.2 关键实测原始数据
 
@@ -96,12 +96,28 @@ chaosland 是纯本机 macOS 桌面应用（Electron 45），采用多进程隔�
 - `sqlite_version()`: `3.51.3`
 - `PRAGMA journal_mode` = `"wal"`，`PRAGMA recursive_triggers` = `1`，`PRAGMA secure_delete` = `1`，`PRAGMA foreign_keys` = `1`
 - `INSERT OR REPLACE` 在开启 `recursive_triggers = ON` 后被 `BEFORE DELETE` 触发器阻断
-- `secure_delete = ON` + `PRAGMA wal_checkpoint(TRUNCATE)` 后，磁盘 `.db` 文件中的金丝雀字节检测结果由 `true` 变为 `false`
+- `secure_delete = ON` + `PRAGMA wal_checkpoint(TRUNCATE)` 后，普通表主库 `.db` 样本中的金丝雀字节检测结果由 `true` 变为 `false`（注：本次 P0 实测仅覆盖普通表 `.db` 主文件样本；WAL 日志、FTS5 倒排索引及历史备份文件的全量擦除留待 P1 阶段 **V14** 验收）
 - FTS5 `tokenize='trigram'` 对中文 `"现金流"`、英文 `"arg"`（匹配 `"margin"`）均精准命中
-- 独立子进程以 `file://...?mode=ro` + `{ readOnly: true }` + `PRAGMA query_only = ON` 打开，写入立即抛出 `ERR_SQLITE_ERROR`（`errcode: 8`, `attempt to write a readonly database`）
+- 独立子进程导入 `@chaosland/host/db` 的 `openReader` 打开数据库，分别核验两层只读保护：① `PRAGMA query_only` 为 `1` 且写入被拒；② 即便执行 `PRAGMA query_only = OFF`（或以未开启 `query_only` 的纯 `mode=ro` + `{ readOnly: true }` 探针打开），底层文件只读标志仍立即抛出 `ERR_SQLITE_ERROR`（`errcode: 8`, `attempt to write a readonly database`）
 - `VACUUM INTO` 与 `backup()`（拷贝 10 页）均生成完整可读的备份库
 
-上述 6 项核心能力均已固化为自动化单元测试，位于 `packages/host/test/db.test.ts`，随 `pnpm test` 与 `pnpm verify`（检查项 `P0-DB`）在每次提交和 CI 中自动执行。
+上述核心能力均已固化为自动化单元测试，位于 `packages/host/test/db.test.ts`，随 `pnpm test` 与 `pnpm verify`（检查项 `P0-DB`）在每次提交和 CI 中自动执行。
+
+#### (C) 可复跑的 arm64 / Electron `utilityProcess` 探针复现说明
+
+在 macOS arm64 仓库根目录按以下步骤即可完整复现本 ADR 全部实测项：
+
+1. **复现自动化能力测试（含双层跨进程只读与普通表 `secure_delete`）**：
+   ```bash
+   pnpm exec vitest run packages/host/test/db.test.ts
+   ```
+2. **复现 Electron 45 双 `utilityProcess` 实际运行态（`chaosland-host` 可写 WAL + `chaosland-mcp` 只读 `queryOnly: true`）**：
+   ```bash
+   pnpm smoke
+   ```
+3. **复现 Electron 45 内置 Node/SQLite 7 项独立 `utilityProcess` 探针**：
+   - 先执行 `pnpm build` 生成 `packages/host/dist/db.js`；
+   - 通过 `pnpm exec electron` 拉起临时主进程，使用 `utilityProcess.fork` 分别启动调用 `openWriter`（校验 WAL、`recursive_triggers`、`secure_delete`、FTS5 `trigram`、`VACUUM INTO` 与 `backup()`）和 `openReader`（校验 `query_only` 与 `mode=ro` 双层拒写）的两个子进程，打印 JSON 摘要后退出。
 
 ---
 
@@ -113,12 +129,15 @@ chaosland 是纯本机 macOS 桌面应用（Electron 45），采用多进程隔�
 2. **双 ABI 冲突**：本地 `vitest` 运行在系统 Node（如 Node 22 / Node 24），而桌面应用运行在 Electron 内置 Node 24，原生 `.node` 模块在同一 `node_modules` 下无法同时匹配两个不同 ABI，往往被迫引入复杂的双构建或重建脚本。
 3. **macOS 签名与公证额外开销**：`better_sqlite3.node` 是原生 Mach-O 动态库，P7 阶段做 macOS Hardened Runtime 签名与公证时需单独处理签名和解压打包（`asarUnpack`）。
 
-相比之下，`node:sqlite` 直接随 Node 和 Electron 内置，零原生依赖、零构建时间、无 ABI 冲突、无额外 Mach-O 签名负担，且经实测 7 项核心能力全部满足。
+相比之下，`node:sqlite` 直接随 Node 和 Electron 内置，零原生依赖、零构建时间、无 ABI 冲突、无额外 Mach-O 签名负担，且经实测 7 项核心能力全部满足。需要强调的是：**「零原生编译」只消除第三方 `.node` 构建与签名负担，不替代 P7 阶段对正式签名与公证包（Electron 本体、随附 Node 二进制、Hardened Runtime、`codesign --verify --deep --strict` 与 `spctl -a -vv`）的完整验收**。
 
 ---
 
-## 5. 运行环境约定与风险缓解
+## 5. 运行环境约定、安全边界与风险缓解
 
-1. **`engines.node` 约定**：根目录 `package.json` 设为 `"node": ">=22.13"`。原因：`node:sqlite` 的 `DatabaseSync` 与 `backup()` 在 Node 22.13+ 可用，当前本机开发环境为 Node `v22.22.2`，而 Electron 45 内置 Node `v24.23.0`、GitHub Actions CI 运行在 Node 24，三者均能无障碍运行全部测试与验证。
+1. **`engines.node` 约定**：根目录 `package.json` 设为 `"node": ">=22.16"`。原因：`node:sqlite` 的在线备份 API `backup()` 从 Node 22.16 引入；当前本机开发环境为 Node `v22.22.2`，Electron 45 内置 Node `v24.23.0`，GitHub Actions CI 运行在 Node 24，三者均满足该下限并可无障碍运行全部测试与验证。
 2. **关于 `ExperimentalWarning`**：在 Node 22 CLI 中导入 `node:sqlite` 会输出一次 `ExperimentalWarning`（仅提示，不影响退出码和稳定性）；在产品运行态 Electron 45（Node 24）中 `node:sqlite` 已显著成熟且随 Electron 固定版本交付。
-3. **可替换性边界**：所有数据库连接创建均收敛在 `packages/host/src/db.ts`（`openWriter` / `openReader`）。如果未来某项 SQLite 编译特性（如自定义扩展或 SQLCipher）迫使更换底层库，只需替换该封装层而不影响账本与业务代码。
+3. **应用级授权 vs 操作系统级隔离边界**：
+   - **数据库只读与会话令牌（应用级授权）**：`openReader` 通过 `mode=ro` + `readOnly: true` + `PRAGMA query_only = ON` 防止只读进程误写账本；MCP 服务通过受控 `parentPort` 签发的 Bearer 会话令牌（带 TTL 与即时撤销）约束本机 AI 会话授权。
+   - **文件目录与 socket 权限（操作系统级隔离）**：数据目录、`run/` 目录（`0700`）与 `host.sock`（`0600`）仅隔离不同操作系统用户，无法阻止同一 macOS 登录用户下的高权限恶意进程直接读取本机文件。因此数据源密钥只存于 macOS Keychain，绝不落盘进 SQLite。
+4. **可替换性边界**：所有数据库连接创建均收敛在 `packages/host/src/db.ts`（`openWriter` / `openReader`）。如果未来某项 SQLite 编译特性（如自定义扩展或 SQLCipher）迫使更换底层库，只需替换该封装层而不影响账本与业务代码。

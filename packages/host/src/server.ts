@@ -1,14 +1,51 @@
-import { chmodSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { createInterface } from "node:readline";
-import { type HostCommands, type HostResponse, isHostCommand } from "./protocol.js";
+import { dirname } from "node:path";
+import { type HostCommands, type HostResponse, isHostCommand, MAX_FRAME_BYTES } from "./protocol.js";
 
 export type HostHandlers = { [C in keyof HostCommands]: () => HostCommands[C] | Promise<HostCommands[C]> };
 
-/** Listens on a Unix socket that only this user can open. */
-export async function startHostServer(socketPath: string, handlers: HostHandlers): Promise<Server> {
-  rmSync(socketPath, { force: true });
-  const server = createServer((socket) => serve(socket, handlers));
+export type HostServerOptions = {
+  readonly maxFrameBytes?: number;
+  readonly readTimeoutMs?: number;
+};
+
+/** Ensures a private runtime directory exists, is not a symlink, belongs to the current user, and is 0700. */
+export function ensurePrivateDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(dirPath);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`refusing to use non-directory or symlink path: ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`refusing to use directory not owned by current user: ${dirPath}`);
+  }
+  chmodSync(dirPath, 0o700);
+}
+
+function removeStaleSocket(socketPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(socketPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!stat.isSocket()) {
+    throw new Error(`refusing to remove non-socket path: ${socketPath}`);
+  }
+  unlinkSync(socketPath);
+}
+
+/** Listens on a Unix socket inside a verified private directory that only this user can open. */
+export async function startHostServer(socketPath: string, handlers: HostHandlers, options?: HostServerOptions): Promise<Server> {
+  const maxFrameBytes = options?.maxFrameBytes ?? MAX_FRAME_BYTES;
+  const readTimeoutMs = options?.readTimeoutMs ?? 5000;
+
+  ensurePrivateDir(dirname(socketPath));
+  removeStaleSocket(socketPath);
+
+  const server = createServer((socket) => serve(socket, handlers, maxFrameBytes, readTimeoutMs));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(socketPath, resolve);
@@ -17,29 +54,122 @@ export async function startHostServer(socketPath: string, handlers: HostHandlers
   return server;
 }
 
-function serve(socket: Socket, handlers: HostHandlers): void {
-  socket.on("error", () => socket.destroy());
-  const lines = createInterface({ input: socket, crlfDelay: Number.POSITIVE_INFINITY });
-  lines.on("line", async (line) => {
-    const response = await handle(line, handlers);
-    if (!socket.destroyed) socket.write(`${JSON.stringify(response)}\n`);
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, readTimeoutMs: number): void {
+  const chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let handled = false;
+
+  const respondAndClose = (response: HostResponse) => {
+    if (socket.destroyed) return;
+    socket.end(`${JSON.stringify(response)}\n`, () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+  };
+
+  socket.on("error", () => {
+    handled = true;
+    socket.destroy();
+  });
+
+  socket.setTimeout(readTimeoutMs, () => {
+    if (handled) return;
+    handled = true;
+    respondAndClose({ id: -1, ok: false, error: { code: "timeout", message: "request timed out" } });
+  });
+
+  socket.on("data", (chunk: Buffer) => {
+    if (handled) return;
+    const newlineIndex = chunk.indexOf(0x0a);
+    if (newlineIndex < 0) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxFrameBytes) {
+        handled = true;
+        socket.pause();
+        socket.setTimeout(0);
+        respondAndClose({
+          id: -1,
+          ok: false,
+          error: { code: "frame-too-large", message: `request exceeded ${maxFrameBytes} bytes` },
+        });
+        return;
+      }
+      chunks.push(chunk);
+      return;
+    }
+
+    const frameSlice = chunk.subarray(0, newlineIndex);
+    const frameBytes = totalBytes + frameSlice.length;
+    handled = true;
+    socket.pause();
+    socket.setTimeout(0);
+
+    if (frameBytes > maxFrameBytes) {
+      respondAndClose({
+        id: -1,
+        ok: false,
+        error: { code: "frame-too-large", message: `request exceeded ${maxFrameBytes} bytes` },
+      });
+      return;
+    }
+
+    chunks.push(frameSlice);
+    let raw = Buffer.concat(chunks, frameBytes);
+    if (raw.length > 0 && raw[raw.length - 1] === 0x0d) {
+      raw = raw.subarray(0, raw.length - 1);
+    }
+
+    void handle(raw.toString("utf8"), handlers)
+      .catch(
+        (error: unknown): HostResponse => ({
+          id: -1,
+          ok: false,
+          error: { code: "failed", message: error instanceof Error ? error.message : String(error) },
+        }),
+      )
+      .then(respondAndClose);
+  });
+
+  socket.on("end", () => {
+    if (handled) return;
+    handled = true;
+    socket.setTimeout(0);
+    if (totalBytes > 0) {
+      respondAndClose({ id: -1, ok: false, error: { code: "bad-request", message: "incomplete request frame" } });
+    } else if (!socket.destroyed) {
+      socket.end();
+    }
   });
 }
 
 async function handle(line: string, handlers: HostHandlers): Promise<HostResponse> {
-  let request: { id?: unknown; cmd?: unknown };
+  let parsed: unknown;
   try {
-    request = JSON.parse(line);
+    parsed = JSON.parse(line);
   } catch {
     return { id: -1, ok: false, error: { code: "bad-request", message: "not JSON" } };
   }
-  const id = typeof request.id === "number" ? request.id : -1;
-  if (!isHostCommand(request.cmd)) {
-    return { id, ok: false, error: { code: "unknown-command", message: String(request.cmd) } };
+  if (!isPlainObject(parsed)) {
+    return { id: -1, ok: false, error: { code: "bad-request", message: "request must be a JSON object" } };
+  }
+  if (typeof parsed.id !== "number" || !Number.isSafeInteger(parsed.id)) {
+    return { id: -1, ok: false, error: { code: "bad-request", message: "request id must be a finite integer" } };
+  }
+  const id = parsed.id;
+  if (typeof parsed.cmd !== "string") {
+    return { id, ok: false, error: { code: "bad-request", message: "request cmd must be a string" } };
+  }
+  if (!isHostCommand(parsed.cmd)) {
+    return { id, ok: false, error: { code: "unknown-command", message: parsed.cmd } };
   }
   try {
-    return { id, ok: true, result: await handlers[request.cmd]() };
+    return { id, ok: true, result: await handlers[parsed.cmd]() };
   } catch (error) {
-    return { id, ok: false, error: { code: "failed", message: (error as Error).message } };
+    return { id, ok: false, error: { code: "failed", message: error instanceof Error ? error.message : String(error) } };
   }
 }

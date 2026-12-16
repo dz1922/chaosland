@@ -1,32 +1,51 @@
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 
+export const DEFAULT_SESSION_TTL_MS = 30 * 60 * 1000;
+
 export type McpHealth = { readonly status: "ok"; readonly pid: number; readonly sessionId: string; readonly ledger: unknown };
+
+export type McpServerOptions = {
+  readonly defaultSessionTtlMs?: number;
+  readonly now?: () => number;
+};
 
 export type McpHttpServer = {
   readonly url: string;
-  addSession(sessionId: string, token: string): void;
+  addSession(sessionId: string, token: string, ttlMs?: number): number;
+  removeSession(sessionId: string): boolean;
   close(): Promise<void>;
 };
 
-const digest = (token: string) => createHash("sha256").update(token).digest("hex");
+type SessionEntry = {
+  readonly sessionId: string;
+  readonly tokenHash: Buffer;
+  readonly expiresAt: number;
+};
+
+const digest = (token: string) => createHash("sha256").update(token, "utf8").digest();
 
 /**
  * MCP over streamable HTTP on 127.0.0.1 with a random port. Every request must carry
- * `Authorization: Bearer <token>` for a session the host opened.
+ * `Authorization: Bearer <token>` for an active, unexpired session the host opened.
  */
-export async function startMcpServer(readLedger: () => unknown): Promise<McpHttpServer> {
-  const sessions = new Map<string, string>();
+export async function startMcpServer(readLedger: () => unknown, options?: McpServerOptions): Promise<McpHttpServer> {
+  const defaultSessionTtlMs = options?.defaultSessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
+  if (!Number.isFinite(defaultSessionTtlMs) || defaultSessionTtlMs <= 0) {
+    throw new RangeError("defaultSessionTtlMs must be a positive finite number");
+  }
+  const now = options?.now ?? Date.now;
+  const sessions = new Map<string, SessionEntry>();
   let host = "";
   const http = createServer((req, res) => {
     if (req.headers.host !== host) {
       res.writeHead(421).end();
       return;
     }
-    const sessionId = authorize(req, sessions);
+    const sessionId = authorize(req, sessions, now);
     if (!sessionId) {
       res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
       return;
@@ -40,7 +59,18 @@ export async function startMcpServer(readLedger: () => unknown): Promise<McpHttp
   host = `127.0.0.1:${port}`;
   return {
     url: `http://${host}/mcp`,
-    addSession: (sessionId, token) => sessions.set(digest(token), sessionId),
+    addSession(sessionId, token, ttlMs) {
+      const effectiveTtl = ttlMs ?? defaultSessionTtlMs;
+      if (!Number.isFinite(effectiveTtl) || effectiveTtl <= 0) {
+        throw new RangeError("session ttlMs must be a positive finite number");
+      }
+      const expiresAt = now() + effectiveTtl;
+      sessions.set(sessionId, { sessionId, tokenHash: digest(token), expiresAt });
+      return expiresAt;
+    },
+    removeSession(sessionId) {
+      return sessions.delete(sessionId);
+    },
     close: () =>
       new Promise((resolve) => {
         http.closeAllConnections();
@@ -49,9 +79,24 @@ export async function startMcpServer(readLedger: () => unknown): Promise<McpHttp
   };
 }
 
-function authorize(req: IncomingMessage, sessions: Map<string, string>): string | undefined {
+function authorize(req: IncomingMessage, sessions: Map<string, SessionEntry>, now: () => number): string | undefined {
+  const currentTime = now();
+  for (const [sessionId, entry] of sessions) {
+    if (entry.expiresAt <= currentTime) {
+      sessions.delete(sessionId);
+    }
+  }
   const match = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
-  return match?.[1] ? sessions.get(digest(match[1])) : undefined;
+  if (!match?.[1]) return undefined;
+
+  const candidateHash = digest(match[1]);
+  let matchedSessionId: string | undefined;
+  for (const entry of sessions.values()) {
+    if (timingSafeEqual(entry.tokenHash, candidateHash)) {
+      matchedSessionId = entry.sessionId;
+    }
+  }
+  return matchedSessionId;
 }
 
 async function serveMcp(req: IncomingMessage, res: ServerResponse, sessionId: string, readLedger: () => unknown): Promise<void> {

@@ -1,8 +1,9 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { requestHost } from "@chaosland/host/protocol";
+import { type HostResponse, type McpSession, requestHost } from "@chaosland/host/protocol";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { _electron, type ElectronApplication } from "playwright-core";
@@ -58,7 +59,59 @@ const utilityProcesses = () =>
       .map(({ pid, name, serviceName }) => ({ pid, name, serviceName })),
   );
 
-const socketPath = () => join(dataDir, "host.sock");
+const openMcpSession = (ttlMs?: number) =>
+  app.evaluate(async (_electronApi, requestedTtl) => {
+    const control = (globalThis as Record<symbol, unknown>)[Symbol.for("chaosland.desktop.sessions")] as {
+      openSession(options?: { ttlMs?: number }): Promise<McpSession>;
+    };
+    return control.openSession(requestedTtl === undefined ? undefined : { ttlMs: requestedTtl });
+  }, ttlMs);
+
+const closeMcpSession = (sessionId: string) =>
+  app.evaluate(async (_electronApi, targetSessionId) => {
+    const control = (globalThis as Record<symbol, unknown>)[Symbol.for("chaosland.desktop.sessions")] as {
+      closeSession(id: string): Promise<void>;
+    };
+    await control.closeSession(targetSessionId);
+  }, sessionId);
+
+const socketPath = () => join(dataDir, "run", "host.sock");
+
+function sendRawHostCommand(path: string, payload: unknown): Promise<HostResponse> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(path);
+    let data = "";
+    socket.on("error", reject);
+    socket.on("connect", () => socket.write(`${JSON.stringify(payload)}\n`));
+    socket.on("data", (chunk) => {
+      data += chunk.toString("utf8");
+    });
+    socket.on("close", () => {
+      try {
+        resolve(JSON.parse(data.trim()) as HostResponse);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
+async function callMcpHealth(url: string, token: string): Promise<Record<string, unknown>> {
+  const client = new Client({ name: "smoke", version: "0" });
+  try {
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: { headers: { authorization: `Bearer ${token}` } },
+      }),
+    );
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["health"]);
+    const result = await client.callTool({ name: "health", arguments: {} });
+    const [content] = result.content as { type: string; text: string }[];
+    return JSON.parse(content?.text ?? "{}") as Record<string, unknown>;
+  } finally {
+    await client.close();
+  }
+}
 
 describe("desktop shell", () => {
   it("shows a tray icon", async () => {
@@ -87,34 +140,48 @@ describe("desktop shell", () => {
     await output.waitFor({ timeout: 15_000 });
     const host = (await utilityProcesses()).find((p) => p.name === "chaosland-host");
     expect(await output.getAttribute("data-pid")).toBe(String(host?.pid));
+    expect(await output.textContent()).toBe("已就绪");
     expect((await requestHost(socketPath(), "health")).db.journalMode).toBe("wal");
   });
 
-  it("serves MCP only to a session token the host issued", async () => {
-    const session = await requestHost(socketPath(), "session.open");
-    expect(session.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  it("rejects session.open on host.sock and enforces MCP session isolation, revocation, and TTL expiry", async () => {
+    const rejected = await sendRawHostCommand(socketPath(), { id: 1, cmd: "session.open" });
+    expect(rejected).toEqual({
+      id: 1,
+      ok: false,
+      error: { code: "unknown-command", message: "session.open" },
+    });
 
-    const post = (headers: Record<string, string>) =>
-      fetch(session.url, {
+    const sessionA = await openMcpSession();
+    const sessionB = await openMcpSession();
+    expect(sessionA.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    expect(sessionB.url).toBe(sessionA.url);
+    expect(sessionA.sessionId).not.toBe(sessionB.sessionId);
+
+    const post = (url: string, headers: Record<string, string>) =>
+      fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
-    expect((await post({})).status).toBe(401);
-    expect((await post({ authorization: "Bearer not-a-session" })).status).toBe(401);
 
-    const client = new Client({ name: "smoke", version: "0" });
-    await client.connect(
-      new StreamableHTTPClientTransport(new URL(session.url), {
-        requestInit: { headers: { authorization: `Bearer ${session.token}` } },
-      }),
-    );
-    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["health"]);
-    const result = await client.callTool({ name: "health", arguments: {} });
-    const [content] = result.content as { type: string; text: string }[];
-    const health = JSON.parse(content?.text ?? "{}");
+    expect((await post(sessionA.url, {})).status).toBe(401);
+    expect((await post(sessionA.url, { authorization: "Bearer not-a-session" })).status).toBe(401);
+
     const mcp = (await utilityProcesses()).find((p) => p.name === "chaosland-mcp");
-    expect(health).toMatchObject({ status: "ok", pid: mcp?.pid, sessionId: session.sessionId, ledger: { queryOnly: true } });
-    await client.close();
+    const healthA = await callMcpHealth(sessionA.url, sessionA.token);
+    const healthB = await callMcpHealth(sessionB.url, sessionB.token);
+    expect(healthA).toMatchObject({ status: "ok", pid: mcp?.pid, sessionId: sessionA.sessionId, ledger: { queryOnly: true } });
+    expect(healthB).toMatchObject({ status: "ok", pid: mcp?.pid, sessionId: sessionB.sessionId, ledger: { queryOnly: true } });
+
+    await closeMcpSession(sessionA.sessionId);
+    expect((await post(sessionA.url, { authorization: `Bearer ${sessionA.token}` })).status).toBe(401);
+    expect((await post(sessionB.url, { authorization: `Bearer ${sessionB.token}` })).status).toBe(200);
+    await closeMcpSession(sessionB.sessionId);
+
+    const shortLived = await openMcpSession(80);
+    expect((await post(shortLived.url, { authorization: `Bearer ${shortLived.token}` })).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect((await post(shortLived.url, { authorization: `Bearer ${shortLived.token}` })).status).toBe(401);
   });
 });

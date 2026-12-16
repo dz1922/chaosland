@@ -1,0 +1,224 @@
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { connect, createServer, type Server, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createSessionCoordinator, type HostToMcp } from "../src/mcp-link.js";
+import { type Health, type HostResponse, requestHost } from "../src/protocol.js";
+import { ensurePrivateDir, startHostServer } from "../src/server.js";
+
+const tempDirs: string[] = [];
+const servers: Server[] = [];
+const openSockets = new Set<Socket>();
+
+function createTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "chaosland-host-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+const sampleHealth: Health = {
+  status: "ok",
+  pid: process.pid,
+  db: { journalMode: "wal", sqliteVersion: "3.51.3" },
+  mcp: "attached",
+};
+
+function sendRaw(socketPath: string, payload: string): Promise<{ readonly response: HostResponse; readonly closed: boolean }> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(socketPath);
+    let data = "";
+    socket.on("error", reject);
+    socket.on("connect", () => {
+      if (payload.length > 0) socket.write(payload);
+    });
+    socket.on("data", (chunk) => {
+      data += chunk.toString("utf8");
+    });
+    socket.on("close", () => {
+      const line = data.split("\n")[0] ?? "";
+      try {
+        resolve({ response: JSON.parse(line) as HostResponse, closed: true });
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
+
+afterEach(async () => {
+  for (const socket of openSockets) {
+    socket.destroy();
+  }
+  openSockets.clear();
+  while (servers.length > 0) {
+    const server = servers.pop();
+    if (server) {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("host socket server and protocol validation", () => {
+  it("handles health and rejects malformed JSON, non-object JSON, invalid id, and unknown commands", async () => {
+    const dir = createTempDir();
+    const socketPath = join(dir, "run", "host.sock");
+    const server = await startHostServer(socketPath, { health: () => sampleHealth });
+    servers.push(server);
+
+    expect(await requestHost(socketPath, "health")).toEqual(sampleHealth);
+
+    const badJson = await sendRaw(socketPath, "{not-json\n");
+    expect(badJson.response).toEqual({ id: -1, ok: false, error: { code: "bad-request", message: "not JSON" } });
+
+    for (const nonObject of ["null\n", "[]\n", "123\n", '"health"\n']) {
+      const result = await sendRaw(socketPath, nonObject);
+      expect(result.response).toEqual({
+        id: -1,
+        ok: false,
+        error: { code: "bad-request", message: "request must be a JSON object" },
+      });
+    }
+
+    const badId = await sendRaw(socketPath, `${JSON.stringify({ id: 1.5, cmd: "health" })}\n`);
+    expect(badId.response).toEqual({
+      id: -1,
+      ok: false,
+      error: { code: "bad-request", message: "request id must be a finite integer" },
+    });
+
+    const sessionOpen = await sendRaw(socketPath, `${JSON.stringify({ id: 7, cmd: "session.open" })}\n`);
+    expect(sessionOpen.response).toEqual({
+      id: 7,
+      ok: false,
+      error: { code: "unknown-command", message: "session.open" },
+    });
+
+    const unknown = await sendRaw(socketPath, `${JSON.stringify({ id: 8, cmd: "drop-table" })}\n`);
+    expect(unknown.response).toEqual({
+      id: 8,
+      ok: false,
+      error: { code: "unknown-command", message: "drop-table" },
+    });
+  });
+
+  it("enforces frame size limit, read timeout, and closes after one request", async () => {
+    const dir = createTempDir();
+    const socketPath = join(dir, "run", "host.sock");
+    const server = await startHostServer(socketPath, { health: () => sampleHealth }, { maxFrameBytes: 128, readTimeoutMs: 120 });
+    servers.push(server);
+
+    const oversized = await sendRaw(socketPath, `${JSON.stringify({ id: 1, cmd: "health", pad: "x".repeat(256) })}\n`);
+    expect(oversized.response).toEqual({
+      id: -1,
+      ok: false,
+      error: { code: "frame-too-large", message: "request exceeded 128 bytes" },
+    });
+
+    const timedOut = await sendRaw(socketPath, '{"id":1');
+    expect(timedOut.response).toEqual({
+      id: -1,
+      ok: false,
+      error: { code: "timeout", message: "request timed out" },
+    });
+
+    // Sending two newline-delimited requests on one socket should only produce one response and close.
+    const twoRequests = `${JSON.stringify({ id: 1, cmd: "health" })}\n${JSON.stringify({ id: 2, cmd: "health" })}\n`;
+    const received = await new Promise<string>((resolve, reject) => {
+      const socket = connect(socketPath);
+      let output = "";
+      socket.on("error", reject);
+      socket.on("connect", () => socket.write(twoRequests));
+      socket.on("data", (chunk) => {
+        output += chunk.toString("utf8");
+      });
+      socket.on("close", () => resolve(output));
+    });
+    const lines = received.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0] ?? "{}")).toMatchObject({ id: 1, ok: true });
+  });
+
+  it("rejects cleanly on premature disconnect, invalid server JSON, oversized response, and client timeout", async () => {
+    const dir = createTempDir();
+
+    const startMockServer = async (name: string, onConnection: (socket: Socket) => void) => {
+      const socketPath = join(dir, name);
+      const server = createServer((socket) => {
+        openSockets.add(socket);
+        socket.on("close", () => openSockets.delete(socket));
+        onConnection(socket);
+      });
+      await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+      servers.push(server);
+      return socketPath;
+    };
+
+    const eofSocket = await startMockServer("eof.sock", (socket) => {
+      socket.once("data", () => {
+        socket.write('{"id":1,"ok":true');
+        socket.end();
+      });
+    });
+    await expect(requestHost(eofSocket, "health", 1000)).rejects.toThrow(/closed connection before responding/);
+
+    const badJsonSocket = await startMockServer("bad-json.sock", (socket) => {
+      socket.once("data", () => socket.end("not-json\n"));
+    });
+    await expect(requestHost(badJsonSocket, "health", 1000)).rejects.toThrow(/malformed JSON/);
+
+    const badShapeSocket = await startMockServer("bad-shape.sock", (socket) => {
+      socket.once("data", () => socket.end('{"id":99,"ok":true,"result":{}}\n'));
+    });
+    await expect(requestHost(badShapeSocket, "health", 1000)).rejects.toThrow(/id mismatch/);
+
+    const bigResponseSocket = await startMockServer("big.sock", (socket) => {
+      socket.once("data", () => socket.end(`${JSON.stringify({ id: 1, ok: true, result: "a".repeat(512) })}\n`));
+    });
+    await expect(requestHost(bigResponseSocket, "health", 1000, 128)).rejects.toThrow(/exceeded 128 bytes/);
+
+    const silentSocket = await startMockServer("silent.sock", () => {
+      // Intentionally never respond.
+    });
+    await expect(requestHost(silentSocket, "health", 100)).rejects.toThrow(/did not answer health within 100 ms/);
+  });
+
+  it("refuses to unlink a regular file or symlink at socketPath and rejects symlink runtime dirs", async () => {
+    const dir = createTempDir();
+
+    const regularFile = join(dir, "not-a-socket");
+    writeFileSync(regularFile, "keep-me");
+    await expect(startHostServer(regularFile, { health: () => sampleHealth })).rejects.toThrow(/non-socket/);
+
+    const symlinkTarget = join(dir, "target");
+    writeFileSync(symlinkTarget, "keep-me");
+    const symlinkSocket = join(dir, "link.sock");
+    symlinkSync(symlinkTarget, symlinkSocket);
+    await expect(startHostServer(symlinkSocket, { health: () => sampleHealth })).rejects.toThrow(/non-socket/);
+
+    const realSubdir = join(dir, "real-dir");
+    ensurePrivateDir(realSubdir);
+    const symlinkDir = join(dir, "link-dir");
+    symlinkSync(realSubdir, symlinkDir);
+    expect(() => ensurePrivateDir(symlinkDir)).toThrow(/symlink/);
+  });
+
+  it("reclaims pending session on MCP when session.add confirmation times out", async () => {
+    const sent: HostToMcp[] = [];
+    const coordinator = createSessionCoordinator();
+    coordinator.attach("http://127.0.0.1:12345/mcp", {
+      postMessage(message) {
+        sent.push(message);
+      },
+    });
+
+    await expect(coordinator.openSession({ timeoutMs: 40 })).rejects.toThrow(/did not confirm the session/);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toMatchObject({ type: "session.add" });
+    expect(sent[1]).toEqual({ type: "session.remove", sessionId: sent[0]?.sessionId });
+  });
+});

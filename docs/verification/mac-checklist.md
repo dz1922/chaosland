@@ -13,9 +13,17 @@
   - **预期结果**：
     1. 菜单栏真实创建 `Tray` 实例，未销毁且 `tray.getBounds()` 宽高均大于 0；
     2. `chaosland-host` 与 `chaosland-mcp` 作为两个独立 `utilityProcess` 存活；
-    3. 窗口通过本机 Unix socket 读取 host 健康状态，`journal_mode = wal`；
-    4. MCP 服务对无令牌/伪造令牌请求返回 HTTP `401`，凭 host 签发的会话令牌调用 `health` 返回 `queryOnly: true`。
-  - **当前状态**：已通过（4/4 通过，含 4 项故障注入反向验证，见 P0 交付记录）。
+    3. 窗口通过本机 Unix socket 读取 host 健康状态，`journal_mode = wal`，界面仅展示面向普通人的简洁中文状态「已就绪」；
+    4. 公开 `host.sock` 拒绝 `session.open`（返回 `unknown-command`）；MCP 服务对无令牌/伪造令牌/撤销后令牌/过期令牌请求返回 HTTP `401`，凭受控 `parentPort` 签发的会话令牌调用 `health` 返回各自 `sessionId` 与 `queryOnly: true`。
+  - **当前状态**：已通过（4/4 通过）。
+  - **P0 四项故障注入反向验证记录**（每项单独注入故障运行 `pnpm smoke`，确认测试真实捕获失败并立即恢复源码）：
+
+    | # | 对应测试断言（`apps/desktop/test/smoke.test.ts`） | 故障注入点 | 实测结果 | 退出码 |
+    |---|---|---|---|---|
+    | 1 | `shows a tray icon`（`inspectTray` 校验 `exists: true`、`destroyed: false` 与 `bounds.width/height > 0`） | `apps/desktop/src/main.ts` 跳过 `createTray()` 赋值 | `inspectTray` 轮询超时失败（`exists: false`） | `1` |
+    | 2 | `runs host and mcp as live utility processes`（`utilityProcesses` 校验 `chaosland-host`、`chaosland-mcp` 均存活） | `apps/desktop/src/main.ts` 修改 `mcp` 的 `serviceName` 或不拉起子进程 | 进程名称断言失败 / 启动失败 | `1` |
+    | 3 | `delivers host health to the window over the socket`（校验 `#health[data-status="ok"]`、`data-pid` 与 `db.journalMode === "wal"`） | `packages/host/src/db.ts` 注释 `PRAGMA journal_mode = WAL` | `expect(...journalMode).toBe("wal")` 收到 `"delete"` 失败 | `1` |
+    | 4 | `rejects session.open on host.sock and enforces MCP session isolation, revocation, and TTL expiry`（校验 401 鉴权、撤销与过期） | `packages/mcp/src/server.ts` 放行未授权请求（绕过 `authorize()` 返回 401） | `expect((await post(sessionA.url, {})).status).toBe(401)` 收到 `200` 失败 | `1` |
 
 - [x] **P0-MAC-2：SQLite（`node:sqlite`）arm64 与 Electron 45 `utilityProcess` 七项能力核验**
   - **检查步骤**：运行 `pnpm test`（执行 `packages/host/test/db.test.ts`）并在 Electron 45.7.0 双 `utilityProcess` 中验证全部 7 项需求（WAL、跨进程只读拒写、`recursive_triggers`、`secure_delete`、FTS5 `trigram`、`VACUUM INTO`/`backup()`、零原生编译）。
@@ -37,9 +45,12 @@
 
 ### V7：AI 被锁住（正式打包与 macOS 环境变量隔离）
 
-- [ ] **V7-MAC-1：子进程环境变量白名单检查（`ps eww`）**（前置阶段：P4 AI 运行时）
-  - **检查步骤**：启动 AI 会话（Claude / Codex / Copilot 适配器），在宿主终端对对应子进程 PID 执行 `ps eww <pid>`，核对可见环境变量清单。
-  - **预期结果**：仅包含白名单变量，不泄漏任何用户 Shell 密钥、数据源令牌或无关凭据。
+- [ ] **V7-MAC-1：子进程环境变量白名单检查（合成金丝雀 + 白名单断言脚本）**（前置阶段：P4 AI 运行时）
+  - **检查步骤**：
+    1. 在受控测试运行前向父进程环境注入虚构的合成金丝雀变量（如 `CHAOSLAND_ENV_CANARY_TEST`），不涉及任何真实用户密钥；
+    2. 启动白名单断言脚本，以最小环境变量集拉起受测子进程探针，在探针内部仅对 `Object.keys(process.env)` 与允许白名单集合做差集比对并断言合成金丝雀键不存在；
+    3. 脚本仅输出 `PASS` / `FAIL` 结论与多余键名计数，**严禁在终端或日志中打印任何环境变量值、全量 `env` 或对真实进程执行 `ps eww`**。
+  - **预期结果**：合成金丝雀变量在子进程环境中不可见，白名单之外的键数量为 0，脚本输出 `PASS` 且退出码为 `0`。
 - [ ] **V7-MAC-2：关闭 `RunAsNode` 的正式包内跑通 ACP 适配器**（前置阶段：P4 / P7）
   - **检查步骤**：在启用 Electron fuse 关闭 `RunAsNode` 的正式打包应用中，使用随应用分发的签名 Node 启动 Claude、Codex、Copilot 适配器并完成一轮对话。
   - **预期结果**：适配器正常拉起；去除 `tools: []` 时立即终止 agent；诱导执行命令、读文件、联网全部被拒绝；MCP 仅接受本机 HTTP + 有效会话令牌。

@@ -76,7 +76,7 @@ describe("SQLite ledger connection (node:sqlite)", () => {
     }
   });
 
-  it("allows concurrent read-only access and rejects writes in both openReader and a second process", () => {
+  it("allows concurrent read-only access and enforces both query_only and mode=ro/readOnly layers across processes", () => {
     const { dbPath } = createTempDbPath();
     const writer = openWriter(dbPath);
     const reader = openReader(dbPath);
@@ -94,35 +94,76 @@ describe("SQLite ledger connection (node:sqlite)", () => {
       const childScript = `
         import { DatabaseSync } from "node:sqlite";
         import { pathToFileURL } from "node:url";
-        const url = pathToFileURL(process.argv[1]);
-        url.searchParams.set("mode", "ro");
-        const db = new DatabaseSync(url.href, { readOnly: true });
-        db.exec("PRAGMA query_only = ON;");
-        const queryOnly = Object.values(db.prepare("PRAGMA query_only").get())[0];
-        const rows = db.prepare("SELECT id, name FROM items").all().map((row) => ({ ...row }));
-        let writeError = null;
+        import { openReader, pragma } from "@chaosland/host/db";
+
+        const dbPath = process.argv[1];
+        const reader = openReader(dbPath);
+        const queryOnly = pragma(reader, "query_only");
+        const rows = reader.prepare("SELECT id, name FROM items").all().map((row) => ({ ...row }));
+
+        let layer1WriteError = null;
         try {
-          db.exec("INSERT INTO items (id, name) VALUES (3, 'cross-process-write')");
+          reader.exec("INSERT INTO items (id, name) VALUES (3, 'cross-process-write')");
         } catch (error) {
-          writeError = { code: error.code, errcode: error.errcode, message: error.message };
+          layer1WriteError = { code: error.code, errcode: error.errcode, message: error.message };
         }
-        db.close();
-        process.stdout.write(JSON.stringify({ queryOnly, rows, writeError }));
+
+        // Layer 2a: even if PRAGMA query_only is turned OFF on openReader, mode=ro + readOnly still blocks writes.
+        reader.exec("PRAGMA query_only = OFF;");
+        const queryOnlyAfterOff = pragma(reader, "query_only");
+        let layer2AfterQueryOnlyOffError = null;
+        try {
+          reader.exec("INSERT INTO items (id, name) VALUES (4, 'after-query-only-off')");
+        } catch (error) {
+          layer2AfterQueryOnlyOffError = { code: error.code, errcode: error.errcode, message: error.message };
+        }
+        reader.close();
+
+        // Layer 2b: standalone probe with mode=ro + readOnly: true and without PRAGMA query_only.
+        const roUrl = pathToFileURL(dbPath);
+        roUrl.searchParams.set("mode", "ro");
+        const rawRo = new DatabaseSync(roUrl.href, { readOnly: true });
+        const rawQueryOnly = Object.values(rawRo.prepare("PRAGMA query_only").get())[0];
+        let layer2RawRoError = null;
+        try {
+          rawRo.exec("INSERT INTO items (id, name) VALUES (5, 'raw-ro-write')");
+        } catch (error) {
+          layer2RawRoError = { code: error.code, errcode: error.errcode, message: error.message };
+        }
+        rawRo.close();
+
+        process.stdout.write(
+          JSON.stringify({
+            queryOnly,
+            rows,
+            layer1WriteError,
+            queryOnlyAfterOff,
+            layer2AfterQueryOnlyOffError,
+            rawQueryOnly,
+            layer2RawRoError,
+          }),
+        );
       `;
-      const output = execFileSync(process.execPath, ["--input-type=module", "-e", childScript, dbPath], {
+      const output = execFileSync(process.execPath, ["--conditions=source", "--input-type=module", "-e", childScript, dbPath], {
+        cwd: join(import.meta.dirname, ".."),
         encoding: "utf8",
       });
       const parsed = JSON.parse(output) as {
         queryOnly: number;
         rows: Array<{ id: number; name: string }>;
-        writeError: { code: string; errcode: number; message: string } | null;
+        layer1WriteError: { code: string; errcode: number; message: string } | null;
+        queryOnlyAfterOff: number;
+        layer2AfterQueryOnlyOffError: { code: string; errcode: number; message: string } | null;
+        rawQueryOnly: number;
+        layer2RawRoError: { code: string; errcode: number; message: string } | null;
       };
       expect(parsed.queryOnly).toBe(1);
       expect(parsed.rows).toEqual([{ id: 1, name: "sample-holding" }]);
-      expect(parsed.writeError).toMatchObject({
-        code: "ERR_SQLITE_ERROR",
-        errcode: 8,
-      });
+      expect(parsed.layer1WriteError).toMatchObject({ code: "ERR_SQLITE_ERROR", errcode: 8 });
+      expect(parsed.queryOnlyAfterOff).toBe(0);
+      expect(parsed.layer2AfterQueryOnlyOffError).toMatchObject({ code: "ERR_SQLITE_ERROR", errcode: 8 });
+      expect(parsed.rawQueryOnly).toBe(0);
+      expect(parsed.layer2RawRoError).toMatchObject({ code: "ERR_SQLITE_ERROR", errcode: 8 });
     } finally {
       reader.close();
       writer.close();

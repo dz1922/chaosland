@@ -1,0 +1,79 @@
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { afterEach, describe, expect, it } from "vitest";
+import { type McpHttpServer, startMcpServer } from "../src/server.js";
+
+const servers: McpHttpServer[] = [];
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const server = servers.pop();
+    if (server) await server.close();
+  }
+});
+
+async function postToolsList(url: string, headers: Record<string, string> = {}): Promise<Response> {
+  return fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+}
+
+async function callHealthTool(url: string, token: string): Promise<{ status: string; pid: number; sessionId: string }> {
+  const client = new Client({ name: "mcp-test", version: "0" });
+  try {
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(url), {
+        requestInit: { headers: { authorization: `Bearer ${token}` } },
+      }),
+    );
+    const result = await client.callTool({ name: "health", arguments: {} });
+    const [content] = result.content as { type: string; text: string }[];
+    return JSON.parse(content?.text ?? "{}") as { status: string; pid: number; sessionId: string };
+  } finally {
+    await client.close();
+  }
+}
+
+describe("MCP HTTP session authorization, revocation, and TTL expiry", () => {
+  it("isolates concurrent sessions and revokes only the removed session", async () => {
+    const server = await startMcpServer(() => ({ queryOnly: true }));
+    servers.push(server);
+
+    expect((await postToolsList(server.url)).status).toBe(401);
+    expect((await postToolsList(server.url, { authorization: "Bearer invalid-token" })).status).toBe(401);
+
+    server.addSession("session-a", "token-a");
+    server.addSession("session-b", "token-b");
+
+    const healthA = await callHealthTool(server.url, "token-a");
+    const healthB = await callHealthTool(server.url, "token-b");
+    expect(healthA.sessionId).toBe("session-a");
+    expect(healthB.sessionId).toBe("session-b");
+
+    // Revoking session A must immediately return 401 for A while B keeps returning 200.
+    expect(server.removeSession("session-a")).toBe(true);
+    expect((await postToolsList(server.url, { authorization: "Bearer token-a" })).status).toBe(401);
+    expect((await postToolsList(server.url, { authorization: "Bearer token-b" })).status).toBe(200);
+    expect((await callHealthTool(server.url, "token-b")).sessionId).toBe("session-b");
+  });
+
+  it("rejects and evicts expired sessions based on configurable TTL", async () => {
+    let clock = 1_700_000_000_000;
+    const server = await startMcpServer(() => ({ queryOnly: true }), {
+      defaultSessionTtlMs: 1000,
+      now: () => clock,
+    });
+    servers.push(server);
+
+    const expiresAt = server.addSession("session-short", "token-short", 500);
+    expect(expiresAt).toBe(clock + 500);
+    expect((await postToolsList(server.url, { authorization: "Bearer token-short" })).status).toBe(200);
+
+    clock += 500;
+    expect((await postToolsList(server.url, { authorization: "Bearer token-short" })).status).toBe(401);
+    // Evicted upon expiry check, so removing again reports false.
+    expect(server.removeSession("session-short")).toBe(false);
+  });
+});

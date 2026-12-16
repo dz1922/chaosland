@@ -7,6 +7,7 @@ export type CheckDefinition = {
   readonly description: string;
   readonly location: CheckLocation;
   readonly stub?: boolean;
+  readonly expectedModules: readonly string[];
   readonly matchModule: (relativeModuleId: string) => boolean;
   readonly matchTestName?: (fullName: string) => boolean;
 };
@@ -24,18 +25,39 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     id: "P0-KERNEL",
     description: "核心值类型（Decimal / Instant / Currency）",
     location: "CI",
+    expectedModules: [
+      "packages/kernel/test/currency.test.ts",
+      "packages/kernel/test/decimal.test.ts",
+      "packages/kernel/test/instant.test.ts",
+    ],
     matchModule: (id) => id.startsWith("packages/kernel/test/"),
   },
   {
     id: "P0-DB",
-    description: "SQLite 能力核验（WAL / 只读 / 触发器 / FTS5 / 备份）",
+    description: "SQLite 能力核验（WAL / 双层只读 / 触发器 / FTS5 / 备份）",
     location: "CI",
+    expectedModules: ["packages/host/test/db.test.ts"],
     matchModule: (id) => id === "packages/host/test/db.test.ts",
+  },
+  {
+    id: "P0-HOST",
+    description: "Host socket 协议校验、私有目录边界与会话超时回收",
+    location: "CI",
+    expectedModules: ["packages/host/test/server.test.ts"],
+    matchModule: (id) => id === "packages/host/test/server.test.ts",
+  },
+  {
+    id: "P0-MCP",
+    description: "MCP 会话令牌鉴权、并发隔离、即时撤销与 TTL 过期",
+    location: "CI",
+    expectedModules: ["packages/mcp/test/server.test.ts"],
+    matchModule: (id) => id === "packages/mcp/test/server.test.ts",
   },
   {
     id: "P0-TESTKIT",
     description: "检查框架、模拟连接器与脱敏示例数据",
     location: "CI",
+    expectedModules: ["packages/testkit/test/testkit.test.ts"],
     matchModule: (id) => id === "packages/testkit/test/testkit.test.ts",
   },
   {
@@ -43,6 +65,7 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     description: "只追加真的不可改（P0 空壳，待 P1 账本核心实现）",
     location: "CI",
     stub: true,
+    expectedModules: ["packages/testkit/test/v1-v2.stub.test.ts"],
     matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
     matchTestName: (name) => name.includes("[V1]"),
   },
@@ -51,6 +74,7 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     description: "每日变化的各项之和精确等于总额变化（P0 空壳，待 P1 账本核心实现）",
     location: "CI",
     stub: true,
+    expectedModules: ["packages/testkit/test/v1-v2.stub.test.ts"],
     matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
     matchTestName: (name) => name.includes("[V2]"),
   },

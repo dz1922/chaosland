@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { requestHost } from "@chaosland/host/protocol";
+import type { HostToMain, MainToHost } from "@chaosland/host/mcp-link";
+import { type McpSession, requestHost } from "@chaosland/host/protocol";
 import {
   app,
   BrowserWindow,
@@ -17,25 +19,147 @@ import {
 
 const STATIC = join(import.meta.dirname, "..", "static");
 const INDEX_URL = pathToFileURL(join(STATIC, "index.html")).href;
+const CHILD_START_TIMEOUT_MS = 15_000;
+const SESSION_CONTROL_TIMEOUT_MS = 5000;
 
 const dataDirOverride = process.env.CHAOSLAND_DATA_DIR;
 if (dataDirOverride) app.setPath("userData", dataDirOverride);
 
 type Ready<T> = { proc: UtilityProcess; ready: T };
 
-function start<T>(serviceName: string, entry: string, args: string[]): Promise<Ready<T>> {
+type SessionControl = {
+  openSession(options?: { readonly ttlMs?: number }): Promise<McpSession>;
+  closeSession(sessionId: string): Promise<void>;
+};
+
+const TRAY_SYMBOL = Symbol.for("chaosland.desktop.tray");
+const SESSIONS_SYMBOL = Symbol.for("chaosland.desktop.sessions");
+
+const children: UtilityProcess[] = [];
+let tray: Tray | undefined;
+let window: BrowserWindow | undefined;
+let bootReady = false;
+let pendingShow = false;
+let quitting = false;
+
+function start<T>(serviceName: string, entry: string, args: string[], timeoutMs = CHILD_START_TIMEOUT_MS): Promise<Ready<T>> {
   const proc = utilityProcess.fork(fileURLToPath(import.meta.resolve(entry)), args, { serviceName });
+  children.push(proc);
   return new Promise((resolve, reject) => {
-    proc.once("message", (ready: T) => resolve({ proc, ready }));
-    proc.once("exit", (code) => reject(new Error(`${serviceName} exited with ${code} before it was ready`)));
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      proc.removeListener("message", onMessage);
+      proc.removeListener("exit", onExit);
+    };
+    const onMessage = (ready: T) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ proc, ready });
+    };
+    const onExit = (code: number) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(`${serviceName} exited with ${code} before it was ready`));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        proc.kill();
+      } catch {
+        // Ignore already-exited child.
+      }
+      reject(new Error(`${serviceName} did not become ready within ${timeoutMs} ms`));
+    }, timeoutMs);
+
+    proc.on("message", onMessage);
+    proc.on("exit", onExit);
   });
 }
 
-const TRAY_SYMBOL = Symbol.for("chaosland.desktop.tray");
+function createSessionControl(hostProc: UtilityProcess): SessionControl {
+  const pendingOpens = new Map<string, { resolve: (session: McpSession) => void; reject: (error: Error) => void }>();
+  const pendingCloses = new Map<string, { resolve: () => void; reject: (error: Error) => void }>();
 
-let tray: Tray | undefined;
-let window: BrowserWindow | undefined;
-let quitting = false;
+  hostProc.on("message", (message: HostToMain) => {
+    if (message.type === "session.opened") {
+      const pending = pendingOpens.get(message.requestId);
+      if (pending) {
+        pendingOpens.delete(message.requestId);
+        pending.resolve(message.session);
+      }
+    } else if (message.type === "session.closed") {
+      const pending = pendingCloses.get(message.requestId);
+      if (pending) {
+        pendingCloses.delete(message.requestId);
+        pending.resolve();
+      }
+    } else if (message.type === "session.error") {
+      const openPending = pendingOpens.get(message.requestId);
+      if (openPending) {
+        pendingOpens.delete(message.requestId);
+        openPending.reject(new Error(message.message));
+        return;
+      }
+      const closePending = pendingCloses.get(message.requestId);
+      if (closePending) {
+        pendingCloses.delete(message.requestId);
+        closePending.reject(new Error(message.message));
+      }
+    }
+  });
+
+  return {
+    openSession(options) {
+      const requestId = randomUUID();
+      return new Promise<McpSession>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingOpens.delete(requestId);
+          reject(new Error("host did not respond to session.open in time"));
+        }, SESSION_CONTROL_TIMEOUT_MS);
+        pendingOpens.set(requestId, {
+          resolve: (session) => {
+            clearTimeout(timer);
+            resolve(session);
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        const msg: MainToHost =
+          options?.ttlMs === undefined
+            ? { type: "session.open", requestId }
+            : { type: "session.open", requestId, ttlMs: options.ttlMs };
+        hostProc.postMessage(msg);
+      });
+    },
+    closeSession(sessionId) {
+      const requestId = randomUUID();
+      return new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingCloses.delete(requestId);
+          reject(new Error("host did not respond to session.close in time"));
+        }, SESSION_CONTROL_TIMEOUT_MS);
+        pendingCloses.set(requestId, {
+          resolve: () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          reject: (error) => {
+            clearTimeout(timer);
+            reject(error);
+          },
+        });
+        hostProc.postMessage({ type: "session.close", requestId, sessionId } satisfies MainToHost);
+      });
+    },
+  };
+}
 
 function showWindow(): void {
   if (!window) {
@@ -59,7 +183,18 @@ function showWindow(): void {
     });
     void window.loadURL(INDEX_URL);
   }
+  if (window.isMinimized()) window.restore();
   window.show();
+  window.focus();
+}
+
+function requestShowWindow(): void {
+  if (quitting) return;
+  if (!bootReady) {
+    pendingShow = true;
+    return;
+  }
+  showWindow();
 }
 
 function createTray(): Tray {
@@ -68,13 +203,28 @@ function createTray(): Tray {
   created.setToolTip("chaosland");
   created.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Open chaosland", click: showWindow },
+      { label: "Open chaosland", click: requestShowWindow },
       { type: "separator" },
       { label: "Quit", click: () => app.quit() },
     ]),
   );
-  created.on("click", showWindow);
+  created.on("click", requestShowWindow);
   return created;
+}
+
+function cleanupRuntime(): void {
+  tray?.destroy();
+  tray = undefined;
+  delete (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL];
+  delete (globalThis as Record<symbol, unknown>)[SESSIONS_SYMBOL];
+  while (children.length > 0) {
+    const child = children.pop();
+    try {
+      child?.kill();
+    } catch {
+      // Ignore already-exited child.
+    }
+  }
 }
 
 async function boot(): Promise<void> {
@@ -83,34 +233,47 @@ async function boot(): Promise<void> {
   const mcp = await start<{ url: string }>("chaosland-mcp", "@chaosland/mcp/process", [join(dataDir, "chaosland.db")]);
 
   const { port1, port2 } = new MessageChannelMain();
-  host.proc.postMessage({ type: "mcp.attach", url: mcp.ready.url }, [port1]);
+  host.proc.postMessage({ type: "mcp.attach", url: mcp.ready.url } satisfies MainToHost, [port1]);
   mcp.proc.postMessage({ type: "host.attach" }, [port2]);
 
+  (globalThis as Record<symbol, unknown>)[SESSIONS_SYMBOL] = createSessionControl(host.proc);
+
   ipcMain.handle("host:health", (event) => {
-    if (event.senderFrame?.url !== INDEX_URL) throw new Error("unexpected sender");
+    if (!window || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== INDEX_URL) {
+      throw new Error("unexpected sender");
+    }
     return requestHost(host.ready.socketPath, "health");
   });
 
   tray = createTray();
   (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
+  bootReady = true;
+  pendingShow = false;
   showWindow();
+  if (pendingShow) {
+    pendingShow = false;
+    showWindow();
+  }
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", showWindow);
+  app.on("second-instance", requestShowWindow);
   app.on("before-quit", () => {
     quitting = true;
-    tray?.destroy();
-    tray = undefined;
-    delete (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL];
+    cleanupRuntime();
   });
   app.on("window-all-closed", () => {
     // Stay in the menu bar.
   });
-  app.whenReady().then(boot, (error: unknown) => {
-    console.error(error);
-    app.exit(1);
-  });
+  app
+    .whenReady()
+    .then(boot)
+    .catch((error: unknown) => {
+      console.error(error);
+      quitting = true;
+      cleanupRuntime();
+      app.exit(1);
+    });
 }

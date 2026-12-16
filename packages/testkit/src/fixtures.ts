@@ -24,7 +24,7 @@ export const SAMPLE_FIXTURES: readonly SampleSnapshotFixture[] = [
   {
     source: "mock-broker",
     accountId: "sample-broker-01",
-    asOf: "2026-01-15T21:00:00Z",
+    asOf: "2026-01-15T21:00:00.000Z",
     baseCurrency: "USD",
     positions: [
       { symbol: "SAMPLE_US_A", market: "US", quantity: "10", price: "120.5", currency: "USD" },
@@ -34,7 +34,7 @@ export const SAMPLE_FIXTURES: readonly SampleSnapshotFixture[] = [
   {
     source: "mock-exchange",
     accountId: "sample-exchange-01",
-    asOf: "2026-01-15T21:00:00Z",
+    asOf: "2026-01-15T21:00:00.000Z",
     baseCurrency: "USD",
     positions: [{ symbol: "SAMPLE_COIN", market: "CRYPTO", quantity: "0.5", price: "50000", currency: "USD" }],
   },

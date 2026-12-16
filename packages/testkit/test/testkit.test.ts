@@ -1,9 +1,71 @@
-import { describe, expect, it } from "vitest";
-import { createMockConnector, evaluateChecks, formatCheckTable, SAMPLE_FIXTURES } from "../src/index.js";
+import { describe, expect, it, vi } from "vitest";
+import type { TestModule } from "vitest/node";
+import { parseInstant } from "../../kernel/src/instant.js";
+import {
+  CheckReporter,
+  type CollectedTestSummary,
+  createMockConnector,
+  evaluateChecks,
+  formatCheckTable,
+  SAMPLE_FIXTURES,
+} from "../src/index.js";
+
+function createAllPassingModules(): CollectedTestSummary[] {
+  return [
+    {
+      relativeModuleId: "packages/kernel/test/currency.test.ts",
+      ok: true,
+      tests: [{ fullName: "parseCurrency", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/kernel/test/decimal.test.ts",
+      ok: true,
+      tests: [{ fullName: "parseDecimal", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/kernel/test/instant.test.ts",
+      ok: true,
+      tests: [{ fullName: "parseInstant", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/host/test/db.test.ts",
+      ok: true,
+      tests: [{ fullName: "WAL", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/host/test/server.test.ts",
+      ok: true,
+      tests: [{ fullName: "host protocol", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/mcp/test/server.test.ts",
+      ok: true,
+      tests: [{ fullName: "mcp auth", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/testkit/test/testkit.test.ts",
+      ok: true,
+      tests: [{ fullName: "fixtures", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/testkit/test/v1-v2.stub.test.ts",
+      ok: true,
+      tests: [
+        { fullName: "P0 verification stubs > [V1] append-only", state: "skipped" },
+        { fullName: "P0 verification stubs > [V2] daily diff", state: "skipped" },
+      ],
+    },
+  ];
+}
 
 describe("testkit fixtures and mock connector", () => {
-  it("provides sanitized sample fixtures and a read-only mock connector", async () => {
+  it("provides sanitized sample fixtures with valid Instant timestamps and a read-only mock connector", async () => {
     expect(SAMPLE_FIXTURES.length).toBeGreaterThanOrEqual(2);
+    for (const sample of SAMPLE_FIXTURES) {
+      const parsed = parseInstant(sample.asOf);
+      expect(parsed.ok).toBe(true);
+    }
+
     const fixture = SAMPLE_FIXTURES[0];
     if (!fixture) throw new Error("expected at least one sample fixture");
 
@@ -11,8 +73,9 @@ describe("testkit fixtures and mock connector", () => {
     expect(connector.readOnly).toBe(true);
     expect(Object.keys(connector).sort()).toEqual(["fetchSnapshot", "id", "readOnly", "source"]);
 
-    const snapshot = await connector.fetchSnapshot("2026-01-16T21:00:00Z");
-    expect(snapshot.asOf).toBe("2026-01-16T21:00:00Z");
+    const snapshot = await connector.fetchSnapshot("2026-01-16T21:00:00.000Z");
+    expect(parseInstant(snapshot.asOf).ok).toBe(true);
+    expect(snapshot.asOf).toBe("2026-01-16T21:00:00.000Z");
     expect(snapshot.baseCurrency).toBe("USD");
     expect(snapshot.positions).toEqual(fixture.positions);
     expect(snapshot.positions).not.toBe(fixture.positions);
@@ -20,40 +83,15 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for passing checks, STUB for stubbed V1/V2, and FAIL when any test fails", () => {
-    const clean = evaluateChecks(
-      [
-        {
-          relativeModuleId: "packages/kernel/test/decimal.test.ts",
-          ok: true,
-          tests: [{ fullName: "parseDecimal", state: "passed" }],
-        },
-        {
-          relativeModuleId: "packages/host/test/db.test.ts",
-          ok: true,
-          tests: [{ fullName: "WAL", state: "passed" }],
-        },
-        {
-          relativeModuleId: "packages/testkit/test/testkit.test.ts",
-          ok: true,
-          tests: [{ fullName: "fixtures", state: "passed" }],
-        },
-        {
-          relativeModuleId: "packages/testkit/test/v1-v2.stub.test.ts",
-          ok: true,
-          tests: [
-            { fullName: "P0 verification stubs > [V1] append-only", state: "skipped" },
-            { fullName: "P0 verification stubs > [V2] daily diff", state: "skipped" },
-          ],
-        },
-      ],
-      0,
-    );
+  it("reports PASS only when every expected module ran and passed, and STUB for stubbed V1/V2", () => {
+    const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
     expect(clean.rows.map((row) => [row.id, row.status, row.location])).toEqual([
       ["P0-KERNEL", "PASS", "CI"],
       ["P0-DB", "PASS", "CI"],
+      ["P0-HOST", "PASS", "CI"],
+      ["P0-MCP", "PASS", "CI"],
       ["P0-TESTKIT", "PASS", "CI"],
       ["V1", "STUB", "CI"],
       ["V2", "STUB", "CI"],
@@ -64,19 +102,75 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("P0-DB");
     expect(table).toContain("V1");
     expect(table).toContain("STUB");
-    expect(table).toContain("汇总：PASS 3 | FAIL 0 | STUB 2");
+    expect(table).toContain("汇总：PASS 5 | FAIL 0 | STUB 2");
+  });
 
-    const broken = evaluateChecks(
-      [
-        {
-          relativeModuleId: "packages/host/test/db.test.ts",
-          ok: false,
-          tests: [{ fullName: "WAL", state: "failed" }],
-        },
-      ],
+  it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
+    const missingKernelFile = evaluateChecks(
+      createAllPassingModules().filter((mod) => mod.relativeModuleId !== "packages/kernel/test/instant.test.ts"),
       0,
     );
-    expect(broken.hasFailure).toBe(true);
-    expect(broken.rows.find((row) => row.id === "P0-DB")?.status).toBe("FAIL");
+    expect(missingKernelFile.hasFailure).toBe(true);
+    expect(missingKernelFile.rows.find((row) => row.id === "P0-KERNEL")?.status).toBe("FAIL");
+
+    const withSkippedTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/host/test/db.test.ts"
+          ? {
+              ...mod,
+              tests: [
+                { fullName: "WAL", state: "passed" as const },
+                { fullName: "skipped-case", state: "skipped" as const },
+              ],
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(withSkippedTest.hasFailure).toBe(true);
+    expect(withSkippedTest.rows.find((row) => row.id === "P0-DB")?.status).toBe("FAIL");
+
+    const withTodoTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/mcp/test/server.test.ts"
+          ? {
+              ...mod,
+              tests: [
+                { fullName: "mcp auth", state: "passed" as const },
+                { fullName: "todo-case", state: "pending" as const },
+              ],
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(withTodoTest.hasFailure).toBe(true);
+    expect(withTodoTest.rows.find((row) => row.id === "P0-MCP")?.status).toBe("FAIL");
+
+    const withUnhandledError = evaluateChecks(createAllPassingModules(), 1);
+    expect(withUnhandledError.hasFailure).toBe(true);
+    expect(withUnhandledError.rows.find((row) => row.id === "UNHANDLED")?.status).toBe("FAIL");
+  });
+
+  it("sets a non-zero process.exitCode in CheckReporter when any expected check fails", () => {
+    const reporter = new CheckReporter();
+    const previousExitCode = process.exitCode;
+    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      process.exitCode = undefined;
+      const incompleteModule = {
+        relativeModuleId: "packages/host/test/db.test.ts",
+        ok: () => true,
+        children: {
+          allTests: () => [{ fullName: "WAL", result: () => ({ state: "passed" as const }) }],
+        },
+      } as unknown as TestModule;
+
+      reporter.onTestRunEnd([incompleteModule], []);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+      writeSpy.mockRestore();
+    }
   });
 });

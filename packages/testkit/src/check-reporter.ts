@@ -16,8 +16,13 @@ export function evaluateChecks(
   definitions: readonly CheckDefinition[] = REGISTERED_CHECKS,
 ): { readonly rows: readonly CheckRow[]; readonly hasFailure: boolean } {
   const rows: CheckRow[] = [];
+  const moduleById = new Map(modules.map((mod) => [mod.relativeModuleId, mod]));
 
   for (const def of definitions) {
+    const missingExpected = def.expectedModules.some((expectedId) => {
+      const mod = moduleById.get(expectedId);
+      return !mod || mod.tests.length === 0;
+    });
     const matchedModules = modules.filter((mod) => def.matchModule(mod.relativeModuleId));
     const matchedTests = matchedModules.flatMap((mod) =>
       def.matchTestName ? mod.tests.filter((test) => def.matchTestName?.(test.fullName)) : mod.tests,
@@ -25,24 +30,25 @@ export function evaluateChecks(
 
     const passed = matchedTests.filter((test) => test.state === "passed").length;
     const failed = matchedTests.filter((test) => test.state === "failed").length;
+    const skippedOrPending = matchedTests.filter((test) => test.state === "skipped" || test.state === "pending").length;
     const moduleFailed = matchedModules.some((mod) => !mod.ok);
 
     if (def.stub) {
-      const status = failed > 0 || moduleFailed || matchedTests.length === 0 ? "FAIL" : "STUB";
+      const status = missingExpected || failed > 0 || moduleFailed || matchedTests.length === 0 ? "FAIL" : "STUB";
       rows.push({ id: def.id, description: def.description, status, location: def.location });
       continue;
     }
 
-    const status = failed > 0 || moduleFailed || passed === 0 ? "FAIL" : "PASS";
+    const status = missingExpected || failed > 0 || skippedOrPending > 0 || moduleFailed || passed === 0 ? "FAIL" : "PASS";
     rows.push({ id: def.id, description: def.description, status, location: def.location });
   }
 
   for (const mod of modules) {
     const mapped = definitions.some((def) => def.matchModule(mod.relativeModuleId));
-    if (!mapped && (!mod.ok || mod.tests.some((test) => test.state === "failed"))) {
+    if (!mapped && (!mod.ok || mod.tests.some((test) => test.state !== "passed"))) {
       rows.push({
         id: "UNMAPPED",
-        description: `未登记测试文件失败：${mod.relativeModuleId}`,
+        description: `未登记测试文件异常：${mod.relativeModuleId}`,
         status: "FAIL",
         location: "CI",
       });

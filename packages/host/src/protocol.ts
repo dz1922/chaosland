@@ -1,5 +1,7 @@
 import { connect } from "node:net";
 
+export const MAX_FRAME_BYTES = 64 * 1024;
+
 export type Health = {
   readonly status: "ok";
   readonly pid: number;
@@ -7,10 +9,15 @@ export type Health = {
   readonly mcp: "attached" | "detached";
 };
 
-export type McpSession = { readonly sessionId: string; readonly url: string; readonly token: string };
+export type McpSession = {
+  readonly sessionId: string;
+  readonly url: string;
+  readonly token: string;
+  readonly expiresAt: number;
+};
 
-/** Commands on the host socket and what each returns. */
-export type HostCommands = { health: Health; "session.open": McpSession };
+/** Commands on the public host socket and what each returns. Session issuance is restricted to parentPort. */
+export type HostCommands = { health: Health };
 export type HostCommand = keyof HostCommands;
 
 export type HostRequest = { readonly id: number; readonly cmd: HostCommand };
@@ -19,32 +26,121 @@ export type HostResponse =
   | { readonly id: number; readonly ok: true; readonly result: unknown }
   | { readonly id: number; readonly ok: false; readonly error: HostError };
 
-export const HOST_COMMANDS: readonly HostCommand[] = ["health", "session.open"];
+export const HOST_COMMANDS: readonly HostCommand[] = ["health"];
 
 export function isHostCommand(value: unknown): value is HostCommand {
-  return HOST_COMMANDS.includes(value as HostCommand);
+  return typeof value === "string" && HOST_COMMANDS.includes(value as HostCommand);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
+  );
+}
+
+function parseHostResponse(line: string, expectedId: number): HostResponse {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    throw new Error("host returned malformed JSON");
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error("host response must be a JSON object");
+  }
+  if (typeof parsed.id !== "number" || !Number.isSafeInteger(parsed.id) || parsed.id !== expectedId) {
+    throw new Error("host response id mismatch");
+  }
+  if (typeof parsed.ok !== "boolean") {
+    throw new Error("host response missing boolean ok field");
+  }
+  if (parsed.ok) {
+    if (!("result" in parsed) || parsed.result === undefined) {
+      throw new Error("host response missing result");
+    }
+    return { id: parsed.id, ok: true, result: parsed.result };
+  }
+  if (!isPlainObject(parsed.error) || typeof parsed.error.code !== "string" || typeof parsed.error.message !== "string") {
+    throw new Error("host error response malformed");
+  }
+  return { id: parsed.id, ok: false, error: { code: parsed.error.code, message: parsed.error.message } };
 }
 
 /** One request per connection over newline-delimited JSON. */
-export function requestHost<C extends HostCommand>(socketPath: string, cmd: C, timeoutMs = 5000): Promise<HostCommands[C]> {
+export function requestHost<C extends HostCommand>(
+  socketPath: string,
+  cmd: C,
+  timeoutMs = 5000,
+  maxFrameBytes = MAX_FRAME_BYTES,
+): Promise<HostCommands[C]> {
+  const requestId = 1;
   return new Promise((resolve, reject) => {
     const socket = connect(socketPath);
-    let buffer = "";
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+
     const fail = (error: Error) => {
+      if (settled) return;
+      settled = true;
       socket.destroy();
       reject(error);
     };
-    socket.setTimeout(timeoutMs, () => fail(new Error(`host did not answer ${cmd} within ${timeoutMs} ms`)));
-    socket.on("error", fail);
-    socket.on("connect", () => socket.write(`${JSON.stringify({ id: 1, cmd } satisfies HostRequest)}\n`));
-    socket.on("data", (chunk) => {
-      buffer += chunk.toString("utf8");
-      const end = buffer.indexOf("\n");
-      if (end < 0) return;
+
+    const succeed = (result: HostCommands[C]) => {
+      if (settled) return;
+      settled = true;
       socket.end();
-      const response = JSON.parse(buffer.slice(0, end)) as HostResponse;
-      if (response.ok) resolve(response.result as HostCommands[C]);
-      else reject(new Error(`${response.error.code}: ${response.error.message}`));
+      resolve(result);
+    };
+
+    socket.setTimeout(timeoutMs, () => fail(new Error(`host did not answer ${cmd} within ${timeoutMs} ms`)));
+    socket.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
+    socket.on("connect", () => socket.write(`${JSON.stringify({ id: requestId, cmd } satisfies HostRequest)}\n`));
+    socket.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      const newlineIndex = chunk.indexOf(0x0a);
+      if (newlineIndex < 0) {
+        totalBytes += chunk.length;
+        if (totalBytes > maxFrameBytes) {
+          fail(new Error(`host response exceeded ${maxFrameBytes} bytes`));
+          return;
+        }
+        chunks.push(chunk);
+        return;
+      }
+
+      const frameSlice = chunk.subarray(0, newlineIndex);
+      const frameBytes = totalBytes + frameSlice.length;
+      if (frameBytes > maxFrameBytes) {
+        fail(new Error(`host response exceeded ${maxFrameBytes} bytes`));
+        return;
+      }
+      chunks.push(frameSlice);
+      let raw = Buffer.concat(chunks, frameBytes);
+      if (raw.length > 0 && raw[raw.length - 1] === 0x0d) {
+        raw = raw.subarray(0, raw.length - 1);
+      }
+
+      let response: HostResponse;
+      try {
+        response = parseHostResponse(raw.toString("utf8"), requestId);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+        return;
+      }
+
+      if (response.ok) {
+        succeed(response.result as HostCommands[C]);
+      } else {
+        fail(new Error(`${response.error.code}: ${response.error.message}`));
+      }
+    });
+    socket.on("end", () => {
+      if (!settled) fail(new Error("host closed connection before responding"));
+    });
+    socket.on("close", () => {
+      if (!settled) fail(new Error("host closed connection before responding"));
     });
   });
 }
