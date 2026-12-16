@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>chaosland · 用户认知怎么保存</title>
+<style>
+body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground)}
+h2{font-size:17px;margin:24px 0 4px}
+h2:first-of-type{margin-top:4px}
+p.cap{font-size:13px;color:var(--muted-foreground,#999);margin:0 0 10px;line-height:1.55}
+.row3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.card{background:var(--card,#1b1b1b);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:10px 12px;font-size:12.5px;line-height:1.55}
+.card h3{margin:0 0 2px;font-size:14px}
+.card .who{font-size:11.5px;color:var(--muted-foreground,#999);margin-bottom:6px}
+.card .where{margin-top:8px;padding-top:6px;border-top:1px solid var(--border,#333);font-weight:600}
+.c1{border-top:3px solid var(--chart-3,#f59e0b)}.c2{border-top:3px solid var(--chart-4,#a855f7)}.c3{border-top:3px solid var(--chart-1,#4f8cff)}
+.motto{text-align:center;font-size:13.5px;font-weight:600;margin:12px 0 0;padding:10px;border:1px dashed var(--border,#444);border-radius:var(--radius,8px)}
+pre{margin:0;background:var(--code-background,#111);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:12px 14px;font-family:var(--font-mono,monospace);font-size:12px;line-height:1.65;overflow-x:auto}
+.c{color:var(--muted-foreground,#888)}
+.flow{display:grid;grid-template-columns:1fr 18px 1fr 18px 1fr 18px 1fr;gap:4px;align-items:center}
+.flow .card{min-height:84px}
+.ar{text-align:center;color:var(--muted-foreground,#999)}
+.tag{display:inline-block;font-size:11px;font-weight:600;padding:1px 6px;border-radius:999px;border:1px solid currentColor;margin-bottom:4px}
+.you{color:var(--chart-1,#4f8cff)}.ai{color:var(--chart-4,#a855f7)}.code{color:var(--chart-3,#f59e0b)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{border-bottom:1px solid var(--border,#333);padding:6px 5px;text-align:left;vertical-align:top;line-height:1.5}
+th{color:var(--muted-foreground,#999);font-weight:600}
+</style></head><body>
+
+<h2>① 三种知识，三种存法</h2>
+<div class="row3">
+ <div class="card c1"><h3>事实</h3><div class="who">机器产生：连接器、截图确认</div>持仓、价格、财报、每日变化。需要完整性约束和快速计算，人不需要手改。<div class="where">→ SQLite 账本（只追加）</div></div>
+ <div class="card c2"><h3>专家方法</h3><div class="who">我们产生：随应用发布</div>Lynch 的打分规则、报告格式。跟着应用版本走，你不用改。<div class="where">→ 扩展文件夹</div></div>
+ <div class="card c3"><h3>你的认知</h3><div class="who">你产生：AI 只能提建议</div>为什么买、什么情况下卖、你的原则、复盘。要能读、能改、能带走，还要留下「当时我怎么想」。<div class="where">→ Markdown 文件 + 历史版本（存在账本库里）</div></div>
+</div>
+<div class="motto">机器产生的事实进数据库，人产生的认知存文件。认知的历史版本和搜索索引放在数据库里，跟账本一起备份。</div>
+
+<h2>② 你的认知长什么样（v1 只做持仓逻辑 theses/，其余放 v2）</h2>
+<pre><span class="c">chaosland/notes/            当前版本；每次保存，历史版本都会记进账本库</span>
+├── principles.md     <span class="c">投资原则：风险承受、不做的事、仓位规则</span>
+├── profile.md        <span class="c">关于我：目标、期限、税务身份</span>
+├── theses/NVDA.md    <span class="c">持仓逻辑：为什么买、什么时候卖、证伪条件、复看日期</span>
+├── journal/2026/     <span class="c">决策日志：每次买卖时的想法</span>
+├── reviews/          <span class="c">复盘：清仓或逻辑被证伪后写</span>
+└── archive/          <span class="c">结束的持仓逻辑：能搜到，默认不给 AI</span></pre>
+
+<h2>③ 认知怎么写进去：AI 提，你定</h2>
+<div class="flow">
+ <div class="card"><span class="tag you">你</span><br>对话里说「我加仓 NVDA 是因为……」，或者在每日变化里点「记一句为什么」</div>
+ <div class="ar">→</div>
+ <div class="card"><span class="tag ai">AI</span><br>整理成对某个文件的一处修改建议，例如往 NVDA 的持仓逻辑里加一段</div>
+ <div class="ar">→</div>
+ <div class="card"><span class="tag you">你</span><br>看修改前后的对比，确认、修改或者拒绝</div>
+ <div class="ar">→</div>
+ <div class="card"><span class="tag code">程序</span><br>先写临时文件再替换，记一个历史版本，更新搜索索引</div>
+</div>
+<p class="cap" style="margin-top:8px">AI 读你的认知时，每处引用都带出处，例如 <code>NVDA.md 第 12 行（某个版本）</code>，跟账本里的数字一样能点回原文。每次专家建议都会记下当时笔记的版本，所以以后能还原「AI 当时读到的是什么」。</p>
+
+<h2>④ 长期归档：体积不是问题，相关性才是</h2>
+<p class="cap">十年的文字笔记也就几十 MB。难的是笔记多了以后，AI 每次只能读其中一小部分。所以靠「找得准」，不靠把旧笔记压缩、改写。</p>
+<table>
+<tr><th style="width:24%">手段</th><th>做法</th><th style="width:12%">阶段</th></tr>
+<tr><td>分层</td><td>当前持仓的持仓逻辑每次都给 AI；已结束的移进 archive，需要时再搜</td><td>v1</td></tr>
+<tr><td>全文搜索</td><td>SQLite 全文索引，支持中文；索引能随时从文件重建</td><td>v1</td></tr>
+<tr><td>到期复看</td><td>持仓逻辑到了复看日期就提醒你，避免过时的逻辑一直挂着</td><td>v1</td></tr>
+<tr><td>证伪条件自动检查</td><td>「PEG &gt; 2」这类条件每天用财报数据核对，触发了就提醒你</td><td>v2</td></tr>
+<tr><td>季度归纳</td><td>AI 每季度写一份「你的认知变化」，存成新文件并标明由 AI 生成；原文永远不改</td><td>v2</td></tr>
+<tr><td>语义检索</td><td>本地向量索引，笔记不出本机；全文搜索不够用时再加</td><td>v2 评估</td></tr>
+</table>
+<p class="cap" style="margin-top:8px">对话记录原样留在数据库里，当作原料。值得留下的内容通过「记一下」变成认知文件，也就是成品。原料不删，但默认不给 AI 看。</p>
+</body></html>

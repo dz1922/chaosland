@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>chaosland v1 架构 · 3 领域模型、扩展、红线</title>
+<style>
+body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground)}
+h2{font-size:17px;margin:26px 0 4px}
+h2:first-of-type{margin-top:4px}
+p.cap{font-size:13px;color:var(--muted-foreground,#999);margin:0 0 10px;line-height:1.55}
+.card{background:var(--card,#1b1b1b);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:10px 12px}
+.card h3{margin:0 0 4px;font-size:14px}
+.card p{margin:0;font-size:12.5px;line-height:1.55;color:var(--muted-foreground,#aaa)}
+.card p b{color:var(--foreground)}
+.row3{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.row2{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}
+.band{border-radius:var(--radius,8px);padding:10px 12px 12px;border:1.5px solid}
+.band>.lab{font-size:12px;font-weight:700;margin-bottom:8px}
+.facts{border-color:var(--chart-3,#f59e0b)}.facts>.lab{color:var(--chart-3,#f59e0b)}
+.fn{border-color:var(--chart-1,#4f8cff);border-style:dashed}.fn>.lab{color:var(--chart-1,#4f8cff)}
+.views{border-color:var(--chart-2,#22c55e)}.views>.lab{color:var(--chart-2,#22c55e)}
+.down{text-align:center;font-size:12px;color:var(--muted-foreground,#999);margin:4px 0}
+code{font-family:var(--font-mono,monospace);font-size:11.5px}
+.side{margin-top:10px}
+.eq{display:grid;grid-template-columns:1fr auto 1fr auto 1fr auto 1fr;gap:6px;align-items:center}
+.op{font-size:18px;color:var(--muted-foreground,#999);text-align:center}
+ul.lines{margin:0;padding:0;list-style:none;display:grid;gap:8px}
+ul.lines li{display:grid;grid-template-columns:24px 1fr;gap:8px;font-size:13px;line-height:1.5;background:var(--card,#1b1b1b);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:8px 10px}
+ul.lines li b{display:block}
+ul.lines li span.n{font-weight:700;color:var(--destructive,#ef4444)}
+ul.lines li small{color:var(--muted-foreground,#999);font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{border-bottom:1px solid var(--border,#333);padding:6px 4px;text-align:left;vertical-align:top;line-height:1.5}
+th{color:var(--muted-foreground,#999);font-weight:600}
+</style></head><body>
+
+<h2>⑥ 账本里存什么：三类事实，其余全部现算</h2>
+<p class="cap">账本只追加记录，从不修改。总额、每日变化这类数字都不存，每次看的时候按记录现算（实测：切换一天约 8 毫秒）。这样，补录一笔、改正一个代码，整段历史会自动跟着变对。之前出的每份报告都记着当时的时间点，所以永远能原样复现。</p>
+<div class="band facts"><div class="lab">存下来的事实 · 只追加 · 永不修改</div>
+ <div class="row3">
+  <div class="card"><h3>数量</h3><p><b>快照</b>：某个账户在某个时刻持有什么，以及数据来源（定时拉取、截图补录或更正）。<br>每行只记券商自己的叫法，例如「中国平安」，不直接写成某只证券。</p></div>
+  <div class="card"><h3>身份</h3><p><b>绑定</b>：「中国平安」指的是哪只证券，以及这是谁说的。<br>只有你或连接器能给出绑定，<b>AI 不行</b>。改一次绑定，整段历史都会跟着改正。</p></div>
+  <div class="card"><h3>价格</h3><p><b>价格点</b>：某只证券在某个时刻的原始价格。汇率也是一种价格（现金的价格）。<br>另有<b>公司行动</b>（拆股等）和给 Lynch 用的<b>财报</b>。拉取失败也会记一条。</p></div>
+ </div>
+</div>
+<div class="down">↓　看的时候用纯函数现算（不存）：<code>持仓(截止时刻, 已知时刻, 规则)</code>、<code>变化(昨天, 今天)</code></div>
+<div class="band views"><div class="lab">你看到的</div>
+ <div class="row3">
+  <div class="card"><h3>合并持仓</h3><p>所有账户按同一只证券合并，用 USD 计价，显示币种可以选。没确认代码的行不参与合并。</p></div>
+  <div class="card"><h3>总额 + 缺口清单</h3><p>只要有任何一项缺失，总额就标「数据不完整」，并说明原因：拉取失败、价格过期、没有价格、手动账户太久没更新……</p></div>
+  <div class="card"><h3>每日变化 · 任意一天的历史</h3><p>变化按价格、汇率、数量、开仓、清仓、数据缺失分项列出，各项相加正好等于总额的变化。</p></div>
+ </div>
+</div>
+<div class="row2 side">
+ <div class="card"><h3>补录草稿（可以修改）</h3><p>截图补录的工作区，每个格子都记着 AI 抄到的原文和是否看得清。全部行确认之后，才会变成一份快照。</p></div>
+ <div class="card"><h3>运行与报告</h3><p>每次定时任务或专家建议都是一次「运行」，产出一份报告。报告记下当时的时间点和规则，以后能原样复现。</p></div>
+</div>
+
+<h2>⑦ 扩展模型：专家、定时任务、以后的自建功能，都是同一种东西</h2>
+<p class="cap">Lynch 不需要专门写代码：它就是一个扩展，可以在对话里用，也可以挂到定时任务上跑。以后再加 Buffett、Dalio，或者你自己用对话做出来的功能（v3），都走这一套。</p>
+<div class="eq">
+ <div class="card"><h3>扩展</h3><p><b>core</b>：每日快照、每日变化、自定义提示词<br><b>lynch</b>：持仓建议</p></div>
+ <div class="op">×</div>
+ <div class="card"><h3>触发方式</h3><p>定时（每日快照时刻）<br>唤醒后补跑<br>手动<br>对话里选用</p></div>
+ <div class="op">→</div>
+ <div class="card"><h3>一次运行</h3><p>同一个时段只跑一次<br>崩溃后标为「中断」</p></div>
+ <div class="op">→</div>
+ <div class="card"><h3>产出</h3><p>报告，或对话消息<br>里面每个数字都有出处</p></div>
+</div>
+<p class="cap" style="margin-top:8px">扩展只能申请只读工具，所以任何扩展都破坏不了账本。v3 的「页面」型扩展跑在沙箱里，spike 3 已经验证可行：页面里没有网络，也没有系统权限，只拿得到持仓数据。</p>
+
+<h2>⑧ 七条红线（每条都有代码或数据库机制保证）</h2>
+<ul class="lines">
+<li><span class="n">1</span><div><b>没有任何交易能力</b><small>连接器没有任何写方法；保存 key 时会检查它的权限，带交易或提币权限的会提示警告</small></div></li>
+<li><span class="n">2</span><div><b>数据只在你的 Mac 上</b><small>不存在 chaosland 服务器</small></div></li>
+<li><span class="n">3</span><div><b>key 只存在钥匙串里</b><small>数据库和日志里只有 key 的名字；错误信息写进库之前会先去掉敏感内容</small></div></li>
+<li><span class="n">4</span><div><b>AI 只能读</b><small>只能用 chaosland 的只读工具，不能跑命令、读文件、上网；环境变量按白名单放行</small></div></li>
+<li><span class="n">5</span><div><b>拉取失败不当 0，价格过期要显示出来</b><small>失败的快照里没有持仓行；过期或缺价时，总额标「数据不完整」</small></div></li>
+<li><span class="n">6</span><div><b>AI 的猜测不算确认</b><small>代码绑定只能由你或连接器给出；看不清的格子不会被填成一个猜出来的值</small></div></li>
+<li><span class="n">7</span><div><b>每个数字都有出处</b><small>没有出处的数字会被校验器拒绝；要计算的指标由计算工具算，不让 AI 心算；点击任何数字都能跳回账本里的那一条记录</small></div></li>
+</ul>
+
+<h2>⑨ 已定的取舍 / 要在真 Mac 上验证</h2>
+<table>
+<tr><th style="width:38%">事项</th><th>现状</th></tr>
+<tr><td>Claude 订阅登录</td><td>已定：v1 按 T3 的模式支持，v1 不对外开放。对外发布前要先联系 Anthropic 确认</td></tr>
+<tr><td>AI 适配器怎么跑</td><td>已定：随应用带一个签名的 Node。工具服务走本机 http，加会话令牌</td></tr>
+<tr><td>财报从哪来</td><td>默认富途 OpenD 为主，FMP 可选。A 股财报能不能取、能往回取几年，要接上真实 OpenD 测试</td></tr>
+<tr><td>Codex、Copilot</td><td>登录，以及是否支持 http 方式的工具服务，要在 Mac 上用你的账号测</td></tr>
+<tr><td>签名、公证、钥匙串、菜单栏、开机启动、睡眠后补跑</td><td>只能在 Mac 上验证（开发计划 P7）</td></tr>
+<tr><td>冷启动时第一次读库的速度</td><td>Linux 上清掉缓存后约 250 ms，启动时预热整个库可以降到约 12 ms。要在 Mac 上实测</td></tr>
+</table>
+</body></html>

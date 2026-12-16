@@ -1,0 +1,60 @@
+ts	phase	decision	why	evidence	result
+2026-12-16T06:49:47Z	frame	把这一轮定义为从想法推进到可按 PR 开工，列出 4 条完成标准	figure-it-out 要求先有可验证的完成标准	docs/product/02-bootstrap-plan.md	等用户批准
+2026-12-16T06:49:47Z	frame	v1 只做核心循环，财经前列线放 v2，对话开发功能放 v3	先把少数功能做精，每个功能都要服务核心循环	docs/product/02-bootstrap-plan.md v1 范围表	等用户批准
+2026-12-16T06:49:48Z	frame	ACP 运行时排在最前，用原型解决，不靠讨论	它是最大的未知项，跑一下就能得到答案	docs/product/01-reframe.md 第 1、2 条	open
+2026-12-16T06:49:48Z	frame	单向门用 arena 加跨模型审查，界面布局只用轻量原型	严谨度按决策能否撤销来定	docs/product/02-bootstrap-plan.md 严谨程度	open
+2026-12-16T06:49:48Z	frame	列出阻塞：没有 Mac、只装了 claude、Claude 条款、缺截图样本	检查本机工具链时发现	command -v claude codex copilot swift	open
+2026-12-16T07:10:55Z	checkpoint	产品定位为纯客户端：用户用自己的订阅和 key，数据只在用户本机，chaosland 碰不到	用户决定，参照 T3 Code 模式	用户 2026-12-16 回复第 1 条	已定
+2026-12-16T07:10:55Z	checkpoint	v1 范围按 02-bootstrap-plan 的分层表执行	用户同意	用户 2026-12-16 回复第 2 条	已定
+2026-12-16T07:10:55Z	checkpoint	开发留在这台 Linux，Mac mini 作为 T3 linked environment 只做 Mac 专属验证	代码、仓库、agent 都在这里；Electron 和 Tauri 大部分能在 Linux 上验证	command -v swift 为空；T3 里没有 link 工具	等用户开启 linked environments
+2026-12-16T07:10:56Z	checkpoint	截图补录流程：AI 抽取草稿，校验，用户确认，可在对话中修正	用户决定	用户 2026-12-16 回复第 4 条，样本在 .private/screenshots/	已定
+2026-12-16T07:10:56Z	spike	并行启动 2a ACP 运行时原型和 2b 截图抽取原型，代码放在 ~/chaosland-spikes，不进仓库	两个都是能跑出答案的未知项，彼此独立	delegate_task chaosland-spike-2a-acp-v1, chaosland-spike-2b-screenshot-v1	进行中
+2026-12-16T07:10:56Z	spike	只有 Claude 家族可用（Codex、Antigravity 在 T3 里被禁用），arena 只能用 Fable 和 Opus，跨家族审查会被阻塞	orchestrator_capabilities 结果	orchestrator_capabilities 2026-12-16	BLOCKED: independent review，除非用户启用其他 provider
+2026-12-16T07:11:38Z	spec	写出 v1 规格草稿：C1-C10 十个用户故事、N1-N4 四条非功能要求、不做清单、4 个待定问题	阶段 1，产品行为先于技术选择	docs/product/03-spec-v1.md	等用户审
+2026-12-16T07:18:12Z	spec	账本基准货币为美元，显示货币用户可选	用户决定	03-spec-v1.md 已定的产品决定 1	已定
+2026-12-16T07:18:12Z	spec	第一个专家是 Lynch，素材取自 chaosland-research	用户决定，已有现成内容	03-spec-v1.md 已定的产品决定 2	已定
+2026-12-16T07:18:12Z	spec	每日快照可设置，MVP 固定本地时间 7:00；需要菜单栏常驻进程	用户决定	03-spec-v1.md 已定的产品决定 3、4	已定
+2026-12-16T07:18:12Z	models	只有 Claude 可用，用 Sonnet 5.5 顶替其他模型家族的席位（arena 第三个候选、交叉评审、对抗审查）	用户决定；同属 Claude 家族，独立性弱于跨厂商	用户 2026-12-16 回复	已定，独立性打折
+2026-12-16T07:19:08Z	arena	领域模型 arena 启动：Fable、Opus、Sonnet 三个候选，同一份任务书，各写各的目录	单向门决策，按严谨度要求用 arena	/home/dachao/chaosland-spikes/arena-domain/TASK.md	进行中
+2026-12-16T07:19:08Z	arena	评分标准（候选看不到）：不变量正确、覆盖 C2-C10 访问路径、状态单一归属和概念最少、日期切换性能、扩展模型统一、密钥不进数据库	arena 第一阶段要求先定评分标准	decisions.tsv 本行	open
+2026-12-16T07:19:08Z	lynch	并行启动 Lynch 方法抽取，只读旧仓库，产出到 ~/chaosland-spikes/lynch	C9 第一个专家定为 Lynch，素材在 chaosland-research	delegate chaosland-lynch-extract-v1	进行中
+2026-12-16T07:21:28Z	spike	截图补录采用 B2：模型只转写原文并标注是否看得清，代码解析和校验，代码由用户确认，对话修正用带 test 保护的 JSON Patch	退化截图上 B2 几乎没有无提示错误，A 和 B 会悄悄读错小字和打码账号	docs/product/spikes/2b-screenshot-extraction.md; ~/chaosland-spikes/screenshot/score_table.txt	VERIFIED（2 张真实截图加退化版本）
+2026-12-16T07:21:28Z	spike	截图抽取默认用 sonnet，不用 haiku	haiku 不更快，输出 token 多 2.5 倍，还给过一个错误的港股代码	spikes/2b-screenshot-extraction.md 关键数据	已定
+2026-12-16T07:22:16Z	spike	AI 层只用 ACP 一条路径；Claude 已验证（订阅、MCP、数字、锁定），Codex 和 Copilot 握手通过但缺登录	原型实测	docs/product/spikes/2a-acp-runtime.md; ~/chaosland-spikes/acp/transcripts/	Claude VERIFIED，其余 INCONCLUSIVE
+2026-12-16T07:22:16Z	spike	每家 agent 一份锁定配置，外加会话前工具清单自检、兜底拒绝、环境变量白名单、锁定 adapter 版本	默认 auto 模式下 Bash 和网页搜索直接执行，客户端收不到权限请求	~/chaosland-spikes/acp/transcripts/claude-strict-inspect.provoke.jsonl	已定
+2026-12-16T07:23:33Z	lynch	Lynch 方法抽取完成，存入 docs/product/experts/lynch-source.md	C9 第一个专家的素材；分数按公式手算核对过 MRVL 和 POOL	docs/product/experts/lynch-source.md	VERIFIED（抽取，不是设计）
+2026-12-16T07:23:33Z	lynch	发现：Lynch 的 A、B 两块共 11 项和所有估值尺子都需要财务报表，Fast Grower 还需要分析师预期；v1 只有持仓和行情能力不够	lynch-source.md 第 7 节数据需求清单	docs/product/experts/lynch-source.md#7	open：v1 要加财务数据能力，需用户选数据源
+2026-12-16T07:23:33Z	arena	领域模型候选 3（Sonnet）交稿：每账户不可变 capture，双时间轴，失败也记录且类型上没有 lines；Extension × Trigger = Routine	arena 进行中	~/chaosland-spikes/arena-domain/candidate-3/domain-model.md	等候选 1、2
+2026-12-16T07:23:33Z	shell	外壳先只做 Electron 原型：本机 AL2023 仓库没有 webkit2gtk，Tauri 跑不了；Swift 无法在 Linux 构建	能在开发机上验证是评分项之一，另外两种这里根本跑不起来	dnf list available webkit2gtk* 无结果; command -v swift 为空	原型进行中；Tauri 和 Swift 写成纸面评估
+2026-12-16T07:27:00Z	arena	领域模型候选 2（Opus）交稿：快照、估值 run 的 marks、报告三层都不可变；chaosd 菜单栏进程是唯一写入者，窗口和 MCP 只读连接 SQLite	arena 进行中	~/chaosland-spikes/arena-domain/candidate-2/domain-model.md	等候选 1
+2026-12-16T07:29:46Z	gate	新增第 8 阶段和开发前硬性关卡：架构设计图经用户批准前不写产品代码	用户要求	docs/product/02-bootstrap-plan.md 阶段表第 8 行	已定
+2026-12-16T07:30:05Z	arena	失误：评分标准写进了 decisions.tsv，候选 1（Fable）读到了它；候选 2、3 是否读到未知。评审时把这一点算进去；以后 arena 的评分标准在候选交稿前不落进仓库	候选 1 自己报告读到了标记为候选看不到的那一行	decisions.tsv arena 评分标准那一行; candidate-1 回复	已记录，评审打折
+2026-12-16T07:30:05Z	arena	领域模型候选 1（Fable）交稿：三类追加写入事实 Capture、AliasBinding、PricePoint，持仓和每日变化读时计算；实测一年合成数据日期切换 p95 2.4ms（内存 SQLite）	arena 进行中	~/chaosland-spikes/arena-domain/candidate-1/domain-model.md	三个候选齐了，进入交叉评审
+2026-12-16T07:30:46Z	arena	读完三个候选后，在看到交叉评审之前先打分：底子倾向候选 1，嫁接清单已列出	arena 要求逐条按评分标准打分，再和交叉评审对照	.audit/arena-domain-lead-scores.md	等交叉评审
+2026-12-16T07:32:05Z	spec	C4 改为 B2 流程：AI 只抄写并标可读性，代码解析校验，每行记市场，对话修正用带前置条件的补丁	spike 2b：降质图上 B2 把看不清的格子标出来，A/B 会静默抄错	docs/product/spikes/2b-screenshot-extraction.md	spec 已更新
+2026-12-16T07:33:30Z	arena	Sonnet 交叉评审同样推荐候选 1 做底（28/24/25），与我的独立打分一致	两份打分互不知情，结论相同；候选 1 有评分标准泄漏，但领先来自实测性能和不落派生数据，不是来自贴合措辞	child thread chaosland-arena-domain-judge-sonnet	底子=候选 1；新发现缺陷：价格无年龄上限、拉价失败不留记录
+2026-12-16T07:35:22Z	arena	嫁接：候选 2 的价格过期标记、拉价记录、引用绑定工具调用、lineage、query_only、隐藏账户；候选 3 的 KNOWN_AT、Untrusted、SafeError、partial 状态、missed 运行、持久化豁免；spike 2b 的 Cell(raw, legible) 与带前置条件的补丁	补上评审找到的候选 1 最大缺口（旧价格被静默沿用），以及三者共同的安全短板	docs/product/04-domain-model.md	合成稿已写
+2026-12-16T07:35:22Z	arena	否决候选 3 的多写者拓扑，窗口不跑 tick()	窗口直接只读读库，已经解决候选 3 担心的冷启动和崩溃问题；多写者会增加竞态	04-domain-model.md §4	单写者 host
+2026-12-16T07:35:22Z	arena	新增：显示币种的汇率要单独拉取并补历史；财报事实表 fundamental_point（数据源未定）；手动账户数量超过 30 天加 manual-old 缺口	三个候选都漏了显示币种的汇率；Lynch 需要财报	04-domain-model.md §1	待验证
+2026-12-16T07:35:22Z	arena	Phase F：交给 Sonnet 子任务做可执行模型，跑 8 个场景测试，并在磁盘库上测性能	嫁接后的设计没有实测过；评审指出的失败场景要用代码复现	child chaosland-arena-domain-verify-v1	进行中
+2026-12-16T07:47:52Z	data	建议 v1 财报主源用富途 OpenD 的 get_financials_statements；FMP 作为可选连接器补分析师预期；EDGAR 留作美股核对；Twelve Data 只做报价	用户已经有 OpenD，本地、免额外费用、覆盖美港（A 股待验）；富途没有 EPS 一致预期，所以 PEG 先用历史增速并标明口径	openapi.futunn.com get-financials-statements、changelog 2026-05-21；FMP 定价页；SEC developer 页	待用户确认；A 股覆盖和历史深度需要连上真实 OpenD 验证
+2026-12-16T07:47:52Z	env	本会话只能在 ly-koru（Linux 云机）上执行命令；Mac mini 上的 T3 是连到这台服务器的客户端，不是我能执行命令的环境	t3_environment_read 只返回 ly-koru；工具里没有 linked environment 相关工具	t3_environment_read	向用户说明区别
+2026-12-16T07:51:52Z	verify	领域模型可执行验证：64 用例通过，另 4 个预期失败证明原稿漏洞；我复现了 INSERT OR REPLACE 绕过和只读目录下 WAL 打不开	抽查子任务最关键的两条结论，不全盘信任	~/chaosland-spikes/arena-domain/verify/	修订已并入 04-domain-model.md（三层触发器、价格可更正、ViewPolicy 快照、新缺口、估值口径、日界、重试、Change 规则）
+2026-12-16T07:51:52Z	shell	外壳选 Electron；host 作为 utilityProcess 独立进程，经 socket 与界面通信	四项要求在 Linux 上全部验证通过；Tauri 和 Swift 无法在这台机器上验证；RunAsNode 不适合正式版，所以 host 不放主进程	docs/product/spikes/3-shell.md	Mac 上待验证 7 项
+2026-12-16T07:51:52Z	mistake	Electron spike 子任务的脚本错误把 shell 环境变量（含多个 token）打进了它的工具输出	子任务自报；输出留在子线程记录里	child chaosland-spike-3-electron-v1	已告知用户，建议轮换；今后的子任务简报里要求禁止打印 env
+2026-12-16T07:55:36Z	diagram	出架构图草稿 v0.1（三页：边界与进程、三条数据流、领域模型/扩展/红线/待定）	领域模型和外壳已定；用户要求开发前先理解整体；草稿先收意见，第 5-7 阶段之后出正式版	docs/product/architecture/v1-*.html	等用户意见
+2026-12-16T08:05:32Z	storage	补上存储的四个缺口：每日在线备份、依赖 FileVault、导出 CSV/JSON、带授权的账户清除、迁移前自动备份	用户问数据怎么保存；查下来设计里没写备份、加密、删除、迁移	docs/product/architecture/v1-4-storage.html; 04-domain-model.md §3	待用户确认
+2026-12-16T08:10:50Z	cognition	提案：用户认知存 Markdown 文件加本地 git 历史；数据库只存可重建的索引；AI 只读，改动只能提议	事实是机器产生的，要完整性约束；认知是人产生的，要可读、可改、可带走、保留历史。用户过去的 frontline 和 kb 也是 Markdown 知识库	docs/product/04b-cognition.md; frontline src/ 模式（chaosland-kb PLAN.md）	待用户确认是否进 v1
+2026-12-16T08:18:08Z	cognition	用户决定：持仓逻辑（Lynch 相关）进 v1，作为 C11；远端同步默认关闭；原则、日志等其余认知放 v2	用户原话：「给任何一个人都能用的 app，github 并不一定每个人都用，就默认关闭吧，lynch 的进入 v1」	03-spec-v1.md C11、已定决定 5-6；04b-cognition.md §5	已写入
+2026-12-16T08:18:08Z	product	定位修正：面向所有人，不是开发者自用；界面不暴露 git、Markdown、命令行	同上，用户原话	03-spec-v1.md 已定决定 5	后续评审要检查 onboarding 门槛，比如 SnapTrade key 和 OpenD 的安装
+2026-12-16T08:25:59Z	verify-framework	第 5 阶段：写出 17 项检查（V1-V17），分 Linux CI、真 Mac、真人三处运行；模拟连接器回放脱敏示例；AI 评测每晚跑	每条验收标准和红线都要对应一个能自动运行的检查；不依赖真实 key 才能进 CI	docs/product/05-verification.md	完成草稿
+2026-12-16T08:25:59Z	interrogate	第 7 阶段：派出 3 位对抗审查员（Fable、Opus、Sonnet；Sonnet 顶替 Gemini 的席位），共用一份简报，要求每条发现都附上实际运行结果，禁止打印环境变量	interrogate skill 的审查员配置；用户只有 Claude 模型	~/chaosland-spikes/interrogate/BRIEF.md	进行中
+2026-12-16T08:29:45Z	interrogate	Sonnet 审查的 7 条：前 5 条我重跑脚本，全部复现；第 6 条（Claude 订阅登录的条款问题）我重新抓取条款原文，确认属实；第 7 条只有文档依据	interrogate 要求逐条重跑验证	.audit/interrogate-verified.md	7 条全部保留；等 Fable、Opus 的结果
+2026-12-16T08:33:10Z	interrogate	Opus 9 条全部重跑复现（purge 换干净目录重跑；RunAsNode 用 @electron/fuses 在副本上翻转后复现）；与 Sonnet 重合 3 条，按同根原因合并	interrogate 逐条重跑	.audit/interrogate-verified.md	等 Fable
+2026-12-16T08:33:42Z	auth	用户决定：v1 按 T3 模式支持 Claude 订阅登录；v1 不对外开放；对外发布前再联系 Anthropic 销售确认	用户原话：「v1 我们就按照 t3 的模式支持，我们这个版本并不会对外开放，你就先做，真的对外的时候，咱们再考虑联系官方销售」	03-spec-v1.md 已定决定 7	附带约束：不修改二进制、不碰凭据、不用 --hide-claude-auth
+2026-12-16T08:35:11Z	interrogate	按已验证的发现修订设计（04 §8 A-L）：recursive_triggers、会话读取时刻随用户确认前移、按时段归属取 D 日快照、valuation-source 和 display-fx 两种变化原因、最大余数法舍入、安全删除、MCP 改为本机 http 加会话令牌、计算工具、按持仓市场选快照时间、N1 例外、sourceAsOf	Sonnet、Opus 共 13 条独立根因全部复现	docs/product/04-domain-model.md §8	Fable 的结果到了再补
+2026-12-16T08:35:11Z	spec	新增 C12 手动同步：同步页面显示进度，结束后发系统通知；已有同步在跑时复用；不占用定时时段	用户新增需求	03-spec-v1.md C12；04 §8 N	已写入
+2026-12-16T08:43:12Z	interrogate	Fable 的 6 条新发现全部复现并修进 04 §8 O–T：价格存不复权原始价加公司行动事实（提前到 v1）、多屏截图草稿、持仓逻辑历史改存 SQLite、随应用带签名 Node 跑 ACP 适配器、读取时刻按轮推进、校验器定义检查记号	interrogate 逐条重跑；合并后共 19 个独立根因，0 条丢弃	.audit/interrogate-verified.md; 04 §8	第 7 阶段完成
+2026-12-16T08:43:12Z	mistake	spike 2a 文档写「答案数字脚本核对全对」，实际 6 份记录里有 3 份不通过	当时只看了部分记录；Fable 用原样脚本复核发现	spikes/2a-acp-runtime.md 已更正	教训：结论表要列出跑过的全部样本
+2026-12-16T08:43:58Z	plan	第 6 阶段：v1 分 P0–P7 八个阶段；P2、P3、P4 在 P1 之后并行；每阶段有可见成果、检查编号和用户检查点；依赖 Mac 的部分排到关联环境就绪之后	风险最高的账本正确性和 AI 锁定排在最前；按可验证单元排序	docs/product/06-plan-v1.md	完成，待随正式架构图一起批准
+2026-12-16T08:45:48Z	diagram	出正式架构图 v1.0（6 页：边界与进程、数据流、模型/扩展/红线、数据保存、用户认知、开发计划与批准），提交用户批准	第 5、6、7 阶段完成，19 个审查根因已修进设计；硬性关卡要求用户批准后才能开发	docs/product/architecture/v1-1..6.html	等用户批准

@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>chaosland v1 · 数据怎么保存</title>
+<style>
+body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground)}
+h2{font-size:17px;margin:24px 0 4px}
+h2:first-of-type{margin-top:4px}
+p.cap{font-size:13px;color:var(--muted-foreground,#999);margin:0 0 10px;line-height:1.55}
+pre{margin:0;background:var(--code-background,#111);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:12px 14px;font-family:var(--font-mono,monospace);font-size:12px;line-height:1.65;overflow-x:auto}
+.c{color:var(--muted-foreground,#888)}
+.k{color:var(--chart-3,#f59e0b)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{border-bottom:1px solid var(--border,#333);padding:6px 5px;text-align:left;vertical-align:top;line-height:1.5}
+th{color:var(--muted-foreground,#999);font-weight:600}
+td code{font-family:var(--font-mono,monospace);font-size:11.5px}
+.new{color:var(--chart-3,#f59e0b);font-weight:600}
+.tl{display:grid;gap:8px}
+.tl div{background:var(--card,#1b1b1b);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:8px 12px;font-size:12.5px;line-height:1.55}
+.tl b{font-weight:600}
+.muted{color:var(--muted-foreground,#999)}
+</style></head><body>
+
+<h2>① 磁盘上长什么样</h2>
+<p class="cap">所有东西都在你 Mac 用户目录下的一个文件夹里。账本是一个普通的 SQLite 文件，格式公开，任何 SQLite 工具都能打开，不依赖 chaosland。</p>
+<pre><span class="c">~/Library/Application Support/chaosland/</span>
+├── <span class="k">chaosland.db</span>        <span class="c">账本：快照、绑定、价格、财报、对话、运行、报告</span>
+├── chaosland.db-wal    <span class="c">SQLite 的写入日志（运行时才有，自动合并回主文件）</span>
+├── blobs/              <span class="c">截图和上传的文件，按内容哈希命名，同一张图只存一份</span>
+├── extensions/         <span class="c">扩展：core、lynch，以后还有你自建的功能</span>
+├── notes/              <span class="c">你的持仓逻辑（当前版本；历史版本在账本里）</span>
+└── backups/            <span class="c">每日自动备份（默认只在本机）</span>
+
+<span class="c">macOS 钥匙串（不在这个文件夹里）</span>
+└── chaosland.*         <span class="c">SnapTrade、OKX、Binance、Twelve Data、FMP 的 key</span></pre>
+
+<h2>② 一天会写进哪些记录（示意，数字是编的）</h2>
+<p class="cap">以早上 07:00 的定时任务为例。下面每一行都是一条新记录，写进去以后就不再改。</p>
+<table>
+<tr><th style="width:22%">表</th><th>新增的记录</th></tr>
+<tr><td><code>run</code></td><td>一次运行：<code>core/daily-snapshot</code>，时段 12-16 07:00，状态从「运行中」变成「成功」（只有这个状态字段会前进，其余不改）</td></tr>
+<tr><td><code>capture</code></td><td>每个账户一份快照：盈透 = 成功，OKX = 成功，Binance = 部分成功（理财接口失败），平安 = 今天没上传，所以不生成</td></tr>
+<tr><td><code>position_line</code></td><td>每份快照里的每一行：<code>别名「NVDA」· 数量 120 · 成本 … · 券商报的价格和市值</code></td></tr>
+<tr><td><code>price_point</code></td><td>每只证券一个价格，外加 HKD、CNY、USDT 的汇率：<code>NVDA · 前一晚收盘 · 242.10 USD · 来自 Twelve Data</code></td></tr>
+<tr><td><code>price_fetch</code></td><td>每个行情源一条拉取记录：成功拉到 41 个；或者失败，记下原因（敏感内容已去掉）</td></tr>
+<tr><td><code>report</code></td><td>今天的变化报告，记着它是在哪个时间点、按哪套规则算出来的</td></tr>
+</table>
+<p class="cap" style="margin-top:8px">合并持仓、总额、涨跌这些数字<b>都不存</b>，每次打开的时候现算。所以改正一个代码以后，历史会自动跟着变对。</p>
+
+<h2>③ 会长多大</h2>
+<div class="tl">
+<div><b>账本</b>按一年算：12 个账户、每天 250 行持仓的合成数据，约 <b>10.5 MB</b>（验证时实测）。你的真实持仓行数更少，所以会更小。</div>
+<div><b>截图</b>每张几百 KB。一周传一张，一年约 20–40 MB。</div>
+<div><b>对话和 AI 记录</b>都是文本，取决于你用得多不多，估计一年几十 MB。</div>
+<div class="muted">合计一年大约 100 MB 以内。十年的历史放在一台 Mac 上没有压力。</div>
+</div>
+
+<h2>④ 备份、加密、删除、升级（按建议默认执行，你可以改）</h2>
+<table>
+<tr><th style="width:22%">问题</th><th>建议</th></tr>
+<tr><td><span class="new">备份</span></td><td>
+1. 每天定时快照跑完后，用 SQLite 的在线备份做一份完整副本，放进 <code>backups/</code>：保留最近 7 天和每月 1 号的副本。<br>
+2. Time Machine 默认会备份这个文件夹，不需要额外设置。<br>
+3. 你可以另选一个备份目录，例如移动硬盘或 iCloud Drive，<b>默认关闭</b>。放进 iCloud 意味着数据会上传到苹果的服务器，这要由你决定。<br>
+<span class="muted">绝不直接用 iCloud 同步正在使用的账本文件：一边写一边同步，SQLite 文件会损坏。</span></td></tr>
+<tr><td><span class="new">加密</span></td><td>v1 依靠 macOS 的 FileVault 全盘加密。chaosland 启动时检查 FileVault，没开就提醒你。key 本来就在钥匙串里。数据库本身要不要再加一层加密（SQLCipher），放到 v2 再评估：多加一层会让「任何 SQLite 工具都能打开」这一点失效。</td></tr>
+<tr><td><span class="new">导出和删除</span></td><td>
+1. <b>导出</b>：持仓历史、每日变化可以导出成 CSV 或 JSON。账本文件本身也可以直接拷走。<br>
+2. <b>删除</b>：账本平时只追加、不能删。但你删掉一个账户时，必须能真的抹掉它的数据。做法是增加一个专门的「清除」操作：你确认以后，在一次事务里临时放行删除，删除该账户的快照、截图和绑定，并留一条「某时清除了某账户」的记录，不记具体内容。清除时还会做两件事：打开安全删除并整理库文件，保证删掉的数据在文件里也找不回来；删掉含有该账户数据的旧备份。界面会提醒你：Time Machine 里的旧副本 chaosland 删不掉。</td></tr>
+<tr><td><span class="new">升级不丢数据</span></td><td>表结构的每次变更都写成带版本号的迁移脚本。升级前自动备份一次，迁移失败就回滚到备份。</td></tr>
+</table>
+<p class="cap" style="margin-top:8px">v1 不做多设备同步，需求里已经写成了「不做」。如果以后要让 MacBook 和 Mac mini 看到同一份账本，会是 v2 以后的独立课题。</p>
+</body></html>
