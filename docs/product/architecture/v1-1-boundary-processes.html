@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>chaosland v1 架构（正式版 v1.0）· 1 边界与进程</title>
+<style>
+:root{--k1:var(--chart-1,#4f8cff);--k2:var(--chart-2,#22c55e);--k3:var(--chart-3,#f59e0b);--k4:var(--chart-4,#a855f7)}
+body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground)}
+h2{font-size:17px;margin:22px 0 4px}
+h2:first-child{margin-top:4px}
+p.cap{font-size:13px;color:var(--muted-foreground,#999);margin:0 0 10px;line-height:1.55}
+svg{width:100%;height:auto;display:block}
+svg text{font-family:var(--font-sans,system-ui);fill:var(--foreground)}
+.box{fill:var(--card,#1b1b1b);stroke:var(--border,#444);stroke-width:1.2}
+.zone{fill:none;stroke:var(--primary,#4f8cff);stroke-width:1.6}
+.zone2{fill:none;stroke:var(--border,#555);stroke-width:1.2;stroke-dasharray:5 4}
+.none{fill:none;stroke:var(--destructive,#ef4444);stroke-width:1.4;stroke-dasharray:6 4}
+.t{font-size:13px;font-weight:600}
+.s{font-size:11.5px;fill:var(--muted-foreground,#aaa)!important}
+.z{font-size:12.5px;font-weight:600;fill:var(--primary,#4f8cff)!important}
+.lbl{font-size:11px;fill:var(--muted-foreground,#aaa)!important}
+.ar{stroke:var(--foreground);stroke-width:1.3;fill:none;opacity:.75}
+.ar.w{stroke:var(--k3);opacity:1;stroke-width:2}
+.ar.r{stroke:var(--k1);opacity:1}
+.red{fill:var(--destructive,#ef4444)!important}
+.legend{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;margin:6px 0 0}
+.legend i{display:inline-block;width:18px;height:0;border-top:2px solid;vertical-align:middle;margin-right:5px}
+</style></head><body>
+
+<h2>① 系统边界：什么在你的 Mac 上，什么在外面</h2>
+<p class="cap">chaosland 是一个纯客户端，形态跟 T3 Code 一样。账本、截图和 key 全都留在你的 Mac 上。外部服务都用你自己的账号和 key 访问。我们这些开发者没有服务器，所以碰不到你的任何数据。</p>
+<svg viewBox="0 0 700 560">
+ <defs><marker id="m" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+ <rect class="zone" x="8" y="22" width="440" height="430" rx="12"/>
+ <text class="z" x="22" y="42">你的 Mac · 所有数据只在这里</text>
+
+ <rect class="box" x="24" y="56" width="410" height="150" rx="9"/>
+ <text class="t" x="38" y="80">chaosland.app</text>
+ <text class="s" x="38" y="106">· 菜单栏图标 + 窗口</text>
+ <text class="s" x="38" y="128">· host：唯一能写账本的后台进程</text>
+ <text class="s" x="38" y="150">· 定时同步 + 立即同步（带进度和通知）</text>
+ <text class="s" x="38" y="172">· 截图补录（AI 抄写，你来确认）</text>
+ <text class="s" x="250" y="106">· AI agent：只用只读工具</text>
+ <text class="s" x="250" y="128">· 专家：Lynch（v1 唯一一个）</text>
+ <text class="s" x="250" y="150">· 没有任何交易能力</text>
+
+ <rect class="zone2" x="24" y="220" width="410" height="112" rx="9"/>
+ <text class="lbl" x="38" y="238">本机上的其他程序（你自己安装、自己登录）</text>
+ <rect class="box" x="38" y="248" width="180" height="74" rx="8"/>
+ <text class="t" x="50" y="272">富途 OpenD</text>
+ <text class="s" x="50" y="294">持仓 · 行情 · 财报</text>
+ <text class="s" x="50" y="312">（本机端口）</text>
+ <rect class="box" x="238" y="248" width="182" height="74" rx="8"/>
+ <text class="t" x="250" y="272">AI 命令行工具</text>
+ <text class="s" x="250" y="294">Claude CLI · Codex</text>
+ <text class="s" x="250" y="312">Copilot（用你的订阅）</text>
+
+ <rect class="box" x="24" y="344" width="200" height="96" rx="9"/>
+ <text class="t" x="38" y="368">本地数据</text>
+ <text class="s" x="38" y="390">SQLite 账本（只追加，永不改）</text>
+ <text class="s" x="38" y="410">截图文件 · 扩展文件夹</text>
+ <rect class="box" x="234" y="344" width="200" height="96" rx="9"/>
+ <text class="t" x="248" y="368">macOS 钥匙串</text>
+ <text class="s" x="248" y="390">所有 API key、token 只存这里</text>
+ <text class="s" x="248" y="410">只有 host 能读</text>
+
+ <rect class="zone2" x="470" y="22" width="222" height="430" rx="12"/>
+ <text class="lbl" x="482" y="42">外部服务 · 用你自己的账号和 key</text>
+ <rect class="box" x="482" y="56" width="198" height="92" rx="8"/>
+ <text class="t" x="494" y="80">持仓</text>
+ <text class="s" x="494" y="102">SnapTrade（聚合券商）</text>
+ <text class="s" x="494" y="122">OKX · Binance（只读 key）</text>
+ <rect class="box" x="482" y="160" width="198" height="104" rx="8"/>
+ <text class="t" x="494" y="184">行情 · 财报</text>
+ <text class="s" x="494" y="206">Twelve Data（行情）</text>
+ <text class="s" x="494" y="226">FMP（可选：分析师预期）</text>
+ <text class="s" x="494" y="246">FRED（v2：宏观）</text>
+ <rect class="box" x="482" y="276" width="198" height="92" rx="8"/>
+ <text class="t" x="494" y="300">AI 模型服务</text>
+ <text class="s" x="494" y="322">Anthropic · OpenAI</text>
+ <text class="s" x="494" y="342">GitHub Copilot</text>
+ <rect class="box" x="482" y="380" width="198" height="58" rx="8"/>
+ <text class="t" x="494" y="404">代码查询（可选）</text>
+ <text class="s" x="494" y="424">OpenFIGI</text>
+
+ <g style="color:var(--foreground)">
+  <path class="ar" d="M434 112 H 482" marker-end="url(#m)"/>
+  <path class="ar" d="M434 180 C 460 180, 456 212, 482 212" marker-end="url(#m)"/>
+  <path class="ar" d="M128 206 V 248" marker-end="url(#m)"/>
+  <path class="ar" d="M330 206 V 248" marker-end="url(#m)"/>
+  <path class="ar" d="M420 285 C 452 285, 452 322, 482 322" marker-end="url(#m)"/>
+ </g>
+ <text class="lbl" x="440" y="105">持仓</text>
+ <text class="lbl" x="440" y="173">价格</text>
+
+ <rect class="none" x="8" y="474" width="684" height="74" rx="12"/>
+ <text class="t red" x="24" y="502">chaosland 的服务器：不存在</text>
+ <text class="s" x="24" y="526">我们开发者收不到你的持仓、key 或对话。只有「检查应用更新」会连到我们这边；代码表等参考数据随应用更新一起下发。</text>
+</svg>
+
+<h2>② 运行时：几个进程，谁能写账本</h2>
+<p class="cap">只有 host 能写账本，窗口和 AI 都只读。窗口关了，host 照样在后台跑定时任务和手动同步，结束后由菜单栏进程发系统通知。AI 每次对话都先被锁定，只能用 chaosland 提供的只读工具，不能跑命令、读文件或上网（spike 2a、spike 3 已验证）。工具服务是本机的一个 http 服务，每个会话各有一个令牌，没有令牌的程序读不到持仓。</p>
+<svg viewBox="0 0 700 560">
+ <defs><marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+ <rect class="box" x="200" y="8" width="300" height="64" rx="9"/>
+ <text class="t" x="214" y="32">Electron 主进程（菜单栏）</text>
+ <text class="s" x="214" y="54">开机启动 · 菜单栏 · 窗口 · 系统通知 · 不碰账本</text>
+
+ <rect class="box" x="20" y="130" width="180" height="110" rx="9"/>
+ <text class="t" x="34" y="154">窗口（界面）</text>
+ <text class="s" x="34" y="178">持仓 · 历史 · 每日变化</text>
+ <text class="s" x="34" y="198">对话 · 截图确认</text>
+ <text class="s" x="34" y="218">冷启动直接读库，不等 host</text>
+
+ <rect class="box" x="255" y="130" width="190" height="110" rx="9" style="stroke:var(--k3);stroke-width:2"/>
+ <text class="t" x="269" y="154">host（后台进程）</text>
+ <text class="s" x="269" y="178">唯一写账本 · 定时任务</text>
+ <text class="s" x="269" y="198">连接器 · 截图补录</text>
+ <text class="s" x="269" y="218">同步进度 · 启动并锁定 AI</text>
+
+ <rect class="box" x="500" y="130" width="180" height="110" rx="9"/>
+ <text class="t" x="514" y="154">AI agent</text>
+ <text class="s" x="514" y="178">Claude / Codex / Copilot</text>
+ <text class="s" x="514" y="198">只有 chaosland 工具</text>
+ <text class="s" x="514" y="218">适配器跑在随包 Node 上</text>
+
+ <rect class="box" x="20" y="300" width="180" height="70" rx="9"/>
+ <text class="t" x="34" y="324">外部服务</text>
+ <text class="s" x="34" y="346">券商 · 交易所 · 行情</text>
+
+ <rect class="box" x="250" y="300" width="120" height="70" rx="9"/>
+ <text class="t" x="264" y="324">钥匙串</text>
+ <text class="s" x="264" y="346">只有 host 读</text>
+
+ <rect class="box" x="500" y="300" width="180" height="96" rx="9"/>
+ <text class="t" x="514" y="324">工具服务（本机 http）</text>
+ <text class="s" x="514" y="346">只读账本 · 会话令牌</text>
+ <text class="s" x="514" y="366">每轮读取时刻固定</text>
+ <text class="s" x="514" y="386">含计算工具 · 数字带出处</text>
+
+ <rect class="box" x="200" y="462" width="300" height="72" rx="9" style="stroke:var(--k3);stroke-width:2"/>
+ <text class="t" x="214" y="488">SQLite 账本（WAL）</text>
+ <text class="s" x="214" y="510">只追加 · 触发器守护 · 失败不当 0</text>
+
+ <g style="color:var(--foreground)">
+  <path class="ar" d="M250 72 L 120 130" marker-end="url(#m2)"/>
+  <path class="ar" d="M350 72 V 130" marker-end="url(#m2)"/>
+  <path class="ar" d="M200 185 H 255" marker-start="url(#m2)" marker-end="url(#m2)"/>
+  <path class="ar" d="M445 185 H 500" marker-end="url(#m2)"/>
+  <path class="ar" d="M590 240 V 300" marker-end="url(#m2)"/>
+  <path class="ar" d="M262 240 L 190 300" marker-end="url(#m2)"/>
+  <path class="ar" d="M310 240 V 300" marker-end="url(#m2)"/>
+ </g>
+ <g style="color:var(--k3)"><path class="ar w" d="M410 240 V 462" marker-end="url(#m2)"/></g>
+ <g style="color:var(--k1)">
+  <path class="ar r" d="M20 210 H 8 V 498 H 200" marker-end="url(#m2)"/>
+  <path class="ar r" d="M590 396 V 498 H 500" marker-end="url(#m2)"/>
+ </g>
+ <text class="lbl" x="150" y="98">打开</text>
+ <text class="lbl" x="356" y="104">拉起</text>
+ <text class="lbl" x="206" y="176">命令</text>
+ <text class="lbl" x="456" y="176">启动</text>
+ <text class="lbl" x="596" y="276">http + 令牌</text>
+ <text class="lbl" x="196" y="276">连接器</text>
+ <text class="lbl" x="418" y="430" style="fill:var(--k3)!important">唯一写入</text>
+ <text class="lbl" x="120" y="490" style="fill:var(--k1)!important">只读</text>
+ <text class="lbl" x="520" y="490" style="fill:var(--k1)!important">只读</text>
+</svg>
+<div class="legend"><span><i style="border-color:var(--k3)"></i>写账本（只有 host）</span><span><i style="border-color:var(--k1)"></i>只读账本</span><span><i style="border-color:var(--foreground);opacity:.7"></i>启动 / 调用</span></div>
+</body></html>

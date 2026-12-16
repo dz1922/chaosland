@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>chaosland v1 架构 · 2 三条主数据流</title>
+<style>
+:root{--you:var(--chart-1,#4f8cff);--ai:var(--chart-4,#a855f7);--code:var(--chart-3,#f59e0b);--ext:var(--chart-2,#22c55e)}
+body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground)}
+h2{font-size:17px;margin:24px 0 4px}
+h2:first-of-type{margin-top:4px}
+p.cap{font-size:13px;color:var(--muted-foreground,#999);margin:0 0 10px;line-height:1.55}
+.legend{display:flex;gap:14px;flex-wrap:wrap;font-size:12px;margin:0 0 6px}
+.tag{display:inline-block;font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;border:1px solid currentColor;white-space:nowrap}
+.you{color:var(--you)}.ai{color:var(--ai)}.code{color:var(--code)}.ext{color:var(--ext)}
+ol.flow{list-style:none;margin:0;padding:0}
+ol.flow li{display:grid;grid-template-columns:26px 62px 1fr;gap:10px;align-items:start;background:var(--card,#1b1b1b);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:10px 12px;position:relative}
+ol.flow li+li{margin-top:16px}
+ol.flow li+li::before{content:"↓";position:absolute;top:-17px;left:18px;font-size:13px;color:var(--muted-foreground,#888)}
+.n{font-weight:700;font-size:13px;color:var(--muted-foreground,#999);padding-top:1px}
+.b{font-size:13.5px;line-height:1.55}
+.b small{display:block;font-size:12px;color:var(--muted-foreground,#999);margin-top:2px}
+.out{margin-top:10px;font-size:12.5px;padding:10px 12px;border-radius:var(--radius,8px);border:1px dashed var(--border,#444);line-height:1.55}
+code{font-family:var(--font-mono,monospace);font-size:12px}
+</style></head><body>
+<div class="legend"><span>每一步由谁来做：</span><span class="tag you">你</span><span class="tag ai">AI</span><span class="tag code">程序</span><span class="tag ext">外部</span></div>
+
+<h2>③ 每日快照 / 手动同步 → 每日变化</h2>
+<p class="cap">每天定时跑一次。时间按你持有的市场自动选，尽量选在所有市场都收盘的时候；你在中国时区、持有美股和港股 A 股，就是早上 7 点。Mac 在睡眠时，醒来后补跑，补跑的那份仍然算当天的，并标「补跑」。更早错过的时段不补，只记一条「已跳过」。你也可以随时点「立即同步」：手动同步走同一条流程，但不占用当天的定时位置。</p>
+<ol class="flow">
+<li><span class="n">1</span><span><span class="tag code">程序</span></span><div class="b">到点，或者你点了「立即同步」，就开一次同步<small>同一个时段只跑一次（数据库唯一约束保证）；已经在同步时再点，会直接显示正在进行的那一次</small></div></li>
+<li><span class="n">2</span><span><span class="tag ext">外部</span></span><div class="b">每个账户各拉一次持仓，生成一份<b>快照</b><small>同步页面实时显示每个来源的进度。结果有三种：成功、部分成功、失败。失败的账户不会被当成 0，界面沿用上一份好数据，并标出「数据不完整」；数据源自己的数据太旧时也会标出来</small></div></li>
+<li><span class="n">3</span><span><span class="tag ext">外部</span></span><div class="b">拉价格、汇率和公司行动（拆股等）<small>价格一律存原始价，不用复权价。拉失败也记一条。价格比市场最近一个交易时段还旧，就标为「过期」</small></div></li>
+<li><span class="n">4</span><span><span class="tag code">程序</span></span><div class="b">算出昨天和今天两份持仓，比出变化<small>按价格、汇率、数量、开仓、清仓、估值来源切换、疑似拆股、数据缺失分项列出；显示币种不是美元时，再加一项「显示币种汇率」。各项相加正好等于总额变化，舍入后仍然对得上</small></div></li>
+<li><span class="n">5</span><span><span class="tag you">你</span></span><div class="b">系统通知你同步结果，窗口里能看到「今天变了什么」<small>点通知直接打开这次同步的详情；每个数字都能点开，看它来自哪份快照、哪个价格</small></div></li>
+</ol>
+
+<h2>④ 截图补录：AI 抄写 → 程序校验 → 你确认 → 入账</h2>
+<p class="cap">适用于 API 拿不到的账户，例如平安证券 A 股、港股券商。规则在 spike 2b 用你的两张截图验证过：AI 只负责抄，不负责算；看不清的地方必须标出来，不能猜一个看起来合理的值。</p>
+<ol class="flow">
+<li><span class="n">1</span><span><span class="tag you">你</span></span><div class="b">把截图拖进窗口，或者发在对话里<small>一个账户一屏放不下时，可以连续添加多张，合成一份草稿</small></div></li>
+<li><span class="n">2</span><span><span class="tag ai">AI</span></span><div class="b">只做抄写：每个格子原样抄成文字，并标明「看得清」或「看不清」<small>这一步不做计算、不换算、不猜代码</small></div></li>
+<li><span class="n">3</span><span><span class="tag code">程序</span></span><div class="b">解析数字并校验：数量 × 价格 ≈ 市值，各行市值之和 ≈ 总市值<small>每行单独记市场（A 股、港股、美股）；校验不过的行会显示警告</small></div></li>
+<li><span class="n">4</span><span><span class="tag ai">AI</span></span><div class="b">为每行给出候选代码和置信度<small>例如「中国平安」可能是 601318.SH，也可能是 2318.HK。这只是候选，不算确认</small></div></li>
+<li><span class="n">5</span><span><span class="tag you">你</span></span><div class="b">逐行确认，或者在对话里改：「腾讯其实是 300 股」<small>对话修正只改这一个字段，而且只在它还是 AI 看到的原值时才生效。改过的行要你再确认一次</small></div></li>
+<li><span class="n">6</span><span><span class="tag code">程序</span></span><div class="b">全部确认后一次写入：一份新快照（来源标为手动）加上你确认的代码<small>以后每天按最新价格重新估值；超过 30 天没更新数量，会提醒你</small></div></li>
+</ol>
+
+<h2>⑤ 提问 / Lynch 建议：AI 查账本 → 有出处的回答</h2>
+<p class="cap">对话、专家建议、定时提示词都走这条路。AI 只能用 chaosland 的只读工具，所以它给出的每个数字都能追到账本里的某一条记录。</p>
+<ol class="flow">
+<li><span class="n">1</span><span><span class="tag you">你</span></span><div class="b">提一个问题，或者选「Lynch 建议」；定时任务到点也会触发这一步</div></li>
+<li><span class="n">2</span><span><span class="tag code">程序</span></span><div class="b">启动 AI，并先把它锁住<small>它只能用 chaosland 的只读工具；环境变量只放行白名单；工具列表不对就立刻停掉。每一轮回答开始时固定一次账本的读取时刻，两轮之间账本有更新会提示你</small></div></li>
+<li><span class="n">3</span><span><span class="tag ai">AI</span></span><div class="b">调工具查账本：持仓、变化、价格、财报、你的持仓逻辑<small>PEG、增速这类要计算的指标，交给计算工具来算，不让 AI 心算。每个数字都带出处编号</small></div></li>
+<li><span class="n">4</span><span><span class="tag ai">AI</span></span><div class="b">写回答；Lynch 建议按固定格式写：结论、论点、证据、风险、证伪条件<small>缺数据就写明缺什么，不能自己编</small></div></li>
+<li><span class="n">5</span><span><span class="tag code">程序</span></span><div class="b">校验器逐个检查：回答里的每个数字，都必须引用这次会话里工具查到的出处<small>没有出处的数字会被拒绝。旧项目里 AI 把 P/E 写错（写成 17x，实际是 33x），这种错误到这一步就会被拦下</small></div></li>
+<li><span class="n">6</span><span><span class="tag you">你</span></span><div class="b">读回答，点任何一个数字，都能跳回账本里的那一条记录</div></li>
+</ol>
+<div class="out">Lynch 需要财报：默认用富途 OpenD 做主源，FMP 可选，用来补分析师预期。没配 FMP 时，PEG 用历史增速计算，并在报告里标明口径。</div>
+</body></html>

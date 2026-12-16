@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>chaosland v1 · 开发计划与批准</title>
+<style>
+body{margin:0;font-family:var(--font-sans,system-ui);color:var(--foreground)}
+h2{font-size:17px;margin:24px 0 4px}
+h2:first-of-type{margin-top:4px}
+p.cap{font-size:13px;color:var(--muted-foreground,#999);margin:0 0 10px;line-height:1.55}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;align-items:stretch}
+.ph{background:var(--card,#1b1b1b);border:1px solid var(--border,#333);border-radius:var(--radius,8px);padding:9px 10px;font-size:12px;line-height:1.5}
+.ph b{display:block;font-size:13px;margin-bottom:3px}
+.ph .see{color:var(--muted-foreground,#999);margin-top:5px;display:block}
+.ph.mac{border-color:var(--chart-4,#a855f7)}
+.ph.core{border-color:var(--chart-3,#f59e0b)}
+.span2{grid-column:span 2}
+.arrow{text-align:center;color:var(--muted-foreground,#999);font-size:12px;margin:6px 0}
+.legend{display:flex;gap:14px;font-size:12px;margin:8px 0 0;flex-wrap:wrap}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:3px;border:2px solid;vertical-align:-2px;margin-right:5px}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+td,th{border-bottom:1px solid var(--border,#333);padding:6px 5px;text-align:left;vertical-align:top;line-height:1.5}
+th{color:var(--muted-foreground,#999);font-weight:600}
+.ok{color:var(--success,#22c55e);font-weight:600}
+</style></head><body>
+
+<h2>⑩ v1 怎么一步步做出来</h2>
+<p class="cap">风险最大的两块先做：账本算得对不对、AI 能不能被锁住。每个阶段结束时都有一个你能看到、能验证的成果。P2、P3、P4 在账本核心完成后并行推进。</p>
+<div class="grid">
+ <div class="ph span2 core"><b>P0 骨架和检查框架</b>外壳、后台进程、工具服务三个空壳；CI；模拟连接器和脱敏的示例数据<span class="see">你会看到：应用能启动，菜单栏出现图标</span></div>
+ <div class="ph span2 core"><b>P1 账本核心</b>账本表、只追加守卫、合并持仓和每日变化的计算、备份、恢复、清除<span class="see">你会看到：用你的截图在本机算出的数字，和你心里的账对得上</span></div>
+</div>
+<div class="arrow">↓　P1 完成后，下面三个阶段并行</div>
+<div class="grid">
+ <div class="ph mac"><b>P2 连接器和同步</b>OKX、Binance、SnapTrade、富途 OpenD、Twelve Data；定时同步、补跑、立即同步、进度页面、系统通知<span class="see">你会看到：接上自己的账户，看同步进度、收到通知</span></div>
+ <div class="ph"><b>P3 主界面</b>合并持仓、显示币种切换、历史日期切换、每日变化、出处跳转、设置<span class="see">你会看到：一个能每天打开看的窗口</span></div>
+ <div class="ph mac core"><b>P4 AI 运行时</b>Claude、Codex、Copilot 三个接入；AI 锁定；工具服务；计算工具；数字出处校验<span class="see">你会看到：和 AI 聊持仓，点任何数字都能回到出处</span></div>
+ <div class="ph"><b>P5 截图补录</b>AI 抄写、程序校验、多页截图、逐行确认、对话修正<span class="see">你会看到：拖进券商截图，确认后并入总账</span></div>
+</div>
+<div class="arrow">↓</div>
+<div class="grid">
+ <div class="ph span2"><b>P6 持仓逻辑 + Lynch</b>持仓逻辑和历史版本、AI 提建议你确认、复看提醒；财报入库；Lynch 五段式建议；自定义定时提示词<span class="see">你会看到：一份带出处、会对照你持仓逻辑的 Lynch 报告</span></div>
+ <div class="ph span2 mac"><b>P7 Mac 打磨和发版前</b>签名公证、菜单栏常驻、开机启动、睡眠后补跑、首次启动引导、真人可用性测试<span class="see">你会看到：可以装到你的 Mac 上天天用的 v1</span></div>
+</div>
+<div class="legend"><span><i style="border-color:var(--chart-3,#f59e0b)"></i>风险最高、最先做</span><span><i style="border-color:var(--chart-4,#a855f7)"></i>需要真 Mac（Mac mini 接成关联环境）</span></div>
+
+<h2>⑪ 这份设计是怎么检验过的</h2>
+<table>
+<tr><th style="width:30%">检验</th><th>结果</th></tr>
+<tr><td>截图抽取原型（spike 2b）</td><td>用你的两张截图验证：AI 只抄写、看不清的格子要标出来，这个方案在模糊图片上不会悄悄读错</td></tr>
+<tr><td>AI 接入和锁定（spike 2a）</td><td>Claude 已跑通并锁住；Codex、Copilot 握手成功，等登录后再测</td></tr>
+<tr><td>外壳（spike 3）</td><td>Electron 四项要求全部通过：锁定的对话、沙箱页面、关窗后后台运行、密钥加密存储</td></tr>
+<tr><td>领域模型三方案比选</td><td>三个候选方案互相比较，交叉评审后选一个做底子，嫁接其他方案的长处</td></tr>
+<tr><td>可执行验证</td><td>按设计写了一个能跑的小模型：64 个用例，另有 4 个故意写的用例证明旧稿确实有漏洞；在磁盘上实测性能</td></tr>
+<tr><td>对抗审查</td><td>Fable、Opus、Sonnet 三位独立挑错，找出 19 个独立根因，每条都由我重跑复现，<span class="ok">已全部修进设计</span></td></tr>
+<tr><td>验证框架</td><td>17 项检查，每条验收标准和红线都有对应检查；按运行场所分 Linux CI、真 Mac、真人测试三类</td></tr>
+</table>
+
+<h2>⑫ 请你批准</h2>
+<p class="cap">批准的是：这 6 页架构图描述的系统（边界与进程、数据流、模型与红线、数据保存、用户认知、开发计划），以及按 P0–P7 的顺序开始开发。批准以后我从 P0 开始，每个阶段结束都会请你验收。之后 v2、v3 这样的大阶段开工前，会先给你更新后的架构图。</p>
+</body></html>
