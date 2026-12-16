@@ -1,0 +1,26 @@
+{
+  "name": "chaosland",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.15.0",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "vitest run",
+    "verify": "vitest run --reporter=default --reporter=./packages/testkit/src/check-reporter.ts",
+    "smoke": "pnpm build && xvfb-run -a dbus-run-session -- vitest run --config apps/desktop/vitest.smoke.config.ts",
+    "start": "pnpm build && electron apps/desktop"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "^24.19.5",
+    "electron": "45.7.0",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
+}

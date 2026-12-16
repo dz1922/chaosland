@@ -1,2 +1,5 @@
 .audit/
 .private/
+node_modules/
+dist/
+*.tsbuildinfo

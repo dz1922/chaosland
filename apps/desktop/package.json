@@ -1,0 +1,17 @@
+{
+  "name": "@chaosland/desktop",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.js",
+  "dependencies": {
+    "@chaosland/host": "workspace:*",
+    "@chaosland/mcp": "workspace:*"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "dbus-next": "0.10.2",
+    "electron": "45.7.0",
+    "playwright-core": "1.66.0"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@chaosland/mcp",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": { "source": "./src/server.ts", "types": "./dist/server.d.ts", "default": "./dist/server.js" },
+    "./process": "./dist/process.js"
+  },
+  "dependencies": {
+    "@chaosland/host": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "devDependencies": {
+    "electron": "45.7.0"
+  }
+}
