@@ -41,7 +41,7 @@ export type SessionCoordinator = {
   closeSession(sessionId: string, timeoutMs?: number): Promise<void>;
 };
 
-const RECENT_REQUEST_RETENTION_MS = 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export function createSessionCoordinator(): SessionCoordinator {
   let link: { readonly url: string; readonly port: McpPortLike } | undefined;
@@ -111,11 +111,14 @@ export function createSessionCoordinator(): SessionCoordinator {
               }
               const previous = recentlyOpenedByRequestId.get(requestId);
               if (previous) clearTimeout(previous.timer);
-              const retentionTimer = setTimeout(() => {
-                recentlyOpenedByRequestId.delete(requestId);
-              }, RECENT_REQUEST_RETENTION_MS);
-              retentionTimer.unref?.();
-              recentlyOpenedByRequestId.set(requestId, { sessionId, timer: retentionTimer });
+              const retentionMs = Math.min(Math.max(0, expiresAt - Date.now()), MAX_TIMEOUT_MS);
+              if (retentionMs > 0) {
+                const retentionTimer = setTimeout(() => {
+                  recentlyOpenedByRequestId.delete(requestId);
+                }, retentionMs);
+                retentionTimer.unref?.();
+                recentlyOpenedByRequestId.set(requestId, { sessionId, timer: retentionTimer });
+              }
             }
             resolve({ sessionId, url: activeLink.url, token, expiresAt });
           },
@@ -146,6 +149,12 @@ export function createSessionCoordinator(): SessionCoordinator {
     closeSession(sessionId, timeoutMs = 5000) {
       const activeLink = link;
       if (!activeLink) return Promise.reject(new Error("mcp is not running"));
+      for (const [reqId, entry] of recentlyOpenedByRequestId) {
+        if (entry.sessionId === sessionId) {
+          clearTimeout(entry.timer);
+          recentlyOpenedByRequestId.delete(reqId);
+        }
+      }
       return new Promise<void>((resolve, reject) => {
         const timer = setTimeout(() => {
           pendingCloses.delete(sessionId);

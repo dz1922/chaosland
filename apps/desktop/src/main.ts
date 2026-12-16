@@ -258,7 +258,9 @@ async function boot(): Promise<void> {
   });
 
   tray = createTray();
-  (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
+  if (process.env.CHAOSLAND_SMOKE_TEST === "1") {
+    (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
+  }
   await showWindow();
   bootReady = true;
 }

@@ -41,9 +41,21 @@ function waitForMessage(proc, expectedType, label) {
   });
 }
 
-function waitForExit(proc) {
-  return new Promise((resolve) => {
-    proc.once("exit", (code) => resolve(code));
+function waitForExit(proc, label) {
+  return new Promise((resolve, reject) => {
+    const onExit = (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve(code);
+      } else {
+        reject(new Error(`${label} exited with non-zero code ${code}`));
+      }
+    };
+    const timer = setTimeout(() => {
+      proc.removeListener("exit", onExit);
+      reject(new Error(`${label} did not exit within ${STEP_TIMEOUT_MS} ms`));
+    }, STEP_TIMEOUT_MS);
+    proc.once("exit", onExit);
   });
 }
 
@@ -60,10 +72,10 @@ async function runProbe() {
 
     reader = utilityProcess.fork(WORKER_PATH, ["reader", dbPath], { serviceName: "sqlite-probe-reader" });
     const readerResult = await waitForMessage(reader, "reader-done", "sqlite-probe-reader");
-    await waitForExit(reader);
+    await waitForExit(reader, "sqlite-probe-reader");
 
     writer.postMessage({ type: "close" });
-    await waitForExit(writer);
+    await waitForExit(writer, "sqlite-probe-writer");
 
     // Assert all 7 ADR requirements programmatically.
     assert.equal(writerResult.journalMode, "wal", "1. WAL mode must be enabled");
@@ -91,7 +103,8 @@ async function runProbe() {
       writerResult.pid > 0 && readerResult.pid > 0 && writerResult.pid !== readerResult.pid,
       "6. Writer and reader must be distinct utilityProcesses",
     );
-    assert.equal(writerResult.sqliteIsBuiltin, true, "7. node:sqlite must load as a Node built-in without native addons");
+    assert.equal(writerResult.sqliteIsBuiltin, true, "7a. node:sqlite must load as a Node built-in without native addons");
+    const macosArm64Verified = process.platform === "darwin" && process.arch === "arm64";
 
     const report = {
       electron: process.versions.electron,
@@ -99,7 +112,8 @@ async function runProbe() {
       node: process.versions.node,
       arch: process.arch,
       platform: process.platform,
-      checksPassed: 7,
+      macosArm64Verified,
+      checksPassed: macosArm64Verified ? 7 : 6,
       writer: writerResult,
       reader: readerResult,
     };

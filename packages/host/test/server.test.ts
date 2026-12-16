@@ -224,6 +224,35 @@ describe("host socket server and protocol validation", () => {
       });
       await expect(requestHost(badHealthSocket, "health", 1000)).rejects.toThrow(/malformed health result/);
     }
+
+    // Client must fully destroy its socket after reading the first line rather than leaving a half-open socket.
+    let serverWriteFailedAfterClientRead = false;
+    const keepOpenSocketPath = join(dir, "keep-open.sock");
+    const keepOpenServer = createServer({ allowHalfOpen: true }, (socket) => {
+      openSockets.add(socket);
+      socket.on("close", () => openSockets.delete(socket));
+      socket.on("error", () => {
+        serverWriteFailedAfterClientRead = true;
+      });
+      socket.once("data", () => {
+        socket.write(`${JSON.stringify({ id: 1, ok: true, result: sampleHealth })}\n`);
+        setTimeout(() => {
+          if (socket.destroyed) {
+            serverWriteFailedAfterClientRead = true;
+            return;
+          }
+          socket.write("trailing-after-response\n", (error) => {
+            if (error) serverWriteFailedAfterClientRead = true;
+          });
+        }, 40);
+      });
+    });
+    await new Promise<void>((resolve) => keepOpenServer.listen(keepOpenSocketPath, resolve));
+    servers.push(keepOpenServer);
+    const health = await requestHost(keepOpenSocketPath, "health", 1000);
+    expect(health).toEqual(sampleHealth);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(serverWriteFailedAfterClientRead).toBe(true);
   });
 
   it("enforces whole-frame deadline on the server against slow trickle requests without a newline", async () => {
