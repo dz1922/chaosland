@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type McpHttpServer, startMcpServer } from "../src/server.js";
 
 const servers: McpHttpServer[] = [];
@@ -75,5 +75,51 @@ describe("MCP HTTP session authorization, revocation, and TTL expiry", () => {
     expect((await postToolsList(server.url, { authorization: "Bearer token-short" })).status).toBe(401);
     // Evicted upon expiry check, so removing again reports false.
     expect(server.removeSession("session-short")).toBe(false);
+  });
+
+  it("re-verifies session validity before running the health tool and withholds ledger data if expired or revoked", async () => {
+    let clock = 1_700_000_000_000;
+    let nowCalls = 0;
+    const readLedger = vi.fn(() => ({ queryOnly: true, secret: "ledger-data" }));
+    const server = await startMcpServer(readLedger, {
+      defaultSessionTtlMs: 1000,
+      now: () => {
+        nowCalls += 1;
+        // Call 1: addSession (t=0); Call 2: HTTP authorize on tools/call (t=0, passes);
+        // Call 3: tool-execution re-verification right before readLedger (t=+1000, expired).
+        if (nowCalls >= 3) {
+          clock = 1_700_000_001_000;
+        }
+        return clock;
+      },
+    });
+    servers.push(server);
+
+    server.addSession("session-race", "token-race", 500);
+    const response = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer token-race",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "health", arguments: {} } }),
+    });
+    const body = (await response.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(readLedger).not.toHaveBeenCalled();
+    expect(body.result?.isError).toBe(true);
+    expect(body.result?.content?.[0]?.text).toMatch(/expired or revoked/i);
+    expect(JSON.stringify(body)).not.toContain("ledger-data");
+  });
+
+  it("rejects non-positive or non-integer session TTLs", async () => {
+    const server = await startMcpServer(() => ({ queryOnly: true }));
+    servers.push(server);
+
+    for (const invalidTtl of [0, -100, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => server.addSession("bad", "tok", invalidTtl)).toThrow(/positive finite integer/);
+    }
   });
 });

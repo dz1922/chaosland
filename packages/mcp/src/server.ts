@@ -28,17 +28,30 @@ type SessionEntry = {
 
 const digest = (token: string) => createHash("sha256").update(token, "utf8").digest();
 
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
 /**
  * MCP over streamable HTTP on 127.0.0.1 with a random port. Every request must carry
  * `Authorization: Bearer <token>` for an active, unexpired session the host opened.
  */
 export async function startMcpServer(readLedger: () => unknown, options?: McpServerOptions): Promise<McpHttpServer> {
   const defaultSessionTtlMs = options?.defaultSessionTtlMs ?? DEFAULT_SESSION_TTL_MS;
-  if (!Number.isFinite(defaultSessionTtlMs) || defaultSessionTtlMs <= 0) {
-    throw new RangeError("defaultSessionTtlMs must be a positive finite number");
+  if (!isPositiveSafeInteger(defaultSessionTtlMs)) {
+    throw new RangeError("defaultSessionTtlMs must be a positive finite integer");
   }
   const now = options?.now ?? Date.now;
   const sessions = new Map<string, SessionEntry>();
+  const isSessionActive = (sessionId: string): boolean => {
+    const entry = sessions.get(sessionId);
+    if (!entry) return false;
+    if (entry.expiresAt <= now()) {
+      sessions.delete(sessionId);
+      return false;
+    }
+    return true;
+  };
   let host = "";
   const http = createServer((req, res) => {
     if (req.headers.host !== host) {
@@ -50,7 +63,7 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
       res.writeHead(401, { "content-type": "application/json", "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
       return;
     }
-    serveMcp(req, res, sessionId, readLedger).catch(() => {
+    serveMcp(req, res, sessionId, isSessionActive, readLedger).catch(() => {
       if (!res.headersSent) res.writeHead(500).end();
     });
   });
@@ -61,8 +74,8 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
     url: `http://${host}/mcp`,
     addSession(sessionId, token, ttlMs) {
       const effectiveTtl = ttlMs ?? defaultSessionTtlMs;
-      if (!Number.isFinite(effectiveTtl) || effectiveTtl <= 0) {
-        throw new RangeError("session ttlMs must be a positive finite number");
+      if (!isPositiveSafeInteger(effectiveTtl)) {
+        throw new RangeError("session ttlMs must be a positive finite integer");
       }
       const expiresAt = now() + effectiveTtl;
       sessions.set(sessionId, { sessionId, tokenHash: digest(token), expiresAt });
@@ -99,12 +112,22 @@ function authorize(req: IncomingMessage, sessions: Map<string, SessionEntry>, no
   return matchedSessionId;
 }
 
-async function serveMcp(req: IncomingMessage, res: ServerResponse, sessionId: string, readLedger: () => unknown): Promise<void> {
+async function serveMcp(
+  req: IncomingMessage,
+  res: ServerResponse,
+  sessionId: string,
+  isSessionActive: (sessionId: string) => boolean,
+  readLedger: () => unknown,
+): Promise<void> {
   const server = new McpServer({ name: "chaosland", version: "0.0.0" });
   server.registerTool(
     "health",
     { description: "Report that the chaosland MCP server is up and can read the ledger.", annotations: { readOnlyHint: true } },
     () => {
+      // Re-verify session validity immediately before reading ledger data.
+      if (!isSessionActive(sessionId)) {
+        return { isError: true, content: [{ type: "text", text: "session expired or revoked" }] };
+      }
       const health: McpHealth = { status: "ok", pid: process.pid, sessionId, ledger: readLedger() };
       return { content: [{ type: "text", text: JSON.stringify(health) }] };
     },

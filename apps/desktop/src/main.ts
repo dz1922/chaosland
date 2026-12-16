@@ -39,7 +39,6 @@ const children: UtilityProcess[] = [];
 let tray: Tray | undefined;
 let window: BrowserWindow | undefined;
 let bootReady = false;
-let pendingShow = false;
 let quitting = false;
 
 function start<T>(serviceName: string, entry: string, args: string[], timeoutMs = CHILD_START_TIMEOUT_MS): Promise<Ready<T>> {
@@ -91,6 +90,9 @@ function createSessionControl(hostProc: UtilityProcess): SessionControl {
       if (pending) {
         pendingOpens.delete(message.requestId);
         pending.resolve(message.session);
+      } else {
+        // Late session.opened after timeout: ensure host revokes it immediately.
+        hostProc.postMessage({ type: "session.cancel", requestId: message.requestId } satisfies MainToHost);
       }
     } else if (message.type === "session.closed") {
       const pending = pendingCloses.get(message.requestId);
@@ -119,6 +121,7 @@ function createSessionControl(hostProc: UtilityProcess): SessionControl {
       return new Promise<McpSession>((resolve, reject) => {
         const timer = setTimeout(() => {
           pendingOpens.delete(requestId);
+          hostProc.postMessage({ type: "session.cancel", requestId } satisfies MainToHost);
           reject(new Error("host did not respond to session.open in time"));
         }, SESSION_CONTROL_TIMEOUT_MS);
         pendingOpens.set(requestId, {
@@ -161,27 +164,32 @@ function createSessionControl(hostProc: UtilityProcess): SessionControl {
   };
 }
 
-function showWindow(): void {
-  if (!window) {
-    window = new BrowserWindow({
-      width: 720,
-      height: 480,
-      title: "chaosland",
-      webPreferences: {
-        preload: join(import.meta.dirname, "preload.cjs"),
-        sandbox: true,
-        contextIsolation: true,
-        nodeIntegration: false,
-      },
-    });
-    window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
-    window.webContents.on("will-navigate", (event) => event.preventDefault());
-    window.on("close", (event) => {
-      if (quitting) return;
-      event.preventDefault();
-      window?.hide();
-    });
-    void window.loadURL(INDEX_URL);
+function createWindow(): BrowserWindow {
+  const created = new BrowserWindow({
+    width: 720,
+    height: 480,
+    title: "chaosland",
+    webPreferences: {
+      preload: join(import.meta.dirname, "preload.cjs"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  created.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  created.webContents.on("will-navigate", (event) => event.preventDefault());
+  created.on("close", (event) => {
+    if (quitting) return;
+    event.preventDefault();
+    created.hide();
+  });
+  return created;
+}
+
+async function showWindow(): Promise<void> {
+  if (!window || window.isDestroyed()) {
+    window = createWindow();
+    await window.loadURL(INDEX_URL);
   }
   if (window.isMinimized()) window.restore();
   window.show();
@@ -189,12 +197,10 @@ function showWindow(): void {
 }
 
 function requestShowWindow(): void {
-  if (quitting) return;
-  if (!bootReady) {
-    pendingShow = true;
-    return;
-  }
-  showWindow();
+  if (quitting || !bootReady) return;
+  void showWindow().catch((error: unknown) => {
+    console.error(error);
+  });
 }
 
 function createTray(): Tray {
@@ -213,6 +219,10 @@ function createTray(): Tray {
 }
 
 function cleanupRuntime(): void {
+  if (window && !window.isDestroyed()) {
+    window.destroy();
+  }
+  window = undefined;
   tray?.destroy();
   tray = undefined;
   delete (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL];
@@ -236,7 +246,9 @@ async function boot(): Promise<void> {
   host.proc.postMessage({ type: "mcp.attach", url: mcp.ready.url } satisfies MainToHost, [port1]);
   mcp.proc.postMessage({ type: "host.attach" }, [port2]);
 
-  (globalThis as Record<symbol, unknown>)[SESSIONS_SYMBOL] = createSessionControl(host.proc);
+  if (process.env.CHAOSLAND_SMOKE_TEST === "1") {
+    (globalThis as Record<symbol, unknown>)[SESSIONS_SYMBOL] = createSessionControl(host.proc);
+  }
 
   ipcMain.handle("host:health", (event) => {
     if (!window || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== INDEX_URL) {
@@ -247,13 +259,8 @@ async function boot(): Promise<void> {
 
   tray = createTray();
   (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
+  await showWindow();
   bootReady = true;
-  pendingShow = false;
-  showWindow();
-  if (pendingShow) {
-    pendingShow = false;
-    showWindow();
-  }
 }
 
 if (!app.requestSingleInstanceLock()) {

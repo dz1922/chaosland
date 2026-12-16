@@ -72,16 +72,25 @@ function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, re
     });
   };
 
+  // Total whole-frame deadline so slow trickle data without a newline still times out.
+  const deadlineTimer = setTimeout(() => {
+    if (handled) return;
+    handled = true;
+    socket.pause();
+    respondAndClose({ id: -1, ok: false, error: { code: "timeout", message: "request timed out" } });
+  }, readTimeoutMs);
+
+  const clearDeadline = () => {
+    clearTimeout(deadlineTimer);
+  };
+
   socket.on("error", () => {
     handled = true;
+    clearDeadline();
     socket.destroy();
   });
 
-  socket.setTimeout(readTimeoutMs, () => {
-    if (handled) return;
-    handled = true;
-    respondAndClose({ id: -1, ok: false, error: { code: "timeout", message: "request timed out" } });
-  });
+  socket.on("close", clearDeadline);
 
   socket.on("data", (chunk: Buffer) => {
     if (handled) return;
@@ -90,8 +99,8 @@ function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, re
       totalBytes += chunk.length;
       if (totalBytes > maxFrameBytes) {
         handled = true;
+        clearDeadline();
         socket.pause();
-        socket.setTimeout(0);
         respondAndClose({
           id: -1,
           ok: false,
@@ -106,8 +115,8 @@ function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, re
     const frameSlice = chunk.subarray(0, newlineIndex);
     const frameBytes = totalBytes + frameSlice.length;
     handled = true;
+    clearDeadline();
     socket.pause();
-    socket.setTimeout(0);
 
     if (frameBytes > maxFrameBytes) {
       respondAndClose({
@@ -138,7 +147,7 @@ function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, re
   socket.on("end", () => {
     if (handled) return;
     handled = true;
-    socket.setTimeout(0);
+    clearDeadline();
     if (totalBytes > 0) {
       respondAndClose({ id: -1, ok: false, error: { code: "bad-request", message: "incomplete request frame" } });
     } else if (!socket.destroyed) {

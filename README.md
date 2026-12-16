@@ -47,7 +47,7 @@ chaosland/
 
 ## 运行环境要求
 
-- **Node.js**：`>=22.16`（`node:sqlite` 的 `backup()` 从 Node 22.16 引入；当前本机 macOS 实测 `v22.22.2`，Electron 45 内置 Node `v24.23.0`，CI 运行 Node 24；详见 [docs/decisions/0001-sqlite-library.md](docs/decisions/0001-sqlite-library.md)）。
+- **Node.js**：`>=22.18`（Node 22.18 起默认开启 `.ts` 类型剥离且内置 `node:sqlite` 的 `backup()`；当前本机 macOS 实测 `v22.22.2`，Electron 45 内置 Node `v24.23.0`，CI 运行 Node 24；详见 [docs/decisions/0001-sqlite-library.md](docs/decisions/0001-sqlite-library.md)）。
 - **包管理器**：`pnpm`（`packageManager: pnpm@12.15.0`）。
 
 ---
@@ -78,7 +78,10 @@ pnpm verify
 #    - Linux：自动通过 xvfb-run + dbus-run-session（使用文件系统 socket 配置 apps/desktop/test/dbus-session.conf）运行
 pnpm smoke
 
-# 8. 本地启动桌面应用占位窗口
+# 8. 一键复跑 Electron 45 双 utilityProcess SQLite 7 项选型探针（ADR 0001 证据复现）
+pnpm probe:sqlite
+
+# 9. 本地启动桌面应用占位窗口
 pnpm start
 ```
 

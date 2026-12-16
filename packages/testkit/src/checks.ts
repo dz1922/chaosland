@@ -7,10 +7,16 @@ export type CheckDefinition = {
   readonly description: string;
   readonly location: CheckLocation;
   readonly stub?: boolean;
+  readonly stubTestName?: string;
   readonly expectedModules: readonly string[];
   readonly matchModule: (relativeModuleId: string) => boolean;
   readonly matchTestName?: (fullName: string) => boolean;
 };
+
+export const V1_STUB_TEST_NAME =
+  "P0 verification stubs > [V1] append-only tables reject UPDATE, DELETE, INSERT OR REPLACE, late rows, failed captures, and cross-account fixes";
+export const V2_STUB_TEST_NAME =
+  "P0 verification stubs > [V2] daily change components sum exactly to total change across 1000 randomized Decimal cases";
 
 export type CheckRow = {
   readonly id: string;
@@ -65,18 +71,20 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     description: "只追加真的不可改（P0 空壳，待 P1 账本核心实现）",
     location: "CI",
     stub: true,
+    stubTestName: V1_STUB_TEST_NAME,
     expectedModules: ["packages/testkit/test/v1-v2.stub.test.ts"],
     matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
-    matchTestName: (name) => name.includes("[V1]"),
+    matchTestName: (name) => name === V1_STUB_TEST_NAME,
   },
   {
     id: "V2",
     description: "每日变化的各项之和精确等于总额变化（P0 空壳，待 P1 账本核心实现）",
     location: "CI",
     stub: true,
+    stubTestName: V2_STUB_TEST_NAME,
     expectedModules: ["packages/testkit/test/v1-v2.stub.test.ts"],
     matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
-    matchTestName: (name) => name.includes("[V2]"),
+    matchTestName: (name) => name === V2_STUB_TEST_NAME,
   },
 ];
 

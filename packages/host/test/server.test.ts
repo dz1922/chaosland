@@ -185,6 +185,88 @@ describe("host socket server and protocol validation", () => {
       // Intentionally never respond.
     });
     await expect(requestHost(silentSocket, "health", 100)).rejects.toThrow(/did not answer health within 100 ms/);
+
+    // Slow trickle data without a newline must hit the client's whole-frame deadline.
+    const trickleTimers: ReturnType<typeof setInterval>[] = [];
+    const trickleServerSocket = await startMockServer("trickle-server.sock", (socket) => {
+      socket.once("data", () => {
+        const timer = setInterval(() => {
+          if (socket.destroyed) {
+            clearInterval(timer);
+            return;
+          }
+          socket.write(" ");
+        }, 25);
+        trickleTimers.push(timer);
+        socket.on("close", () => clearInterval(timer));
+      });
+    });
+    try {
+      await expect(requestHost(trickleServerSocket, "health", 120)).rejects.toThrow(/did not answer health within 120 ms/);
+    } finally {
+      for (const timer of trickleTimers) clearInterval(timer);
+    }
+
+    // Malformed Health payloads must be rejected by runtime schema validation.
+    const malformedHealthPayloads: unknown[] = [
+      null,
+      {},
+      { status: "degraded", pid: 1, db: { journalMode: "wal", sqliteVersion: "3.51.3" }, mcp: "attached" },
+      { status: "ok", pid: 1.5, db: { journalMode: "wal", sqliteVersion: "3.51.3" }, mcp: "attached" },
+      { status: "ok", pid: 0, db: { journalMode: "wal", sqliteVersion: "3.51.3" }, mcp: "attached" },
+      { status: "ok", pid: 1, db: { journalMode: "", sqliteVersion: "3.51.3" }, mcp: "attached" },
+      { status: "ok", pid: 1, db: { journalMode: "wal", sqliteVersion: "" }, mcp: "attached" },
+      { status: "ok", pid: 1, db: { journalMode: "wal", sqliteVersion: "3.51.3" }, mcp: "unknown" },
+    ];
+    for (const [index, badResult] of malformedHealthPayloads.entries()) {
+      const badHealthSocket = await startMockServer(`bad-health-${index}.sock`, (socket) => {
+        socket.once("data", () => socket.end(`${JSON.stringify({ id: 1, ok: true, result: badResult })}\n`));
+      });
+      await expect(requestHost(badHealthSocket, "health", 1000)).rejects.toThrow(/malformed health result/);
+    }
+  });
+
+  it("enforces whole-frame deadline on the server against slow trickle requests without a newline", async () => {
+    const dir = createTempDir();
+    const socketPath = join(dir, "run", "host.sock");
+    const server = await startHostServer(socketPath, { health: () => sampleHealth }, { readTimeoutMs: 120 });
+    servers.push(server);
+
+    const response = await new Promise<HostResponse>((resolve, reject) => {
+      const socket = connect(socketPath);
+      openSockets.add(socket);
+      let data = "";
+      let trickle: ReturnType<typeof setInterval> | undefined;
+      socket.on("error", reject);
+      socket.on("connect", () => {
+        socket.write("{");
+        trickle = setInterval(() => {
+          if (socket.destroyed) {
+            clearInterval(trickle);
+            return;
+          }
+          socket.write(" ");
+        }, 25);
+      });
+      socket.on("data", (chunk) => {
+        data += chunk.toString("utf8");
+      });
+      socket.on("close", () => {
+        if (trickle) clearInterval(trickle);
+        openSockets.delete(socket);
+        try {
+          resolve(JSON.parse(data.trim()) as HostResponse);
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+
+    expect(response).toEqual({
+      id: -1,
+      ok: false,
+      error: { code: "timeout", message: "request timed out" },
+    });
   });
 
   it("refuses to unlink a regular file or symlink at socketPath and rejects symlink runtime dirs", async () => {
@@ -220,5 +302,43 @@ describe("host socket server and protocol validation", () => {
     expect(sent).toHaveLength(2);
     expect(sent[0]).toMatchObject({ type: "session.add" });
     expect(sent[1]).toEqual({ type: "session.remove", sessionId: sent[0]?.sessionId });
+  });
+
+  it("propagates main-side session.cancel for both in-flight and recently opened requests", async () => {
+    const sent: HostToMcp[] = [];
+    const coordinator = createSessionCoordinator();
+    coordinator.attach("http://127.0.0.1:12345/mcp", {
+      postMessage(message) {
+        sent.push(message);
+      },
+    });
+
+    // Case 1: cancel arrives while openSession is still in-flight; late session.added immediately triggers session.remove.
+    const inFlightPromise = coordinator.openSession({ requestId: "req-in-flight", timeoutMs: 5000 });
+    expect(sent).toHaveLength(1);
+    const inFlightSessionId = sent[0]?.sessionId ?? "";
+    coordinator.cancelOpen("req-in-flight");
+    coordinator.handleMcpMessage({ type: "session.added", sessionId: inFlightSessionId, expiresAt: Date.now() + 60_000 });
+    await expect(inFlightPromise).rejects.toThrow(/cancelled/);
+    expect(sent[1]).toEqual({ type: "session.remove", sessionId: inFlightSessionId });
+
+    // Case 2: cancel arrives right after openSession completed; coordinator immediately sends session.remove.
+    const completedPromise = coordinator.openSession({ requestId: "req-completed", timeoutMs: 5000 });
+    const completedSessionId = sent[2]?.sessionId ?? "";
+    coordinator.handleMcpMessage({ type: "session.added", sessionId: completedSessionId, expiresAt: Date.now() + 60_000 });
+    const session = await completedPromise;
+    expect(session.sessionId).toBe(completedSessionId);
+    coordinator.cancelOpen("req-completed");
+    expect(sent[3]).toEqual({ type: "session.remove", sessionId: completedSessionId });
+
+    // Case 3: MCP reports session.add_failed; coordinator fails fast.
+    const failedPromise = coordinator.openSession({ requestId: "req-failed", timeoutMs: 5000 });
+    const failedSessionId = sent[4]?.sessionId ?? "";
+    coordinator.handleMcpMessage({
+      type: "session.add_failed",
+      sessionId: failedSessionId,
+      message: "session ttlMs must be a positive finite integer",
+    });
+    await expect(failedPromise).rejects.toThrow(/positive finite integer/);
   });
 });

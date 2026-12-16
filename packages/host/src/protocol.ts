@@ -38,6 +38,30 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
+
+export function isHealth(value: unknown): value is Health {
+  if (!isPlainObject(value)) return false;
+  if (value.status !== "ok") return false;
+  if (typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0) return false;
+  if (!isPlainObject(value.db)) return false;
+  if (!isNonEmptyString(value.db.journalMode) || !isNonEmptyString(value.db.sqliteVersion)) return false;
+  if (value.mcp !== "attached" && value.mcp !== "detached") return false;
+  return true;
+}
+
+function validateCommandResult<C extends HostCommand>(cmd: C, result: unknown): HostCommands[C] {
+  if (cmd === "health") {
+    if (!isHealth(result)) {
+      throw new Error("host returned malformed health result");
+    }
+    return result;
+  }
+  throw new Error(`unsupported host command: ${String(cmd)}`);
+}
+
 function parseHostResponse(line: string, expectedId: number): HostResponse {
   let parsed: unknown;
   try {
@@ -83,6 +107,7 @@ export function requestHost<C extends HostCommand>(
     const fail = (error: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(deadlineTimer);
       socket.destroy();
       reject(error);
     };
@@ -90,11 +115,13 @@ export function requestHost<C extends HostCommand>(
     const succeed = (result: HostCommands[C]) => {
       if (settled) return;
       settled = true;
-      socket.end();
+      clearTimeout(deadlineTimer);
+      socket.destroy();
       resolve(result);
     };
 
-    socket.setTimeout(timeoutMs, () => fail(new Error(`host did not answer ${cmd} within ${timeoutMs} ms`)));
+    // Total whole-frame deadline rather than an idle timer so slow trickle responses cannot stall indefinitely.
+    const deadlineTimer = setTimeout(() => fail(new Error(`host did not answer ${cmd} within ${timeoutMs} ms`)), timeoutMs);
     socket.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
     socket.on("connect", () => socket.write(`${JSON.stringify({ id: requestId, cmd } satisfies HostRequest)}\n`));
     socket.on("data", (chunk: Buffer) => {
@@ -131,7 +158,11 @@ export function requestHost<C extends HostCommand>(
       }
 
       if (response.ok) {
-        succeed(response.result as HostCommands[C]);
+        try {
+          succeed(validateCommandResult(cmd, response.result));
+        } catch (error) {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }
       } else {
         fail(new Error(`${response.error.code}: ${response.error.message}`));
       }

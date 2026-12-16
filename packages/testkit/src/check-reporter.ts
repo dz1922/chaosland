@@ -34,7 +34,11 @@ export function evaluateChecks(
     const moduleFailed = matchedModules.some((mod) => !mod.ok);
 
     if (def.stub) {
-      const status = missingExpected || failed > 0 || moduleFailed || matchedTests.length === 0 ? "FAIL" : "STUB";
+      const exactStubTests = def.stubTestName
+        ? matchedModules.flatMap((mod) => mod.tests.filter((test) => test.fullName === def.stubTestName))
+        : [];
+      const stubFailed = exactStubTests.filter((test) => test.state === "failed").length;
+      const status = missingExpected || stubFailed > 0 || moduleFailed || exactStubTests.length !== 1 ? "FAIL" : "STUB";
       rows.push({ id: def.id, description: def.description, status, location: def.location });
       continue;
     }
@@ -43,12 +47,38 @@ export function evaluateChecks(
     rows.push({ id: def.id, description: def.description, status, location: def.location });
   }
 
+  const nonStubDefs = definitions.filter((def) => !def.stub);
+  const stubDefs = definitions.filter((def) => def.stub && def.stubTestName);
+
   for (const mod of modules) {
     const mapped = definitions.some((def) => def.matchModule(mod.relativeModuleId));
-    if (!mapped && (!mod.ok || mod.tests.some((test) => test.state !== "passed"))) {
+    if (!mapped) {
+      if (!mod.ok || mod.tests.some((test) => test.state !== "passed")) {
+        rows.push({
+          id: "UNMAPPED",
+          description: `未登记测试文件异常：${mod.relativeModuleId}`,
+          status: "FAIL",
+          location: "CI",
+        });
+      }
+      continue;
+    }
+
+    for (const test of mod.tests) {
+      if (test.state === "passed") continue;
+      const coveredByNonStub = nonStubDefs.some(
+        (def) => def.matchModule(mod.relativeModuleId) && (!def.matchTestName || def.matchTestName(test.fullName)),
+      );
+      if (coveredByNonStub) continue;
+
+      const matchesRegisteredStub = stubDefs.some(
+        (def) => def.matchModule(mod.relativeModuleId) && def.stubTestName === test.fullName,
+      );
+      if (matchesRegisteredStub) continue;
+
       rows.push({
-        id: "UNMAPPED",
-        description: `未登记测试文件异常：${mod.relativeModuleId}`,
+        id: "UNREGISTERED-STUB",
+        description: `发现未登记的跳过/待办/失败用例：${mod.relativeModuleId} (${test.fullName})`,
         status: "FAIL",
         location: "CI",
       });

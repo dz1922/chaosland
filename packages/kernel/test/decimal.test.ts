@@ -29,7 +29,7 @@ describe("parseDecimal", () => {
     expect(["-0", "01", "1.50", "1.", ".1"].some(isDecimal)).toBe(false);
   });
 
-  it("handles long decimals with tens of thousands of trailing zeros in linear time", () => {
+  it("handles long decimals with tens of thousands of zeros without quadratic backtracking", () => {
     const start = performance.now();
     const thirtyThousandZeros = "0".repeat(30_000);
     expect(parsed(`1.${thirtyThousandZeros}`)).toBe("1");
@@ -37,6 +37,12 @@ describe("parseDecimal", () => {
     expect(parsed(`-0.${thirtyThousandZeros}`)).toBe("0");
     expect(parsed(`123.456${thirtyThousandZeros}`)).toBe("123.456");
     expect(parsed(`${thirtyThousandZeros}7.89${thirtyThousandZeros}`)).toBe("7.89");
+    // Inputs with a long run of fractional zeros followed by a non-zero digit would trigger
+    // quadratic backtracking under a naive unanchored /0+$/ regex.
+    expect(parsed(`1.${thirtyThousandZeros}1`)).toBe(`1.${thirtyThousandZeros}1`);
+    expect(parsed(`1.${thirtyThousandZeros}1${"0".repeat(500)}`)).toBe(`1.${thirtyThousandZeros}1`);
+    expect(parsed(`-0.${thirtyThousandZeros}5${"0".repeat(500)}`)).toBe(`-0.${thirtyThousandZeros}5`);
+    expect(isDecimal(`1.${thirtyThousandZeros}1`)).toBe(true);
     expect(performance.now() - start).toBeLessThan(500);
   });
 });

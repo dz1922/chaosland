@@ -105,19 +105,21 @@ chaosland 是纯本机 macOS 桌面应用（Electron 45），采用多进程隔�
 
 #### (C) 可复跑的 arm64 / Electron `utilityProcess` 探针复现说明
 
-在 macOS arm64 仓库根目录按以下步骤即可完整复现本 ADR 全部实测项：
+在 macOS arm64 仓库根目录按以下单行命令即可完整复现本 ADR 全部实测项：
 
-1. **复现自动化能力测试（含双层跨进程只读与普通表 `secure_delete`）**：
+1. **一键复现 Electron 45 双 `utilityProcess` 全部 7 项独立探针（含断言与 JSON 摘要输出）**：
+   ```bash
+   pnpm probe:sqlite
+   ```
+   （脚本位于 `apps/desktop/test/run-sqlite-probe.mjs`、`apps/desktop/test/sqlite-probe-main.mjs` 与 `apps/desktop/test/sqlite-probe-worker.mjs`；先编译产出 `packages/host/dist/db.js`，再由 Electron 45 主进程拉起 `sqlite-probe-writer` 与 `sqlite-probe-reader` 两个 `utilityProcess` 逐条断言全部 7 项要求后输出 JSON 并退出。）
+2. **复现自动化能力测试（含双层跨进程只读与普通表 `secure_delete`）**：
    ```bash
    pnpm exec vitest run packages/host/test/db.test.ts
    ```
-2. **复现 Electron 45 双 `utilityProcess` 实际运行态（`chaosland-host` 可写 WAL + `chaosland-mcp` 只读 `queryOnly: true`）**：
+3. **复现 Electron 45 完整应用外壳冒烟测试（`chaosland-host` 可写 WAL + `chaosland-mcp` 只读 `queryOnly: true`）**：
    ```bash
    pnpm smoke
    ```
-3. **复现 Electron 45 内置 Node/SQLite 7 项独立 `utilityProcess` 探针**：
-   - 先执行 `pnpm build` 生成 `packages/host/dist/db.js`；
-   - 通过 `pnpm exec electron` 拉起临时主进程，使用 `utilityProcess.fork` 分别启动调用 `openWriter`（校验 WAL、`recursive_triggers`、`secure_delete`、FTS5 `trigram`、`VACUUM INTO` 与 `backup()`）和 `openReader`（校验 `query_only` 与 `mode=ro` 双层拒写）的两个子进程，打印 JSON 摘要后退出。
 
 ---
 
@@ -135,7 +137,7 @@ chaosland 是纯本机 macOS 桌面应用（Electron 45），采用多进程隔�
 
 ## 5. 运行环境约定、安全边界与风险缓解
 
-1. **`engines.node` 约定**：根目录 `package.json` 设为 `"node": ">=22.16"`。原因：`node:sqlite` 的在线备份 API `backup()` 从 Node 22.16 引入；当前本机开发环境为 Node `v22.22.2`，Electron 45 内置 Node `v24.23.0`，GitHub Actions CI 运行在 Node 24，三者均满足该下限并可无障碍运行全部测试与验证。
+1. **`engines.node` 约定**：根目录 `package.json` 设为 `"node": ">=22.18"`。原因：Node 22.18 起默认开启 `.ts` 类型剥离（保障 `packages/host/test/db.test.ts` 的 `--conditions=source` 子进程直接加载源码，避免 Node 22.16–22.17 出现 `ERR_UNKNOWN_FILE_EXTENSION`）且已包含 `node:sqlite` 的在线备份 API `backup()`；当前本机开发环境为 Node `v22.22.2`，Electron 45 内置 Node `v24.23.0`，GitHub Actions CI 运行在 Node 24，三者均满足该下限并可无障碍运行全部测试与验证。
 2. **关于 `ExperimentalWarning`**：在 Node 22 CLI 中导入 `node:sqlite` 会输出一次 `ExperimentalWarning`（仅提示，不影响退出码和稳定性）；在产品运行态 Electron 45（Node 24）中 `node:sqlite` 已显著成熟且随 Electron 固定版本交付。
 3. **应用级授权 vs 操作系统级隔离边界**：
    - **数据库只读与会话令牌（应用级授权）**：`openReader` 通过 `mode=ro` + `readOnly: true` + `PRAGMA query_only = ON` 防止只读进程误写账本；MCP 服务通过受控 `parentPort` 签发的 Bearer 会话令牌（带 TTL 与即时撤销）约束本机 AI 会话授权。

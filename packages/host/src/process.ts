@@ -35,7 +35,7 @@ process.parentPort.on("message", ({ data, ports }: { data: MainToHost; ports: Me
 
   if (data.type === "session.open") {
     void sessions
-      .openSession(data.ttlMs === undefined ? undefined : { ttlMs: data.ttlMs })
+      .openSession(data.ttlMs === undefined ? { requestId: data.requestId } : { requestId: data.requestId, ttlMs: data.ttlMs })
       .then((session) => replyToMain({ type: "session.opened", requestId: data.requestId, session }))
       .catch((error: unknown) =>
         replyToMain({
@@ -44,6 +44,11 @@ process.parentPort.on("message", ({ data, ports }: { data: MainToHost; ports: Me
           message: error instanceof Error ? error.message : String(error),
         }),
       );
+    return;
+  }
+
+  if (data.type === "session.cancel") {
+    sessions.cancelOpen(data.requestId);
     return;
   }
 

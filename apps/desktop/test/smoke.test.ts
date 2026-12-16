@@ -28,7 +28,7 @@ beforeAll(async () => {
   app = await _electron.launch({
     executablePath: electronPath,
     args: launchArgs,
-    env: { ...process.env, CHAOSLAND_DATA_DIR: dataDir },
+    env: { ...process.env, CHAOSLAND_DATA_DIR: dataDir, CHAOSLAND_SMOKE_TEST: "1" },
   });
 });
 
@@ -179,9 +179,12 @@ describe("desktop shell", () => {
     expect((await post(sessionB.url, { authorization: `Bearer ${sessionB.token}` })).status).toBe(200);
     await closeMcpSession(sessionB.sessionId);
 
-    const shortLived = await openMcpSession(80);
-    expect((await post(shortLived.url, { authorization: `Bearer ${shortLived.token}` })).status).toBe(200);
-    await new Promise((resolve) => setTimeout(resolve, 140));
+    // Invalid TTL must be rejected without crashing the mcp utilityProcess.
+    await expect(openMcpSession(-1)).rejects.toThrow(/positive finite integer/);
+
+    const shortLived = await openMcpSession(120);
+    expect(shortLived.expiresAt).toBeGreaterThan(0);
+    await new Promise((resolve) => setTimeout(resolve, 200));
     expect((await post(shortLived.url, { authorization: `Bearer ${shortLived.token}` })).status).toBe(401);
   });
 });

@@ -4,7 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@12.15.0",
   "engines": {
-    "node": ">=22.16"
+    "node": ">=22.18"
   },
   "scripts": {
     "build": "tsc -b",
@@ -14,6 +14,7 @@
     "test": "vitest run",
     "verify": "vitest run --reporter=default --reporter=./packages/testkit/src/check-reporter.ts",
     "smoke": "pnpm build && node apps/desktop/test/run-smoke.mjs",
+    "probe:sqlite": "pnpm build && node apps/desktop/test/run-sqlite-probe.mjs",
     "start": "pnpm build && electron apps/desktop"
   },
   "devDependencies": {

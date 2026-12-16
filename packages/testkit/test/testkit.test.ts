@@ -8,6 +8,8 @@ import {
   evaluateChecks,
   formatCheckTable,
   SAMPLE_FIXTURES,
+  V1_STUB_TEST_NAME,
+  V2_STUB_TEST_NAME,
 } from "../src/index.js";
 
 function createAllPassingModules(): CollectedTestSummary[] {
@@ -51,8 +53,8 @@ function createAllPassingModules(): CollectedTestSummary[] {
       relativeModuleId: "packages/testkit/test/v1-v2.stub.test.ts",
       ok: true,
       tests: [
-        { fullName: "P0 verification stubs > [V1] append-only", state: "skipped" },
-        { fullName: "P0 verification stubs > [V2] daily diff", state: "skipped" },
+        { fullName: V1_STUB_TEST_NAME, state: "skipped" },
+        { fullName: V2_STUB_TEST_NAME, state: "skipped" },
       ],
     },
   ];
@@ -167,6 +169,59 @@ describe("check reporter evaluation and formatting", () => {
       } as unknown as TestModule;
 
       reporter.onTestRunEnd([incompleteModule], []);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+      writeSpy.mockRestore();
+    }
+  });
+
+  it("fails and sets non-zero exitCode when an unregistered skipped or todo test appears inside the stub file", () => {
+    const withUnregisteredStubSkip = createAllPassingModules().map((mod) =>
+      mod.relativeModuleId === "packages/testkit/test/v1-v2.stub.test.ts"
+        ? {
+            ...mod,
+            tests: [
+              ...mod.tests,
+              { fullName: "P0 verification stubs > [V1] unregistered extra skip", state: "skipped" as const },
+            ],
+          }
+        : mod,
+    );
+    const evaluated = evaluateChecks(withUnregisteredStubSkip, 0);
+    expect(evaluated.hasFailure).toBe(true);
+    expect(evaluated.rows.some((row) => row.id === "UNREGISTERED-STUB" && row.status === "FAIL")).toBe(true);
+
+    const withUnregisteredPending = createAllPassingModules().map((mod) =>
+      mod.relativeModuleId === "packages/testkit/test/v1-v2.stub.test.ts"
+        ? {
+            ...mod,
+            tests: [...mod.tests, { fullName: "P0 verification stubs > unregistered todo", state: "pending" as const }],
+          }
+        : mod,
+    );
+    expect(evaluateChecks(withUnregisteredPending, 0).hasFailure).toBe(true);
+
+    const reporter = new CheckReporter();
+    const previousExitCode = process.exitCode;
+    const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    try {
+      process.exitCode = undefined;
+      const fakeModules = withUnregisteredStubSkip.map(
+        (mod) =>
+          ({
+            relativeModuleId: mod.relativeModuleId,
+            ok: () => mod.ok,
+            children: {
+              allTests: () =>
+                mod.tests.map((test) => ({
+                  fullName: test.fullName,
+                  result: () => ({ state: test.state }),
+                })),
+            },
+          }) as unknown as TestModule,
+      );
+      reporter.onTestRunEnd(fakeModules, []);
       expect(process.exitCode).toBe(1);
     } finally {
       process.exitCode = previousExitCode;
