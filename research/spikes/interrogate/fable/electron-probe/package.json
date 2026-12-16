@@ -1,0 +1,1 @@
+{"name":"utility-stdio-probe","version":"0.0.0","main":"main.cjs","description":"","scripts":{"test":"echo \"Error: no test specified\" && exit 1"},"keywords":[],"type":"commonjs","dependencies":{"@electron/fuses":"^2.1.3"}}
