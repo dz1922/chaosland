@@ -12,10 +12,12 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
@@ -385,6 +387,38 @@ function resolveCanonicalPathForMaybeMissing(targetPath: string): string {
     trailingSegments.push(basename(cursor));
     cursor = parent;
   }
+}
+
+function resolveTargetThroughSymlinks(filePath: string): {
+  readonly resolvedPath: string;
+  readonly entryExistedBefore: boolean;
+  readonly entryWasSymlink: boolean;
+  readonly finalTargetPath: string;
+  readonly targetExistedBefore: boolean;
+} {
+  const resolvedPath = resolve(filePath);
+  const firstLst = tryLstat(resolvedPath);
+  const entryExistedBefore = firstLst !== null;
+  const entryWasSymlink = firstLst?.isSymbolicLink() === true;
+
+  let cursor = resolvedPath;
+  for (let hop = 0; hop < 40; hop += 1) {
+    const lst = tryLstat(cursor);
+    if (lst === null || !lst.isSymbolicLink()) {
+      break;
+    }
+    const linkTarget = readlinkSync(cursor);
+    cursor = resolve(dirname(cursor), linkTarget);
+  }
+  const finalTargetPath = resolveCanonicalPathForMaybeMissing(cursor);
+  const targetExistedBefore = existsSync(finalTargetPath);
+  return {
+    resolvedPath,
+    entryExistedBefore,
+    entryWasSymlink,
+    finalTargetPath,
+    targetExistedBefore,
+  };
 }
 
 function resolveCanonicalFileIdentity(filePath: string): CanonicalFileIdentity {
@@ -885,6 +919,15 @@ function verifySqliteSnapshot(
         options.field,
       );
     }
+    const requiredMigrationColSet = new Set(REQUIRED_SCHEMA_MIGRATION_COLUMNS);
+    const unexpectedMigrationCols = Array.from(migrationCols).filter((col) => !requiredMigrationColSet.has(col));
+    if (unexpectedMigrationCols.length > 0) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCHEMA_MIGRATION",
+        `SQLite file ${filePath} schema_migration table has unexpected extra columns: ${unexpectedMigrationCols.join(", ")}`,
+        options.field,
+      );
+    }
 
     const rows = db
       .prepare("SELECT version, name, checksum, applied_at FROM schema_migration ORDER BY version ASC")
@@ -986,6 +1029,14 @@ function verifySqliteSnapshot(
         throw new LedgerMaintenanceError(
           "INVALID_TABLE_SCHEMA",
           `SQLite file ${filePath} table '${tableName}' is missing required columns: ${missingCols.join(", ")}`,
+          options.field,
+        );
+      }
+      const unexpectedCols = Array.from(existingCols).filter((col) => !requiredCols.has(col));
+      if (unexpectedCols.length > 0) {
+        throw new LedgerMaintenanceError(
+          "INVALID_TABLE_SCHEMA",
+          `SQLite file ${filePath} table '${tableName}' has unexpected extra columns: ${unexpectedCols.join(", ")}`,
           options.field,
         );
       }
@@ -1215,11 +1266,14 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
   assertDistinctFiles(finalBackupPath, metaPath, "backupPath", "metaPath");
 
   if (dbPath !== ":memory:") {
-    assertDistinctFiles(dbPath, finalBackupPath, "source", "backupPath");
-    assertDistinctFiles(dbPath, metaPath, "source", "metaPath");
-    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-      assertDistinctFiles(`${dbPath}${suffix}`, finalBackupPath, `source${suffix}`, "backupPath");
-      assertDistinctFiles(`${dbPath}${suffix}`, metaPath, `source${suffix}`, "metaPath");
+    const sourceBases = Array.from(new Set([dbPath, resolveCanonicalPathForMaybeMissing(dbPath)]));
+    for (const sourceBase of sourceBases) {
+      assertDistinctFiles(sourceBase, finalBackupPath, "source", "backupPath");
+      assertDistinctFiles(sourceBase, metaPath, "source", "metaPath");
+      for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+        assertDistinctFiles(`${sourceBase}${suffix}`, finalBackupPath, `source${suffix}`, "backupPath");
+        assertDistinctFiles(`${sourceBase}${suffix}`, metaPath, `source${suffix}`, "metaPath");
+      }
     }
   }
 
@@ -1234,8 +1288,10 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
   let tmpMetaPath: string | null = null;
   let dbPublished = false;
   let metaPublished = false;
-  let priorMetaContent: Buffer | null = null;
-  let hadPriorMeta = false;
+  let priorMeta:
+    | { readonly kind: "file"; readonly content: Buffer }
+    | { readonly kind: "symlink"; readonly target: string }
+    | null = null;
 
   try {
     tmpDbPath = createExclusiveTempPath(backupDir, basename(finalBackupPath));
@@ -1275,11 +1331,12 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
     assertNotDirectoryTarget(finalBackupPath, "backupPath");
     assertNotDirectoryTarget(metaPath, "metaPath");
 
-    // Snapshot any prior metadata before overwriting so a failed DB rename restores the previous working backup+meta pair.
+    // Snapshot any prior metadata (regular file OR symlink) before overwriting so a failed DB rename restores the previous pair.
     const priorMetaLst = tryLstat(metaPath);
-    if (priorMetaLst?.isFile()) {
-      priorMetaContent = readFileSync(metaPath);
-      hadPriorMeta = true;
+    if (priorMetaLst?.isSymbolicLink()) {
+      priorMeta = { kind: "symlink", target: readlinkSync(metaPath) };
+    } else if (priorMetaLst?.isFile()) {
+      priorMeta = { kind: "file", content: readFileSync(metaPath) };
     }
 
     // Publish .meta.json FIRST: if this rename fails (e.g., EPERM/EISDIR), any prior finalBackupPath stays completely intact.
@@ -1288,7 +1345,7 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
     tmpMetaPath = null;
     ensurePrivateFile(metaPath);
 
-    // Publish .db SECOND: if this rename fails, catch block restores prior metaPath (or removes newly created metaPath).
+    // Publish .db SECOND: if this rename fails, catch block restores prior metaPath (file or symlink) or removes newly created metaPath.
     renameSync(tmpDbPath, finalBackupPath);
     dbPublished = true;
     tmpDbPath = null;
@@ -1309,11 +1366,24 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
     }
     if (metaPublished && !dbPublished) {
       try {
-        if (hadPriorMeta && priorMetaContent !== null) {
+        if (priorMeta?.kind === "symlink") {
+          const rollbackLink = join(
+            backupDir,
+            `.${basename(metaPath)}.rollback-link-${process.pid}-${randomBytes(8).toString("hex")}`,
+          );
+          try {
+            symlinkSync(priorMeta.target, rollbackLink);
+            renameSync(rollbackLink, metaPath);
+          } catch {
+            rmSync(rollbackLink, { force: true });
+            rmSync(metaPath, { force: true });
+            symlinkSync(priorMeta.target, metaPath);
+          }
+        } else if (priorMeta?.kind === "file") {
           const restoreTmp = writeExclusivePrivateFile(
             backupDir,
             `${basename(metaPath)}.rollback`,
-            priorMetaContent.toString("utf8"),
+            priorMeta.content.toString("utf8"),
           );
           try {
             renameSync(restoreTmp, metaPath);
@@ -1346,13 +1416,16 @@ async function restoreLedgerInternal(
   const metaPath = `${resolvedBackupPath}.meta.json`;
   const migrations = options.migrations ?? LEDGER_MIGRATIONS;
 
-  // Reject same-file aliases via canonical realpath & (dev, ino) across target DB and ALL sidecars (-wal/-shm/-journal)
-  assertDistinctFiles(resolvedBackupPath, resolvedTargetPath, "backupPath", "targetDbPath");
-  assertDistinctFiles(metaPath, resolvedTargetPath, "backupMetaPath", "targetDbPath");
-  assertDistinctFiles(resolvedBackupPath, `${resolvedTargetPath}.meta.json`, "backupPath", "targetMetaPath");
-  for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-    assertDistinctFiles(resolvedBackupPath, `${resolvedTargetPath}${suffix}`, "backupPath", `targetDbPath${suffix}`);
-    assertDistinctFiles(metaPath, `${resolvedTargetPath}${suffix}`, "backupMetaPath", `targetDbPath${suffix}`);
+  // Reject same-file aliases via canonical realpath & (dev, ino) across BOTH alias & canonical target DB and ALL sidecars (-wal/-shm/-journal)
+  const targetBases = Array.from(new Set([resolvedTargetPath, resolveTargetThroughSymlinks(resolvedTargetPath).finalTargetPath]));
+  for (const targetBase of targetBases) {
+    assertDistinctFiles(resolvedBackupPath, targetBase, "backupPath", "targetDbPath");
+    assertDistinctFiles(metaPath, targetBase, "backupMetaPath", "targetDbPath");
+    assertDistinctFiles(resolvedBackupPath, `${targetBase}.meta.json`, "backupPath", "targetMetaPath");
+    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+      assertDistinctFiles(resolvedBackupPath, `${targetBase}${suffix}`, "backupPath", `targetDbPath${suffix}`);
+      assertDistinctFiles(metaPath, `${targetBase}${suffix}`, "backupMetaPath", `targetDbPath${suffix}`);
+    }
   }
   assertNotDirectoryTarget(resolvedTargetPath, "targetDbPath");
 
@@ -1478,8 +1551,16 @@ export async function migrateLedgerWithRollback(
   options?: MigrateWithRollbackOptions,
 ): Promise<MigrateWithRollbackResult> {
   const resolvedDbPath = assertFilePath(dbPath, "dbPath");
-  const existedBefore = existsSync(resolvedDbPath);
+  const targetInfo = resolveTargetThroughSymlinks(resolvedDbPath);
+  const existedBefore = targetInfo.targetExistedBefore;
   ensurePrivateDir(dirname(resolvedDbPath));
+  if (targetInfo.entryWasSymlink) {
+    ensurePrivateDir(dirname(targetInfo.finalTargetPath));
+  }
+
+  const backupDir = options?.backupDir ?? join(dirname(resolvedDbPath), "backups");
+  // Pre-validate backupDir BEFORE creating/opening a new database so invalid backupDir never leaves an empty SQLite behind.
+  assertDirectoryUsableOrCreatable(backupDir, "options.backupDir");
 
   const migrations = options?.migrations ?? LEDGER_MIGRATIONS;
   validateMigrations(migrations);
@@ -1563,7 +1644,6 @@ export async function migrateLedgerWithRollback(
 
     const pendingVersions = pending.map((entry) => entry.migration.version);
     targetVersion = pendingVersions[pendingVersions.length - 1] ?? currentVersion;
-    const backupDir = options?.backupDir ?? join(dirname(resolvedDbPath), "backups");
     preBackup = await backupLedger(db, {
       backupDir,
       reason: `pre-migrate-v${currentVersion}-to-v${targetVersion}`,
@@ -1599,13 +1679,17 @@ export async function migrateLedgerWithRollback(
 
       try {
         if (!existedBefore) {
-          // Database did not exist before this call: remove the newly created DB and sidecars to restore pre-call filesystem state.
-          rmSync(resolvedDbPath, { force: true });
+          // Database did not exist before this call: remove the newly created target DB and sidecars (preserving pre-existing symlinks).
+          rmSync(targetInfo.finalTargetPath, { force: true });
+          cleanupOrphanedDbSidecars(targetInfo.finalTargetPath);
+          if (!targetInfo.entryWasSymlink) {
+            rmSync(resolvedDbPath, { force: true });
+          }
           cleanupOrphanedDbSidecars(resolvedDbPath);
-          if (existsSync(resolvedDbPath)) {
+          if (existsSync(targetInfo.finalTargetPath)) {
             throw new LedgerMaintenanceError(
               "INVALID_SQLITE_FILE",
-              `Failed to remove newly created database file during rollback: ${resolvedDbPath}`,
+              `Failed to remove newly created database file during rollback: ${targetInfo.finalTargetPath}`,
               "dbPath",
             );
           }
@@ -1673,8 +1757,13 @@ export async function migrateLedgerWithRollback(
       db = null;
     }
     if (!existedBefore) {
-      // Never leave behind a freshly created empty SQLite file or sidecars if pre-migration setup/backup/migration fails.
-      rmSync(resolvedDbPath, { force: true });
+      // Never leave behind a freshly created empty SQLite file or sidecars if pre-migration setup/backup/migration fails,
+      // and never delete a pre-existing symlink entry pointing to that non-existent target.
+      rmSync(targetInfo.finalTargetPath, { force: true });
+      cleanupOrphanedDbSidecars(targetInfo.finalTargetPath);
+      if (!targetInfo.entryWasSymlink) {
+        rmSync(resolvedDbPath, { force: true });
+      }
       cleanupOrphanedDbSidecars(resolvedDbPath);
     }
     throw error;
@@ -1695,11 +1784,20 @@ function splitFileStem(fileName: string): string {
 
 /**
  * Strict ownership matcher for direct subdirectories of `screenshotsDir`:
- * exact equality with `<accountId>`, `account-<accountId>`, or any `<draftId>` owned by the account (never prefix match).
+ * exact equality with `<accountId>`, `account-<accountId>`, or any `<draftId>` owned by the account
+ * that does NOT collide with another surviving account's directory name (`<otherId>` or `account-<otherId>`).
  */
-function isOwnedDirectScreenshotDir(dirName: string, accountId: AccountId, draftIds: ReadonlySet<string>): boolean {
+function isOwnedDirectScreenshotDir(
+  dirName: string,
+  accountId: AccountId,
+  draftIds: ReadonlySet<string>,
+  otherAccountDirNames: ReadonlySet<string>,
+): boolean {
   if (dirName === String(accountId) || dirName === `account-${accountId}`) {
     return true;
+  }
+  if (otherAccountDirNames.has(dirName)) {
+    return false;
   }
   return draftIds.has(dirName);
 }
@@ -1882,6 +1980,16 @@ function assertScreenshotsDirSafe(screenshotsDir: string, scope: ScreenshotProte
       );
     }
   }
+  if (
+    isPathSameOrInside(canonicalRoot, scope.plannedRealBackupDir) ||
+    isPathSameOrInside(scope.plannedRealBackupDir, canonicalRoot)
+  ) {
+    throw new LedgerMaintenanceError(
+      "INVALID_BACKUP_DIR",
+      `options.backupDir (${scope.plannedRealBackupDir}) and options.screenshotsDir (${canonicalRoot}) must not overlap`,
+      "options.backupDir",
+    );
+  }
   return canonicalRoot;
 }
 
@@ -1890,6 +1998,7 @@ function collectAccountScreenshotTargets(
   accountId: AccountId,
   captureIds: readonly CaptureId[],
   draftIds: readonly string[],
+  otherAccountDirNames: ReadonlySet<string>,
   extraRelativePaths: readonly string[],
   protectionScope: ScreenshotProtectionScope,
 ): { readonly rootReal: string | null; readonly filesToErase: string[]; readonly dirsToRemove: string[] } {
@@ -2058,7 +2167,7 @@ function collectAccountScreenshotTargets(
     const lst = lstatSync(fullPath);
 
     if (lst.isSymbolicLink()) {
-      const ownedDirName = isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet);
+      const ownedDirName = isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet, otherAccountDirNames);
       const ownedFileName = matchesOwnedFile(entry.name);
       if (ownedDirName || ownedFileName) {
         let realTarget: string;
@@ -2095,7 +2204,7 @@ function collectAccountScreenshotTargets(
     }
 
     if (lst.isDirectory()) {
-      if (!isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet)) {
+      if (!isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet, otherAccountDirNames)) {
         // Never descend into unrelated / other-account subdirectories.
         continue;
       }
@@ -2347,11 +2456,18 @@ export async function purgeAccount(
     }
 
     if (options?.screenshotsDir !== undefined) {
+      const otherAccountRows = roDb.prepare("SELECT id FROM account WHERE id <> ?").all(accountId) as Array<{ id: number }>;
+      const otherAccountDirNames = new Set<string>();
+      for (const row of otherAccountRows) {
+        otherAccountDirNames.add(String(row.id));
+        otherAccountDirNames.add(`account-${row.id}`);
+      }
       screenshotTargets = collectAccountScreenshotTargets(
         options.screenshotsDir,
         accountId,
         captureIds,
         draftIds,
+        otherAccountDirNames,
         extraScreenshots,
         screenshotProtectionScope,
       );
@@ -2461,11 +2577,18 @@ export async function purgeAccount(
 
       // Re-validate screenshot targets under the exclusive lock before modifying any table row.
       if (options?.screenshotsDir !== undefined) {
+        const otherAccountRows = db.prepare("SELECT id FROM account WHERE id <> ?").all(accountId) as Array<{ id: number }>;
+        const otherAccountDirNames = new Set<string>();
+        for (const row of otherAccountRows) {
+          otherAccountDirNames.add(String(row.id));
+          otherAccountDirNames.add(`account-${row.id}`);
+        }
         screenshotTargets = collectAccountScreenshotTargets(
           options.screenshotsDir,
           accountId,
           captureIds,
           draftIds,
+          otherAccountDirNames,
           extraScreenshots,
           screenshotProtectionScope,
         );

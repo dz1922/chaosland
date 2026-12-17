@@ -1,11 +1,14 @@
 import { execFileSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   linkSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   statSync,
@@ -1645,5 +1648,198 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     expect(res.timeMachineNotice).toBe(TIME_MACHINE_PURGE_NOTICE_SKIPPED_SCREENSHOTS);
     expect(res.timeMachineNotice).toContain("未清理本地截图文件");
     expect(res.timeMachineNotice).not.toContain("匹配截图与历史本机备份目录中的旧副本已覆写删除");
+  });
+
+  // Review Round 3 Regression #1 (Blocker 1):
+  // restoreLedger to a symlink `alias.db -> real.db` must reject a source backup located at `real.db-wal` and preserve the source backup.
+  it("rejects restoring to a symlink target when source backup is at the canonical target's -wal path", async () => {
+    const dir = createTempDir();
+    const realDbPath = join(dir, "real.db");
+    const aliasDbPath = join(dir, "alias.db");
+    const backupDir = join(dir, "backups");
+
+    await seedTwoAccountLedger(realDbPath);
+    symlinkSync(realDbPath, aliasDbPath);
+
+    const validBackup = await backupLedger(realDbPath, {
+      backupDir,
+      reason: "symlink-wal-collision",
+      now: () => inst("2026-06-18T01:00:00.000Z"),
+    });
+
+    const realWalPath = `${realDbPath}-wal`;
+    copyFileSync(validBackup.backupPath, realWalPath);
+    copyFileSync(validBackup.metaPath, `${realWalPath}.meta.json`);
+    const sourceBytesBefore = readFileSync(realWalPath);
+
+    await expect(restoreLedger(realWalPath, aliasDbPath)).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+
+    expect(existsSync(realWalPath)).toBe(true);
+    expect(readFileSync(realWalPath).equals(sourceBytesBefore)).toBe(true);
+  });
+
+  // Review Round 3 Regression #2 (Blocker 2):
+  // (a) draft_id colliding with another surviving account's directory name (`account-2`) must never delete account 2's directory;
+  // (b) backupDir overlapping screenshotsDir (e.g. backupDir inside screenshots/account-2) must be rejected pre-flight.
+  it("never deletes another account's screenshot directory on draft_id collision and rejects overlapping backupDir/screenshotsDir", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "draft-collide.db");
+    const backupDir = join(dir, "backups");
+    const screenshotsDir = join(dir, "screenshots");
+
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const otherAccDir = join(screenshotsDir, `account-${seeded.keepAccountId}`);
+    const otherShot = join(otherAccDir, "draft.png");
+    const targetAccDir = join(screenshotsDir, `account-${seeded.targetAccountId}`);
+    const targetShot = join(targetAccDir, "owned.png");
+    mkdirSync(otherAccDir, { recursive: true, mode: 0o700 });
+    mkdirSync(targetAccDir, { recursive: true, mode: 0o700 });
+    writeFileSync(otherShot, "KEEP_ACCOUNT_2_SCREENSHOT", { mode: 0o600 });
+    writeFileSync(targetShot, "TARGET_ACCOUNT_1_SCREENSHOT", { mode: 0o600 });
+
+    // Insert a capture for target account whose draft_id equals `account-<keepAccountId>`
+    const writer = await openLedgerWriter(dbPath);
+    try {
+      const { repo } = writer;
+      repo.insertCapture({
+        accountId: seeded.targetAccountId,
+        asOf: inst("2026-06-18T00:00:00.000Z"),
+        recordedAt: inst("2026-06-18T00:05:00.000Z"),
+        origin: { kind: "import", draftId: `account-${seeded.keepAccountId}` },
+        outcome: { status: "ok", lines: [] },
+      });
+    } finally {
+      writer.close();
+    }
+
+    // (b) backupDir set inside screenshots/account-2 must fail pre-flight without touching DB or screenshots
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir: otherAccDir,
+        screenshotsDir,
+        now: () => inst("2026-06-18T02:00:00.000Z"),
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_DIR",
+    });
+    expect(existsSync(otherShot)).toBe(true);
+    expect(existsSync(targetShot)).toBe(true);
+
+    // (a) Valid purge must delete target account's screenshot but NEVER touch account 2's `account-<keepAccountId>/draft.png`
+    await purgeAccount(dbPath, seeded.targetAccountId, {
+      backupDir,
+      screenshotsDir,
+      now: () => inst("2026-06-18T02:01:00.000Z"),
+    });
+
+    expect(existsSync(targetShot)).toBe(false);
+    expect(existsSync(otherShot)).toBe(true);
+    expect(readFileSync(otherShot, "utf8")).toBe("KEEP_ACCOUNT_2_SCREENSHOT");
+  });
+
+  // Review Round 3 Regression #3 (Important 1):
+  // restoreLedger must reject a table that has all required columns PLUS an unexpected extra column (e.g. `setting.extra TEXT NOT NULL`).
+  it("rejects restoring a SQLite snapshot whose ledger table contains unexpected extra columns", async () => {
+    const dir = createTempDir();
+    const sourceDb = join(dir, "source.db");
+    const extraColBackup = join(dir, "extra-col-backup.db");
+    const targetDb = join(dir, "target.db");
+
+    await seedTwoAccountLedger(sourceDb);
+    const snap = await backupLedger(sourceDb, {
+      backupPath: extraColBackup,
+      reason: "extra-col-base",
+      now: () => inst("2026-06-18T03:00:00.000Z"),
+    });
+    rmSync(snap.metaPath, { force: true });
+
+    const mutDb = new DatabaseSync(extraColBackup);
+    try {
+      mutDb.exec("ALTER TABLE setting ADD COLUMN extra TEXT NOT NULL DEFAULT '';");
+    } finally {
+      mutDb.close();
+    }
+
+    await expect(restoreLedger(extraColBackup, targetDb)).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_TABLE_SCHEMA",
+    });
+    expect(existsSync(targetDb)).toBe(false);
+  });
+
+  // Review Round 3 Regression #4 (Important 2):
+  // Overwriting a backup whose prior `.meta.json` is a symlink restores that exact symlink if DB rename fails with EPERM.
+  it("restores a symlink-form prior .meta.json when backupLedger overwrite fails on DB rename", async () => {
+    if (process.platform !== "darwin") {
+      return;
+    }
+    const dir = createTempDir();
+    const dbPath = join(dir, "sym-meta-source.db");
+    const backupDir = join(dir, "backups");
+    const backupPath = join(backupDir, "stable.db");
+    const externalMeta = join(dir, "external-valid.meta.json");
+
+    await seedTwoAccountLedger(dbPath);
+    const first = await backupLedger(dbPath, {
+      backupPath,
+      reason: "first-sym-meta",
+      now: () => inst("2026-06-18T04:00:00.000Z"),
+    });
+
+    const firstDbBytes = readFileSync(first.backupPath);
+    const firstMetaBytes = readFileSync(first.metaPath);
+    writeFileSync(externalMeta, firstMetaBytes, { mode: 0o600 });
+    rmSync(first.metaPath, { force: true });
+    symlinkSync(externalMeta, first.metaPath);
+
+    execFileSync("chflags", ["uchg", first.backupPath]);
+    try {
+      await expect(
+        backupLedger(dbPath, {
+          backupPath,
+          reason: "second-sym-meta-fail",
+          now: () => inst("2026-06-18T04:01:00.000Z"),
+        }),
+      ).rejects.toThrow();
+    } finally {
+      execFileSync("chflags", ["nouchg", first.backupPath]);
+    }
+
+    expect(lstatSync(first.metaPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(first.metaPath)).toBe(externalMeta);
+    expect(readFileSync(first.backupPath).equals(firstDbBytes)).toBe(true);
+    expect(readFileSync(first.metaPath).equals(firstMetaBytes)).toBe(true);
+  });
+
+  // Review Round 3 Regression #5 (Important 3):
+  // migrateLedgerWithRollback given a dangling symlink `dbPath -> missing-real.db` with invalid backupDir
+  // must preserve the original symlink AND leave no newly created empty target DB file behind.
+  it("preserves a dangling symlink dbPath and leaves no empty target DB when pre-migration fails", async () => {
+    const dir = createTempDir();
+    const realTarget = join(dir, "missing-real.db");
+    const symlinkDbPath = join(dir, "dangling-link.db");
+    const badBackupDir = join(dir, "not-a-dir");
+    writeFileSync(badBackupDir, "FILE", { mode: 0o600 });
+    symlinkSync(realTarget, symlinkDbPath);
+
+    await expect(
+      migrateLedgerWithRollback(symlinkDbPath, {
+        backupDir: badBackupDir,
+        now: () => inst("2026-06-18T05:00:00.000Z"),
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_DIR",
+    });
+
+    expect(lstatSync(symlinkDbPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(symlinkDbPath)).toBe(realTarget);
+    expect(existsSync(realTarget)).toBe(false);
+    expect(existsSync(`${realTarget}-wal`)).toBe(false);
+    expect(existsSync(`${realTarget}-shm`)).toBe(false);
   });
 });
