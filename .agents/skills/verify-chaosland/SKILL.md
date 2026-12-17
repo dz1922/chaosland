@@ -19,7 +19,7 @@ pnpm install --frozen-lockfile && pnpm build && pnpm exec install-electron
 
 Verify readiness with `doctor` (`node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs doctor`) before launching.
 
-For an isolated manual verification launch (never sharing your personal `userData` directory), capture `APP_PID=$!` so you can tear down only that launch cleanly:
+For an isolated manual verification launch (never sharing your personal `userData` directory), assign `DATA_DIR` on its own line before backgrounding the process so the variable stays in the current shell:
 
 ```bash
 # macOS (native)
@@ -28,12 +28,15 @@ CHAOSLAND_DATA_DIR="$DATA_DIR" pnpm exec electron apps/desktop &
 APP_PID=$!
 
 # Linux (headless CI / remote host)
+# Note: $! captures the xvfb-run wrapper PID, NOT the nested Electron main PID.
 DATA_DIR=$(mktemp -d /tmp/chaosland-v-XXXXXX)
 CHAOSLAND_DATA_DIR="$DATA_DIR" CHAOSLAND_ELECTRON_NO_SANDBOX=1 \
   xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- \
   pnpm exec electron --no-sandbox apps/desktop &
-APP_PID=$!
+WRAPPER_PID=$!
 ```
+
+On headless Linux (Ubuntu/Debian), ensure `xauth` (required by `xvfb-run`) and the desktop runtime libraries matching `.github/workflows/ci.yml` are installed before launching Electron: `xvfb`, `xauth`, `dbus-x11`, `libnss3`, `libgbm1`, `libdrm2`, `libxcomposite1`, `libxdamage1`, `libxfixes3`, `libxrandr2`, `libxkbcommon0`, `libpango-1.0-0`, `libcairo2`, plus the distro-matching GTK/ALSA/ATK/AT-SPI/CUPS libraries (`libgtk-3-0t64` or `libgtk-3-0`, `libasound2t64` or `libasound2`, `libatk-bridge2.0-0t64` or `libatk-bridge2.0-0`, `libatspi2.0-0t64` or `libatspi2.0-0`, `libcups2t64` or `libcups2`).
 
 For normal interactive local launch against the default Electron `userData` path:
 
@@ -154,13 +157,13 @@ CHAOSLAND_ELECTRON_NO_SANDBOX=1 \
 
 ## Evidence
 
-Always point `--out` to a **fresh, non-existent** temporary directory **outside** the repository (for example `/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-startup`), or omit `--out` to let `drive-chaosland.mjs` create an exclusive `0700` temp directory automatically. The driver atomically creates `--out` as `0700`, validates via `lstatSync` that it is a real user-owned directory, and fails closed if the target already exists or follows a symlink. Never commit proof artifacts or real portfolio data into git.
+Always point `--out` to a **fresh, non-existent** temporary directory **outside** the repository (for example `/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-startup`), or omit `--out` to let `drive-chaosland.mjs` create an exclusive `0700` temp directory automatically. The driver rejects symlink ancestors and unprotected world-writable ancestors owned by another user without the sticky bit (`0o1000`), atomically creates `--out` as `0700`, records its `lstatSync` identity (`dev`, `ino`, `uid`), and re-verifies that identity and `0700` mode before every exclusive (`wx`) write — including PNG screenshots captured in memory via `page.screenshot()` — failing closed if anything changes or already exists. Never commit proof artifacts or real portfolio data into git.
 
 Each `verify` run writes into `--out`:
 
-- `evidence.json`: structured assertions, observed values, PIDs, permissions/protocol replies, artifact sizes, and post-teardown cleanup verification (`dataDirRemoved: true`, `aliveAfterTeardown: []`).
+- `evidence.json`: structured assertions, observed values, PIDs, permissions/protocol replies, artifact sizes, and post-teardown cleanup verification (`dataDirRemoved: true`, `aliveAfterTeardown: []`, `teardownUnknown: []`, `closeError: null`, and for `sqlite-runtime`, `processGroupStatus: "clean"`).
 - `*.aria.txt`: ARIA accessibility snapshots captured with `page.ariaSnapshot()` (`startup-health.aria.txt`, `before-close.aria.txt`, `after-restore.aria.txt`, `host-socket-boundary.aria.txt`).
-- `*.png`: window screenshots captured with `page.screenshot()`.
+- `*.png`: window screenshots captured in memory via `page.screenshot()` and written exclusively (`wx`, `0600`).
 - For `sqlite-runtime`: `sqlite-probe.stdout.txt`, `sqlite-probe.stderr.txt` (exists; may be empty on success), and `sqlite-probe.report.json`.
 
 ### Proof standards
@@ -174,10 +177,11 @@ Each `verify` run writes into `--out`:
 
 `drive-chaosland.mjs` registers the `ElectronApplication` handle and PID identities immediately upon launch and always cleans up in a `finally` block, including on startup failures:
 
-1. Closes only the `ElectronApplication` it launched (`electronApp.close()` with a 10 s timeout).
-2. Re-verifies process identity (`ps -o stat=,lstart=,command= -p <pid>`) for only the exact PIDs it spawned or discovered for that instance (main Electron PID, its `chaosland-host` and `chaosland-mcp` utilityProcess PIDs, and any second-instance child PID). Sends `SIGTERM` then `SIGKILL` only to PIDs still matching their captured identity — **never** kills unrelated processes on PID reuse and **never** uses `pkill`, `killall`, or name-based killing. For `sqlite-runtime`, spawns `pnpm probe:sqlite` in its own detached process group and terminates the entire process group on timeout or teardown.
-3. Deletes only the disposable `CHAOSLAND_DATA_DIR` created for that run inside an isolated `try/catch` so any removal error is recorded in `cleanup.dataDirRemoveError` without blocking `evidence.json` creation.
-4. Leaves `--out <evidence-dir>` completely intact and records `cleanup.dataDirRemoved` and `cleanup.aliveAfterTeardown` inside `<evidence-dir>/evidence.json`.
+1. Prefers graceful shutdown (`electronApp.close()` with a 10 s timeout) and direct child-process handles (`child.kill()` for the Electron main process and any spawned second-instance child while unreaped).
+2. Sends fallback `SIGTERM` then `SIGKILL` signals only to PIDs/PGIDs registered for this run whose captured identity (`lstart`, `command`) or process-group membership was re-verified via async `ps` queries — never uses `pkill`, `killall`, or name-based bulk killing. For `sqlite-runtime`, spawns `pnpm probe:sqlite` in its own detached process group, signals `-child.pid` before the child exits on timeout/teardown, and only reports `processGroupClean: true` when process-group inspection explicitly confirms an empty group (`processGroupStatus: "clean"`).
+3. Fails closed (`ok: false`) if `closeError` is non-null, any tracked process remains `alive` or `unknown` (`teardownUnknown` non-empty), or `sqlite-runtime` process-group verification is non-empty or `unknown`.
+4. Deletes only the disposable `CHAOSLAND_DATA_DIR` created for that run inside an isolated `try/catch` so any removal error is recorded in `cleanup.dataDirRemoveError` without blocking `evidence.json` creation.
+5. Leaves `--out <evidence-dir>` completely intact and records `cleanup.dataDirRemoved`, `cleanup.aliveAfterTeardown`, `cleanup.teardownUnknown`, `cleanup.closeError` (and `cleanup.processGroupStatus` for `sqlite-runtime`) inside `<evidence-dir>/evidence.json`.
 
 Confirm cleanup after a scripted run:
 
@@ -192,11 +196,27 @@ DATA_DIR=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(proce
 test ! -d "$DATA_DIR" && echo "disposable dataDir removed: $DATA_DIR"
 ```
 
-If you launched Electron manually using the Launch snippet above (`APP_PID=$!` and `DATA_DIR`), terminate only that process, wait for it to exit, and then delete `$DATA_DIR`:
+If you launched Electron manually using the Launch snippet above, confirm the launched processes have exited before deleting `$DATA_DIR`:
 
 ```bash
-kill "$APP_PID"
-wait "$APP_PID" 2>/dev/null || true
+# macOS (native): $APP_PID is the direct pnpm/Electron launch process.
+# If you quit via the app/tray menu, wait "$APP_PID" exits 0 (do not mask with || true).
+# If you terminate it from the shell, wait for the process to exit before removing $DATA_DIR:
+kill -TERM "$APP_PID"
+wait "$APP_PID" || true
+kill -0 "$APP_PID" 2>/dev/null || rm -rf "$DATA_DIR"
+
+# Linux (headless): $WRAPPER_PID is the xvfb-run wrapper, NOT the nested Electron main PID.
+# Stop the wrapper and confirm BOTH the xvfb-run wrapper AND the nested Electron main process
+# (and its utility processes) have exited before deleting $DATA_DIR.
+# (CHAOSLAND_DATA_DIR is in the process environment, not argv, so inspect the wrapper process
+# tree / PGID or verify host.sock is no longer served via `drive-chaosland.mjs doctor`.)
+WRAPPER_PGID=$(ps -o pgid= -p "$WRAPPER_PID" | tr -d ' ')
+kill -TERM "$WRAPPER_PID"
+wait "$WRAPPER_PID" || true
+# Confirm neither the xvfb-run wrapper nor any remaining Electron process in that group is alive:
+ps -o pid=,ppid=,pgid=,stat=,command= -g "$WRAPPER_PGID" 2>/dev/null || true
+# Only remove $DATA_DIR once both the wrapper and Electron main/utility processes have exited:
 rm -rf "$DATA_DIR"
 ```
 

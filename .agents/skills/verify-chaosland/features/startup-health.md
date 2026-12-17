@@ -26,7 +26,7 @@ Preconditions:
 - **Cold launch and health proof.** Launch chaosland against a fresh disposable `CHAOSLAND_DATA_DIR` without `CHAOSLAND_SMOKE_TEST`, wait for `#health[data-status="ok"]`, verify live `chaosland-host`/`chaosland-mcp` PIDs and WAL health on `run/host.sock`, capture ARIA + screenshot, and clean up.
   - macOS: run `OUT_DIR="/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-startup" && node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify --feature startup-health --out "$OUT_DIR"`.
   - Linux (headless): run `OUT_DIR="/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-startup" && CHAOSLAND_ELECTRON_NO_SANDBOX=1 xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify --feature startup-health --out "$OUT_DIR"`.
-  - Observable result: exit code `0` and stdout JSON show `"ok": true`, `observed.healthText: "已就绪"`, `observed.hostHealth.db.journalMode: "wal"`, `observed.hostHealth.mcp: "attached"`, and `cleanup.dataDirRemoved: true`.
+  - Observable result: exit code `0` and stdout JSON show `"ok": true`, `observed.healthText: "已就绪"`, `observed.hostHealth.db.journalMode: "wal"`, `observed.hostHealth.mcp: "attached"`, `cleanup.aliveAfterTeardown: []`, `cleanup.teardownUnknown: []`, `cleanup.closeError: null`, and `cleanup.dataDirRemoved: true`.
 - **Confirm surviving proof.** Inspect the output directory after cleanup. Run `ls -la "$OUT_DIR"`. Non-empty `evidence.json`, `startup-health.aria.txt`, and `startup-health.png` exist and show the `chaosland` heading and `已就绪` status.
 
 ## Gotchas

@@ -26,9 +26,20 @@ Preconditions:
 - **Automated close-to-hide, background liveness, single-instance restore, and clean exit.** Launch an isolated instance, capture `before-close.*`, trigger a real `BrowserWindow.close()`, confirm the window is hidden (`visible: false`, `destroyed: false`) while `chaosland-host`/`chaosland-mcp` and `run/host.sock` stay healthy, spawn a second Electron instance with the same `CHAOSLAND_DATA_DIR`, confirm the second process exits with code `0` and restores the original window (`visible: true`, same host PID), capture `after-restore.*`, and exit cleanly.
   - macOS: run `OUT_DIR="/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-lifecycle" && node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify --feature window-tray-lifecycle --out "$OUT_DIR"`.
   - Linux (headless): run `OUT_DIR="/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-lifecycle" && CHAOSLAND_ELECTRON_NO_SANDBOX=1 xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify --feature window-tray-lifecycle --out "$OUT_DIR"`.
-  - Observable result: exit code `0` and stdout JSON show `"ok": true`, `assertions.hiddenOnCloseNotDestroyed: true`, `assertions.processesAliveWhileHidden: true`, `assertions.secondInstanceExitedCleanly: true`, `assertions.windowRestoredVisible: true`, `assertions.sameHostInstancePreserved: true`, `cleanup.aliveAfterTeardown: []`, and `cleanup.dataDirRemoved: true`.
+  - Observable result: exit code `0` and stdout JSON show `"ok": true`, `assertions.hiddenOnCloseNotDestroyed: true`, `assertions.processesAliveWhileHidden: true`, `assertions.secondInstanceExitedCleanly: true`, `assertions.windowRestoredVisible: true`, `assertions.sameHostInstancePreserved: true`, `cleanup.aliveAfterTeardown: []`, `cleanup.teardownUnknown: []`, `cleanup.closeError: null`, and `cleanup.dataDirRemoved: true`.
 - **Confirm surviving before/after proof.** Inspect the output directory after cleanup. Run `ls -la "$OUT_DIR"`. Non-empty `evidence.json`, `before-close.aria.txt`, `before-close.png`, `after-restore.aria.txt`, and `after-restore.png` remain on disk.
-- **Manual macOS check for native tray menu clicks (not automated).** On macOS, launch an isolated instance (`DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/chaosland-v-XXXXXX") && CHAOSLAND_DATA_DIR="$DATA_DIR" pnpm exec electron apps/desktop & APP_PID=$!`), close the window, manually click the menu bar tray icon and choose `Open chaosland` to confirm restore, then choose `Quit` from the tray menu and verify `$APP_PID` exits cleanly (`wait "$APP_PID" 2>/dev/null || true; rm -rf "$DATA_DIR"`). Do not report native tray menu clicks as verified unless this manual macOS check was actually performed.
+- **Manual macOS check for native tray menu clicks (not automated).** On macOS, launch an isolated instance with `DATA_DIR` assigned in the foreground shell before starting the background process:
+  ```bash
+  DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/chaosland-v-XXXXXX")
+  CHAOSLAND_DATA_DIR="$DATA_DIR" pnpm exec electron apps/desktop &
+  APP_PID=$!
+  ```
+  Close the window, manually click the menu bar tray icon and choose `Open chaosland` to confirm restore, then choose `Quit` from the tray menu and verify `$APP_PID` exits cleanly without masking its exit status (`wait "$APP_PID"` must exit `0`; do not use `|| true`), then remove `$DATA_DIR`:
+  ```bash
+  wait "$APP_PID"
+  rm -rf "$DATA_DIR"
+  ```
+  Do not report native tray menu clicks as verified unless this manual macOS check was actually performed.
 
 ## Gotchas
 

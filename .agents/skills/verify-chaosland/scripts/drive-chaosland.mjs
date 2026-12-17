@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import {
   accessSync,
   constants,
@@ -19,6 +19,9 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const REPO_ROOT = resolve(import.meta.dirname, "../../../..");
 const DESKTOP_DIR = join(REPO_ROOT, "apps", "desktop");
@@ -29,6 +32,7 @@ const READY_TIMEOUT_MS = 15_000;
 const CLOSE_TIMEOUT_MS = 10_000;
 const SECOND_INSTANCE_TIMEOUT_MS = 15_000;
 const SQLITE_PROBE_TIMEOUT_MS = 120_000;
+const PS_TIMEOUT_MS = 2_000;
 const ELECTRON_INSTALL_REMEDIATION = "pnpm exec install-electron";
 
 const PS_IDENTITY_RE = /^(\S+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/;
@@ -318,10 +322,26 @@ function isAllowedDarwinSystemSymlink(ancestorPath, stat) {
   return false;
 }
 
-function validateAncestorChain(parentDir) {
+function assertSafeAncestorDir(targetPath, stat) {
+  if (!stat.isDirectory()) {
+    throw new Error(`Non-directory ancestor in --out path: ${targetPath}`);
+  }
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
+  const isOwnedByCurrentUser = currentUid === null || stat.uid === currentUid;
+  const isWorldWritable = (stat.mode & 0o002) !== 0;
+  const hasStickyBit = (stat.mode & 0o1000) !== 0;
+  if (!isOwnedByCurrentUser && isWorldWritable && !hasStickyBit) {
+    throw new Error(`Refusing unprotected world-writable ancestor directory (missing sticky bit): ${targetPath}`);
+  }
+}
+
+function validateAncestorChain(parentDir, { allowDarwinSystemSymlinks = true } = {}) {
   const normalized = resolve(parentDir);
   const parts = normalized.split(sep).filter(Boolean);
   let current = sep;
+
+  const rootStat = lstatSync(current);
+  assertSafeAncestorDir(current, rootStat);
 
   for (const part of parts) {
     current = join(current, part);
@@ -332,14 +352,15 @@ function validateAncestorChain(parentDir) {
       throw new Error(`Parent directory does not exist for --out path: ${current}`);
     }
     if (st.isSymbolicLink()) {
-      if (!isAllowedDarwinSystemSymlink(current, st)) {
+      if (!allowDarwinSystemSymlinks || !isAllowedDarwinSystemSymlink(current, st)) {
         throw new Error(`Refusing to follow symlink ancestor in --out path: ${current}`);
       }
+      const targetPath = realpathSync(current);
+      const targetStat = lstatSync(targetPath);
+      assertSafeAncestorDir(targetPath, targetStat);
       continue;
     }
-    if (!st.isDirectory()) {
-      throw new Error(`Non-directory ancestor in --out path: ${current}`);
-    }
+    assertSafeAncestorDir(current, st);
   }
 }
 
@@ -360,14 +381,43 @@ function validateCreatedPrivateDir(targetPath) {
   if (realpathSync(targetPath) !== targetPath) {
     throw new Error(`Output directory validation failed (canonical path mismatch): ${targetPath}`);
   }
+  return {
+    path: targetPath,
+    dev: st.dev,
+    ino: st.ino,
+    uid: st.uid,
+  };
+}
+
+function assertOutDirIdentity(outDirHandle) {
+  const st = lstatSync(outDirHandle.path);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Output directory identity check failed (not a real directory): ${outDirHandle.path}`);
+  }
+  const currentUid = typeof process.getuid === "function" ? process.getuid() : outDirHandle.uid;
+  const mode = st.mode & 0o777;
+  if (
+    st.dev !== outDirHandle.dev ||
+    st.ino !== outDirHandle.ino ||
+    st.uid !== outDirHandle.uid ||
+    st.uid !== currentUid ||
+    mode !== 0o700
+  ) {
+    throw new Error(
+      `Output directory identity or mode changed before write (path=${outDirHandle.path}, dev=${st.dev}/${outDirHandle.dev}, ino=${st.ino}/${outDirHandle.ino}, uid=${st.uid}/${outDirHandle.uid}, mode=0${mode.toString(8).padStart(3, "0")})`,
+    );
+  }
+  if (realpathSync(outDirHandle.path) !== outDirHandle.path) {
+    throw new Error(`Output directory canonical path changed before write: ${outDirHandle.path}`);
+  }
 }
 
 function createExclusiveOutDir(outArg, feature) {
   if (!outArg) {
     const baseDir = realpathSync(tmpdir());
+    validateAncestorChain(baseDir, { allowDarwinSystemSymlinks: false });
     const created = mkdtempSync(join(baseDir, `chaosland-verify-${feature}-`));
-    validateCreatedPrivateDir(created);
-    return created;
+    return validateCreatedPrivateDir(created);
   }
 
   if (typeof outArg !== "string" || outArg.trim().length === 0 || outArg.includes("\0")) {
@@ -381,13 +431,10 @@ function createExclusiveOutDir(outArg, feature) {
     throw new Error(`Invalid --out path: ${outArg}`);
   }
 
-  validateAncestorChain(parentDir);
+  validateAncestorChain(parentDir, { allowDarwinSystemSymlinks: true });
 
   const canonicalParent = realpathSync(parentDir);
-  const parentStat = lstatSync(canonicalParent);
-  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
-    throw new Error(`Parent path is not a real directory: ${canonicalParent}`);
-  }
+  validateAncestorChain(canonicalParent, { allowDarwinSystemSymlinks: false });
 
   const targetPath = join(canonicalParent, leafName);
   try {
@@ -400,75 +447,223 @@ function createExclusiveOutDir(outArg, feature) {
     throw error;
   }
 
-  validateCreatedPrivateDir(targetPath);
-  return targetPath;
+  return validateCreatedPrivateDir(targetPath);
 }
 
-function writeExclusiveFile(filePath, content) {
-  writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+function writeExclusiveFile(outDirHandle, fileName, content) {
+  if (typeof fileName !== "string" || fileName.length === 0 || basename(fileName) !== fileName) {
+    throw new Error(`Invalid output file name: ${fileName}`);
+  }
+  assertOutDirIdentity(outDirHandle);
+  const filePath = join(outDirHandle.path, fileName);
+  if (Buffer.isBuffer(content) || content instanceof Uint8Array) {
+    writeFileSync(filePath, content, { mode: 0o600, flag: "wx" });
+  } else {
+    writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+  }
+  return filePath;
 }
 
-function readProcessIdentity(pid) {
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
-  const result = spawnSync("ps", ["-o", "stat=,lstart=,command=", "-p", String(pid)], {
-    encoding: "utf8",
-    env: { ...process.env, LC_ALL: "C" },
-    timeout: 5000,
-  });
-  if (result.error || result.status !== 0) return null;
-  const line = result.stdout.trim();
-  if (!line) return null;
-  const match = PS_IDENTITY_RE.exec(line);
-  if (!match) return null;
-  const [, stat, lstart, commandRaw] = match;
-  const command = commandRaw.trim();
-  if (!command || stat.startsWith("Z")) return null;
-  return { pid, stat, lstart, command };
-}
-
-function registerTrackedProcess(trackedProcesses, pid, role) {
-  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
-  const existing = trackedProcesses.get(pid);
-  if (existing?.identity) return existing;
-  const identity = readProcessIdentity(pid);
-  const entry = {
-    pid,
-    role,
-    identity: identity ? { lstart: identity.lstart, command: identity.command } : null,
-  };
-  trackedProcesses.set(pid, entry);
-  return entry;
-}
-
-function isTrackedProcessAlive(entry) {
-  if (!entry?.identity) return false;
-  const current = readProcessIdentity(entry.pid);
-  if (!current) return false;
-  return current.lstart === entry.identity.lstart && current.command === entry.identity.command;
-}
-
-function signalTrackedProcess(entry, signal) {
-  if (!isTrackedProcessAlive(entry)) return false;
+async function runPs(args, timeoutMs = PS_TIMEOUT_MS) {
   try {
-    process.kill(entry.pid, signal);
-    return true;
-  } catch {
-    return false;
+    const { stdout, stderr } = await execFileAsync("ps", args, {
+      encoding: "utf8",
+      env: { ...process.env, LC_ALL: "C" },
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return { ok: true, code: 0, stdout: stdout ?? "", stderr: stderr ?? "", killed: false, signal: null };
+  } catch (error) {
+    const code = typeof error?.code === "number" ? error.code : null;
+    const stdout = typeof error?.stdout === "string" ? error.stdout : "";
+    const stderr = typeof error?.stderr === "string" ? error.stderr : "";
+    const killed = Boolean(error?.killed);
+    const signal = error?.signal ?? null;
+    return {
+      ok: false,
+      code,
+      stdout,
+      stderr,
+      killed,
+      signal,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
-function listProcessGroupMembers(pgid, minStartMs) {
-  if (typeof pgid !== "number" || !Number.isSafeInteger(pgid) || pgid <= 0) return [];
-  const result = spawnSync("ps", ["-eo", "pid=,pgid=,stat=,lstart=,command="], {
-    encoding: "utf8",
-    env: { ...process.env, LC_ALL: "C" },
-    timeout: 5000,
+async function inspectProcessIdentity(pid) {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
+    return { state: "unknown", reason: `invalid pid: ${String(pid)}` };
+  }
+  const res = await runPs(["-o", "stat=,lstart=,command=", "-p", String(pid)]);
+  if (res.killed || res.signal) {
+    return { state: "unknown", reason: `ps killed (${res.signal ?? "timeout"})` };
+  }
+  const trimmedStdout = res.stdout.trim();
+  const trimmedStderr = res.stderr.trim();
+  if (res.code === 1 && trimmedStdout === "" && trimmedStderr === "") {
+    return { state: "exited" };
+  }
+  if (res.code === 0 && trimmedStderr === "") {
+    if (trimmedStdout === "") {
+      return { state: "exited" };
+    }
+    const match = PS_IDENTITY_RE.exec(trimmedStdout);
+    if (!match) {
+      return { state: "unknown", reason: `unparseable ps output: ${trimmedStdout}` };
+    }
+    const [, stat, lstart, commandRaw] = match;
+    const command = commandRaw.trim();
+    if (!command) {
+      return { state: "unknown", reason: "ps returned empty command" };
+    }
+    if (stat.startsWith("Z")) {
+      return { state: "exited", zombie: true };
+    }
+    return { state: "alive", identity: { pid, stat, lstart, command } };
+  }
+  return {
+    state: "unknown",
+    reason: trimmedStderr || res.error || `ps exited with code ${String(res.code)}`,
+  };
+}
+
+function registerTrackedProcess(trackedProcesses, pid, role, child = null) {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  const existing = trackedProcesses.get(pid);
+  if (existing) {
+    if (child && !existing.child) {
+      existing.child = child;
+    }
+    return existing;
+  }
+  const entry = {
+    pid,
+    role,
+    child,
+    identity: null,
+    identityStatus: "pending",
+    identityReason: null,
+    identityPromise: null,
+  };
+  trackedProcesses.set(pid, entry);
+  entry.identityPromise = inspectProcessIdentity(pid).then((inspected) => {
+    if (inspected.state === "alive") {
+      entry.identity = { lstart: inspected.identity.lstart, command: inspected.identity.command };
+      entry.identityStatus = "captured";
+    } else if (inspected.state === "exited") {
+      entry.identityStatus = "exited";
+    } else {
+      entry.identityStatus = "unknown";
+      entry.identityReason = inspected.reason ?? "failed to capture process identity";
+    }
+    return entry;
   });
-  if (result.error || result.status !== 0) return [];
+  return entry;
+}
+
+function isDirectChildAlive(child) {
+  return Boolean(child && child.exitCode === null && child.signalCode === null);
+}
+
+async function inspectTrackedProcessState(entry) {
+  if (!entry) {
+    return { state: "unknown", reason: "missing tracked process entry" };
+  }
+  if (entry.identityPromise) {
+    await entry.identityPromise;
+  }
+  if (entry.child) {
+    if (isDirectChildAlive(entry.child)) {
+      return { state: "alive", via: "child-handle" };
+    }
+    // Direct child was already reaped by Node; do not probe or signal its PID after exit.
+    return { state: "exited", via: "child-handle" };
+  }
+  if (entry.identityStatus === "exited") {
+    return { state: "exited", via: "initial-capture" };
+  }
+  if (!entry.identity) {
+    return { state: "unknown", reason: entry.identityReason || "process identity unavailable" };
+  }
+  const inspected = await inspectProcessIdentity(entry.pid);
+  if (inspected.state === "unknown") {
+    return { state: "unknown", reason: inspected.reason };
+  }
+  if (inspected.state === "exited") {
+    return { state: "exited" };
+  }
+  if (inspected.identity.lstart === entry.identity.lstart && inspected.identity.command === entry.identity.command) {
+    return { state: "alive", via: "ps-identity" };
+  }
+  return { state: "exited", pidReused: true };
+}
+
+async function signalTrackedProcess(entry, signal) {
+  if (!entry) {
+    return { sent: false, state: "unknown", reason: "missing tracked process entry" };
+  }
+  if (entry.child) {
+    if (!isDirectChildAlive(entry.child)) {
+      return { sent: false, state: "exited" };
+    }
+    try {
+      entry.child.kill(signal);
+      return { sent: true, state: "alive", via: "child-handle" };
+    } catch (error) {
+      return {
+        sent: false,
+        state: isDirectChildAlive(entry.child) ? "unknown" : "exited",
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  const status = await inspectTrackedProcessState(entry);
+  if (status.state !== "alive") {
+    return { sent: false, ...status };
+  }
+  try {
+    process.kill(entry.pid, signal);
+    return { sent: true, state: "alive", via: "ps-identity" };
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ESRCH") {
+      return { sent: false, state: "exited" };
+    }
+    return {
+      sent: false,
+      state: "unknown",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function inspectProcessGroupMembers(pgid, minStartMs) {
+  if (typeof pgid !== "number" || !Number.isSafeInteger(pgid) || pgid <= 0) {
+    return { status: "unknown", members: [], reason: `invalid pgid: ${String(pgid)}` };
+  }
+  const res = await runPs(["-eo", "pid=,pgid=,stat=,lstart=,command="]);
+  if (res.killed || res.signal) {
+    return { status: "unknown", members: [], reason: `ps killed (${res.signal ?? "timeout"})` };
+  }
+  const trimmedStderr = res.stderr.trim();
+  if (!res.ok || res.code !== 0 || trimmedStderr !== "") {
+    return {
+      status: "unknown",
+      members: [],
+      reason: trimmedStderr || res.error || `ps exited with code ${String(res.code)}`,
+    };
+  }
+  const lines = res.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length === 0) {
+    return { status: "unknown", members: [], reason: "ps -eo returned empty output" };
+  }
+  let parsedRows = 0;
   const members = [];
-  for (const rawLine of result.stdout.split(/\r?\n/)) {
+  for (const rawLine of lines) {
     const match = PS_PGID_RE.exec(rawLine);
     if (!match) continue;
+    parsedRows += 1;
     const pid = Number(match[1]);
     const memberPgid = Number(match[2]);
     const stat = match[3];
@@ -481,40 +676,77 @@ function listProcessGroupMembers(pgid, minStartMs) {
     }
     members.push({ pid, pgid: memberPgid, stat, lstart, command });
   }
-  return members;
+  if (parsedRows === 0) {
+    return { status: "unknown", members: [], reason: "ps -eo output could not be parsed" };
+  }
+  return {
+    status: members.length === 0 ? "clean" : "alive",
+    members,
+  };
 }
 
-async function terminateProcessGroup(pgid, minStartMs, graceMs = 2000) {
-  if (typeof pgid !== "number" || !Number.isSafeInteger(pgid) || pgid <= 0) {
-    return [];
+function signalLiveGroup(child, signal) {
+  // While child has not exited/been reaped, kernel guarantees child.pid and PGID -child.pid are not reused.
+  if (isDirectChildAlive(child) && typeof child.pid === "number" && child.pid > 0) {
+    try {
+      process.kill(-child.pid, signal);
+      return true;
+    } catch {
+      try {
+        child.kill(signal);
+        return true;
+      } catch {
+        return false;
+      }
+    }
   }
-  const initialMembers = listProcessGroupMembers(pgid, minStartMs);
-  if (initialMembers.length === 0) return [];
+  return false;
+}
 
-  try {
-    process.kill(-pgid, "SIGTERM");
-  } catch {
-    // Process group already exited.
+async function terminateProcessGroup(child, pgid, minStartMs, graceMs = 2000) {
+  if (typeof pgid !== "number" || !Number.isSafeInteger(pgid) || pgid <= 0) {
+    return { status: "unknown", members: [], reason: "missing pgid" };
+  }
+
+  let groupCheck = await inspectProcessGroupMembers(pgid, minStartMs);
+  if (isDirectChildAlive(child)) {
+    signalLiveGroup(child, "SIGTERM");
+  } else if (groupCheck.status === "alive") {
+    for (const member of groupCheck.members) {
+      try {
+        process.kill(member.pid, "SIGTERM");
+      } catch {
+        // Member already exited.
+      }
+    }
+  } else {
+    return groupCheck;
   }
 
   const termDeadline = Date.now() + graceMs;
   while (Date.now() < termDeadline) {
-    if (listProcessGroupMembers(pgid, minStartMs).length === 0) {
-      return [];
+    groupCheck = await inspectProcessGroupMembers(pgid, minStartMs);
+    if (!isDirectChildAlive(child) && groupCheck.status === "clean") {
+      return groupCheck;
     }
     await sleep(100);
   }
 
-  if (listProcessGroupMembers(pgid, minStartMs).length > 0) {
-    try {
-      process.kill(-pgid, "SIGKILL");
-    } catch {
-      // Process group already exited.
+  groupCheck = await inspectProcessGroupMembers(pgid, minStartMs);
+  if (isDirectChildAlive(child)) {
+    signalLiveGroup(child, "SIGKILL");
+  } else if (groupCheck.status === "alive") {
+    for (const member of groupCheck.members) {
+      try {
+        process.kill(member.pid, "SIGKILL");
+      } catch {
+        // Member already exited.
+      }
     }
-    await sleep(200);
   }
 
-  return listProcessGroupMembers(pgid, minStartMs).map((member) => member.pid);
+  await sleep(200);
+  return inspectProcessGroupMembers(pgid, minStartMs);
 }
 
 async function sleep(ms) {
@@ -610,24 +842,64 @@ async function getWindowState(electronApp, timeoutMs = READY_TIMEOUT_MS) {
 async function launchIsolatedApp(electronPath, dataDir, resources) {
   const { _electron } = desktopRequire("playwright-core");
   const config = getLaunchConfig(electronPath, dataDir);
-  const electronApp = await _electron.launch(config);
+  let launchTimedOut = false;
+  const launchPromise = _electron.launch(config).then(async (app) => {
+    if (launchTimedOut) {
+      try {
+        await withTimeout(app.close(), CLOSE_TIMEOUT_MS, "late electronApp.close()");
+      } catch {
+        const lateChild = app.process?.();
+        if (isDirectChildAlive(lateChild)) {
+          try {
+            lateChild.kill("SIGKILL");
+          } catch {
+            // Ignore already-exited child.
+          }
+        }
+      }
+    }
+    return app;
+  });
+
+  let electronApp;
+  try {
+    electronApp = await withTimeout(launchPromise, READY_TIMEOUT_MS, "_electron.launch");
+  } catch (error) {
+    launchTimedOut = true;
+    throw error;
+  }
 
   // Register immediately before any window/health wait so outer finally always closes it.
   resources.electronApp = electronApp;
-  const mainPid = electronApp.process()?.pid;
-  const mainEntry = mainPid ? registerTrackedProcess(resources.trackedProcesses, mainPid, "electron-main") : null;
+  const mainChild = electronApp.process?.() ?? null;
+  const mainPid = mainChild?.pid ?? null;
+  const mainEntry = mainPid ? registerTrackedProcess(resources.trackedProcesses, mainPid, "electron-main", mainChild) : null;
+  if (mainEntry?.identityPromise) {
+    await mainEntry.identityPromise;
+  }
 
-  const page = await electronApp.firstWindow({ timeout: READY_TIMEOUT_MS });
+  const page = await withTimeout(
+    electronApp.firstWindow({ timeout: READY_TIMEOUT_MS }),
+    READY_TIMEOUT_MS,
+    "electronApp.firstWindow",
+  );
   const healthOutput = page.locator('#health[data-status="ok"]');
-  await healthOutput.waitFor({ timeout: READY_TIMEOUT_MS });
+  await withTimeout(healthOutput.waitFor({ timeout: READY_TIMEOUT_MS }), READY_TIMEOUT_MS, '#health[data-status="ok"] waitFor');
 
   const utilities = await pollUntil(
     async (remainingMs) => {
       const procs = await getUtilityProcesses(electronApp, remainingMs);
+      const registrations = [];
       for (const proc of procs) {
         if (proc.pid) {
-          registerTrackedProcess(resources.trackedProcesses, proc.pid, proc.name || "electron-utility");
+          const entry = registerTrackedProcess(resources.trackedProcesses, proc.pid, proc.name || "electron-utility");
+          if (entry?.identityPromise) {
+            registrations.push(entry.identityPromise);
+          }
         }
+      }
+      if (registrations.length > 0) {
+        await Promise.allSettled(registrations);
       }
       const names = procs.map((proc) => proc.name);
       return names.includes("chaosland-host") && names.includes("chaosland-mcp") ? procs : null;
@@ -638,6 +910,16 @@ async function launchIsolatedApp(electronPath, dataDir, resources) {
   return { electronApp, page, config, mainPid, mainEntry, utilities };
 }
 
+async function inspectTrackedEntries(entries) {
+  const states = await Promise.all(
+    entries.map(async (entry) => ({
+      entry,
+      status: await inspectTrackedProcessState(entry),
+    })),
+  );
+  return states;
+}
+
 async function teardownTrackedResources(resources) {
   const { electronApp, trackedProcesses, dataDir } = resources;
   let closeError = null;
@@ -646,10 +928,17 @@ async function teardownTrackedResources(resources) {
     // Best-effort discovery of any utility processes that started before a startup failure.
     try {
       const procs = await getUtilityProcesses(electronApp, 1500);
+      const discoveryRegistrations = [];
       for (const proc of procs) {
         if (proc.pid) {
-          registerTrackedProcess(trackedProcesses, proc.pid, proc.name || "electron-utility");
+          const entry = registerTrackedProcess(trackedProcesses, proc.pid, proc.name || "electron-utility");
+          if (entry?.identityPromise) {
+            discoveryRegistrations.push(entry.identityPromise);
+          }
         }
+      }
+      if (discoveryRegistrations.length > 0) {
+        await withTimeout(Promise.allSettled(discoveryRegistrations), PS_TIMEOUT_MS, "utility process identity capture");
       }
     } catch {
       // App may already be closing or unresponsive.
@@ -663,28 +952,45 @@ async function teardownTrackedResources(resources) {
   }
 
   const entries = [...trackedProcesses.values()];
+  await Promise.allSettled(entries.map((entry) => entry.identityPromise).filter(Boolean));
 
   // Wait briefly for graceful child teardown after main exits.
   const gracefulDeadline = Date.now() + 3000;
-  while (Date.now() < gracefulDeadline && entries.some((entry) => isTrackedProcessAlive(entry))) {
+  let states = await inspectTrackedEntries(entries);
+  while (Date.now() < gracefulDeadline && states.some((item) => item.status.state !== "exited")) {
     await sleep(100);
+    states = await inspectTrackedEntries(entries);
   }
 
-  for (const entry of entries) {
-    signalTrackedProcess(entry, "SIGTERM");
+  for (const item of states) {
+    if (item.status.state === "alive") {
+      await signalTrackedProcess(item.entry, "SIGTERM");
+    }
   }
 
   const termDeadline = Date.now() + 2000;
-  while (Date.now() < termDeadline && entries.some((entry) => isTrackedProcessAlive(entry))) {
+  states = await inspectTrackedEntries(entries);
+  while (Date.now() < termDeadline && states.some((item) => item.status.state !== "exited")) {
     await sleep(100);
+    states = await inspectTrackedEntries(entries);
   }
 
-  for (const entry of entries) {
-    signalTrackedProcess(entry, "SIGKILL");
+  for (const item of states) {
+    if (item.status.state === "alive") {
+      await signalTrackedProcess(item.entry, "SIGKILL");
+    }
   }
 
-  await sleep(100);
-  const aliveAfterTeardown = entries.filter((entry) => isTrackedProcessAlive(entry)).map((entry) => entry.pid);
+  await sleep(150);
+  const finalStates = await inspectTrackedEntries(entries);
+  const aliveAfterTeardown = finalStates.filter((item) => item.status.state === "alive").map((item) => item.entry.pid);
+  const teardownUnknown = finalStates
+    .filter((item) => item.status.state === "unknown")
+    .map((item) => ({
+      pid: item.entry.pid,
+      role: item.entry.role,
+      reason: item.status.reason ?? "unable to confirm process state",
+    }));
 
   let dataDirRemoveError = null;
   let dataDirRemoved = false;
@@ -709,19 +1015,53 @@ async function teardownTrackedResources(resources) {
   return {
     trackedPids: entries.map((entry) => entry.pid),
     aliveAfterTeardown,
+    teardownUnknown,
     dataDir,
     dataDirRemoved,
-    ...(closeError ? { closeError } : {}),
+    closeError,
     ...(dataDirRemoveError ? { dataDirRemoveError } : {}),
   };
 }
 
-async function captureUiEvidence(page, outDir, baseName) {
-  const ariaPath = join(outDir, `${baseName}.aria.txt`);
-  const pngPath = join(outDir, `${baseName}.png`);
+async function finalizeElectronCleanup(result, resources) {
+  try {
+    result.cleanup = await teardownTrackedResources(resources);
+  } catch (cleanupError) {
+    result.cleanup = {
+      trackedPids: [...resources.trackedProcesses.keys()],
+      aliveAfterTeardown: [],
+      teardownUnknown: [
+        {
+          pid: null,
+          role: "teardown",
+          reason: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+        },
+      ],
+      dataDir: resources.dataDir,
+      dataDirRemoved: false,
+      closeError: null,
+      teardownError: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+    };
+  }
+  if (
+    !result.cleanup.dataDirRemoved ||
+    result.cleanup.aliveAfterTeardown.length > 0 ||
+    result.cleanup.teardownUnknown.length > 0 ||
+    result.cleanup.closeError !== null ||
+    result.cleanup.teardownError
+  ) {
+    result.ok = false;
+  }
+}
+
+async function captureUiEvidence(page, outDirHandle, baseName) {
   const ariaText = await withTimeout(page.ariaSnapshot(), READY_TIMEOUT_MS, `${baseName} ariaSnapshot`);
-  writeExclusiveFile(ariaPath, `${ariaText}\n`);
-  await withTimeout(page.screenshot({ path: pngPath }), READY_TIMEOUT_MS, `${baseName} screenshot`);
+  const ariaPath = writeExclusiveFile(outDirHandle, `${baseName}.aria.txt`, `${ariaText}\n`);
+  const pngBuffer = await withTimeout(page.screenshot(), READY_TIMEOUT_MS, `${baseName} screenshot`);
+  if (!Buffer.isBuffer(pngBuffer)) {
+    throw new Error(`${baseName} screenshot did not return a PNG Buffer`);
+  }
+  const pngPath = writeExclusiveFile(outDirHandle, `${baseName}.png`, pngBuffer);
   return {
     ariaPath,
     ariaBytes: statSync(ariaPath).size,
@@ -731,12 +1071,11 @@ async function captureUiEvidence(page, outDir, baseName) {
   };
 }
 
-async function verifyStartupHealth(electronPath, outDir) {
-  const dataDir = mkdtempSync(join(tmpdir(), "chaosland-v-"));
+async function verifyStartupHealth(electronPath, outDirHandle) {
   const resources = {
     electronApp: null,
     trackedProcesses: new Map(),
-    dataDir,
+    dataDir: null,
   };
   const result = {
     feature: "startup-health",
@@ -750,25 +1089,43 @@ async function verifyStartupHealth(electronPath, outDir) {
   };
 
   try {
+    const dataDir = mkdtempSync(join(tmpdir(), "chaosland-v-"));
+    resources.dataDir = dataDir;
+
     const { requestHost } = await loadHostProtocol();
     const { page, mainPid, utilities } = await launchIsolatedApp(electronPath, dataDir, resources);
 
-    const windowTitle = await page.title();
-    const headingVisible = await page.getByRole("heading", { name: "chaosland" }).isVisible();
+    const windowTitle = await withTimeout(page.title(), READY_TIMEOUT_MS, "page.title");
+    const headingVisible = await withTimeout(
+      page.getByRole("heading", { name: "chaosland" }).isVisible({ timeout: READY_TIMEOUT_MS }),
+      READY_TIMEOUT_MS,
+      "heading isVisible",
+    );
     const healthLocator = page.locator('#health[data-status="ok"]');
-    const healthText = (await healthLocator.textContent())?.trim() ?? "";
-    const healthPidAttr = await healthLocator.getAttribute("data-pid");
+    const healthText =
+      (
+        await withTimeout(healthLocator.textContent({ timeout: READY_TIMEOUT_MS }), READY_TIMEOUT_MS, "#health textContent")
+      )?.trim() ?? "";
+    const healthPidAttr = await withTimeout(
+      healthLocator.getAttribute("data-pid", { timeout: READY_TIMEOUT_MS }),
+      READY_TIMEOUT_MS,
+      "#health data-pid",
+    );
 
     const hostProc = utilities.find((proc) => proc.name === "chaosland-host");
     const mcpProc = utilities.find((proc) => proc.name === "chaosland-mcp");
     const hostEntry = hostProc?.pid ? resources.trackedProcesses.get(hostProc.pid) : null;
     const mcpEntry = mcpProc?.pid ? resources.trackedProcesses.get(mcpProc.pid) : null;
+    const [hostState, mcpState] = await Promise.all([
+      inspectTrackedProcessState(hostEntry),
+      inspectTrackedProcessState(mcpEntry),
+    ]);
 
     const socketPath = join(dataDir, "run", "host.sock");
     const dbPath = join(dataDir, "chaosland.db");
-    const hostHealth = await requestHost(socketPath, "health");
+    const hostHealth = await withTimeout(requestHost(socketPath, "health"), READY_TIMEOUT_MS, "requestHost health");
 
-    const captured = await captureUiEvidence(page, outDir, "startup-health");
+    const captured = await captureUiEvidence(page, outDirHandle, "startup-health");
     result.artifacts.ui = captured;
 
     const checks = {
@@ -776,8 +1133,8 @@ async function verifyStartupHealth(electronPath, outDir) {
       headingVisible,
       uiStatusTextReady: healthText === "已就绪",
       uiPidMatchesHostPid: Boolean(hostProc) && healthPidAttr === String(hostProc.pid),
-      hostUtilityAlive: isTrackedProcessAlive(hostEntry),
-      mcpUtilityAlive: isTrackedProcessAlive(mcpEntry),
+      hostUtilityAlive: hostState.state === "alive",
+      mcpUtilityAlive: mcpState.state === "alive",
       ledgerFileCreated: existsSync(dbPath) && statSync(dbPath).isFile(),
       socketHealthOk:
         hostHealth.status === "ok" &&
@@ -806,20 +1163,7 @@ async function verifyStartupHealth(electronPath, outDir) {
     result.error = error instanceof Error ? error.message : String(error);
     result.ok = false;
   } finally {
-    try {
-      result.cleanup = await teardownTrackedResources(resources);
-    } catch (cleanupError) {
-      result.cleanup = {
-        trackedPids: [...resources.trackedProcesses.keys()],
-        aliveAfterTeardown: [],
-        dataDir,
-        dataDirRemoved: false,
-        teardownError: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-      };
-    }
-    if (!result.cleanup.dataDirRemoved || result.cleanup.aliveAfterTeardown.length > 0 || result.cleanup.teardownError) {
-      result.ok = false;
-    }
+    await finalizeElectronCleanup(result, resources);
   }
 
   return result;
@@ -833,7 +1177,7 @@ async function spawnSecondInstance(config, trackedProcesses) {
       stdio: ["ignore", "pipe", "pipe"],
     });
     if (child.pid) {
-      registerTrackedProcess(trackedProcesses, child.pid, "electron-second-instance");
+      registerTrackedProcess(trackedProcesses, child.pid, "electron-second-instance", child);
     }
 
     let stdout = "";
@@ -843,10 +1187,7 @@ async function spawnSecondInstance(config, trackedProcesses) {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      const entry = child.pid ? trackedProcesses.get(child.pid) : null;
-      if (entry?.identity) {
-        signalTrackedProcess(entry, "SIGTERM");
-      } else if (child.exitCode === null && child.signalCode === null) {
+      if (isDirectChildAlive(child)) {
         try {
           child.kill("SIGTERM");
         } catch {
@@ -858,7 +1199,7 @@ async function spawnSecondInstance(config, trackedProcesses) {
 
     child.on("spawn", () => {
       if (child.pid) {
-        registerTrackedProcess(trackedProcesses, child.pid, "electron-second-instance");
+        registerTrackedProcess(trackedProcesses, child.pid, "electron-second-instance", child);
       }
     });
     child.stdout.on("data", (chunk) => {
@@ -889,12 +1230,11 @@ async function spawnSecondInstance(config, trackedProcesses) {
   });
 }
 
-async function verifyWindowTrayLifecycle(electronPath, outDir) {
-  const dataDir = mkdtempSync(join(tmpdir(), "chaosland-v-"));
+async function verifyWindowTrayLifecycle(electronPath, outDirHandle) {
   const resources = {
     electronApp: null,
     trackedProcesses: new Map(),
-    dataDir,
+    dataDir: null,
   };
   const result = {
     feature: "window-tray-lifecycle",
@@ -908,6 +1248,9 @@ async function verifyWindowTrayLifecycle(electronPath, outDir) {
   };
 
   try {
+    const dataDir = mkdtempSync(join(tmpdir(), "chaosland-v-"));
+    resources.dataDir = dataDir;
+
     const { requestHost } = await loadHostProtocol();
     const { electronApp, page, config, mainPid, mainEntry, utilities } = await launchIsolatedApp(
       electronPath,
@@ -921,7 +1264,7 @@ async function verifyWindowTrayLifecycle(electronPath, outDir) {
     const mcpEntry = mcpProc?.pid ? resources.trackedProcesses.get(mcpProc.pid) : null;
 
     const beforeCloseState = await getWindowState(electronApp);
-    const beforeEvidence = await captureUiEvidence(page, outDir, "before-close");
+    const beforeEvidence = await captureUiEvidence(page, outDirHandle, "before-close");
     result.artifacts.beforeClose = beforeEvidence;
 
     // Trigger real BrowserWindow close event (same path as user clicking window close button).
@@ -943,11 +1286,20 @@ async function verifyWindowTrayLifecycle(electronPath, outDir) {
       { timeoutMs: 5000, label: "BrowserWindow hidden after close" },
     );
 
-    const healthWhileHidden = await requestHost(socketPath, "health");
+    const healthWhileHidden = await withTimeout(
+      requestHost(socketPath, "health"),
+      READY_TIMEOUT_MS,
+      "requestHost health while hidden",
+    );
+    const [mainHiddenState, hostHiddenState, mcpHiddenState] = await Promise.all([
+      inspectTrackedProcessState(mainEntry),
+      inspectTrackedProcessState(hostEntry),
+      inspectTrackedProcessState(mcpEntry),
+    ]);
     const aliveWhileHidden = {
-      main: isTrackedProcessAlive(mainEntry),
-      host: isTrackedProcessAlive(hostEntry),
-      mcp: isTrackedProcessAlive(mcpEntry),
+      main: mainHiddenState.state === "alive",
+      host: hostHiddenState.state === "alive",
+      mcp: mcpHiddenState.state === "alive",
     };
 
     // Launch a real second Electron instance with the exact same CHAOSLAND_DATA_DIR.
@@ -961,10 +1313,26 @@ async function verifyWindowTrayLifecycle(electronPath, outDir) {
       { timeoutMs: READY_TIMEOUT_MS, label: "BrowserWindow restored by second-instance launch" },
     );
 
-    const restoredText = (await page.locator('#health[data-status="ok"]').textContent())?.trim() ?? "";
-    const restoredPidAttr = await page.locator('#health[data-status="ok"]').getAttribute("data-pid");
-    const healthAfterRestore = await requestHost(socketPath, "health");
-    const afterEvidence = await captureUiEvidence(page, outDir, "after-restore");
+    const restoredHealthLocator = page.locator('#health[data-status="ok"]');
+    const restoredText =
+      (
+        await withTimeout(
+          restoredHealthLocator.textContent({ timeout: READY_TIMEOUT_MS }),
+          READY_TIMEOUT_MS,
+          "restored #health textContent",
+        )
+      )?.trim() ?? "";
+    const restoredPidAttr = await withTimeout(
+      restoredHealthLocator.getAttribute("data-pid", { timeout: READY_TIMEOUT_MS }),
+      READY_TIMEOUT_MS,
+      "restored #health data-pid",
+    );
+    const healthAfterRestore = await withTimeout(
+      requestHost(socketPath, "health"),
+      READY_TIMEOUT_MS,
+      "requestHost health after restore",
+    );
+    const afterEvidence = await captureUiEvidence(page, outDirHandle, "after-restore");
     result.artifacts.afterRestore = afterEvidence;
 
     const checks = {
@@ -1004,31 +1372,17 @@ async function verifyWindowTrayLifecycle(electronPath, outDir) {
     result.error = error instanceof Error ? error.message : String(error);
     result.ok = false;
   } finally {
-    try {
-      result.cleanup = await teardownTrackedResources(resources);
-    } catch (cleanupError) {
-      result.cleanup = {
-        trackedPids: [...resources.trackedProcesses.keys()],
-        aliveAfterTeardown: [],
-        dataDir,
-        dataDirRemoved: false,
-        teardownError: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-      };
-    }
-    if (!result.cleanup.dataDirRemoved || result.cleanup.aliveAfterTeardown.length > 0 || result.cleanup.teardownError) {
-      result.ok = false;
-    }
+    await finalizeElectronCleanup(result, resources);
   }
 
   return result;
 }
 
-async function verifyHostSocketBoundary(electronPath, outDir) {
-  const dataDir = mkdtempSync(join(tmpdir(), "chaosland-v-"));
+async function verifyHostSocketBoundary(electronPath, outDirHandle) {
   const resources = {
     electronApp: null,
     trackedProcesses: new Map(),
-    dataDir,
+    dataDir: null,
   };
   const result = {
     feature: "host-socket-boundary",
@@ -1042,6 +1396,9 @@ async function verifyHostSocketBoundary(electronPath, outDir) {
   };
 
   try {
+    const dataDir = mkdtempSync(join(tmpdir(), "chaosland-v-"));
+    resources.dataDir = dataDir;
+
     const { requestHost } = await loadHostProtocol();
     const { page, utilities } = await launchIsolatedApp(electronPath, dataDir, resources);
 
@@ -1053,30 +1410,36 @@ async function verifyHostSocketBoundary(electronPath, outDir) {
     const runDirPerm = inspectPrivatePath(runDir, "dir", 0o700);
     const socketPerm = inspectPrivatePath(socketPath, "socket", 0o600);
 
-    const health = await requestHost(socketPath, "health");
+    const health = await withTimeout(requestHost(socketPath, "health"), READY_TIMEOUT_MS, "requestHost health");
     const sessionOpenResp = await sendRawSocketPayload(socketPath, `${JSON.stringify({ id: 1, cmd: "session.open" })}\n`);
     const sessionCloseResp = await sendRawSocketPayload(socketPath, `${JSON.stringify({ id: 2, cmd: "session.close" })}\n`);
     const badJsonResp = await sendRawSocketPayload(socketPath, "not-json\n");
 
-    const uiPidAttr = await page.locator('#health[data-status="ok"]').getAttribute("data-pid");
+    const uiPidAttr = await withTimeout(
+      page.locator('#health[data-status="ok"]').getAttribute("data-pid", { timeout: READY_TIMEOUT_MS }),
+      READY_TIMEOUT_MS,
+      "host-socket-boundary #health data-pid",
+    );
     const rendererGlobals = await withTimeout(
       page.evaluate(() => {
         const chaosland = window.chaosland;
-        const chaoslandKeys = chaosland && typeof chaosland === "object" ? Object.keys(chaosland).sort() : [];
+        const rawOwnKeys = chaosland && typeof chaosland === "object" ? Reflect.ownKeys(chaosland) : [];
+        const chaoslandOwnKeys = rawOwnKeys.map((key) => (typeof key === "symbol" ? key.toString() : String(key))).sort();
         return {
-          chaoslandKeys,
-          onlyHealthExposed:
-            chaoslandKeys.length === 1 && chaoslandKeys[0] === "health" && typeof chaosland?.health === "function",
-          hasRequire: typeof window.require !== "undefined",
-          hasProcess: typeof window.process !== "undefined",
-          hasModule: typeof window.module !== "undefined",
+          chaoslandOwnKeys,
+          onlyHealthExposed: rawOwnKeys.length === 1 && rawOwnKeys[0] === "health" && typeof chaosland?.health === "function",
+          hasRequire: typeof require !== "undefined" || typeof window.require !== "undefined",
+          hasProcess: typeof process !== "undefined" || typeof window.process !== "undefined",
+          hasModule: typeof module !== "undefined" || typeof window.module !== "undefined",
+          hasDirname: typeof __dirname !== "undefined" || typeof window.__dirname !== "undefined",
+          hasFilename: typeof __filename !== "undefined" || typeof window.__filename !== "undefined",
         };
       }),
       READY_TIMEOUT_MS,
       "renderer preload API and global checks",
     );
 
-    const captured = await captureUiEvidence(page, outDir, "host-socket-boundary");
+    const captured = await captureUiEvidence(page, outDirHandle, "host-socket-boundary");
     result.artifacts.ui = captured;
 
     const checks = {
@@ -1104,7 +1467,9 @@ async function verifyHostSocketBoundary(electronPath, outDir) {
         rendererGlobals.onlyHealthExposed &&
         !rendererGlobals.hasRequire &&
         !rendererGlobals.hasProcess &&
-        !rendererGlobals.hasModule,
+        !rendererGlobals.hasModule &&
+        !rendererGlobals.hasDirname &&
+        !rendererGlobals.hasFilename,
       evidenceNonEmpty: captured.ariaBytes > 0 && captured.pngBytes > 0,
     };
 
@@ -1123,20 +1488,7 @@ async function verifyHostSocketBoundary(electronPath, outDir) {
     result.error = error instanceof Error ? error.message : String(error);
     result.ok = false;
   } finally {
-    try {
-      result.cleanup = await teardownTrackedResources(resources);
-    } catch (cleanupError) {
-      result.cleanup = {
-        trackedPids: [...resources.trackedProcesses.keys()],
-        aliveAfterTeardown: [],
-        dataDir,
-        dataDirRemoved: false,
-        teardownError: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
-      };
-    }
-    if (!result.cleanup.dataDirRemoved || result.cleanup.aliveAfterTeardown.length > 0 || result.cleanup.teardownError) {
-      result.ok = false;
-    }
+    await finalizeElectronCleanup(result, resources);
   }
 
   return result;
@@ -1159,6 +1511,7 @@ function extractTrailingJson(output) {
 
 async function runDetachedProcessGroup(command, args, { cwd, env, timeoutMs }) {
   const startedAtMs = Date.now() - 2000;
+  let child = null;
   let pgid = null;
   let stdout = "";
   let stderr = "";
@@ -1166,9 +1519,11 @@ async function runDetachedProcessGroup(command, args, { cwd, env, timeoutMs }) {
   let exitCode = null;
   let exitSignal = null;
   let spawnError = null;
+  let closeError = null;
+  let groupCheck = { status: "unknown", members: [], reason: "process group not inspected" };
 
   try {
-    const child = spawn(command, args, {
+    child = spawn(command, args, {
       cwd,
       env,
       detached: true,
@@ -1194,7 +1549,7 @@ async function runDetachedProcessGroup(command, args, { cwd, env, timeoutMs }) {
 
       const timer = setTimeout(() => {
         timedOut = true;
-        void terminateProcessGroup(pgid, startedAtMs).finally(finish);
+        void terminateProcessGroup(child, pgid, startedAtMs).finally(finish);
       }, timeoutMs);
 
       child.on("error", (error) => {
@@ -1208,17 +1563,56 @@ async function runDetachedProcessGroup(command, args, { cwd, env, timeoutMs }) {
       });
     });
   } finally {
-    const aliveAfterTeardown = await terminateProcessGroup(pgid, startedAtMs);
-    if (aliveAfterTeardown.length > 0 && !spawnError) {
-      spawnError = new Error(`Process group ${pgid} still had live members after teardown: ${aliveAfterTeardown.join(", ")}`);
+    if (pgid === null) {
+      groupCheck = {
+        status: "unknown",
+        members: [],
+        reason: spawnError instanceof Error ? spawnError.message : "child process did not start",
+      };
+    } else {
+      try {
+        groupCheck = await terminateProcessGroup(child, pgid, startedAtMs);
+        if (isDirectChildAlive(child)) {
+          closeError = `Direct child ${child.pid} still alive after process group teardown`;
+          groupCheck = {
+            status: "alive",
+            members: [
+              ...groupCheck.members,
+              ...(groupCheck.members.some((member) => member.pid === child.pid)
+                ? []
+                : [{ pid: child.pid, pgid, stat: "?", lstart: "", command: `${command} ${args.join(" ")}` }]),
+            ],
+          };
+        }
+      } catch (teardownErr) {
+        closeError = teardownErr instanceof Error ? teardownErr.message : String(teardownErr);
+        groupCheck = { status: "unknown", members: [], reason: closeError };
+      }
     }
   }
 
-  const aliveAfterTeardown = listProcessGroupMembers(pgid, startedAtMs).map((member) => member.pid);
-  return { pgid, stdout, stderr, exitCode, exitSignal, timedOut, spawnError, aliveAfterTeardown };
+  const aliveAfterTeardown = groupCheck.status === "alive" ? groupCheck.members.map((member) => member.pid) : [];
+  const teardownUnknown =
+    groupCheck.status === "unknown"
+      ? [{ pid: pgid, role: "sqlite-probe-pgid", reason: groupCheck.reason ?? "unable to confirm process group state" }]
+      : [];
+
+  return {
+    pgid,
+    stdout,
+    stderr,
+    exitCode,
+    exitSignal,
+    timedOut,
+    spawnError,
+    closeError,
+    processGroupStatus: groupCheck.status,
+    aliveAfterTeardown,
+    teardownUnknown,
+  };
 }
 
-async function verifySqliteRuntime(outDir) {
+async function verifySqliteRuntime(outDirHandle) {
   const result = {
     feature: "sqlite-runtime",
     timestamp: new Date().toISOString(),
@@ -1240,10 +1634,8 @@ async function verifySqliteRuntime(outDir) {
       timeoutMs: SQLITE_PROBE_TIMEOUT_MS,
     });
 
-    const stdoutPath = join(outDir, "sqlite-probe.stdout.txt");
-    const stderrPath = join(outDir, "sqlite-probe.stderr.txt");
-    writeExclusiveFile(stdoutPath, proc.stdout ?? "");
-    writeExclusiveFile(stderrPath, proc.stderr ?? "");
+    const stdoutPath = writeExclusiveFile(outDirHandle, "sqlite-probe.stdout.txt", proc.stdout ?? "");
+    const stderrPath = writeExclusiveFile(outDirHandle, "sqlite-probe.stderr.txt", proc.stderr ?? "");
 
     result.artifacts.stdoutPath = stdoutPath;
     result.artifacts.stdoutBytes = statSync(stdoutPath).size;
@@ -1253,7 +1645,10 @@ async function verifySqliteRuntime(outDir) {
     result.cleanup = {
       pgid: proc.pgid,
       timedOut: proc.timedOut,
+      processGroupStatus: proc.processGroupStatus,
       aliveAfterTeardown: proc.aliveAfterTeardown,
+      teardownUnknown: proc.teardownUnknown,
+      closeError: proc.closeError,
     };
 
     if (proc.timedOut) {
@@ -1262,19 +1657,30 @@ async function verifySqliteRuntime(outDir) {
     if (proc.spawnError) {
       throw proc.spawnError;
     }
+    if (proc.closeError) {
+      throw new Error(`pnpm probe:sqlite teardown failed: ${proc.closeError}`);
+    }
+    if (proc.processGroupStatus !== "clean" || proc.aliveAfterTeardown.length > 0 || proc.teardownUnknown.length > 0) {
+      throw new Error(
+        `pnpm probe:sqlite process group teardown not confirmed clean (status=${proc.processGroupStatus}, alive=${JSON.stringify(proc.aliveAfterTeardown)}, unknown=${JSON.stringify(proc.teardownUnknown)})`,
+      );
+    }
     if (proc.exitCode !== 0) {
       throw new Error(`pnpm probe:sqlite exited with status ${proc.exitCode} (signal: ${proc.exitSignal ?? "none"})`);
     }
 
     const report = extractTrailingJson(proc.stdout ?? "");
-    const reportPath = join(outDir, "sqlite-probe.report.json");
-    writeExclusiveFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+    const reportPath = writeExclusiveFile(outDirHandle, "sqlite-probe.report.json", `${JSON.stringify(report, null, 2)}\n`);
     result.artifacts.reportPath = reportPath;
 
     const expectedMinChecks = process.platform === "darwin" && process.arch === "arm64" ? 7 : 6;
     const checks = {
       exitCodeZero: proc.exitCode === 0,
-      processGroupClean: proc.aliveAfterTeardown.length === 0,
+      processGroupClean:
+        proc.processGroupStatus === "clean" &&
+        proc.aliveAfterTeardown.length === 0 &&
+        proc.teardownUnknown.length === 0 &&
+        proc.closeError === null,
       stderrLogExists: existsSync(stderrPath),
       walEnabled: report.writer?.journalMode === "wal",
       readerQueryOnly: report.reader?.queryOnly === 1,
@@ -1339,23 +1745,23 @@ async function runVerify(feature, outArg) {
     throw new Error(`Electron binary unavailable: ${electron.error}.${hint}`);
   }
 
-  const outDir = createExclusiveOutDir(outArg, feature);
+  const outDirHandle = createExclusiveOutDir(outArg, feature);
 
   let report;
   if (feature === "startup-health") {
-    report = await verifyStartupHealth(electron.path, outDir);
+    report = await verifyStartupHealth(electron.path, outDirHandle);
   } else if (feature === "window-tray-lifecycle") {
-    report = await verifyWindowTrayLifecycle(electron.path, outDir);
+    report = await verifyWindowTrayLifecycle(electron.path, outDirHandle);
   } else if (feature === "host-socket-boundary") {
-    report = await verifyHostSocketBoundary(electron.path, outDir);
+    report = await verifyHostSocketBoundary(electron.path, outDirHandle);
   } else {
-    report = await verifySqliteRuntime(outDir);
+    report = await verifySqliteRuntime(outDirHandle);
   }
 
-  const evidencePath = join(outDir, "evidence.json");
-  report.outDir = outDir;
+  const evidencePath = join(outDirHandle.path, "evidence.json");
+  report.outDir = outDirHandle.path;
   report.evidencePath = evidencePath;
-  writeExclusiveFile(evidencePath, `${JSON.stringify(report, null, 2)}\n`);
+  writeExclusiveFile(outDirHandle, "evidence.json", `${JSON.stringify(report, null, 2)}\n`);
   process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   process.exit(report.ok ? 0 : 1);
 }
