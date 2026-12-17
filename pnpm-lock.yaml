@@ -212,6 +212,15 @@ importers:
 
   packages/kernel: {}
 
+  packages/ledger:
+    dependencies:
+      '@chaosland/host':
+        specifier: workspace:*
+        version: link:../host
+      '@chaosland/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+
   packages/mcp:
     dependencies:
       '@chaosland/host':

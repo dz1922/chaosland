@@ -13,8 +13,6 @@ export type CheckDefinition = {
   readonly matchTestName?: (fullName: string) => boolean;
 };
 
-export const V1_STUB_TEST_NAME =
-  "P0 verification stubs > [V1] append-only tables reject UPDATE, DELETE, INSERT OR REPLACE, late rows, failed captures, and cross-account fixes";
 export const V2_STUB_TEST_NAME =
   "P0 verification stubs > [V2] daily change components sum exactly to total change across 1000 randomized Decimal cases";
 
@@ -29,11 +27,13 @@ export type CheckRow = {
 export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   {
     id: "P0-KERNEL",
-    description: "核心值类型（Decimal / Instant / Currency）",
+    description: "核心值类型、BigInt Decimal 精确算术与 SafeError 脱敏",
     location: "CI",
     expectedModules: [
       "packages/kernel/test/currency.test.ts",
       "packages/kernel/test/decimal.test.ts",
+      "packages/kernel/test/decimal-math.test.ts",
+      "packages/kernel/test/domain.test.ts",
       "packages/kernel/test/instant.test.ts",
     ],
     matchModule: (id) => id.startsWith("packages/kernel/test/"),
@@ -67,18 +67,22 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/testkit/test/testkit.test.ts",
   },
   {
-    id: "V1",
-    description: "只追加真的不可改（P0 空壳，待 P1 账本核心实现）",
+    id: "P1-MIGRATE",
+    description: "账本迁移在线备份/回滚与类型化只追加仓储",
     location: "CI",
-    stub: true,
-    stubTestName: V1_STUB_TEST_NAME,
-    expectedModules: ["packages/testkit/test/v1-v2.stub.test.ts"],
-    matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
-    matchTestName: (name) => name === V1_STUB_TEST_NAME,
+    expectedModules: ["packages/ledger/test/migrate-and-repo.test.ts"],
+    matchModule: (id) => id === "packages/ledger/test/migrate-and-repo.test.ts",
+  },
+  {
+    id: "V1",
+    description: "只追加真的不可改（三层触发器、全唯一约束、封口、跨账户更正与 purge_grant）",
+    location: "CI",
+    expectedModules: ["packages/ledger/test/v1-append-only.test.ts"],
+    matchModule: (id) => id === "packages/ledger/test/v1-append-only.test.ts",
   },
   {
     id: "V2",
-    description: "每日变化的各项之和精确等于总额变化（P0 空壳，待 P1 账本核心实现）",
+    description: "每日变化的各项之和精确等于总额变化（P0 空壳，待 P1-c 账本变化计算实现）",
     location: "CI",
     stub: true,
     stubTestName: V2_STUB_TEST_NAME,

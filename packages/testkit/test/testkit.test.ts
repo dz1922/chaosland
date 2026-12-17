@@ -8,7 +8,6 @@ import {
   evaluateChecks,
   formatCheckTable,
   SAMPLE_FIXTURES,
-  V1_STUB_TEST_NAME,
   V2_STUB_TEST_NAME,
 } from "../src/index.js";
 
@@ -23,6 +22,16 @@ function createAllPassingModules(): CollectedTestSummary[] {
       relativeModuleId: "packages/kernel/test/decimal.test.ts",
       ok: true,
       tests: [{ fullName: "parseDecimal", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/kernel/test/decimal-math.test.ts",
+      ok: true,
+      tests: [{ fullName: "decimalMath", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/kernel/test/domain.test.ts",
+      ok: true,
+      tests: [{ fullName: "domainPrimitives", state: "passed" }],
     },
     {
       relativeModuleId: "packages/kernel/test/instant.test.ts",
@@ -50,12 +59,19 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: [{ fullName: "fixtures", state: "passed" }],
     },
     {
+      relativeModuleId: "packages/ledger/test/migrate-and-repo.test.ts",
+      ok: true,
+      tests: [{ fullName: "migrateAndRepo", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/ledger/test/v1-append-only.test.ts",
+      ok: true,
+      tests: [{ fullName: "v1AppendOnly", state: "passed" }],
+    },
+    {
       relativeModuleId: "packages/testkit/test/v1-v2.stub.test.ts",
       ok: true,
-      tests: [
-        { fullName: V1_STUB_TEST_NAME, state: "skipped" },
-        { fullName: V2_STUB_TEST_NAME, state: "skipped" },
-      ],
+      tests: [{ fullName: V2_STUB_TEST_NAME, state: "skipped" }],
     },
   ];
 }
@@ -85,7 +101,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS only when every expected module ran and passed, and STUB for stubbed V1/V2", () => {
+  it("reports PASS only when every expected module ran and passed, including V1, and STUB for V2", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -95,7 +111,8 @@ describe("check reporter evaluation and formatting", () => {
       ["P0-HOST", "PASS", "CI"],
       ["P0-MCP", "PASS", "CI"],
       ["P0-TESTKIT", "PASS", "CI"],
-      ["V1", "STUB", "CI"],
+      ["P1-MIGRATE", "PASS", "CI"],
+      ["V1", "PASS", "CI"],
       ["V2", "STUB", "CI"],
     ]);
 
@@ -104,7 +121,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("P0-DB");
     expect(table).toContain("V1");
     expect(table).toContain("STUB");
-    expect(table).toContain("汇总：PASS 5 | FAIL 0 | STUB 2");
+    expect(table).toContain("汇总：PASS 7 | FAIL 0 | STUB 1");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
