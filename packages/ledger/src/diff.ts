@@ -26,6 +26,7 @@ import type {
   AccountHoldingsStatus,
   AccountHoldingsSummary,
   HoldingsView,
+  KnownCorporateAction,
   PositionValuation,
   PositionValuationDetail,
   ResolvedViewKey,
@@ -681,6 +682,32 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
         );
       }
       assertPositiveSafeInt(adj.corporateActionId, `${label}.positions[${i}].corporateActionAdjustments[${j}].corporateActionId`);
+      if (adj.ratioNum !== undefined) {
+        const ratioNum = assertValidDecimalField(
+          adj.ratioNum,
+          `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum`,
+        );
+        if (compareDecimal(ratioNum, ZERO_DECIMAL) <= 0) {
+          throw new LedgerValidationError(
+            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum must be positive`,
+            "INVALID_HOLDINGS_VIEW",
+            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum`,
+          );
+        }
+      }
+      if (adj.ratioDen !== undefined) {
+        const ratioDen = assertValidDecimalField(
+          adj.ratioDen,
+          `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen`,
+        );
+        if (compareDecimal(ratioDen, ZERO_DECIMAL) <= 0) {
+          throw new LedgerValidationError(
+            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen must be positive`,
+            "INVALID_HOLDINGS_VIEW",
+            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen`,
+          );
+        }
+      }
     }
     if (pos.valuationSource !== null && pos.valuationSource !== "reported" && pos.valuationSource !== "market") {
       throw new LedgerValidationError(
@@ -868,8 +895,22 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
           `${label}.knownCorporateActions[${i}].kind`,
         );
       }
-      assertValidDecimalField(ca.ratioNum, `${label}.knownCorporateActions[${i}].ratioNum`);
-      assertValidDecimalField(ca.ratioDen, `${label}.knownCorporateActions[${i}].ratioDen`);
+      const ratioNum = assertValidDecimalField(ca.ratioNum, `${label}.knownCorporateActions[${i}].ratioNum`);
+      const ratioDen = assertValidDecimalField(ca.ratioDen, `${label}.knownCorporateActions[${i}].ratioDen`);
+      if (compareDecimal(ratioNum, ZERO_DECIMAL) <= 0) {
+        throw new LedgerValidationError(
+          `${label}.knownCorporateActions[${i}].ratioNum must be positive`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.knownCorporateActions[${i}].ratioNum`,
+        );
+      }
+      if (compareDecimal(ratioDen, ZERO_DECIMAL) <= 0) {
+        throw new LedgerValidationError(
+          `${label}.knownCorporateActions[${i}].ratioDen must be positive`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.knownCorporateActions[${i}].ratioDen`,
+        );
+      }
     }
   }
 
@@ -1028,15 +1069,56 @@ function getFxRate(fx: PricePointRecord | "base"): Decimal {
   return fx === "base" ? ONE_DECIMAL : fx.price.amount;
 }
 
-function setsEqual<T>(a: ReadonlySet<T> | undefined, b: ReadonlySet<T> | undefined): boolean {
-  const sizeA = a?.size ?? 0;
-  const sizeB = b?.size ?? 0;
-  if (sizeA !== sizeB) return false;
-  if (!a || !b) return true;
-  for (const item of a) {
-    if (!b.has(item)) return false;
+type CorporateActionRatioEntry = {
+  readonly corporateActionId: number;
+  readonly ratioNum: Decimal;
+  readonly ratioDen: Decimal;
+};
+
+function corporateActionsExplainQuantityMove(
+  listA: readonly CorporateActionRatioEntry[] | undefined,
+  listB: readonly CorporateActionRatioEntry[] | undefined,
+  qtyA: Decimal,
+  qtyB: Decimal,
+  qtyCmp: -1 | 0 | 1,
+  ratioTolerance: Decimal,
+): boolean {
+  const mapA = new Map<number, CorporateActionRatioEntry>();
+  for (const ca of listA ?? []) {
+    mapA.set(ca.corporateActionId, ca);
   }
-  return true;
+  const mapB = new Map<number, CorporateActionRatioEntry>();
+  for (const ca of listB ?? []) {
+    mapB.set(ca.corporateActionId, ca);
+  }
+
+  let hasDiff = false;
+  let netRatio: BigRational = ONE_RATIONAL;
+  for (const [id, ca] of mapB) {
+    if (!mapA.has(id)) {
+      hasDiff = true;
+      netRatio = mulRational(netRatio, divRational(decimalToRational(ca.ratioNum), decimalToRational(ca.ratioDen)));
+    }
+  }
+  for (const [id, ca] of mapA) {
+    if (!mapB.has(id)) {
+      hasDiff = true;
+      netRatio = divRational(netRatio, divRational(decimalToRational(ca.ratioNum), decimalToRational(ca.ratioDen)));
+    }
+  }
+  if (!hasDiff) return false;
+
+  // Direction of cumulative corporate action ratio must agree with observed quantity move
+  if (qtyCmp > 0 && netRatio.num <= netRatio.den) return false;
+  if (qtyCmp < 0 && netRatio.num >= netRatio.den) return false;
+
+  // Magnitude check: |qtyB / qtyA - netRatio| <= netRatio * ratioTolerance
+  const qtyARat = decimalToRational(qtyA);
+  const qtyBRat = decimalToRational(qtyB);
+  const expectedQtyB = mulRational(qtyARat, netRatio);
+  const errRat = subRational(qtyBRat, expectedQtyB);
+  const maxErrRat = mulRational(expectedQtyB, decimalToRational(ratioTolerance));
+  return absBigInt(errRat.num) * maxErrRat.den <= maxErrRat.num * errRat.den;
 }
 
 function detectSuspectedQuantitySplit(
@@ -1044,8 +1126,8 @@ function detectSuspectedQuantitySplit(
   posB: PositionValuation,
   localValA: Decimal,
   localValB: Decimal,
-  knownCaIdsA: ReadonlySet<number> | undefined,
-  knownCaIdsB: ReadonlySet<number> | undefined,
+  knownCaA: readonly KnownCorporateAction[] | undefined,
+  knownCaB: readonly KnownCorporateAction[] | undefined,
   opts: ValidatedDiffOptions,
 ): { readonly ratio: readonly [number, number]; readonly direction: "split" | "reverse-split" } | null {
   if (posA.instrumentClass === "cash" || posB.instrumentClass === "cash") return null;
@@ -1054,11 +1136,20 @@ function detectSuspectedQuantitySplit(
   if (qtyCmp === 0) return null;
   if (compareDecimal(localValA, ZERO_DECIMAL) <= 0) return null;
 
-  // Skip if corporate_action facts (on position adjustments or view-level knownCorporateActions) differ between a and b
-  const aAdjIds = new Set(posA.corporateActionAdjustments.map((ca) => ca.corporateActionId));
-  const bAdjIds = new Set(posB.corporateActionAdjustments.map((ca) => ca.corporateActionId));
-  if (!setsEqual(aAdjIds, bAdjIds)) return null;
-  if (!setsEqual(knownCaIdsA, knownCaIdsB)) return null;
+  // Skip only when confirmed corporate_action facts between a and b actually match the direction and cumulative ratio
+  if (
+    corporateActionsExplainQuantityMove(
+      posA.corporateActionAdjustments,
+      posB.corporateActionAdjustments,
+      posA.qty,
+      posB.qty,
+      qtyCmp,
+      opts.caRatioTolerance,
+    ) ||
+    corporateActionsExplainQuantityMove(knownCaA, knownCaB, posA.qty, posB.qty, qtyCmp, opts.caRatioTolerance)
+  ) {
+    return null;
+  }
 
   // Price-quantity inverse direction check when both sides have positive quoted unit prices:
   // a split (qtyB > qtyA) must see pB < pA, and a reverse-split (qtyB < qtyA) must see pB > pA.
@@ -1330,24 +1421,24 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
   const hiddenA = new Set<AccountId>(viewA.key.policy.hidden);
   const hiddenB = new Set<AccountId>(viewB.key.policy.hidden);
 
-  // Build per-instrument sets of known corporate_action IDs for both views
-  const knownCaIdsAByInst = new Map<InstrumentId, Set<number>>();
+  // Build per-instrument lists of known corporate_action records for both views
+  const knownCaAByInst = new Map<InstrumentId, KnownCorporateAction[]>();
   for (const ca of viewA.knownCorporateActions ?? []) {
-    let set = knownCaIdsAByInst.get(ca.instrumentId);
-    if (!set) {
-      set = new Set<number>();
-      knownCaIdsAByInst.set(ca.instrumentId, set);
+    let list = knownCaAByInst.get(ca.instrumentId);
+    if (!list) {
+      list = [];
+      knownCaAByInst.set(ca.instrumentId, list);
     }
-    set.add(ca.corporateActionId);
+    list.push(ca);
   }
-  const knownCaIdsBByInst = new Map<InstrumentId, Set<number>>();
+  const knownCaBByInst = new Map<InstrumentId, KnownCorporateAction[]>();
   for (const ca of viewB.knownCorporateActions ?? []) {
-    let set = knownCaIdsBByInst.get(ca.instrumentId);
-    if (!set) {
-      set = new Set<number>();
-      knownCaIdsBByInst.set(ca.instrumentId, set);
+    let list = knownCaBByInst.get(ca.instrumentId);
+    if (!list) {
+      list = [];
+      knownCaBByInst.set(ca.instrumentId, list);
     }
-    set.add(ca.corporateActionId);
+    list.push(ca);
   }
 
   // Map partial missing buckets with no carry-forward donor on view B
@@ -1565,6 +1656,43 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         continue;
       }
 
+      // Explicit zero-position open/close transitions take precedence over priced/unpriced/valuation-source
+      const isZeroA = isZeroDecimal(posA.qty) && (posA.usd === null || isZeroDecimal(posA.usd));
+      const isZeroB = isZeroDecimal(posB.qty) && (posB.usd === null || isZeroDecimal(posB.usd));
+      if (isZeroA && isZeroB) {
+        continue;
+      }
+      if (isZeroA && !isZeroDecimal(posB.qty) && posB.usd !== null) {
+        if (isNewlyTrackedAccount) {
+          rawChanges.push({
+            reason: "tracking-started",
+            holding,
+            afterQty: posB.qty,
+            afterUsd: posB.usd,
+            usdEffect: posB.usd,
+          });
+        } else {
+          rawChanges.push({
+            reason: "opened",
+            holding,
+            afterQty: posB.qty,
+            afterUsd: posB.usd,
+            usdEffect: posB.usd,
+          });
+        }
+        continue;
+      }
+      if (!isZeroDecimal(posA.qty) && posA.usd !== null && isZeroB) {
+        rawChanges.push({
+          reason: "closed",
+          holding,
+          beforeQty: posA.qty,
+          beforeUsd: posA.usd,
+          usdEffect: asUsd(negateDecimal(posA.usd)),
+        });
+        continue;
+      }
+
       // Both unpriced -> 0 USD effect
       if (posA.usd === null && posB.usd === null) {
         continue;
@@ -1630,38 +1758,6 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         continue;
       }
 
-      // Explicit zero-position open/close transitions under same instrument and valuation source
-      if (isZeroDecimal(posA.qty) && isZeroDecimal(usdA) && !isZeroDecimal(posB.qty)) {
-        if (isNewlyTrackedAccount) {
-          rawChanges.push({
-            reason: "tracking-started",
-            holding,
-            afterQty: posB.qty,
-            afterUsd: usdB,
-            usdEffect: usdB,
-          });
-        } else {
-          rawChanges.push({
-            reason: "opened",
-            holding,
-            afterQty: posB.qty,
-            afterUsd: usdB,
-            usdEffect: usdB,
-          });
-        }
-        continue;
-      }
-      if (!isZeroDecimal(posA.qty) && isZeroDecimal(posB.qty) && isZeroDecimal(usdB)) {
-        rawChanges.push({
-          reason: "closed",
-          holding,
-          beforeQty: posA.qty,
-          beforeUsd: usdA,
-          usdEffect: asUsd(negateDecimal(usdA)),
-        });
-        continue;
-      }
-
       // Priority 3: Local valuation currency switch
       if (valA.localValue.currency !== valB.localValue.currency) {
         rawChanges.push({
@@ -1679,15 +1775,15 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
       }
 
       // Priority 4: Suspected corporate action (simple split ratio + inverse price move + local value within ±10%)
-      const knownCaIdsA = posA.instrumentId !== null ? knownCaIdsAByInst.get(posA.instrumentId) : undefined;
-      const knownCaIdsB = posB.instrumentId !== null ? knownCaIdsBByInst.get(posB.instrumentId) : undefined;
+      const knownCaA = posA.instrumentId !== null ? knownCaAByInst.get(posA.instrumentId) : undefined;
+      const knownCaB = posB.instrumentId !== null ? knownCaBByInst.get(posB.instrumentId) : undefined;
       const suspectedSplit = detectSuspectedQuantitySplit(
         posA,
         posB,
         valA.localValue.amount,
         valB.localValue.amount,
-        knownCaIdsA,
-        knownCaIdsB,
+        knownCaA,
+        knownCaB,
         opts,
       );
       if (suspectedSplit !== null) {
@@ -1953,80 +2049,66 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
 
     const exactRateA = tryExactReciprocalDecimal(fxA);
     const exactRateB = tryExactReciprocalDecimal(fxB);
+    const rateARat = exactRateA === null ? divRational(ONE_RATIONAL, decimalToRational(fxA)) : null;
+    const rateBRat = exactRateB === null ? divRational(ONE_RATIONAL, decimalToRational(fxB)) : null;
+    const totalUsdARat = exactRateA === null || exactRateB === null ? decimalToRational(viewA.total.usd) : null;
 
-    if (!hasUsdResidual && exactRateA !== null && exactRateB !== null) {
-      // Exact finite Decimal conversion via divDecimal(..., { trapInexact: true })
-      const exactDisplayFxEffect = mulDecimal(viewA.total.usd, subDecimal(exactRateB, exactRateA));
-      const itemDisplays = rawChanges.map((c) => mulDecimal(c.usdEffect, exactRateB));
-      const sumExactDisplay = addDecimal(exactDisplayFxEffect, sumDecimals(itemDisplays));
-
-      // Confirm exact identity against view total.display delta
-      if (compareDecimal(sumExactDisplay, displayDelta.amount) === 0) {
-        displayExact = true;
-        for (let i = 0; i < rawChanges.length; i += 1) {
-          const c = rawChanges[i] as RawChangeWithoutDisplay;
-          const amount = itemDisplays[i] as Decimal;
-          changes.push({
-            ...c,
-            displayEffect: { amount, currency: displayCurrency },
-          } as HoldingChange);
-        }
-        displayFxChange = {
-          reason: "display-fx",
-          displayCurrency,
-          beforeTotalUsd: viewA.total.usd,
-          beforeUsdPerDisplay: fxA,
-          afterUsdPerDisplay: fxB,
-          usdEffect: ZERO_USD,
-          displayEffect: { amount: exactDisplayFxEffect, currency: displayCurrency },
-          exact: true,
-        };
-        changes.push(displayFxChange);
-      }
+    // Preserve exact finite Decimal conversion on every row whenever 1/fxB terminates,
+    // even when unrelated rows introduced a 28dp portfolio USD/display residual.
+    const itemDisplays: Decimal[] = [];
+    for (const c of rawChanges) {
+      const amount =
+        exactRateB !== null
+          ? mulDecimal(c.usdEffect, exactRateB)
+          : rationalToDecimal28(mulRational(decimalToRational(c.usdEffect), rateBRat as BigRational));
+      itemDisplays.push(amount);
     }
 
-    if (displayFxChange === null) {
-      // Repeating 1/fx or 28dp pre-rounding drift: compute 28dp rational values & absorb exact residual in rounding-adjustment
-      displayExact = false;
-      const fxARat = decimalToRational(fxA);
-      const fxBRat = decimalToRational(fxB);
-      const rateARat = divRational(ONE_RATIONAL, fxARat);
-      const rateBRat = divRational(ONE_RATIONAL, fxBRat);
-      const totalUsdARat = decimalToRational(viewA.total.usd);
+    const displayFxExact = exactRateA !== null && exactRateB !== null;
+    const displayFxAmount = displayFxExact
+      ? mulDecimal(viewA.total.usd, subDecimal(exactRateB, exactRateA))
+      : rationalToDecimal28(
+          mulRational(
+            totalUsdARat as BigRational,
+            subRational(
+              exactRateB !== null ? decimalToRational(exactRateB) : (rateBRat as BigRational),
+              exactRateA !== null ? decimalToRational(exactRateA) : (rateARat as BigRational),
+            ),
+          ),
+        );
 
-      const allDisplayEffectsSoFar: Decimal[] = [];
-      for (const c of rawChanges) {
-        const amount = rationalToDecimal28(mulRational(decimalToRational(c.usdEffect), rateBRat));
-        allDisplayEffectsSoFar.push(amount);
-        changes.push({
-          ...c,
-          displayEffect: { amount, currency: displayCurrency },
-        } as HoldingChange);
-      }
+    const sumAllSoFar = addDecimal(displayFxAmount, sumDecimals(itemDisplays));
+    const displayResidual = subDecimal(displayDelta.amount, sumAllSoFar);
+    displayExact = !hasUsdResidual && displayFxExact && isZeroDecimal(displayResidual);
 
-      const displayFxAmount = rationalToDecimal28(mulRational(totalUsdARat, subRational(rateBRat, rateARat)));
-      allDisplayEffectsSoFar.push(displayFxAmount);
-      displayFxChange = {
-        reason: "display-fx",
-        displayCurrency,
-        beforeTotalUsd: viewA.total.usd,
-        beforeUsdPerDisplay: fxA,
-        afterUsdPerDisplay: fxB,
-        usdEffect: ZERO_USD,
-        displayEffect: { amount: displayFxAmount, currency: displayCurrency },
-        exact: false,
-      };
-      changes.push(displayFxChange);
+    for (let i = 0; i < rawChanges.length; i += 1) {
+      const c = rawChanges[i] as RawChangeWithoutDisplay;
+      const amount = itemDisplays[i] as Decimal;
+      changes.push({
+        ...c,
+        displayEffect: { amount, currency: displayCurrency },
+      } as HoldingChange);
+    }
 
-      const displayResidual = subDecimal(displayDelta.amount, sumDecimals(allDisplayEffectsSoFar));
-      if (hasUsdResidual || !isZeroDecimal(displayResidual)) {
-        changes.push({
-          reason: "rounding-adjustment",
-          usdEffect: usdResidual,
-          displayEffect: { amount: displayResidual, currency: displayCurrency },
-          note: hasUsdResidual ? "高精度有理数汇总及显示币种 28 位舍入尾差调整" : "显示币种 28 位有理数折算舍入尾差调整",
-        });
-      }
+    displayFxChange = {
+      reason: "display-fx",
+      displayCurrency,
+      beforeTotalUsd: viewA.total.usd,
+      beforeUsdPerDisplay: fxA,
+      afterUsdPerDisplay: fxB,
+      usdEffect: ZERO_USD,
+      displayEffect: { amount: displayFxAmount, currency: displayCurrency },
+      exact: displayFxExact,
+    };
+    changes.push(displayFxChange);
+
+    if (hasUsdResidual || !isZeroDecimal(displayResidual)) {
+      changes.push({
+        reason: "rounding-adjustment",
+        usdEffect: usdResidual,
+        displayEffect: { amount: displayResidual, currency: displayCurrency },
+        note: hasUsdResidual ? "高精度有理数汇总及显示币种 28 位舍入尾差调整" : "显示币种 28 位有理数折算舍入尾差调整",
+      });
     }
   }
 
