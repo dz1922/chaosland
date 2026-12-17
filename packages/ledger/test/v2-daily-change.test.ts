@@ -1921,6 +1921,40 @@ describe("[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexa
           ),
         "INVALID_HOLDINGS_VIEW",
       );
+      expectLedgerErr(
+        () =>
+          diffHoldings(
+            {
+              ...a,
+              positions: [
+                {
+                  ...firstPos,
+                  corporateActionAdjustments: [{ corporateActionId: 1, ratioDen: dec("1") } as unknown as never],
+                },
+                ...a.positions.slice(1),
+              ],
+            },
+            b,
+          ),
+        "INVALID_DECIMAL",
+      );
+      expectLedgerErr(
+        () =>
+          diffHoldings(
+            {
+              ...a,
+              positions: [
+                {
+                  ...firstPos,
+                  corporateActionAdjustments: [{ corporateActionId: 1, ratioNum: dec("2") } as unknown as never],
+                },
+                ...a.positions.slice(1),
+              ],
+            },
+            b,
+          ),
+        "INVALID_DECIMAL",
+      );
     }
 
     // Verify negateDecimal / sanity helper usage

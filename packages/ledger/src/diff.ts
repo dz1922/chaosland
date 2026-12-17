@@ -682,31 +682,27 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
         );
       }
       assertPositiveSafeInt(adj.corporateActionId, `${label}.positions[${i}].corporateActionAdjustments[${j}].corporateActionId`);
-      if (adj.ratioNum !== undefined) {
-        const ratioNum = assertValidDecimalField(
-          adj.ratioNum,
+      const ratioNum = assertValidDecimalField(
+        adj.ratioNum,
+        `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum`,
+      );
+      if (compareDecimal(ratioNum, ZERO_DECIMAL) <= 0) {
+        throw new LedgerValidationError(
+          `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum must be positive`,
+          "INVALID_HOLDINGS_VIEW",
           `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum`,
         );
-        if (compareDecimal(ratioNum, ZERO_DECIMAL) <= 0) {
-          throw new LedgerValidationError(
-            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum must be positive`,
-            "INVALID_HOLDINGS_VIEW",
-            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioNum`,
-          );
-        }
       }
-      if (adj.ratioDen !== undefined) {
-        const ratioDen = assertValidDecimalField(
-          adj.ratioDen,
+      const ratioDen = assertValidDecimalField(
+        adj.ratioDen,
+        `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen`,
+      );
+      if (compareDecimal(ratioDen, ZERO_DECIMAL) <= 0) {
+        throw new LedgerValidationError(
+          `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen must be positive`,
+          "INVALID_HOLDINGS_VIEW",
           `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen`,
         );
-        if (compareDecimal(ratioDen, ZERO_DECIMAL) <= 0) {
-          throw new LedgerValidationError(
-            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen must be positive`,
-            "INVALID_HOLDINGS_VIEW",
-            `${label}.positions[${i}].corporateActionAdjustments[${j}].ratioDen`,
-          );
-        }
       }
     }
     if (pos.valuationSource !== null && pos.valuationSource !== "reported" && pos.valuationSource !== "market") {
