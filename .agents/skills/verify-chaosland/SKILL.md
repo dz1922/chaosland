@@ -11,24 +11,28 @@ Read [the feature map](./features/README.md) before driving a feature.
 
 ## Launch
 
-Install dependencies and compile the TypeScript project references once before launching:
+Install dependencies, compile TypeScript project references, and ensure the Electron 45 binary is downloaded once before launching (Electron 45 downloads its binary lazily on first use rather than during `pnpm install`):
 
 ```bash
-pnpm install --frozen-lockfile && pnpm build
+pnpm install --frozen-lockfile && pnpm build && pnpm exec install-electron
 ```
 
-For an isolated verification launch (never sharing your personal `userData` directory):
+Verify readiness with `doctor` (`node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs doctor`) before launching.
+
+For an isolated manual verification launch (never sharing your personal `userData` directory), capture `APP_PID=$!` so you can tear down only that launch cleanly:
 
 ```bash
 # macOS (native)
 DATA_DIR=$(mktemp -d "${TMPDIR:-/tmp}/chaosland-v-XXXXXX")
-CHAOSLAND_DATA_DIR="$DATA_DIR" pnpm exec electron apps/desktop
+CHAOSLAND_DATA_DIR="$DATA_DIR" pnpm exec electron apps/desktop &
+APP_PID=$!
 
 # Linux (headless CI / remote host)
 DATA_DIR=$(mktemp -d /tmp/chaosland-v-XXXXXX)
 CHAOSLAND_DATA_DIR="$DATA_DIR" CHAOSLAND_ELECTRON_NO_SANDBOX=1 \
   xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- \
-  pnpm exec electron --no-sandbox apps/desktop
+  pnpm exec electron --no-sandbox apps/desktop &
+APP_PID=$!
 ```
 
 For normal interactive local launch against the default Electron `userData` path:
@@ -65,39 +69,71 @@ node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs doctor --data-d
 
 - Node.js version is `>=22.18` (matches `package.json` `engines.node`).
 - Built `dist/` artifacts exist and are non-empty: `apps/desktop/dist/main.js`, `apps/desktop/dist/preload.cjs`, `packages/host/dist/process.js`, `packages/host/dist/protocol.js`, and `packages/mcp/dist/process.js`.
-- The `electron` binary resolves and is executable, and `playwright-core` resolves from `apps/desktop/package.json`.
+- The Electron 45 binary is already downloaded and executable (strictly read-only — never triggers a network download; if missing, `checks.electron.remediation` prints `pnpm exec install-electron`), and `playwright-core` resolves from `apps/desktop/package.json`.
 - On Linux, `xvfb-run`, `dbus-run-session`, and `apps/desktop/test/dbus-session.conf` are present (skipped with `status: "not-required"` on macOS).
 - When `--data-dir` is given, `<data-dir>` and `<data-dir>/run` are non-symlink user-owned `0700` directories, `run/host.sock` is a `0600` Unix socket, and `health` returns `status: "ok"`, `db.journalMode === "wal"`, and `mcp === "attached"`.
 
-Exit code `0` means the checkout is ready to drive; exit code `1` prints failing fields in JSON.
+Exit code `0` means the checkout is ready to drive; exit code `1` prints failing fields (including exact remediation commands) in JSON.
 
 ## Drive
 
-Drive mapped user-facing features with `.agents/skills/verify-chaosland/scripts/drive-chaosland.mjs`:
+Drive mapped user-facing features with `.agents/skills/verify-chaosland/scripts/drive-chaosland.mjs`. Always pass a fresh, non-existent per-run `--out` path (or omit `--out` to let the driver allocate an exclusive `0700` temp directory); reusing an existing directory or passing a symlink fails closed.
+
+### macOS (native)
 
 ```bash
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+
 # 1. Cold startup, renderer health display, dual utilityProcesses, and WAL ledger creation
 node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
   --feature startup-health \
-  --out /tmp/chaosland-verify-startup
+  --out "/tmp/chaosland-verify-${RUN_ID}-startup"
 
-# 2. Close-to-tray persistence and single-instance window restore
+# 2. Close-to-hide persistence, single-instance window restore, and clean teardown
 node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
   --feature window-tray-lifecycle \
-  --out /tmp/chaosland-verify-lifecycle
+  --out "/tmp/chaosland-verify-${RUN_ID}-lifecycle"
 
-# 3. Host Unix socket permissions (0700/0600), unauthorized command rejection, and preload sandbox
+# 3. Host Unix socket permissions (0700/0600), unauthorized command rejection, and preload API / no Node globals
 node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
   --feature host-socket-boundary \
-  --out /tmp/chaosland-verify-boundary
+  --out "/tmp/chaosland-verify-${RUN_ID}-boundary"
 
 # 4. Electron 45 dual-utilityProcess 7-item SQLite runtime probe (pnpm probe:sqlite)
 node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
   --feature sqlite-runtime \
-  --out /tmp/chaosland-verify-sqlite
+  --out "/tmp/chaosland-verify-${RUN_ID}-sqlite"
 ```
 
-On headless Linux without `DISPLAY`, wrap the Electron feature invocations with `xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf --` and set `CHAOSLAND_ELECTRON_NO_SANDBOX=1`.
+### Linux (headless CI / remote host)
+
+```bash
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+
+# 1. Cold startup and health
+CHAOSLAND_ELECTRON_NO_SANDBOX=1 xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- \
+  node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
+  --feature startup-health \
+  --out "/tmp/chaosland-verify-${RUN_ID}-startup"
+
+# 2. Window close-to-hide and single-instance restore
+CHAOSLAND_ELECTRON_NO_SANDBOX=1 xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- \
+  node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
+  --feature window-tray-lifecycle \
+  --out "/tmp/chaosland-verify-${RUN_ID}-lifecycle"
+
+# 3. Host Unix socket boundary and preload surface
+CHAOSLAND_ELECTRON_NO_SANDBOX=1 xvfb-run -a dbus-run-session --config-file apps/desktop/test/dbus-session.conf -- \
+  node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
+  --feature host-socket-boundary \
+  --out "/tmp/chaosland-verify-${RUN_ID}-boundary"
+
+# 4. Electron 45 dual-utilityProcess SQLite runtime probe (run-sqlite-probe.mjs wraps Electron in xvfb-run -a)
+CHAOSLAND_ELECTRON_NO_SANDBOX=1 \
+  node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify \
+  --feature sqlite-runtime \
+  --out "/tmp/chaosland-verify-${RUN_ID}-sqlite"
+```
 
 ### Stable repo handles
 
@@ -118,14 +154,14 @@ On headless Linux without `DISPLAY`, wrap the Electron feature invocations with 
 
 ## Evidence
 
-Always point `--out` to a temporary directory **outside** the repository (for example `/tmp/chaosland-verify-<timestamp>/<feature>`). Never commit proof artifacts or real portfolio data into git.
+Always point `--out` to a **fresh, non-existent** temporary directory **outside** the repository (for example `/tmp/chaosland-verify-$(date +%Y%m%d-%H%M%S)-$$-startup`), or omit `--out` to let `drive-chaosland.mjs` create an exclusive `0700` temp directory automatically. The driver atomically creates `--out` as `0700`, validates via `lstatSync` that it is a real user-owned directory, and fails closed if the target already exists or follows a symlink. Never commit proof artifacts or real portfolio data into git.
 
 Each `verify` run writes into `--out`:
 
 - `evidence.json`: structured assertions, observed values, PIDs, permissions/protocol replies, artifact sizes, and post-teardown cleanup verification (`dataDirRemoved: true`, `aliveAfterTeardown: []`).
 - `*.aria.txt`: ARIA accessibility snapshots captured with `page.ariaSnapshot()` (`startup-health.aria.txt`, `before-close.aria.txt`, `after-restore.aria.txt`, `host-socket-boundary.aria.txt`).
 - `*.png`: window screenshots captured with `page.screenshot()`.
-- For `sqlite-runtime`: `sqlite-probe.stdout.txt`, `sqlite-probe.stderr.txt`, and `sqlite-probe.report.json`.
+- For `sqlite-runtime`: `sqlite-probe.stdout.txt`, `sqlite-probe.stderr.txt` (exists; may be empty on success), and `sqlite-probe.report.json`.
 
 ### Proof standards
 
@@ -136,31 +172,39 @@ Each `verify` run writes into `--out`:
 
 ## Cleanup
 
-`drive-chaosland.mjs` always cleans up in a `finally` block, including on failures:
+`drive-chaosland.mjs` registers the `ElectronApplication` handle and PID identities immediately upon launch and always cleans up in a `finally` block, including on startup failures:
 
 1. Closes only the `ElectronApplication` it launched (`electronApp.close()` with a 10 s timeout).
-2. Checks only the exact PIDs it spawned or discovered for that instance (main Electron PID, its `chaosland-host` and `chaosland-mcp` utilityProcess PIDs, and any second-instance child PID). Sends `SIGTERM` then `SIGKILL` to those exact PIDs only if still alive — **never** uses `pkill`, `killall`, or name-based killing.
-3. Deletes only the disposable `CHAOSLAND_DATA_DIR` created for that run (`rmSync(dataDir, { recursive: true, force: true })`).
+2. Re-verifies process identity (`ps -o stat=,lstart=,command= -p <pid>`) for only the exact PIDs it spawned or discovered for that instance (main Electron PID, its `chaosland-host` and `chaosland-mcp` utilityProcess PIDs, and any second-instance child PID). Sends `SIGTERM` then `SIGKILL` only to PIDs still matching their captured identity — **never** kills unrelated processes on PID reuse and **never** uses `pkill`, `killall`, or name-based killing. For `sqlite-runtime`, spawns `pnpm probe:sqlite` in its own detached process group and terminates the entire process group on timeout or teardown.
+3. Deletes only the disposable `CHAOSLAND_DATA_DIR` created for that run inside an isolated `try/catch` so any removal error is recorded in `cleanup.dataDirRemoveError` without blocking `evidence.json` creation.
 4. Leaves `--out <evidence-dir>` completely intact and records `cleanup.dataDirRemoved` and `cleanup.aliveAfterTeardown` inside `<evidence-dir>/evidence.json`.
 
-Confirm cleanup after a manual or scripted run:
+Confirm cleanup after a scripted run:
 
 ```bash
+OUT_DIR="/tmp/chaosland-verify-${RUN_ID}-startup"
+
 # Confirm evidence survived and is non-empty
-ls -la /tmp/chaosland-verify-startup
+ls -la "$OUT_DIR"
 
 # Confirm the disposable data directory recorded in evidence.json was removed
-DATA_DIR=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).cleanup.dataDir)' /tmp/chaosland-verify-startup/evidence.json)
+DATA_DIR=$(node -e 'console.log(JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8")).cleanup.dataDir)' "$OUT_DIR/evidence.json")
 test ! -d "$DATA_DIR" && echo "disposable dataDir removed: $DATA_DIR"
 ```
 
-If you launched Electron manually with `CHAOSLAND_DATA_DIR="$DATA_DIR"`, terminate only that shell's PID (`kill "$PID"`), then `rm -rf "$DATA_DIR"`.
+If you launched Electron manually using the Launch snippet above (`APP_PID=$!` and `DATA_DIR`), terminate only that process, wait for it to exit, and then delete `$DATA_DIR`:
+
+```bash
+kill "$APP_PID"
+wait "$APP_PID" 2>/dev/null || true
+rm -rf "$DATA_DIR"
+```
 
 ## Helpers
 
 - [`.agents/skills/verify-chaosland/scripts/drive-chaosland.mjs`](./scripts/drive-chaosland.mjs) — executable ESM Node CLI using the repo's installed `playwright-core`, `electron`, and `@chaosland/host/protocol`:
   - `node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs doctor [--data-dir <dir>]`
-  - `node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify --feature <startup-health|window-tray-lifecycle|host-socket-boundary|sqlite-runtime> --out <evidence-dir>`
+  - `node .agents/skills/verify-chaosland/scripts/drive-chaosland.mjs verify --feature <startup-health|window-tray-lifecycle|host-socket-boundary|sqlite-runtime> [--out <new-evidence-dir>]`
   - Exit code `0` on pass, `1` on failure or invalid arguments.
 
 As chaosland progresses from P0 to P1–P7 (ledger views, connectors, screenshot import, Lynch advisor), run `/maintain-verification-skill` to keep the feature map and helper script aligned with new user-facing flows.
