@@ -214,10 +214,9 @@ kill -0 "$APP_PID" 2>/dev/null || rm -rf "$DATA_DIR"
 WRAPPER_PGID=$(ps -o pgid= -p "$WRAPPER_PID" | tr -d ' ')
 kill -TERM "$WRAPPER_PID"
 wait "$WRAPPER_PID" || true
-# Confirm neither the xvfb-run wrapper nor any remaining Electron process in that group is alive:
-ps -o pid=,ppid=,pgid=,stat=,command= -g "$WRAPPER_PGID" 2>/dev/null || true
-# Only remove $DATA_DIR once both the wrapper and Electron main/utility processes have exited:
-rm -rf "$DATA_DIR"
+# Confirm neither the xvfb-run wrapper nor any remaining Electron process in that PGID is alive,
+# and only remove $DATA_DIR when the PGID query succeeds with no surviving members:
+REMAINING=$(ps -eo pid=,pgid= | awk -v pgid="$WRAPPER_PGID" '$2 == pgid { print $1 }') && test -z "$REMAINING" && rm -rf "$DATA_DIR"
 ```
 
 ## Helpers

@@ -842,30 +842,36 @@ async function getWindowState(electronApp, timeoutMs = READY_TIMEOUT_MS) {
 async function launchIsolatedApp(electronPath, dataDir, resources) {
   const { _electron } = desktopRequire("playwright-core");
   const config = getLaunchConfig(electronPath, dataDir);
-  let launchTimedOut = false;
-  const launchPromise = _electron.launch(config).then(async (app) => {
-    if (launchTimedOut) {
-      try {
-        await withTimeout(app.close(), CLOSE_TIMEOUT_MS, "late electronApp.close()");
-      } catch {
-        const lateChild = app.process?.();
-        if (isDirectChildAlive(lateChild)) {
-          try {
-            lateChild.kill("SIGKILL");
-          } catch {
-            // Ignore already-exited child.
-          }
-        }
-      }
-    }
-    return app;
-  });
+  const launchPromise = _electron.launch(config);
 
   let electronApp;
   try {
     electronApp = await withTimeout(launchPromise, READY_TIMEOUT_MS, "_electron.launch");
   } catch (error) {
-    launchTimedOut = true;
+    resources.launchTimedOut = true;
+    resources.pendingLaunchPromise = launchPromise;
+    // Attach late-settlement fallback so an unhandled rejection never leaks if launch rejects later.
+    launchPromise.then(
+      async (lateApp) => {
+        if (!resources.launchHandledByTeardown) {
+          try {
+            await withTimeout(lateApp.close(), CLOSE_TIMEOUT_MS, "late electronApp.close()");
+          } catch {
+            const lateChild = lateApp.process?.();
+            if (isDirectChildAlive(lateChild)) {
+              try {
+                lateChild.kill("SIGKILL");
+              } catch {
+                // Ignore already-exited child.
+              }
+            }
+          }
+        }
+      },
+      () => {
+        // Launch rejected after timeout; no handle was created.
+      },
+    );
     throw error;
   }
 
@@ -921,8 +927,33 @@ async function inspectTrackedEntries(entries) {
 }
 
 async function teardownTrackedResources(resources) {
-  const { electronApp, trackedProcesses, dataDir } = resources;
+  let { electronApp } = resources;
+  const { trackedProcesses, dataDir } = resources;
   let closeError = null;
+  const extraUnknown = [];
+
+  if (!electronApp && resources.launchTimedOut && resources.pendingLaunchPromise) {
+    try {
+      const lateApp = await withTimeout(resources.pendingLaunchPromise, 1500, "late _electron.launch settlement");
+      resources.launchHandledByTeardown = true;
+      electronApp = lateApp;
+      resources.electronApp = lateApp;
+      const lateChild = lateApp.process?.() ?? null;
+      const latePid = lateChild?.pid ?? null;
+      if (latePid) {
+        registerTrackedProcess(trackedProcesses, latePid, "electron-main-late", lateChild);
+      }
+    } catch (error) {
+      const isTimeout = error instanceof Error && error.message.startsWith("Timed out waiting for");
+      if (isTimeout) {
+        extraUnknown.push({
+          pid: null,
+          role: "electron-launch",
+          reason: "_electron.launch() timed out and had not settled before teardown; process state cannot be confirmed",
+        });
+      }
+    }
+  }
 
   if (electronApp) {
     // Best-effort discovery of any utility processes that started before a startup failure.
@@ -984,13 +1015,16 @@ async function teardownTrackedResources(resources) {
   await sleep(150);
   const finalStates = await inspectTrackedEntries(entries);
   const aliveAfterTeardown = finalStates.filter((item) => item.status.state === "alive").map((item) => item.entry.pid);
-  const teardownUnknown = finalStates
-    .filter((item) => item.status.state === "unknown")
-    .map((item) => ({
-      pid: item.entry.pid,
-      role: item.entry.role,
-      reason: item.status.reason ?? "unable to confirm process state",
-    }));
+  const teardownUnknown = [
+    ...extraUnknown,
+    ...finalStates
+      .filter((item) => item.status.state === "unknown")
+      .map((item) => ({
+        pid: item.entry.pid,
+        role: item.entry.role,
+        reason: item.status.reason ?? "unable to confirm process state",
+      })),
+  ];
 
   let dataDirRemoveError = null;
   let dataDirRemoved = false;

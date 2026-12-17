@@ -36,8 +36,7 @@ Preconditions:
   ```
   Close the window, manually click the menu bar tray icon and choose `Open chaosland` to confirm restore, then choose `Quit` from the tray menu and verify `$APP_PID` exits cleanly without masking its exit status (`wait "$APP_PID"` must exit `0`; do not use `|| true`), then remove `$DATA_DIR`:
   ```bash
-  wait "$APP_PID"
-  rm -rf "$DATA_DIR"
+  wait "$APP_PID" && rm -rf "$DATA_DIR"
   ```
   Do not report native tray menu clicks as verified unless this manual macOS check was actually performed.
 
