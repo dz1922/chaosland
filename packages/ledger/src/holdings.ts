@@ -4,7 +4,6 @@ import {
   type Currency,
   compareDecimal,
   type Decimal,
-  divDecimal,
   type Instant,
   type Money,
   mulDecimal,
@@ -16,6 +15,7 @@ import {
 } from "@chaosland/kernel";
 import {
   assertValidTimeZone,
+  CalendarValidationError,
   detectSimpleFractionPriceJump,
   getMarketTimeZone,
   instantToLocalDate,
@@ -45,9 +45,24 @@ import type {
 const USD_CURRENCY = "USD" as Currency;
 const ZERO_DECIMAL = "0" as Decimal;
 const ONE_DECIMAL = "1" as Decimal;
-const DIVISION_SCALE = 18;
+const REPEATING_DECIMAL_SCALE = 28;
 const MS_PER_HOUR = 3_600_000;
 const MS_PER_DAY = 86_400_000;
+const POSITIVE_INT_KEY_RE = /^[1-9]\d*$/;
+
+const INCOMPLETE_GAP_KINDS = new Set<Gap["kind"]>([
+  "source-failed",
+  "never-captured",
+  "source-partial",
+  "missing-price",
+  "missing-fx",
+  "unbound-alias",
+  "stale-price",
+  "capture-old",
+  "missed-slot",
+  "source-old",
+  "price-fetch-failed",
+]);
 
 export type ViewMode = "day" | "now";
 
@@ -58,6 +73,12 @@ export type ViewPolicy = {
   readonly hidden: readonly AccountId[];
   readonly display: Currency;
   readonly dayTz: string;
+  /**
+   * Lower rank value has higher priority when multiple connectors report a price or corporate action
+   * at the same timestamp/date. Connectors absent from this map lose to ranked connectors and break ties deterministically.
+   * Frozen into `ViewKey.policy` so V4 bitemporal replay is completely self-contained.
+   */
+  readonly connectorCapabilityRank?: Readonly<Record<string, number>>;
 };
 
 export type ViewKey = {
@@ -74,15 +95,7 @@ export type ResolvedViewKey = {
   readonly mode: ViewMode;
   readonly slot: string | null;
   readonly viewLocalDate: string;
-  readonly policy: ViewPolicy;
-};
-
-export type HoldingsAtOptions = {
-  /**
-   * Lower rank value has higher priority when multiple connectors report a price at the same `asOf`.
-   * Connectors absent from this map lose to ranked connectors and break ties by `connectorId ASC`.
-   */
-  readonly connectorCapabilityRank?: Readonly<Record<number, number>> | ReadonlyMap<number, number>;
+  readonly policy: ViewPolicy & { readonly connectorCapabilityRank: Readonly<Record<string, number>> };
 };
 
 export type CorporateActionAdjustment = {
@@ -106,6 +119,7 @@ export type PositionValuationDetail =
       readonly usd: Usd;
       readonly display: Money | null;
       readonly stale: boolean;
+      readonly priceRebasedForCorporateAction: boolean;
     }
   | {
       readonly kind: "reported";
@@ -138,6 +152,7 @@ export type PositionValuation = {
   readonly rawQty: Decimal;
   readonly qty: Decimal;
   readonly corporateActionAdjustments: readonly CorporateActionAdjustment[];
+  readonly priceRebasedForCorporateAction: boolean;
   readonly catchUp: boolean;
   readonly captureAsOf: Instant;
   readonly captureRecordedAt: Instant;
@@ -211,7 +226,7 @@ export type Gap =
       readonly accountId: AccountId;
       readonly slot: string;
       readonly runId: RunId | null;
-      readonly reason: "run-missed" | "run-failed" | "capture-failed";
+      readonly reason: "run-missed" | "run-failed" | "capture-failed" | "no-run";
     }
   | {
       readonly kind: "capture-old";
@@ -393,8 +408,11 @@ type PriceFetchRow = {
   readonly id: number;
   readonly connector_id: number;
   readonly at: Instant;
+  readonly recorded_at: Instant | null;
+  readonly status: "ok" | "failed";
   readonly error_json: string | null;
   readonly wanted_json: string | null;
+  readonly got_instruments_json: string | null;
 };
 
 type EffectiveLineItem = {
@@ -405,6 +423,147 @@ type EffectiveLineItem = {
   readonly catchUp: boolean;
   readonly line: PositionLineRow;
 };
+
+type BigRational = {
+  readonly num: bigint;
+  readonly den: bigint;
+};
+
+const ONE_RATIONAL: BigRational = { num: 1n, den: 1n };
+
+function absBigInt(value: bigint): bigint {
+  return value < 0n ? -value : value;
+}
+
+function gcdBigInt(a: bigint, b: bigint): bigint {
+  let x = absBigInt(a);
+  let y = absBigInt(b);
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x === 0n ? 1n : x;
+}
+
+function normalizeRational(num: bigint, den: bigint): BigRational {
+  if (den === 0n) {
+    throw new LedgerValidationError("Division by zero in rational computation", "DIVISION_BY_ZERO");
+  }
+  if (num === 0n) {
+    return { num: 0n, den: 1n };
+  }
+  let n = num;
+  let d = den;
+  if (d < 0n) {
+    n = -n;
+    d = -d;
+  }
+  const g = gcdBigInt(n, d);
+  return { num: n / g, den: d / g };
+}
+
+function decimalToRational(value: Decimal): BigRational {
+  const s = value.trim();
+  const negative = s.startsWith("-");
+  const unsigned = negative || s.startsWith("+") ? s.slice(1) : s;
+  const dotIdx = unsigned.indexOf(".");
+  if (dotIdx === -1) {
+    const num = BigInt(unsigned);
+    return { num: negative ? -num : num, den: 1n };
+  }
+  const intPart = unsigned.slice(0, dotIdx);
+  const fracPart = unsigned.slice(dotIdx + 1);
+  const digits = BigInt(intPart + fracPart);
+  const den = 10n ** BigInt(fracPart.length);
+  return normalizeRational(negative ? -digits : digits, den);
+}
+
+function mulRational(a: BigRational, b: BigRational): BigRational {
+  return normalizeRational(a.num * b.num, a.den * b.den);
+}
+
+function divRational(a: BigRational, b: BigRational): BigRational {
+  if (b.num === 0n) {
+    throw new LedgerValidationError("Division by zero in rational computation", "DIVISION_BY_ZERO");
+  }
+  return normalizeRational(a.num * b.den, a.den * b.num);
+}
+
+function formatScaledBigInt(scaled: bigint, scale: number): Decimal {
+  if (scaled === 0n) return ZERO_DECIMAL;
+  const negative = scaled < 0n;
+  const digits = (negative ? -scaled : scaled).toString();
+  if (scale === 0) {
+    return `${negative ? "-" : ""}${digits}` as Decimal;
+  }
+  const padded = digits.padStart(scale + 1, "0");
+  const intPart = padded.slice(0, padded.length - scale);
+  let fracPart = padded.slice(padded.length - scale);
+  while (fracPart.endsWith("0")) {
+    fracPart = fracPart.slice(0, -1);
+  }
+  const body = fracPart.length > 0 ? `${intPart}.${fracPart}` : intPart;
+  return `${negative ? "-" : ""}${body}` as Decimal;
+}
+
+/**
+ * Converts a reduced `BigRational` to canonical `Decimal`.
+ * If the reduced denominator has only prime factors 2 and 5, outputs the exact terminating decimal
+ * with zero truncation (even below 10^-18). Only true repeating decimals are rounded half-even
+ * at `repeatingScale` (default 28) decimal places.
+ */
+function rationalToDecimal(value: BigRational, repeatingScale = REPEATING_DECIMAL_SCALE): Decimal {
+  const r = normalizeRational(value.num, value.den);
+  if (r.num === 0n) return ZERO_DECIMAL;
+
+  let remDen = r.den;
+  let pow2 = 0;
+  let pow5 = 0;
+  while (remDen % 2n === 0n) {
+    remDen /= 2n;
+    pow2 += 1;
+  }
+  while (remDen % 5n === 0n) {
+    remDen /= 5n;
+    pow5 += 1;
+  }
+
+  if (remDen === 1n) {
+    const scale = Math.max(pow2, pow5);
+    let scaledNum = r.num;
+    if (pow2 < scale) {
+      scaledNum *= 2n ** BigInt(scale - pow2);
+    }
+    if (pow5 < scale) {
+      scaledNum *= 5n ** BigInt(scale - pow5);
+    }
+    return formatScaledBigInt(scaledNum, scale);
+  }
+
+  // True repeating decimal: half-even round at `repeatingScale`
+  const negative = r.num < 0n;
+  const absNum = negative ? -r.num : r.num;
+  const factor = 10n ** BigInt(repeatingScale);
+  const scaledDividend = absNum * factor;
+  let q = scaledDividend / r.den;
+  const rem = scaledDividend % r.den;
+  const twiceRem = rem * 2n;
+  if (twiceRem > r.den || (twiceRem === r.den && q % 2n === 1n)) {
+    q += 1n;
+  }
+  return formatScaledBigInt(negative ? -q : q, repeatingScale);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function assertDatabaseLike(db: unknown): asserts db is DatabaseSync {
+  if (typeof db !== "object" || db === null || typeof (db as { prepare?: unknown }).prepare !== "function") {
+    throw new LedgerValidationError("db must be a valid DatabaseSync instance", "INVALID_DATABASE", "db");
+  }
+}
 
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1;
@@ -420,12 +579,8 @@ function compareCapturesDesc(a: FoldedCapture, b: FoldedCapture): number {
   return b.id - a.id;
 }
 
-function getConnectorRank(connectorId: number, rankConfig: HoldingsAtOptions["connectorCapabilityRank"]): number {
-  if (!rankConfig) return Number.POSITIVE_INFINITY;
-  if (rankConfig instanceof Map) {
-    return rankConfig.get(connectorId) ?? Number.POSITIVE_INFINITY;
-  }
-  const value = (rankConfig as Readonly<Record<number, number>>)[connectorId];
+function getConnectorRank(connectorId: number, rankConfig: Readonly<Record<string, number>>): number {
+  const value = rankConfig[String(connectorId)];
   return typeof value === "number" && Number.isFinite(value) ? value : Number.POSITIVE_INFINITY;
 }
 
@@ -450,9 +605,10 @@ function parseMissingJson(json: string | null): PartialMissingEntry[] {
   try {
     const parsed = JSON.parse(json) as unknown;
     if (!Array.isArray(parsed)) return [];
-    const entries: PartialMissingEntry[] = [];
+    const dedup = new Map<string, PartialMissingEntry>();
     for (const item of parsed) {
       if (typeof item === "object" && item !== null && "bucket" in item && typeof item.bucket === "string") {
+        if (dedup.has(item.bucket)) continue;
         const rawErr = "error" in item ? item.error : null;
         const safeErr: SafeError =
           typeof rawErr === "object" && rawErr !== null && "code" in rawErr && "message" in rawErr
@@ -461,48 +617,142 @@ function parseMissingJson(json: string | null): PartialMissingEntry[] {
                 message: typeof rawErr.message === "string" ? rawErr.message : "",
               }
             : { code: "unknown-error", message: "" };
-        entries.push({ bucket: item.bucket, error: safeErr });
+        dedup.set(item.bucket, { bucket: item.bucket, error: safeErr });
       }
     }
-    return entries.sort((a, b) => compareStrings(a.bucket, b.bucket));
+    return Array.from(dedup.values()).sort((a, b) => compareStrings(a.bucket, b.bucket));
   } catch {
     return [];
   }
 }
 
-function parseWantedJson(json: string | null): InstrumentId[] {
-  if (!json) return [];
+function parseInstrumentIdArrayJson(json: string | null): InstrumentId[] | null {
+  if (json === null) return null;
   try {
     const parsed = JSON.parse(json) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1);
+    if (!Array.isArray(parsed)) return null;
+    return parsed.filter((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1);
   } catch {
-    return [];
+    return null;
   }
+}
+
+function normalizeConnectorCapabilityRank(raw: unknown): Readonly<Record<string, number>> {
+  if (raw === undefined) {
+    return {};
+  }
+  if (!isPlainRecord(raw)) {
+    throw new LedgerValidationError(
+      "viewKey.policy.connectorCapabilityRank must be a plain object mapping connector IDs to finite numbers",
+      "INVALID_CONNECTOR_RANK",
+      "viewKey.policy.connectorCapabilityRank",
+    );
+  }
+  const normalized: Record<string, number> = {};
+  const keys = Object.keys(raw).sort((a, b) => {
+    const numA = Number(a);
+    const numB = Number(b);
+    if (Number.isSafeInteger(numA) && Number.isSafeInteger(numB) && numA !== numB) {
+      return numA - numB;
+    }
+    return compareStrings(a, b);
+  });
+  for (const k of keys) {
+    if (!POSITIVE_INT_KEY_RE.test(k) || !Number.isSafeInteger(Number(k))) {
+      throw new LedgerValidationError(
+        `viewKey.policy.connectorCapabilityRank key must be a positive safe integer string, got '${k}'`,
+        "INVALID_CONNECTOR_RANK",
+        `viewKey.policy.connectorCapabilityRank.${k}`,
+      );
+    }
+    const val = raw[k];
+    if (typeof val !== "number" || !Number.isFinite(val)) {
+      throw new LedgerValidationError(
+        `viewKey.policy.connectorCapabilityRank['${k}'] must be a finite number, got '${String(val)}'`,
+        "INVALID_CONNECTOR_RANK",
+        `viewKey.policy.connectorCapabilityRank.${k}`,
+      );
+    }
+    normalized[k] = val;
+  }
+  return normalized;
 }
 
 function validateAndResolveViewKey(viewKey: ViewKey): ResolvedViewKey {
+  if (!isPlainRecord(viewKey)) {
+    throw new LedgerValidationError("viewKey must be a plain object", "INVALID_VIEW_KEY", "viewKey");
+  }
+
+  if (typeof viewKey.cutoff !== "string") {
+    throw new LedgerValidationError(
+      `viewKey.cutoff must be a valid Instant string, got '${String(viewKey.cutoff)}'`,
+      "INVALID_INSTANT",
+      "viewKey.cutoff",
+    );
+  }
   const cutoffParsed = parseInstant(viewKey.cutoff);
   if (!cutoffParsed.ok) {
-    throw new LedgerValidationError(`viewKey.cutoff must be a valid Instant, got '${String(viewKey.cutoff)}'`);
+    throw new LedgerValidationError(
+      `viewKey.cutoff must be a valid Instant, got '${String(viewKey.cutoff)}'`,
+      "INVALID_INSTANT",
+      "viewKey.cutoff",
+    );
   }
 
   let knownAt: Instant | null = null;
   if (viewKey.knownAt !== null) {
+    if (typeof viewKey.knownAt !== "string") {
+      throw new LedgerValidationError(
+        `viewKey.knownAt must be a valid Instant string or null, got '${String(viewKey.knownAt)}'`,
+        "INVALID_INSTANT",
+        "viewKey.knownAt",
+      );
+    }
     const knownAtParsed = parseInstant(viewKey.knownAt);
     if (!knownAtParsed.ok) {
-      throw new LedgerValidationError(`viewKey.knownAt must be a valid Instant or null, got '${String(viewKey.knownAt)}'`);
+      throw new LedgerValidationError(
+        `viewKey.knownAt must be a valid Instant or null, got '${String(viewKey.knownAt)}'`,
+        "INVALID_INSTANT",
+        "viewKey.knownAt",
+      );
     }
     knownAt = knownAtParsed.value;
   }
 
-  const { policy } = viewKey;
+  if (viewKey.mode !== undefined && viewKey.mode !== "day" && viewKey.mode !== "now") {
+    throw new LedgerValidationError(
+      `viewKey.mode must be 'day' or 'now', got '${String(viewKey.mode)}'`,
+      "INVALID_MODE",
+      "viewKey.mode",
+    );
+  }
+
+  if (viewKey.slot !== undefined && viewKey.slot !== null && typeof viewKey.slot !== "string") {
+    throw new LedgerValidationError(
+      `viewKey.slot must be a YYYY-MM-DD string, null, or omitted, got '${String(viewKey.slot)}'`,
+      "INVALID_SLOT",
+      "viewKey.slot",
+    );
+  }
+
+  const rawPolicy: unknown = viewKey.policy;
+  if (!isPlainRecord(rawPolicy)) {
+    throw new LedgerValidationError("viewKey.policy must be a plain object", "INVALID_POLICY", "viewKey.policy");
+  }
+  const policy = rawPolicy as ViewPolicy;
+
   if (policy.staleRule !== "market-calendar") {
-    throw new LedgerValidationError(`viewKey.policy.staleRule must be 'market-calendar', got '${String(policy.staleRule)}'`);
+    throw new LedgerValidationError(
+      `viewKey.policy.staleRule must be 'market-calendar', got '${String(policy.staleRule)}'`,
+      "INVALID_STALE_RULE",
+      "viewKey.policy.staleRule",
+    );
   }
   if (typeof policy.manualMaxAgeDays !== "number" || !Number.isFinite(policy.manualMaxAgeDays) || policy.manualMaxAgeDays < 0) {
     throw new LedgerValidationError(
       `viewKey.policy.manualMaxAgeDays must be a non-negative finite number, got '${String(policy.manualMaxAgeDays)}'`,
+      "INVALID_THRESHOLD",
+      "viewKey.policy.manualMaxAgeDays",
     );
   }
   if (
@@ -512,20 +762,58 @@ function validateAndResolveViewKey(viewKey: ViewKey): ResolvedViewKey {
   ) {
     throw new LedgerValidationError(
       `viewKey.policy.captureMaxAgeHours must be a non-negative finite number, got '${String(policy.captureMaxAgeHours)}'`,
+      "INVALID_THRESHOLD",
+      "viewKey.policy.captureMaxAgeHours",
+    );
+  }
+  if (typeof policy.display !== "string") {
+    throw new LedgerValidationError(
+      `viewKey.policy.display must be a valid Currency string, got '${String(policy.display)}'`,
+      "INVALID_CURRENCY",
+      "viewKey.policy.display",
     );
   }
   const displayParsed = parseCurrency(policy.display);
   if (!displayParsed.ok) {
-    throw new LedgerValidationError(`viewKey.policy.display must be a valid Currency, got '${String(policy.display)}'`);
+    throw new LedgerValidationError(
+      `viewKey.policy.display must be a valid Currency, got '${String(policy.display)}'`,
+      "INVALID_CURRENCY",
+      "viewKey.policy.display",
+    );
   }
-  const validDayTz = assertValidTimeZone(policy.dayTz);
 
-  const hiddenNormalized = Array.from(new Set(policy.hidden)).sort((a, b) => a - b);
-  for (const id of hiddenNormalized) {
-    if (!Number.isInteger(id) || id < 1) {
-      throw new LedgerValidationError(`viewKey.policy.hidden must contain positive integer AccountIds, got '${String(id)}'`);
+  let validDayTz: string;
+  try {
+    validDayTz = assertValidTimeZone(policy.dayTz, "viewKey.policy.dayTz");
+  } catch (err) {
+    if (err instanceof CalendarValidationError) {
+      throw new LedgerValidationError(err.message, "INVALID_TIMEZONE", "viewKey.policy.dayTz");
     }
+    throw err;
   }
+
+  if (!Array.isArray(policy.hidden)) {
+    throw new LedgerValidationError(
+      "viewKey.policy.hidden must be an array of positive safe integer AccountIds",
+      "INVALID_HIDDEN",
+      "viewKey.policy.hidden",
+    );
+  }
+  const hiddenSet = new Set<AccountId>();
+  for (let i = 0; i < policy.hidden.length; i += 1) {
+    const id = policy.hidden[i];
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+      throw new LedgerValidationError(
+        `viewKey.policy.hidden[${i}] must be a positive safe integer AccountId, got '${String(id)}'`,
+        "INVALID_HIDDEN",
+        `viewKey.policy.hidden[${i}]`,
+      );
+    }
+    hiddenSet.add(id);
+  }
+  const hiddenNormalized = Array.from(hiddenSet).sort((a, b) => a - b);
+
+  const normalizedRank = normalizeConnectorCapabilityRank(policy.connectorCapabilityRank);
 
   const cutoffLocalDate = instantToLocalDate(cutoffParsed.value, validDayTz);
 
@@ -533,21 +821,39 @@ function validateAndResolveViewKey(viewKey: ViewKey): ResolvedViewKey {
   let slot: string | null;
   if (viewKey.mode === "now") {
     if (viewKey.slot != null) {
-      throw new LedgerValidationError("viewKey.slot must be null or omitted when viewKey.mode is 'now'");
+      throw new LedgerValidationError(
+        "viewKey.slot must be null or omitted when viewKey.mode is 'now'",
+        "INVALID_SLOT",
+        "viewKey.slot",
+      );
     }
     mode = "now";
     slot = null;
   } else if (viewKey.mode === "day") {
     mode = "day";
     slot = viewKey.slot ?? cutoffLocalDate;
-    parseCalendarDate(slot);
+    try {
+      parseCalendarDate(slot, "viewKey.slot");
+    } catch (err) {
+      if (err instanceof CalendarValidationError) {
+        throw new LedgerValidationError(err.message, "INVALID_SLOT", "viewKey.slot");
+      }
+      throw err;
+    }
   } else if (viewKey.slot === null) {
     mode = "now";
     slot = null;
   } else if (typeof viewKey.slot === "string") {
     mode = "day";
     slot = viewKey.slot;
-    parseCalendarDate(slot);
+    try {
+      parseCalendarDate(slot, "viewKey.slot");
+    } catch (err) {
+      if (err instanceof CalendarValidationError) {
+        throw new LedgerValidationError(err.message, "INVALID_SLOT", "viewKey.slot");
+      }
+      throw err;
+    }
   } else {
     mode = "day";
     slot = cutoffLocalDate;
@@ -568,6 +874,7 @@ function validateAndResolveViewKey(viewKey: ViewKey): ResolvedViewKey {
       hidden: hiddenNormalized,
       display: displayParsed.value,
       dayTz: validDayTz,
+      connectorCapabilityRank: normalizedRank,
     },
   };
 }
@@ -577,10 +884,22 @@ function validateAndResolveViewKey(viewKey: ViewKey): ResolvedViewKey {
  * (or current latest when `knownAt` is `null`). Callers use this helper to snapshot `ViewPolicy.hidden`.
  */
 export function resolveHiddenAccountsAt(db: DatabaseSync, knownAt: Instant | null): AccountId[] {
+  assertDatabaseLike(db);
   if (knownAt !== null) {
+    if (typeof knownAt !== "string") {
+      throw new LedgerValidationError(
+        `knownAt must be a valid Instant string or null, got '${String(knownAt)}'`,
+        "INVALID_INSTANT",
+        "knownAt",
+      );
+    }
     const parsed = parseInstant(knownAt);
     if (!parsed.ok) {
-      throw new LedgerValidationError(`knownAt must be a valid Instant or null, got '${String(knownAt)}'`);
+      throw new LedgerValidationError(
+        `knownAt must be a valid Instant or null, got '${String(knownAt)}'`,
+        "INVALID_INSTANT",
+        "knownAt",
+      );
     }
   }
 
@@ -606,25 +925,24 @@ export function resolveHiddenAccountsAt(db: DatabaseSync, knownAt: Instant | nul
   return hidden.sort((a, b) => a - b);
 }
 
-function foldAccountCaptures(rawCaptures: readonly CaptureRow[]): FoldedCapture[] {
+/**
+ * Pre-filters `knownAt`-visible captures by fact-time (`cutoff`) and slot eligibility BEFORE folding `supersedes` chains,
+ * so a post-`cutoff` correction never collapses and hides an eligible pre-`cutoff` capture.
+ */
+function foldAccountCaptures(
+  rawCaptures: readonly CaptureRow[],
+  mode: ViewMode,
+  targetSlot: string | null,
+  cutoff: Instant,
+): FoldedCapture[] {
   const byId = new Map<number, CaptureRow>();
   for (const cap of rawCaptures) {
     byId.set(cap.id, cap);
   }
 
-  const supersededIds = new Set<number>();
+  // First derive inherited root slot & runId for every knownAt-visible capture
+  const rootMeta = new Map<number, { readonly effectiveSlot: string | null; readonly effectiveRunId: RunId | null }>();
   for (const cap of rawCaptures) {
-    if (cap.supersedes !== null && byId.has(cap.supersedes)) {
-      supersededIds.add(cap.supersedes);
-    }
-  }
-
-  const folded: FoldedCapture[] = [];
-  for (const cap of rawCaptures) {
-    if (supersededIds.has(cap.id)) continue;
-
-    // Walk back to the root of the visible supersedes chain to inherit slot and run metadata
-    // (correction captures have slot = NULL and run_id = NULL by schema trigger).
     let root = cap;
     const visited = new Set<number>([root.id]);
     while (root.supersedes !== null) {
@@ -633,14 +951,56 @@ function foldAccountCaptures(rawCaptures: readonly CaptureRow[]): FoldedCapture[
       visited.add(parent.id);
       root = parent;
     }
+    rootMeta.set(cap.id, {
+      effectiveSlot: cap.slot ?? root.slot,
+      effectiveRunId: cap.run_id ?? root.run_id,
+    });
+  }
 
+  // Filter candidates by fact-time & slot eligibility BEFORE folding supersedes
+  const eligible = new Map<number, CaptureRow>();
+  for (const cap of rawCaptures) {
+    const meta = rootMeta.get(cap.id);
+    const effSlot = meta?.effectiveSlot ?? null;
+    if (mode === "now") {
+      if (cap.as_of <= cutoff) {
+        eligible.set(cap.id, cap);
+      }
+    } else if (targetSlot !== null) {
+      if (effSlot === targetSlot) {
+        eligible.set(cap.id, cap);
+      } else if (cap.as_of <= cutoff && (effSlot === null || effSlot < targetSlot)) {
+        eligible.set(cap.id, cap);
+      }
+    }
+  }
+
+  // Fold supersedes strictly within the eligible set (walking through any ineligible intermediate hops)
+  const supersededIds = new Set<number>();
+  for (const cap of eligible.values()) {
+    let cur = cap.supersedes;
+    const visited = new Set<number>([cap.id]);
+    while (cur !== null && !visited.has(cur)) {
+      visited.add(cur);
+      if (eligible.has(cur)) {
+        supersededIds.add(cur);
+      }
+      const parent = byId.get(cur);
+      cur = parent ? parent.supersedes : null;
+    }
+  }
+
+  const folded: FoldedCapture[] = [];
+  for (const cap of eligible.values()) {
+    if (supersededIds.has(cap.id)) continue;
+    const meta = rootMeta.get(cap.id);
     folded.push({
       id: cap.id,
       accountId: cap.account_id,
       asOf: cap.as_of,
       recordedAt: cap.recorded_at,
-      effectiveSlot: cap.slot ?? root.slot,
-      effectiveRunId: cap.run_id ?? root.run_id,
+      effectiveSlot: meta?.effectiveSlot ?? null,
+      effectiveRunId: meta?.effectiveRunId ?? null,
       sourceAsOf: cap.source_as_of,
       status: cap.status,
       missing: cap.status === "partial" ? parseMissingJson(cap.missing_json) : [],
@@ -651,17 +1011,6 @@ function foldAccountCaptures(rawCaptures: readonly CaptureRow[]): FoldedCapture[
   return folded.sort(compareCapturesDesc);
 }
 
-function applyCorporateActionRatio(qty: Decimal, ratioNum: Decimal, ratioDen: Decimal): Decimal {
-  const numerator = mulDecimal(qty, ratioNum);
-  const exact = divDecimal(numerator, ratioDen, { scale: DIVISION_SCALE, rounding: "half-even", trapInexact: true });
-  if (exact.ok) return exact.value;
-  const rounded = divDecimal(numerator, ratioDen, { scale: DIVISION_SCALE, rounding: "half-even", trapInexact: false });
-  if (!rounded.ok) {
-    throw new LedgerValidationError(`corporate_action ratio division failed: ${rounded.error.message}`);
-  }
-  return rounded.value;
-}
-
 function convertUsdToDisplay(usd: Usd, displayCurrency: Currency, displayFxRate: Decimal | null): Money | null {
   if (displayCurrency === USD_CURRENCY) {
     return { amount: usd, currency: USD_CURRENCY };
@@ -669,13 +1018,20 @@ function convertUsdToDisplay(usd: Usd, displayCurrency: Currency, displayFxRate:
   if (displayFxRate === null || compareDecimal(displayFxRate, ZERO_DECIMAL) <= 0) {
     return null;
   }
-  const exact = divDecimal(usd, displayFxRate, { scale: DIVISION_SCALE, rounding: "half-even", trapInexact: true });
-  if (exact.ok) {
-    return { amount: exact.value, currency: displayCurrency };
+  const amount = rationalToDecimal(divRational(decimalToRational(usd), decimalToRational(displayFxRate)));
+  return { amount, currency: displayCurrency };
+}
+
+function computePositionDisplay(
+  localValue: Money,
+  posUsd: Usd,
+  displayCurrency: Currency,
+  displayFxRate: Decimal | null,
+): Money | null {
+  if (localValue.currency === displayCurrency) {
+    return localValue;
   }
-  const rounded = divDecimal(usd, displayFxRate, { scale: DIVISION_SCALE, rounding: "half-even", trapInexact: false });
-  if (!rounded.ok) return null;
-  return { amount: rounded.value, currency: displayCurrency };
+  return convertUsdToDisplay(posUsd, displayCurrency, displayFxRate);
 }
 
 function gapSortKey(gap: Gap): string {
@@ -715,22 +1071,58 @@ function makePlaceholders(count: number): string {
  * Pure read-only bitemporal portfolio valuation engine (04 §2, §7, §8 C/J/L/O).
  * Executes only SELECT queries and works identically on both writer and `mode=ro` reader connections.
  */
-export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: HoldingsAtOptions): HoldingsView {
+export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
+  assertDatabaseLike(db);
   const key = validateAndResolveViewKey(viewKey);
   const { cutoff, knownAt, mode, slot: targetSlot, viewLocalDate, policy } = key;
   const hiddenSet = new Set<AccountId>(policy.hidden);
   const cutoffMs = Date.parse(cutoff);
-  const rankConfig = options?.connectorCapabilityRank;
+  const rankConfig = policy.connectorCapabilityRank;
 
-  // 1. Visible accounts created at or before cutoff, excluding policy.hidden
-  const rawAccounts = db
-    .prepare(
-      "SELECT id, source_kind, connector_id, external_key, label, created_at FROM account WHERE created_at <= ? ORDER BY id ASC",
-    )
-    .all(cutoff) as AccountRow[];
+  // 1. Visible accounts: created_at <= cutoff AND (when knownAt !== null) created_at <= knownAt, excluding policy.hidden
+  const rawAccounts = (
+    knownAt !== null
+      ? db
+          .prepare(
+            "SELECT id, source_kind, connector_id, external_key, label, created_at FROM account WHERE created_at <= ? AND created_at <= ? ORDER BY id ASC",
+          )
+          .all(cutoff, knownAt)
+      : db
+          .prepare(
+            "SELECT id, source_kind, connector_id, external_key, label, created_at FROM account WHERE created_at <= ? ORDER BY id ASC",
+          )
+          .all(cutoff)
+  ) as AccountRow[];
   const visibleAccounts = rawAccounts.filter((acct) => !hiddenSet.has(acct.id));
 
-  // 2. Visible runs (started_at <= knownAt when knownAt is fixed)
+  // Resolve historical account labels at knownAt via append-only account_label_history
+  const resolvedAccountLabels = new Map<AccountId, string>();
+  if (visibleAccounts.length > 0) {
+    if (knownAt !== null) {
+      const acctIds = visibleAccounts.map((a) => a.id);
+      const placeholders = makePlaceholders(acctIds.length);
+      const labelRows = db
+        .prepare(
+          `SELECT account_id, recorded_at, label
+           FROM account_label_history
+           WHERE account_id IN (${placeholders}) AND recorded_at <= ?
+           ORDER BY account_id ASC, recorded_at DESC`,
+        )
+        .all(...acctIds, knownAt) as Array<{ account_id: number; recorded_at: string; label: string }>;
+      for (const row of labelRows) {
+        if (!resolvedAccountLabels.has(row.account_id)) {
+          resolvedAccountLabels.set(row.account_id, row.label);
+        }
+      }
+    }
+    for (const acct of visibleAccounts) {
+      if (!resolvedAccountLabels.has(acct.id)) {
+        resolvedAccountLabels.set(acct.id, acct.label);
+      }
+    }
+  }
+
+  // 2. Visible runs (started_at <= knownAt when knownAt is fixed; no exemption for state = 'missed')
   const rawRuns = (
     knownAt !== null
       ? db
@@ -753,30 +1145,39 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
   }
 
   function effectiveRunState(run: RunRow): RunState {
-    if (knownAt !== null && run.state !== "missed" && run.ended_at !== null && run.ended_at > knownAt) {
+    if (knownAt !== null && run.ended_at !== null && run.ended_at > knownAt) {
       return "running";
     }
     return run.state;
   }
 
-  // Find latest missed/failed scheduled/catch-up run for targetSlot (if any)
-  let latestFailedOrMissedSlotRun: { readonly runId: RunId; readonly reason: "run-missed" | "run-failed" } | null = null;
+  // Inspect scheduled/catch-up runs for targetSlot (bitemporal)
+  let slotDRunOutcome:
+    | { readonly kind: "in-progress" }
+    | { readonly kind: "missed"; readonly runId: RunId | null; readonly reason: "run-missed" | "run-failed" | "no-run" } = {
+    kind: "missed",
+    runId: null,
+    reason: "no-run",
+  };
   if (mode === "day" && targetSlot !== null && slotDRuns.length > 0) {
     const sortedSlotRuns = [...slotDRuns].sort((a, b) => {
       const startDiff = compareStrings(b.started_at, a.started_at);
       if (startDiff !== 0) return startDiff;
       return b.id - a.id;
     });
-    for (const run of sortedSlotRuns) {
-      const st = effectiveRunState(run);
-      if (st === "missed") {
-        latestFailedOrMissedSlotRun = { runId: run.id, reason: "run-missed" };
-        break;
-      }
-      if (st === "failed" || st === "abandoned") {
-        latestFailedOrMissedSlotRun = { runId: run.id, reason: "run-failed" };
-        break;
-      }
+    const states = sortedSlotRuns.map((r) => ({ run: r, state: effectiveRunState(r) }));
+    const missedRun = states.find((s) => s.state === "missed");
+    const failedRun = states.find((s) => s.state === "failed" || s.state === "abandoned");
+    const runningRun = states.find((s) => s.state === "running");
+
+    if (missedRun) {
+      slotDRunOutcome = { kind: "missed", runId: missedRun.run.id, reason: "run-missed" };
+    } else if (failedRun) {
+      slotDRunOutcome = { kind: "missed", runId: failedRun.run.id, reason: "run-failed" };
+    } else if (runningRun) {
+      slotDRunOutcome = { kind: "in-progress" };
+    } else {
+      slotDRunOutcome = { kind: "missed", runId: null, reason: "no-run" };
     }
   }
 
@@ -812,19 +1213,19 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
   const emittedSuspectedCa = new Set<string>();
   let viewIncomplete = false;
 
-  // 4. Select per-account captures & collect which captureIds need position lines loaded
-  type AccountSelection = {
+  // 4. First pass: fold eligible captures per account & determine candidate captures whose lines must be loaded
+  type PreAccountSelection = {
     readonly account: AccountRow;
     readonly accountSource: AccountSource;
     readonly status: AccountHoldingsStatus;
     readonly dataCapture: FoldedCapture | null;
     readonly latestAttemptCapture: FoldedCapture | null;
     readonly catchUp: boolean;
-    readonly partialBucketSources: ReadonlyMap<string, FoldedCapture | null>;
+    readonly olderPartialCandidates: readonly FoldedCapture[];
     readonly accountIncomplete: boolean;
   };
 
-  const accountSelections: AccountSelection[] = [];
+  const preSelections: PreAccountSelection[] = [];
   const captureIdsToLoadLines = new Set<CaptureId>();
 
   for (const acct of visibleAccounts) {
@@ -837,20 +1238,16 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
           }
         : { kind: "manual" };
 
-    const folded = foldAccountCaptures(capturesByAccount.get(acct.id) ?? []);
+    const folded = foldAccountCaptures(capturesByAccount.get(acct.id) ?? [], mode, targetSlot, cutoff);
     let dataCapture: FoldedCapture | null = null;
     let latestAttemptCapture: FoldedCapture | null = null;
     let status: AccountHoldingsStatus = "never-captured";
     let accountIncomplete = false;
-
-    // Eligible captures for fallback and partial bucket history
     let eligibleHistorical: FoldedCapture[];
 
     if (mode === "day" && targetSlot !== null) {
       const slotDChains = folded.filter((c) => c.effectiveSlot === targetSlot);
-      const fallbackPool = folded.filter(
-        (c) => (c.effectiveSlot !== null && c.effectiveSlot < targetSlot) || (c.effectiveSlot === null && c.asOf <= cutoff),
-      );
+      const fallbackPool = folded.filter((c) => c.effectiveSlot !== targetSlot);
       eligibleHistorical = [...slotDChains, ...fallbackPool].sort(compareCapturesDesc);
 
       const latestSlotD = slotDChains[0] ?? null;
@@ -860,11 +1257,11 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
           dataCapture = latestSlotD;
           status = latestSlotD.status;
         } else {
-          // Latest slot = D capture failed: never treat as 0; emit source-failed + missed-slot and fall back
-          const fallbackValid =
-            fallbackPool.find((c) => c.status === "ok" || c.status === "partial") ??
-            slotDChains.find((c) => c.status === "ok" || c.status === "partial") ??
-            null;
+          // §8-C: Latest slot = D attempt failed -> prefer usable ok/partial within slot = D BEFORE falling back to D-1
+          const sameSlotUsable = slotDChains.find((c) => c.status === "ok" || c.status === "partial") ?? null;
+          const historicalUsable = fallbackPool.find((c) => c.status === "ok" || c.status === "partial") ?? null;
+          const fallbackValid = sameSlotUsable ?? historicalUsable ?? null;
+
           gaps.push({
             kind: "source-failed",
             accountId: acct.id,
@@ -872,32 +1269,41 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             error: latestSlotD.error ?? { code: "capture-failed", message: "" },
             carriedForwardCaptureId: fallbackValid?.id ?? null,
           });
-          gaps.push({
-            kind: "missed-slot",
-            accountId: acct.id,
-            slot: targetSlot,
-            runId: latestSlotD.effectiveRunId,
-            reason: "capture-failed",
-          });
-          if (fallbackValid !== null) {
-            dataCapture = fallbackValid;
+          accountIncomplete = true;
+          viewIncomplete = true;
+
+          if (sameSlotUsable === null) {
+            gaps.push({
+              kind: "missed-slot",
+              accountId: acct.id,
+              slot: targetSlot,
+              runId: latestSlotD.effectiveRunId,
+              reason: "capture-failed",
+            });
+          }
+
+          if (sameSlotUsable !== null) {
+            dataCapture = sameSlotUsable;
+            status = sameSlotUsable.status === "partial" ? "partial" : "ok";
+          } else if (historicalUsable !== null) {
+            dataCapture = historicalUsable;
             status = "carried-forward";
           } else {
             status = "failed-no-history";
-            accountIncomplete = true;
-            viewIncomplete = true;
           }
         }
       } else {
         // No capture for slot = D
-        if (acct.source_kind === "connector" && latestFailedOrMissedSlotRun !== null) {
+        if (acct.source_kind === "connector" && slotDRunOutcome.kind === "missed") {
           gaps.push({
             kind: "missed-slot",
             accountId: acct.id,
             slot: targetSlot,
-            runId: latestFailedOrMissedSlotRun.runId,
-            reason: latestFailedOrMissedSlotRun.reason,
+            runId: slotDRunOutcome.runId,
+            reason: slotDRunOutcome.reason,
           });
+          accountIncomplete = true;
+          viewIncomplete = true;
         }
 
         const latestFallback = fallbackPool[0] ?? null;
@@ -917,13 +1323,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
               error: latestFallback.error ?? { code: "capture-failed", message: "" },
               carriedForwardCaptureId: fallbackValid?.id ?? null,
             });
+            accountIncomplete = true;
+            viewIncomplete = true;
             if (fallbackValid !== null) {
               dataCapture = fallbackValid;
               status = "carried-forward";
             } else {
               status = "failed-no-history";
-              accountIncomplete = true;
-              viewIncomplete = true;
             }
           } else {
             dataCapture = latestFallback;
@@ -932,8 +1338,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
         }
       }
     } else {
-      // mode === "now": all captures with asOf <= cutoff regardless of slot
-      eligibleHistorical = folded.filter((c) => c.asOf <= cutoff);
+      // mode === "now": folded already filtered to as_of <= cutoff
+      eligibleHistorical = folded;
       const latestNow = eligibleHistorical[0] ?? null;
       if (latestNow === null) {
         gaps.push({ kind: "never-captured", accountId: acct.id });
@@ -951,13 +1357,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             error: latestNow.error ?? { code: "capture-failed", message: "" },
             carriedForwardCaptureId: fallbackValid?.id ?? null,
           });
+          accountIncomplete = true;
+          viewIncomplete = true;
           if (fallbackValid !== null) {
             dataCapture = fallbackValid;
             status = "carried-forward";
           } else {
             status = "failed-no-history";
-            accountIncomplete = true;
-            viewIncomplete = true;
           }
         } else {
           dataCapture = latestNow;
@@ -966,60 +1372,29 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
       }
     }
 
-    // Check snapshot staleness (capture-old) against the latest usable snapshot (`dataCapture`, 04 §7)
-    const ageReferenceCapture = dataCapture;
-    if (ageReferenceCapture !== null) {
-      const ageMs = cutoffMs - Date.parse(ageReferenceCapture.asOf);
-      if (acct.source_kind === "manual") {
-        if (ageMs > policy.manualMaxAgeDays * MS_PER_DAY) {
-          gaps.push({
-            kind: "capture-old",
-            accountId: acct.id,
-            captureId: ageReferenceCapture.id,
-            sourceKind: "manual",
-            lastAsOf: ageReferenceCapture.asOf,
-            maxAgeHours: policy.manualMaxAgeDays * 24,
-          });
-        }
-      } else if (ageMs > policy.captureMaxAgeHours * MS_PER_HOUR) {
-        gaps.push({
-          kind: "capture-old",
-          accountId: acct.id,
-          captureId: ageReferenceCapture.id,
-          sourceKind: "connector",
-          lastAsOf: ageReferenceCapture.asOf,
-          maxAgeHours: policy.captureMaxAgeHours,
-        });
-      }
-    }
-
-    // Resolve partial missing buckets via historical carry-forward
-    const partialBucketSources = new Map<string, FoldedCapture | null>();
+    let olderPartialCandidates: FoldedCapture[] = [];
     if (dataCapture !== null) {
       captureIdsToLoadLines.add(dataCapture.id);
       if (dataCapture.status === "partial") {
-        const olderCandidates = eligibleHistorical.filter(
+        // Order candidates: same-slot older usable captures first, then historical usable captures, each newest-first
+        const sameSlotOlder = eligibleHistorical.filter(
           (c) =>
-            c.id !== dataCapture.id && (c.status === "ok" || c.status === "partial") && compareCapturesDesc(dataCapture, c) < 0,
+            c.id !== dataCapture.id &&
+            dataCapture.effectiveSlot !== null &&
+            c.effectiveSlot === dataCapture.effectiveSlot &&
+            (c.status === "ok" || c.status === "partial") &&
+            compareCapturesDesc(dataCapture, c) < 0,
         );
-        for (const missingEntry of dataCapture.missing) {
-          const donor =
-            olderCandidates.find((c) => c.status === "ok" || !c.missing.some((m) => m.bucket === missingEntry.bucket)) ?? null;
-          partialBucketSources.set(missingEntry.bucket, donor);
-          gaps.push({
-            kind: "source-partial",
-            accountId: acct.id,
-            captureId: dataCapture.id,
-            bucket: missingEntry.bucket,
-            error: missingEntry.error,
-            carriedForwardCaptureId: donor?.id ?? null,
-          });
-          if (donor !== null) {
-            captureIdsToLoadLines.add(donor.id);
-          } else {
-            accountIncomplete = true;
-            viewIncomplete = true;
-          }
+        const otherOlder = eligibleHistorical.filter(
+          (c) =>
+            c.id !== dataCapture.id &&
+            (dataCapture.effectiveSlot === null || c.effectiveSlot !== dataCapture.effectiveSlot) &&
+            (c.status === "ok" || c.status === "partial") &&
+            compareCapturesDesc(dataCapture, c) < 0,
+        );
+        olderPartialCandidates = [...sameSlotOlder, ...otherOlder];
+        for (const cand of olderPartialCandidates) {
+          captureIdsToLoadLines.add(cand.id);
         }
       }
     }
@@ -1027,19 +1402,19 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     const rootRun = dataCapture?.effectiveRunId != null ? (runById.get(dataCapture.effectiveRunId) ?? null) : null;
     const catchUp = rootRun?.trigger_kind === "catch-up";
 
-    accountSelections.push({
+    preSelections.push({
       account: acct,
       accountSource,
       status,
       dataCapture,
       latestAttemptCapture,
       catchUp,
-      partialBucketSources,
+      olderPartialCandidates,
       accountIncomplete,
     });
   }
 
-  // 5. Batch-load position_line rows for all needed captures
+  // 5. Batch-load position_line rows for all needed captures (including partial donor candidates)
   const linesByCapture = new Map<CaptureId, PositionLineRow[]>();
   if (captureIdsToLoadLines.size > 0) {
     const capIds = Array.from(captureIdsToLoadLines).sort((a, b) => a - b);
@@ -1057,6 +1432,109 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
       if (list) list.push(row);
       else linesByCapture.set(row.capture_id, [row]);
     }
+  }
+
+  // Second pass: resolve partial buckets (requiring actual evidence of bucket existence in donor) and check capture-old
+  type AccountSelection = {
+    readonly account: AccountRow;
+    readonly accountSource: AccountSource;
+    readonly status: AccountHoldingsStatus;
+    readonly dataCapture: FoldedCapture | null;
+    readonly latestAttemptCapture: FoldedCapture | null;
+    readonly catchUp: boolean;
+    readonly partialBucketSources: ReadonlyMap<string, FoldedCapture | null>;
+    readonly accountIncomplete: boolean;
+  };
+
+  const accountSelections: AccountSelection[] = [];
+
+  for (const pre of preSelections) {
+    const acct = pre.account;
+    let accountIncomplete = pre.accountIncomplete;
+    const partialBucketSources = new Map<string, FoldedCapture | null>();
+    const emittedCaptureOldIds = new Set<CaptureId>();
+
+    const checkCaptureAge = (cap: FoldedCapture): void => {
+      if (emittedCaptureOldIds.has(cap.id)) return;
+      const ageMs = cutoffMs - Date.parse(cap.asOf);
+      if (acct.source_kind === "manual") {
+        if (ageMs > policy.manualMaxAgeDays * MS_PER_DAY) {
+          emittedCaptureOldIds.add(cap.id);
+          gaps.push({
+            kind: "capture-old",
+            accountId: acct.id,
+            captureId: cap.id,
+            sourceKind: "manual",
+            lastAsOf: cap.asOf,
+            maxAgeHours: policy.manualMaxAgeDays * 24,
+          });
+          accountIncomplete = true;
+          viewIncomplete = true;
+        }
+      } else if (ageMs > policy.captureMaxAgeHours * MS_PER_HOUR) {
+        emittedCaptureOldIds.add(cap.id);
+        gaps.push({
+          kind: "capture-old",
+          accountId: acct.id,
+          captureId: cap.id,
+          sourceKind: "connector",
+          lastAsOf: cap.asOf,
+          maxAgeHours: policy.captureMaxAgeHours,
+        });
+        accountIncomplete = true;
+        viewIncomplete = true;
+      }
+    };
+
+    if (pre.dataCapture !== null) {
+      checkCaptureAge(pre.dataCapture);
+
+      if (pre.dataCapture.status === "partial") {
+        for (const missingEntry of pre.dataCapture.missing) {
+          // A candidate donor is valid ONLY if it was not itself missing that bucket AND actually contains lines for that bucket
+          // (never fabricate 0 for a bucket never observed in any historical capture).
+          const donor =
+            pre.olderPartialCandidates.find((c) => {
+              if (c.status === "partial" && c.missing.some((m) => m.bucket === missingEntry.bucket)) {
+                return false;
+              }
+              const candLines = linesByCapture.get(c.id) ?? [];
+              return candLines.some((l) => l.bucket === missingEntry.bucket);
+            }) ?? null;
+
+          partialBucketSources.set(missingEntry.bucket, donor);
+          gaps.push({
+            kind: "source-partial",
+            accountId: acct.id,
+            captureId: pre.dataCapture.id,
+            bucket: missingEntry.bucket,
+            error: missingEntry.error,
+            carriedForwardCaptureId: donor?.id ?? null,
+          });
+          accountIncomplete = true;
+          viewIncomplete = true;
+
+          if (donor !== null) {
+            checkCaptureAge(donor);
+          }
+        }
+      }
+    } else if (pre.latestAttemptCapture !== null) {
+      // Only failed attempts exist: check latestAttemptCapture so a recent failed attempt does NOT falsely emit capture-old,
+      // while a stopped connector whose latest attempt is older than captureMaxAgeHours DOES emit capture-old.
+      checkCaptureAge(pre.latestAttemptCapture);
+    }
+
+    accountSelections.push({
+      account: acct,
+      accountSource: pre.accountSource,
+      status: pre.status,
+      dataCapture: pre.dataCapture,
+      latestAttemptCapture: pre.latestAttemptCapture,
+      catchUp: pre.catchUp,
+      partialBucketSources,
+      accountIncomplete,
+    });
   }
 
   // Build effective lines per account
@@ -1148,24 +1626,23 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     }
   }
 
-  // 7. Batch-load instruments (all bound held instruments + all cash instruments for FX)
+  // 7. Batch-load instruments (all bound held instruments + ALL cash instruments for anti-shadowing FX)
   const heldInstrumentIds = new Set<InstrumentId>();
   for (const instId of resolvedAliasToInstrument.values()) {
     if (instId !== null) heldInstrumentIds.add(instId);
   }
 
   const instrumentById = new Map<InstrumentId, InstrumentRow>();
-  const cashInstrumentByCurrency = new Map<Currency, InstrumentRow>();
+  const cashInstrumentsByCurrency = new Map<Currency, InstrumentRow[]>();
 
   const cashRows = db
     .prepare("SELECT id, class, symbol, venue, market, currency, name FROM instrument WHERE class = 'cash' ORDER BY id ASC")
     .all() as InstrumentRow[];
   for (const row of cashRows) {
     instrumentById.set(row.id, row);
-    const existing = cashInstrumentByCurrency.get(row.currency);
-    if (!existing || (row.symbol === row.currency && existing.symbol !== row.currency)) {
-      cashInstrumentByCurrency.set(row.currency, row);
-    }
+    const list = cashInstrumentsByCurrency.get(row.currency);
+    if (list) list.push(row);
+    else cashInstrumentsByCurrency.set(row.currency, [row]);
   }
 
   const missingInstIds = Array.from(heldInstrumentIds)
@@ -1181,10 +1658,39 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     }
   }
 
-  // 8. Batch-load price_point for all relevant instruments (held + cash instruments)
+  // Resolve historical instrument names at knownAt via append-only instrument_name_history
+  const resolvedInstrumentNames = new Map<InstrumentId, string>();
+  if (instrumentById.size > 0) {
+    if (knownAt !== null) {
+      const allInstIds = Array.from(instrumentById.keys()).sort((a, b) => a - b);
+      const placeholders = makePlaceholders(allInstIds.length);
+      const nameRows = db
+        .prepare(
+          `SELECT instrument_id, recorded_at, name
+           FROM instrument_name_history
+           WHERE instrument_id IN (${placeholders}) AND recorded_at <= ?
+           ORDER BY instrument_id ASC, recorded_at DESC`,
+        )
+        .all(...allInstIds, knownAt) as Array<{ instrument_id: number; recorded_at: string; name: string }>;
+      for (const row of nameRows) {
+        if (!resolvedInstrumentNames.has(row.instrument_id)) {
+          resolvedInstrumentNames.set(row.instrument_id, row.name);
+        }
+      }
+    }
+    for (const [id, inst] of instrumentById) {
+      if (!resolvedInstrumentNames.has(id)) {
+        resolvedInstrumentNames.set(id, inst.name);
+      }
+    }
+  }
+
+  // 8. Batch-load price_point for all relevant instruments (held + ALL cash instruments)
   const priceInstrumentIds = new Set<InstrumentId>(heldInstrumentIds);
-  for (const cashInst of cashInstrumentByCurrency.values()) {
-    priceInstrumentIds.add(cashInst.id);
+  for (const cashList of cashInstrumentsByCurrency.values()) {
+    for (const cashInst of cashList) {
+      priceInstrumentIds.add(cashInst.id);
+    }
   }
 
   const rawPricesByInstrument = new Map<InstrumentId, PricePointRow[]>();
@@ -1262,48 +1768,98 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     return series.length > 0 ? (series[series.length - 1] ?? null) : null;
   }
 
-  // 9. Batch-load failed price_fetch rows (at <= cutoff AND at <= knownAt)
-  const failedFetchesByInstrument = new Map<
-    InstrumentId,
-    Array<{ readonly id: PriceFetchId; readonly at: Instant; readonly error: SafeError }>
-  >();
+  // 9. Batch-load bitemporal price_fetch rows: COALESCE(recorded_at, at) <= knownAt AND at <= cutoff
+  type FailedFetchEntry = {
+    readonly id: PriceFetchId;
+    readonly connectorId: number;
+    readonly at: Instant;
+    readonly error: SafeError;
+  };
+  type OkFetchEntry = {
+    readonly id: PriceFetchId;
+    readonly connectorId: number;
+    readonly at: Instant;
+    readonly gotInstruments: readonly InstrumentId[] | null;
+  };
+
+  const failedFetchesByInstrument = new Map<InstrumentId, FailedFetchEntry[]>();
+  const okFetches: OkFetchEntry[] = [];
   {
     const sql =
       knownAt !== null
-        ? "SELECT id, connector_id, at, error_json, wanted_json FROM price_fetch WHERE status = 'failed' AND at <= ? AND at <= ? ORDER BY at DESC, id DESC"
-        : "SELECT id, connector_id, at, error_json, wanted_json FROM price_fetch WHERE status = 'failed' AND at <= ? ORDER BY at DESC, id DESC";
+        ? `SELECT id, connector_id, at, recorded_at, status, error_json, wanted_json, got_instruments_json
+           FROM price_fetch
+           WHERE at <= ? AND COALESCE(recorded_at, at) <= ?
+           ORDER BY at DESC, id DESC`
+        : `SELECT id, connector_id, at, recorded_at, status, error_json, wanted_json, got_instruments_json
+           FROM price_fetch
+           WHERE at <= ?
+           ORDER BY at DESC, id DESC`;
     const rows = (knownAt !== null ? db.prepare(sql).all(cutoff, knownAt) : db.prepare(sql).all(cutoff)) as PriceFetchRow[];
 
     for (const row of rows) {
-      const wanted = parseWantedJson(row.wanted_json);
-      if (wanted.length === 0) continue;
-      const error = parseSafeErrorJson(row.error_json);
-      for (const instId of wanted) {
-        const list = failedFetchesByInstrument.get(instId);
-        const item = { id: row.id, at: row.at, error };
-        if (list) list.push(item);
-        else failedFetchesByInstrument.set(instId, [item]);
+      if (row.status === "failed") {
+        const wanted = parseInstrumentIdArrayJson(row.wanted_json) ?? [];
+        if (wanted.length === 0) continue;
+        const error = parseSafeErrorJson(row.error_json);
+        for (const instId of wanted) {
+          const list = failedFetchesByInstrument.get(instId);
+          const item: FailedFetchEntry = { id: row.id, connectorId: row.connector_id, at: row.at, error };
+          if (list) list.push(item);
+          else failedFetchesByInstrument.set(instId, [item]);
+        }
+      } else {
+        okFetches.push({
+          id: row.id,
+          connectorId: row.connector_id,
+          at: row.at,
+          gotInstruments: parseInstrumentIdArrayJson(row.got_instruments_json),
+        });
       }
     }
   }
 
-  function checkPriceFetchFailure(instrumentId: InstrumentId, latestPriceAsOf: Instant | null): void {
-    if (emittedPriceFetchFailed.has(instrumentId)) return;
+  function checkPriceFetchFailure(instrumentId: InstrumentId): boolean {
+    if (emittedPriceFetchFailed.has(instrumentId)) return true;
     const failures = failedFetchesByInstrument.get(instrumentId);
-    if (!failures || failures.length === 0) return;
-    const relevant = failures.find((f) => latestPriceAsOf === null || f.at > latestPriceAsOf);
-    if (!relevant) return;
+    if (!failures || failures.length === 0) return false;
+
+    const latestFailed = failures[0];
+    if (!latestFailed) return false;
+
+    const rawPoints = rawPricesByInstrument.get(instrumentId) ?? [];
+
+    // 1) Recovered if any visible price_point for this instrument was recorded AFTER failedFetch.at
+    const recoveredByPricePoint = rawPoints.some((pp) => pp.recorded_at > latestFailed.at);
+    if (recoveredByPricePoint) return false;
+
+    // 2) Recovered if a newer visible ok price_fetch explicitly includes this instrument in got_instruments_json,
+    // or (for legacy rows without got_instruments_json) a same-connector ok fetch at/after failure with a matching price_point recorded_at >= okFetch.at
+    const recoveredByOkFetch = okFetches.some((okFetch) => {
+      const isAfterFailure = okFetch.at > latestFailed.at || (okFetch.at === latestFailed.at && okFetch.id > latestFailed.id);
+      if (!isAfterFailure) return false;
+      if (okFetch.gotInstruments !== null) {
+        return okFetch.gotInstruments.includes(instrumentId);
+      }
+      if (okFetch.connectorId !== latestFailed.connectorId) return false;
+      return rawPoints.some((pp) => pp.connector_id === okFetch.connectorId && pp.recorded_at >= okFetch.at);
+    });
+    if (recoveredByOkFetch) return false;
+
     emittedPriceFetchFailed.add(instrumentId);
     gaps.push({
       kind: "price-fetch-failed",
       instrumentId,
-      priceFetchId: relevant.id,
-      at: relevant.at,
-      error: relevant.error,
+      priceFetchId: latestFailed.id,
+      at: latestFailed.at,
+      error: latestFailed.error,
     });
+    viewIncomplete = true;
+    return true;
   }
 
   function recordStalePrice(instrument: InstrumentRow, lastAsOf: Instant): void {
+    viewIncomplete = true;
     if (emittedStalePrice.has(instrument.id)) return;
     emittedStalePrice.add(instrument.id);
     gaps.push({
@@ -1332,40 +1888,94 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
   }
 
   type ResolvedFx =
-    | { readonly ok: true; readonly rate: Decimal; readonly fx: PricePointRecord | "base"; readonly stale: boolean }
+    | {
+        readonly ok: true;
+        readonly rate: Decimal;
+        readonly fx: PricePointRecord | "base";
+        readonly instrumentId: InstrumentId | null;
+        readonly stale: boolean;
+        readonly fetchFailed: boolean;
+      }
     | { readonly ok: false };
 
+  /**
+   * Anti-shadowing FX resolver shared by non-USD cash holdings, position-to-USD, and display currency conversion.
+   * Only considers cash instruments of `currency` that have a visible positive `price_point` (`as_of <= cutoff`, `recorded_at <= knownAt`),
+   * selecting the best quote by: latest `as_of` DESC -> lowest `connectorCapabilityRank` ASC -> lowest `instrument_id` ASC -> lowest `connector_id` ASC.
+   */
   function resolveFxToUsd(currency: Currency, reason: "position-to-usd" | "cash-to-usd" | "usd-to-display"): ResolvedFx {
     if (currency === USD_CURRENCY) {
-      return { ok: true, rate: ONE_DECIMAL, fx: "base", stale: false };
+      return { ok: true, rate: ONE_DECIMAL, fx: "base", instrumentId: null, stale: false, fetchFailed: false };
     }
-    const cashInst = cashInstrumentByCurrency.get(currency) ?? null;
-    if (!cashInst) {
+    const candidates = cashInstrumentsByCurrency.get(currency) ?? [];
+    if (candidates.length === 0) {
       recordMissingFx(currency, null, reason);
       return { ok: false };
     }
-    const fxPoint = selectLatestMarketPrice(cashInst.id);
-    checkPriceFetchFailure(cashInst.id, fxPoint?.asOf ?? null);
-    if (!fxPoint || compareDecimal(fxPoint.price.amount, ZERO_DECIMAL) <= 0) {
-      recordMissingFx(currency, cashInst.id, reason);
+
+    let best: { readonly inst: InstrumentRow; readonly price: PricePointRecord } | null = null;
+    for (const cashInst of candidates) {
+      const fxPoint = selectLatestMarketPrice(cashInst.id);
+      if (!fxPoint || compareDecimal(fxPoint.price.amount, ZERO_DECIMAL) <= 0) {
+        continue;
+      }
+      if (!best) {
+        best = { inst: cashInst, price: fxPoint };
+        continue;
+      }
+      const asOfDiff = compareStrings(fxPoint.asOf, best.price.asOf);
+      if (asOfDiff > 0) {
+        best = { inst: cashInst, price: fxPoint };
+        continue;
+      }
+      if (asOfDiff < 0) continue;
+
+      const candRank = getConnectorRank(fxPoint.connectorId, rankConfig);
+      const bestRank = getConnectorRank(best.price.connectorId, rankConfig);
+      if (candRank < bestRank) {
+        best = { inst: cashInst, price: fxPoint };
+        continue;
+      }
+      if (candRank > bestRank) continue;
+
+      if (cashInst.id < best.inst.id || (cashInst.id === best.inst.id && fxPoint.connectorId < best.price.connectorId)) {
+        best = { inst: cashInst, price: fxPoint };
+      }
+    }
+
+    if (!best) {
+      for (const cashInst of candidates) {
+        checkPriceFetchFailure(cashInst.id);
+      }
+      recordMissingFx(currency, candidates[0]?.id ?? null, reason);
       return { ok: false };
     }
-    const stale = isPriceStale(cashInst.market, fxPoint.asOf, cutoff);
+
+    const fetchFailed = checkPriceFetchFailure(best.inst.id);
+    const stale = isPriceStale(best.inst.market, best.price.asOf, cutoff);
     if (stale) {
-      recordStalePrice(cashInst, fxPoint.asOf);
+      recordStalePrice(best.inst, best.price.asOf);
     }
-    return { ok: true, rate: fxPoint.price.amount, fx: fxPoint, stale };
+    return {
+      ok: true,
+      rate: best.price.price.amount,
+      fx: best.price,
+      instrumentId: best.inst.id,
+      stale,
+      fetchFailed,
+    };
   }
 
-  // Resolve display currency FX up front
+  // Resolve display currency FX up front using the shared selector
   const displayFxResolved =
     policy.display === USD_CURRENCY
-      ? ({ ok: true, rate: ONE_DECIMAL, fx: "base", stale: false } as const)
+      ? ({ ok: true, rate: ONE_DECIMAL, fx: "base", instrumentId: null, stale: false, fetchFailed: false } as const)
       : resolveFxToUsd(policy.display, "usd-to-display");
   const displayFxRate: Decimal | null = displayFxResolved.ok ? displayFxResolved.rate : null;
   const displayFxRecord: PricePointRecord | "base" | null = displayFxResolved.ok ? displayFxResolved.fx : null;
 
   // 10. Batch-load corporate_action rows for held instruments (recorded_at <= knownAt)
+  // Deduplicate by economic event `(instrument_id, effective_date)` across ALL kinds (e.g. split vs stock-dividend).
   const corporateActionsByInstrument = new Map<InstrumentId, CorporateActionRow[]>();
   if (heldInstrumentIds.size > 0) {
     const ids = Array.from(heldInstrumentIds).sort((a, b) => a - b);
@@ -1382,8 +1992,6 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
            ORDER BY instrument_id ASC, effective_date ASC, id ASC`;
     const rows = (knownAt !== null ? db.prepare(sql).all(...ids, knownAt) : db.prepare(sql).all(...ids)) as CorporateActionRow[];
 
-    // Collapse restatements per (instrument_id, effective_date, kind, connector_id) -> latest recorded_at,
-    // then deduplicate across connectors for (instrument_id, effective_date, kind) by capability rank.
     const groupedByInst = new Map<InstrumentId, CorporateActionRow[]>();
     for (const row of rows) {
       const list = groupedByInst.get(row.instrument_id);
@@ -1392,31 +2000,37 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     }
 
     for (const [instId, instRows] of groupedByInst) {
-      const byEventConnector = new Map<string, CorporateActionRow>();
+      // Step 1: Collapse restatements per (effective_date, connector_id) -> latest recorded_at DESC, id DESC
+      const byDateConnector = new Map<string, CorporateActionRow>();
       for (const row of instRows) {
-        const k = `${row.effective_date}|${row.kind}|${row.connector_id}`;
-        const prev = byEventConnector.get(k);
+        const k = `${row.effective_date}|${row.connector_id}`;
+        const prev = byDateConnector.get(k);
         if (!prev || row.recorded_at > prev.recorded_at || (row.recorded_at === prev.recorded_at && row.id > prev.id)) {
-          byEventConnector.set(k, row);
+          byDateConnector.set(k, row);
         }
       }
 
-      const bestByEvent = new Map<string, CorporateActionRow>();
-      for (const row of byEventConnector.values()) {
-        const k = `${row.effective_date}|${row.kind}`;
-        const prev = bestByEvent.get(k);
+      // Step 2: Merge economic event per effective_date across all connectors & kinds:
+      // lowest connectorCapabilityRank ASC -> latest recorded_at DESC -> id DESC
+      const bestByDate = new Map<string, CorporateActionRow>();
+      for (const row of byDateConnector.values()) {
+        const prev = bestByDate.get(row.effective_date);
         if (!prev) {
-          bestByEvent.set(k, row);
+          bestByDate.set(row.effective_date, row);
           continue;
         }
         const rowRank = getConnectorRank(row.connector_id, rankConfig);
         const prevRank = getConnectorRank(prev.connector_id, rankConfig);
-        if (rowRank < prevRank || (rowRank === prevRank && row.connector_id < prev.connector_id)) {
-          bestByEvent.set(k, row);
+        if (
+          rowRank < prevRank ||
+          (rowRank === prevRank &&
+            (row.recorded_at > prev.recorded_at || (row.recorded_at === prev.recorded_at && row.id > prev.id)))
+        ) {
+          bestByDate.set(row.effective_date, row);
         }
       }
 
-      const sorted = Array.from(bestByEvent.values()).sort((a, b) => {
+      const sorted = Array.from(bestByDate.values()).sort((a, b) => {
         const dateDiff = compareStrings(a.effective_date, b.effective_date);
         if (dateDiff !== 0) return dateDiff;
         return a.id - b.id;
@@ -1425,7 +2039,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     }
   }
 
-  // 11. Check suspected corporate actions (simple-fraction jump between consecutive unadjusted price points without matching corporate_action)
+  // 11. Check suspected corporate actions (simple-fraction jump without matching direction & ratio corporate_action)
   for (const instId of Array.from(heldInstrumentIds).sort((a, b) => a - b)) {
     const inst = instrumentById.get(instId);
     if (!inst || inst.class === "cash") continue;
@@ -1447,10 +2061,35 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
       const prevDate = instantToLocalDate(prev.asOf, marketTz);
       const nextDate = instantToLocalDate(next.asOf, marketTz);
 
-      const hasMatchingAction = actions.some((ca) =>
+      const intervalActions = actions.filter((ca) =>
         prevDate === nextDate ? ca.effective_date === nextDate : ca.effective_date > prevDate && ca.effective_date <= nextDate,
       );
-      if (hasMatchingAction) continue;
+
+      let explained = false;
+      if (intervalActions.length > 0) {
+        let cumFactor = ONE_RATIONAL;
+        for (const ca of intervalActions) {
+          cumFactor = mulRational(cumFactor, divRational(decimalToRational(ca.ratio_num), decimalToRational(ca.ratio_den)));
+        }
+        const directionMatches =
+          (jump.direction === "split" && cumFactor.num > cumFactor.den) ||
+          (jump.direction === "reverse-split" && cumFactor.num < cumFactor.den);
+        if (directionMatches) {
+          // Unadjusted price drops by factor cumFactor = N/D: expected next ~= prev * D / N
+          // Tolerance check: |prev / cumFactor - next| / next <= 0.05  <=>  |prev*D - next*N| * 20 <= next * N
+          const prevRat = decimalToRational(prev.price.amount);
+          const nextRat = decimalToRational(next.price.amount);
+          const lhs = mulRational(prevRat, { num: cumFactor.den, den: 1n });
+          const rhs = mulRational(nextRat, { num: cumFactor.num, den: 1n });
+          const diffNum = absBigInt(lhs.num * rhs.den - rhs.num * lhs.den);
+          const rhsNum = absBigInt(rhs.num * lhs.den);
+          if (diffNum * 20n <= rhsNum) {
+            explained = true;
+          }
+        }
+      }
+
+      if (explained) continue;
 
       const dedupKey = `${instId}|${prev.asOf}|${next.asOf}`;
       if (emittedSuspectedCa.has(dedupKey)) continue;
@@ -1475,6 +2114,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
   for (const sel of accountSelections) {
     const items = effectiveLinesByAccount.get(sel.account.id) ?? [];
     const accountUsdAmounts: Decimal[] = [];
+    const accountDisplayAmounts: Decimal[] = [];
+    let allPricedHaveDisplay = true;
     let accountIncomplete = sel.accountIncomplete;
 
     for (const item of items) {
@@ -1482,10 +2123,39 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
       const instrumentId = resolvedAliasToInstrument.get(line.alias_id) ?? null;
       const instrument = instrumentId !== null ? (instrumentById.get(instrumentId) ?? null) : null;
       const captureLocalDate = instantToLocalDate(lineCapture.asOf, policy.dayTz);
+      const isSameDay = captureLocalDate === viewLocalDate;
 
       const rawQty = line.qty;
+      const rawQtyRat = decimalToRational(rawQty);
       let adjustedQty = rawQty;
+      let priceRebasedForCorporateAction = false;
       const adjustments: CorporateActionAdjustment[] = [];
+
+      // §8-L: Independent sourceAsOf freshness check for ALL connector captures regardless of reportedPrice/reportedValue
+      const sourceMarket: Market = instrument?.market ?? "OTHER";
+      const connectorSourceStale =
+        item.accountSourceKind === "connector" &&
+        (lineCapture.sourceAsOf === null || isSourceAsOfStale(sourceMarket, lineCapture.sourceAsOf, lineCapture.asOf));
+      if (connectorSourceStale) {
+        gaps.push({
+          kind: "source-old",
+          accountId: sel.account.id,
+          captureId: lineCapture.id,
+          lineNo: line.line_no,
+          instrumentId: instrument?.id ?? null,
+          market: sourceMarket,
+          captureAsOf: lineCapture.asOf,
+          sourceAsOf: lineCapture.sourceAsOf,
+        });
+        accountIncomplete = true;
+        viewIncomplete = true;
+      }
+
+      // Whether same-day reported price/value is eligible (for manual captures, also require non-null fresh sourceAsOf)
+      const reportedSourceFresh =
+        item.accountSourceKind === "connector"
+          ? !connectorSourceStale
+          : lineCapture.sourceAsOf !== null && !isSourceAsOfStale(sourceMarket, lineCapture.sourceAsOf, lineCapture.asOf);
 
       // Unbound alias
       if (instrument === null) {
@@ -1496,6 +2166,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
           lineNo: line.line_no,
           aliasId: line.alias_id,
         });
+        accountIncomplete = true;
+        viewIncomplete = true;
 
         // Can only be valued if same-day reported price/value is present with fresh sourceAsOf and FX
         let valuation: PositionValuationDetail = {
@@ -1508,20 +2180,20 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
         let valuationSource: ValuationSource | null = null;
 
         const hasReported = line.rep_value_amount !== null || line.rep_price_amount !== null;
-        if (captureLocalDate === viewLocalDate && hasReported) {
-          if (lineCapture.sourceAsOf === null || isSourceAsOfStale("OTHER", lineCapture.sourceAsOf, lineCapture.asOf)) {
-            gaps.push({
-              kind: "source-old",
-              accountId: sel.account.id,
-              captureId: lineCapture.id,
-              lineNo: line.line_no,
-              instrumentId: null,
-              market: "OTHER",
-              captureAsOf: lineCapture.asOf,
-              sourceAsOf: lineCapture.sourceAsOf,
-            });
-            accountIncomplete = true;
-            viewIncomplete = true;
+        if (isSameDay && hasReported) {
+          if (!reportedSourceFresh) {
+            if (item.accountSourceKind !== "connector") {
+              gaps.push({
+                kind: "source-old",
+                accountId: sel.account.id,
+                captureId: lineCapture.id,
+                lineNo: line.line_no,
+                instrumentId: null,
+                market: "OTHER",
+                captureAsOf: lineCapture.asOf,
+                sourceAsOf: lineCapture.sourceAsOf,
+              });
+            }
           } else {
             const localValue: Money =
               line.rep_value_amount !== null && line.rep_value_ccy !== null
@@ -1533,14 +2205,19 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
             if (!fx.ok) {
               valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
-              accountIncomplete = true;
-              viewIncomplete = true;
             } else {
-              posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-              posDisplay = convertUsdToDisplay(posUsd, policy.display, displayFxRate);
-              if (policy.display !== USD_CURRENCY && posDisplay === null) {
+              if (fx.stale || fx.fetchFailed) {
                 accountIncomplete = true;
                 viewIncomplete = true;
+              }
+              posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
+              posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
+              if (posDisplay === null) {
+                allPricedHaveDisplay = false;
+                accountIncomplete = true;
+                viewIncomplete = true;
+              } else {
+                accountDisplayAmounts.push(posDisplay.amount);
               }
               valuationSource = "reported";
               valuation = {
@@ -1548,7 +2225,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
                 valuationSource: "reported",
                 localValue,
                 asOf: lineCapture.asOf,
-                sourceAsOf: lineCapture.sourceAsOf,
+                sourceAsOf: lineCapture.sourceAsOf as Instant,
                 fx: fx.fx,
                 usd: posUsd,
                 display: posDisplay,
@@ -1557,9 +2234,6 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
               accountUsdAmounts.push(posUsd);
             }
           }
-        } else {
-          accountIncomplete = true;
-          viewIncomplete = true;
         }
 
         allPositions.push({
@@ -1576,6 +2250,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
           rawQty,
           qty: adjustedQty,
           corporateActionAdjustments: adjustments,
+          priceRebasedForCorporateAction: false,
           catchUp,
           captureAsOf: lineCapture.asOf,
           captureRecordedAt: lineCapture.recordedAt,
@@ -1589,12 +2264,24 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
         continue;
       }
 
-      // Apply corporate actions for manual/screenshot accounts (effective_date > captureLocalDate && <= viewLocalDate)
-      if (item.accountSourceKind === "manual") {
-        const actions = corporateActionsByInstrument.get(instrument.id) ?? [];
-        for (const ca of actions) {
-          if (ca.effective_date > captureLocalDate && ca.effective_date <= viewLocalDate) {
-            adjustedQty = applyCorporateActionRatio(adjustedQty, ca.ratio_num, ca.ratio_den);
+      // Always run per-instrument price-fetch-failed check even if valued via reported price/value
+      if (checkPriceFetchFailure(instrument.id)) {
+        accountIncomplete = true;
+        viewIncomplete = true;
+      }
+
+      // Market-timezone corporate action dates (decoupled from policy.dayTz)
+      const marketTz = getMarketTimeZone(instrument.market);
+      const captureMarketDate = instantToLocalDate(lineCapture.asOf, marketTz);
+      const viewMarketDate = instantToLocalDate(cutoff, marketTz);
+      const instActions = corporateActionsByInstrument.get(instrument.id) ?? [];
+
+      // Apply corporate actions for manual/screenshot accounts using exact BigInt rational accumulation
+      if (item.accountSourceKind === "manual" && instActions.length > 0) {
+        let cumFactor = ONE_RATIONAL;
+        for (const ca of instActions) {
+          if (ca.effective_date > captureMarketDate && ca.effective_date <= viewMarketDate) {
+            cumFactor = mulRational(cumFactor, divRational(decimalToRational(ca.ratio_num), decimalToRational(ca.ratio_den)));
             adjustments.push({
               corporateActionId: ca.id,
               effectiveDate: ca.effective_date,
@@ -1605,6 +2292,9 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             });
           }
         }
+        if (adjustments.length > 0) {
+          adjustedQty = rationalToDecimal(mulRational(rawQtyRat, cumFactor));
+        }
       }
 
       let valuation: PositionValuationDetail;
@@ -1613,56 +2303,105 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
       let valuationSource: ValuationSource | null = null;
 
       if (instrument.class === "cash") {
-        // Cash instrument valuation: USD cash = 1 USD; non-USD cash priced via its cash price_point in USD
-        if (instrument.currency === USD_CURRENCY) {
-          posUsd = asUsd(adjustedQty);
-          posDisplay = convertUsdToDisplay(posUsd, policy.display, displayFxRate);
-          if (policy.display !== USD_CURRENCY && posDisplay === null) {
+        // Cash branch: prefer same-day reportedValue when sourceAsOf is fresh (04 §7 / §8-L)
+        const hasCashReportedValue = line.rep_value_amount !== null && line.rep_value_ccy !== null;
+        if (isSameDay && hasCashReportedValue && reportedSourceFresh) {
+          const localValue: Money = {
+            amount: line.rep_value_amount as Decimal,
+            currency: line.rep_value_ccy as Currency,
+          };
+          const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
+          if (!fx.ok) {
+            valuationSource = "reported";
+            valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
             accountIncomplete = true;
             viewIncomplete = true;
+          } else {
+            if (fx.stale || fx.fetchFailed) {
+              accountIncomplete = true;
+              viewIncomplete = true;
+            }
+            posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
+            posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
+            if (posDisplay === null) {
+              allPricedHaveDisplay = false;
+              accountIncomplete = true;
+              viewIncomplete = true;
+            } else {
+              accountDisplayAmounts.push(posDisplay.amount);
+            }
+            valuationSource = "reported";
+            valuation = {
+              kind: "reported",
+              valuationSource: "reported",
+              localValue,
+              asOf: lineCapture.asOf,
+              sourceAsOf: lineCapture.sourceAsOf as Instant,
+              fx: fx.fx,
+              usd: posUsd,
+              display: posDisplay,
+              stale: fx.stale,
+            };
+            accountUsdAmounts.push(posUsd);
+          }
+        } else if (instrument.currency === USD_CURRENCY) {
+          const localValue: Money = { amount: adjustedQty, currency: USD_CURRENCY };
+          posUsd = asUsd(adjustedQty);
+          posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
+          if (posDisplay === null) {
+            allPricedHaveDisplay = false;
+            accountIncomplete = true;
+            viewIncomplete = true;
+          } else {
+            accountDisplayAmounts.push(posDisplay.amount);
           }
           valuationSource = "market";
           valuation = {
             kind: "quoted",
             valuationSource: "market",
             price: "cash-par",
-            localValue: { amount: adjustedQty, currency: USD_CURRENCY },
+            localValue,
             fx: "base",
             usd: posUsd,
             display: posDisplay,
             stale: false,
+            priceRebasedForCorporateAction: false,
           };
           accountUsdAmounts.push(posUsd);
         } else {
-          const cashPrice = selectLatestMarketPrice(instrument.id);
-          checkPriceFetchFailure(instrument.id, cashPrice?.asOf ?? null);
-          if (!cashPrice || compareDecimal(cashPrice.price.amount, ZERO_DECIMAL) <= 0) {
-            recordMissingFx(instrument.currency, instrument.id, "cash-to-usd");
+          // Non-USD cash falls back to shared anti-shadowing FX selector
+          const fx = resolveFxToUsd(instrument.currency, "cash-to-usd");
+          if (!fx.ok || fx.fx === "base") {
             valuationSource = "market";
             valuation = { kind: "unpriced", valuationSource: "market", why: "no-fx" };
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
-            const stale = isPriceStale(instrument.market, cashPrice.asOf, cutoff);
-            if (stale) {
-              recordStalePrice(instrument, cashPrice.asOf);
-            }
-            posUsd = asUsd(mulDecimal(adjustedQty, cashPrice.price.amount));
-            posDisplay = convertUsdToDisplay(posUsd, policy.display, displayFxRate);
-            if (policy.display !== USD_CURRENCY && posDisplay === null) {
+            if (fx.stale || fx.fetchFailed) {
               accountIncomplete = true;
               viewIncomplete = true;
+            }
+            const localValue: Money = { amount: adjustedQty, currency: instrument.currency };
+            posUsd = asUsd(mulDecimal(adjustedQty, fx.rate));
+            posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
+            if (posDisplay === null) {
+              allPricedHaveDisplay = false;
+              accountIncomplete = true;
+              viewIncomplete = true;
+            } else {
+              accountDisplayAmounts.push(posDisplay.amount);
             }
             valuationSource = "market";
             valuation = {
               kind: "quoted",
               valuationSource: "market",
-              price: cashPrice,
-              localValue: { amount: adjustedQty, currency: instrument.currency },
-              fx: cashPrice,
+              price: fx.fx,
+              localValue,
+              fx: fx.fx,
               usd: posUsd,
               display: posDisplay,
-              stale,
+              stale: fx.stale,
+              priceRebasedForCorporateAction: false,
             };
             accountUsdAmounts.push(posUsd);
           }
@@ -1672,30 +2411,35 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
         const hasReported = line.rep_value_amount !== null || line.rep_price_amount !== null;
         let useReported = false;
 
-        if (captureLocalDate === viewLocalDate && hasReported) {
-          if (lineCapture.sourceAsOf === null || isSourceAsOfStale(instrument.market, lineCapture.sourceAsOf, lineCapture.asOf)) {
-            // §8-L: missing or stale sourceAsOf -> emit source-old and fall back to market price
-            gaps.push({
-              kind: "source-old",
-              accountId: sel.account.id,
-              captureId: lineCapture.id,
-              lineNo: line.line_no,
-              instrumentId: instrument.id,
-              market: instrument.market,
-              captureAsOf: lineCapture.asOf,
-              sourceAsOf: lineCapture.sourceAsOf,
-            });
+        if (isSameDay && hasReported) {
+          if (!reportedSourceFresh) {
+            if (item.accountSourceKind !== "connector") {
+              gaps.push({
+                kind: "source-old",
+                accountId: sel.account.id,
+                captureId: lineCapture.id,
+                lineNo: line.line_no,
+                instrumentId: instrument.id,
+                market: instrument.market,
+                captureAsOf: lineCapture.asOf,
+                sourceAsOf: lineCapture.sourceAsOf,
+              });
+              accountIncomplete = true;
+              viewIncomplete = true;
+            }
           } else {
             useReported = true;
           }
         }
 
         if (useReported) {
+          // Same-day reportedValue is used directly (never multiplied by split ratio);
+          // same-day reportedPrice is multiplied by rawQty at capture time (never post-split adjustedQty).
           const localValue: Money =
             line.rep_value_amount !== null && line.rep_value_ccy !== null
               ? { amount: line.rep_value_amount, currency: line.rep_value_ccy }
               : {
-                  amount: mulDecimal(adjustedQty, line.rep_price_amount as Decimal),
+                  amount: mulDecimal(rawQty, line.rep_price_amount as Decimal),
                   currency: line.rep_price_ccy as Currency,
                 };
           const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
@@ -1705,11 +2449,18 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
-            posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-            posDisplay = convertUsdToDisplay(posUsd, policy.display, displayFxRate);
-            if (policy.display !== USD_CURRENCY && posDisplay === null) {
+            if (fx.stale || fx.fetchFailed) {
               accountIncomplete = true;
               viewIncomplete = true;
+            }
+            posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
+            posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
+            if (posDisplay === null) {
+              allPricedHaveDisplay = false;
+              accountIncomplete = true;
+              viewIncomplete = true;
+            } else {
+              accountDisplayAmounts.push(posDisplay.amount);
             }
             valuationSource = "reported";
             valuation = {
@@ -1726,9 +2477,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             accountUsdAmounts.push(posUsd);
           }
         } else {
-          // Market price valuation
+          // Market price valuation with priceMarketDate-aligned quantity (never multiply post-split qty by pre-split price)
           const pricePoint = selectLatestMarketPrice(instrument.id);
-          checkPriceFetchFailure(instrument.id, pricePoint?.asOf ?? null);
           if (!pricePoint) {
             gaps.push({
               kind: "missing-price",
@@ -1745,9 +2495,40 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
             const priceStale = isPriceStale(instrument.market, pricePoint.asOf, cutoff);
             if (priceStale) {
               recordStalePrice(instrument, pricePoint.asOf);
+              accountIncomplete = true;
+              viewIncomplete = true;
             }
+
+            const priceMarketDate = instantToLocalDate(pricePoint.asOf, marketTz);
+            let valuationQtyRat = rawQtyRat;
+            if (instActions.length > 0) {
+              if (priceMarketDate > captureMarketDate) {
+                for (const ca of instActions) {
+                  if (ca.effective_date > captureMarketDate && ca.effective_date <= priceMarketDate) {
+                    valuationQtyRat = mulRational(
+                      valuationQtyRat,
+                      divRational(decimalToRational(ca.ratio_num), decimalToRational(ca.ratio_den)),
+                    );
+                  }
+                }
+              } else if (priceMarketDate < captureMarketDate) {
+                for (const ca of instActions) {
+                  if (ca.effective_date > priceMarketDate && ca.effective_date <= captureMarketDate) {
+                    valuationQtyRat = divRational(
+                      valuationQtyRat,
+                      divRational(decimalToRational(ca.ratio_num), decimalToRational(ca.ratio_den)),
+                    );
+                  }
+                }
+              }
+              priceRebasedForCorporateAction = instActions.some(
+                (ca) => ca.effective_date > priceMarketDate && ca.effective_date <= viewMarketDate,
+              );
+            }
+
+            const localAmount = rationalToDecimal(mulRational(valuationQtyRat, decimalToRational(pricePoint.price.amount)));
             const localValue: Money = {
-              amount: mulDecimal(adjustedQty, pricePoint.price.amount),
+              amount: localAmount,
               currency: pricePoint.price.currency,
             };
             const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
@@ -1757,11 +2538,18 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
               accountIncomplete = true;
               viewIncomplete = true;
             } else {
-              posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-              posDisplay = convertUsdToDisplay(posUsd, policy.display, displayFxRate);
-              if (policy.display !== USD_CURRENCY && posDisplay === null) {
+              if (fx.stale || fx.fetchFailed) {
                 accountIncomplete = true;
                 viewIncomplete = true;
+              }
+              posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
+              posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
+              if (posDisplay === null) {
+                allPricedHaveDisplay = false;
+                accountIncomplete = true;
+                viewIncomplete = true;
+              } else {
+                accountDisplayAmounts.push(posDisplay.amount);
               }
               valuationSource = "market";
               valuation = {
@@ -1773,6 +2561,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
                 usd: posUsd,
                 display: posDisplay,
                 stale: priceStale || fx.stale,
+                priceRebasedForCorporateAction,
               };
               accountUsdAmounts.push(posUsd);
             }
@@ -1794,6 +2583,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
         rawQty,
         qty: adjustedQty,
         corporateActionAdjustments: adjustments,
+        priceRebasedForCorporateAction,
         catchUp,
         captureAsOf: lineCapture.asOf,
         captureRecordedAt: lineCapture.recordedAt,
@@ -1807,14 +2597,20 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     }
 
     const accountUsd = asUsd(sumDecimals(accountUsdAmounts));
-    const accountDisplay = convertUsdToDisplay(accountUsd, policy.display, displayFxRate);
+    const accountDisplay: Money | null =
+      policy.display === USD_CURRENCY
+        ? { amount: accountUsd, currency: USD_CURRENCY }
+        : !allPricedHaveDisplay || (accountDisplayAmounts.length === 0 && displayFxRate === null)
+          ? null
+          : { amount: sumDecimals(accountDisplayAmounts), currency: policy.display };
     if (policy.display !== USD_CURRENCY && accountDisplay === null) {
       accountIncomplete = true;
+      viewIncomplete = true;
     }
 
     accountSummaries.push({
       accountId: sel.account.id,
-      label: sel.account.label,
+      label: resolvedAccountLabels.get(sel.account.id) ?? sel.account.label,
       source: sel.accountSource,
       status: sel.status,
       captureId: sel.dataCapture?.id ?? null,
@@ -1862,7 +2658,10 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     const qty = sumDecimals(lines.map((l) => l.qty));
     const allPriced = lines.every((l) => l.usd !== null);
     const holdingUsd = allPriced ? asUsd(sumDecimals(lines.map((l) => l.usd as Decimal))) : null;
-    const holdingDisplay = holdingUsd !== null ? convertUsdToDisplay(holdingUsd, policy.display, displayFxRate) : null;
+    const allHaveDisplay = allPriced && lines.every((l) => l.display !== null);
+    const holdingDisplay: Money | null = allHaveDisplay
+      ? { amount: sumDecimals(lines.map((l) => (l.display as Money).amount)), currency: policy.display }
+      : null;
     const accounts = Array.from(new Set(lines.map((l) => l.accountId))).sort((a, b) => a - b);
 
     const adjMap = new Map<CorporateActionId, CorporateActionAdjustment>();
@@ -1883,7 +2682,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
       symbol: inst?.symbol ?? null,
       market: inst?.market ?? null,
       currency: inst?.currency ?? null,
-      name: inst?.name ?? null,
+      name: resolvedInstrumentNames.get(instId) ?? inst?.name ?? null,
       rawQty,
       qty,
       usd: holdingUsd,
@@ -1914,11 +2713,21 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey, options?: Holding
     });
   }
 
-  // 14. Sort gaps deterministically & compute portfolio totals
+  // 14. Sort gaps deterministically & compute portfolio totals (V3: any incomplete gap forces total.incomplete = true)
   gaps.sort((a, b) => compareStrings(gapSortKey(a), gapSortKey(b)));
 
+  if (gaps.some((g) => INCOMPLETE_GAP_KINDS.has(g.kind))) {
+    viewIncomplete = true;
+  }
+
   const totalUsd = asUsd(sumDecimals(accountSummaries.map((a) => a.usd)));
-  const totalDisplay = convertUsdToDisplay(totalUsd, policy.display, displayFxRate);
+  const allAccountsHaveDisplay = accountSummaries.every((a) => a.display !== null);
+  const totalDisplay: Money | null =
+    policy.display === USD_CURRENCY
+      ? { amount: totalUsd, currency: USD_CURRENCY }
+      : !allAccountsHaveDisplay || (accountSummaries.length === 0 && displayFxRate === null)
+        ? null
+        : { amount: sumDecimals(accountSummaries.map((a) => (a.display as Money).amount)), currency: policy.display };
   if (policy.display !== USD_CURRENCY && totalDisplay === null) {
     viewIncomplete = true;
   }

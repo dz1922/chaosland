@@ -15,6 +15,8 @@ export type MarketSessionStatus = "open" | "closed" | "holiday" | "continuous";
 
 export type ExchangeMarket = "US" | "HK" | "CN";
 
+export type CalendarYearConfidence = "official" | "provisional" | "fallback";
+
 export type MarketTradingSession = {
   readonly market: ExchangeMarket;
   readonly date: string;
@@ -34,13 +36,24 @@ export type SimpleFractionJumpOptions = {
   readonly ratios?: readonly (readonly [number, number])[];
 };
 
-export class CalendarValidationError extends Error {
-  readonly code: "invalid-timezone" | "invalid-instant" | "invalid-date" | "invalid-decimal";
+export type CalendarValidationErrorCode =
+  | "invalid-timezone"
+  | "invalid-instant"
+  | "invalid-date"
+  | "invalid-decimal"
+  | "invalid-market"
+  | "invalid-year"
+  | "invalid-options";
 
-  constructor(code: "invalid-timezone" | "invalid-instant" | "invalid-date" | "invalid-decimal", message: string) {
+export class CalendarValidationError extends Error {
+  readonly code: CalendarValidationErrorCode;
+  readonly field: string;
+
+  constructor(code: CalendarValidationErrorCode, message: string, field = "") {
     super(message);
     this.name = "CalendarValidationError";
     this.code = code;
+    this.field = field;
   }
 }
 
@@ -51,26 +64,79 @@ const OTHER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const CALENDAR_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ZERO_DECIMAL = "0" as Decimal;
 const DEFAULT_SPLIT_TOLERANCE = "0.05" as Decimal;
+const VALID_MARKETS: ReadonlySet<string> = new Set(["US", "HK", "CN", "CRYPTO", "OTHER"]);
+const VALID_IANA_AREAS: ReadonlySet<string> = new Set([
+  "Africa",
+  "America",
+  "Antarctica",
+  "Arctic",
+  "Asia",
+  "Atlantic",
+  "Australia",
+  "Europe",
+  "Indian",
+  "Pacific",
+  "Etc",
+]);
+const IANA_SEGMENT_PATTERN = /^[A-Za-z0-9_+-]+$/;
+const RAW_OFFSET_PATTERN = /^[+-]\d{2}:?\d{2}$/;
+const UTC_GMT_OFFSET_PATTERN = /^(?:UTC|GMT)[+-]\d+(?::\d{2})?$/i;
+const ETC_GMT_OFFSET_PATTERN = /^Etc\/GMT[+-]\d+$/i;
 
 /**
  * Common split / reverse-split simple ratios `[num, den]` comparing `prevPrice / nextPrice`.
- * For example, a 10-for-1 split drops unadjusted price by ~10x (`prevPrice / nextPrice ≈ 10 / 1`),
- * while a 1-for-10 reverse split multiplies price by ~10x (`prevPrice / nextPrice ≈ 1 / 10`).
+ * Includes integer splits `2:1..20:1` and reciprocals `1:2..1:20`, plus common non-integer ratios
+ * (`3:2`, `2:3`, `4:3`, `3:4`, `5:4`, `4:5`, `5:2`, `2:5`).
  */
 export const DEFAULT_SIMPLE_SPLIT_RATIOS: readonly (readonly [number, number])[] = [
+  // Common fractional splits & reverse splits
+  [3, 2],
+  [2, 3],
+  [4, 3],
+  [3, 4],
+  [5, 4],
+  [4, 5],
+  [5, 2],
+  [2, 5],
+  // Integer forward splits 2:1 .. 20:1
   [2, 1],
   [3, 1],
   [4, 1],
   [5, 1],
+  [6, 1],
   [7, 1],
+  [8, 1],
+  [9, 1],
   [10, 1],
+  [11, 1],
+  [12, 1],
+  [13, 1],
+  [14, 1],
+  [15, 1],
+  [16, 1],
+  [17, 1],
+  [18, 1],
+  [19, 1],
   [20, 1],
+  // Integer reverse splits 1:2 .. 1:20
   [1, 2],
   [1, 3],
   [1, 4],
   [1, 5],
+  [1, 6],
   [1, 7],
+  [1, 8],
+  [1, 9],
   [1, 10],
+  [1, 11],
+  [1, 12],
+  [1, 13],
+  [1, 14],
+  [1, 15],
+  [1, 16],
+  [1, 17],
+  [1, 18],
+  [1, 19],
   [1, 20],
 ];
 
@@ -81,11 +147,47 @@ type TradingWindow = {
 
 type ExchangeMarketSpec = {
   readonly timeZone: string;
-  readonly openMinute: number;
-  readonly closeMinute: number;
   readonly sessions: readonly TradingWindow[];
+  readonly earlyCloseSessions: ReadonlyMap<string, readonly TradingWindow[]>;
   readonly holidays: ReadonlySet<string>;
 };
+
+const US_HALF_DAY_SESSIONS: readonly TradingWindow[] = [{ startMinute: 9 * 60 + 30, endMinute: 13 * 60 }];
+const HK_HALF_DAY_SESSIONS: readonly TradingWindow[] = [{ startMinute: 9 * 60 + 30, endMinute: 12 * 60 }];
+
+// NYSE / NASDAQ scheduled early closes at 13:00 America/New_York (2024-2028)
+const US_EARLY_CLOSES: ReadonlyMap<string, readonly TradingWindow[]> = new Map([
+  ["2024-07-03", US_HALF_DAY_SESSIONS], // Day before Independence Day
+  ["2024-11-29", US_HALF_DAY_SESSIONS], // Day after Thanksgiving (Black Friday)
+  ["2024-12-24", US_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2025-07-03", US_HALF_DAY_SESSIONS], // Day before Independence Day
+  ["2025-11-28", US_HALF_DAY_SESSIONS], // Day after Thanksgiving (Black Friday)
+  ["2025-12-24", US_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2026-11-27", US_HALF_DAY_SESSIONS], // Day after Thanksgiving (Black Friday)
+  ["2026-12-24", US_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2027-11-26", US_HALF_DAY_SESSIONS], // Day after Thanksgiving (Black Friday)
+  ["2028-07-03", US_HALF_DAY_SESSIONS], // Day before Independence Day
+  ["2028-11-24", US_HALF_DAY_SESSIONS], // Day after Thanksgiving (Black Friday)
+]);
+
+// HKEX half-day morning-only sessions 09:30-12:00 Asia/Hong_Kong (eves of Christmas, New Year, Lunar New Year)
+const HK_EARLY_CLOSES: ReadonlyMap<string, readonly TradingWindow[]> = new Map([
+  ["2024-02-09", HK_HALF_DAY_SESSIONS], // Lunar New Year's Eve
+  ["2024-12-24", HK_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2024-12-31", HK_HALF_DAY_SESSIONS], // New Year's Eve
+  ["2025-01-28", HK_HALF_DAY_SESSIONS], // Lunar New Year's Eve
+  ["2025-12-24", HK_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2025-12-31", HK_HALF_DAY_SESSIONS], // New Year's Eve
+  ["2026-02-16", HK_HALF_DAY_SESSIONS], // Lunar New Year's Eve
+  ["2026-12-24", HK_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2026-12-31", HK_HALF_DAY_SESSIONS], // New Year's Eve
+  ["2027-02-05", HK_HALF_DAY_SESSIONS], // Lunar New Year's Eve
+  ["2027-12-24", HK_HALF_DAY_SESSIONS], // Christmas Eve
+  ["2027-12-31", HK_HALF_DAY_SESSIONS], // New Year's Eve
+  ["2028-01-25", HK_HALF_DAY_SESSIONS], // Lunar New Year's Eve (provisional)
+]);
+
+const EMPTY_EARLY_CLOSES: ReadonlyMap<string, readonly TradingWindow[]> = new Map();
 
 // NYSE / NASDAQ full-day closures (2024-2028)
 const US_HOLIDAYS: ReadonlySet<string> = new Set([
@@ -331,38 +433,29 @@ const CN_HOLIDAYS: ReadonlySet<string> = new Set([
 const EXCHANGE_SPECS: Readonly<Record<ExchangeMarket, ExchangeMarketSpec>> = {
   US: {
     timeZone: "America/New_York",
-    openMinute: 9 * 60 + 30,
-    closeMinute: 16 * 60,
     sessions: [{ startMinute: 9 * 60 + 30, endMinute: 16 * 60 }],
+    earlyCloseSessions: US_EARLY_CLOSES,
     holidays: US_HOLIDAYS,
   },
   HK: {
     timeZone: "Asia/Hong_Kong",
-    openMinute: 9 * 60 + 30,
-    closeMinute: 16 * 60,
     sessions: [
       { startMinute: 9 * 60 + 30, endMinute: 12 * 60 },
       { startMinute: 13 * 60, endMinute: 16 * 60 },
     ],
+    earlyCloseSessions: HK_EARLY_CLOSES,
     holidays: HK_HOLIDAYS,
   },
   CN: {
     timeZone: "Asia/Shanghai",
-    openMinute: 9 * 60 + 30,
-    closeMinute: 15 * 60,
     sessions: [
       { startMinute: 9 * 60 + 30, endMinute: 11 * 60 + 30 },
       { startMinute: 13 * 60, endMinute: 15 * 60 },
     ],
+    earlyCloseSessions: EMPTY_EARLY_CLOSES,
     holidays: CN_HOLIDAYS,
   },
 };
-
-const SUPPORTED_IANA_TIMEZONES: ReadonlySet<string> = new Set([
-  "UTC",
-  "Etc/UTC",
-  ...(typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : []),
-]);
 
 const DATE_TIME_FORMATTER_CACHE = new Map<string, Intl.DateTimeFormat>();
 
@@ -372,6 +465,7 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
     formatter = new Intl.DateTimeFormat("en-US", {
       timeZone,
       hourCycle: "h23",
+      era: "short",
       year: "numeric",
       month: "2-digit",
       day: "2-digit",
@@ -384,11 +478,50 @@ function getFormatter(timeZone: string): Intl.DateTimeFormat {
   return formatter;
 }
 
+function assertValidMarket(market: Market, field = "market"): Market {
+  if (typeof market !== "string" || !VALID_MARKETS.has(market)) {
+    throw new CalendarValidationError("invalid-market", `${field} must be a valid Market, got '${String(market)}'`, field);
+  }
+  return market;
+}
+
+function assertExchangeMarket(market: Market, field = "market"): ExchangeMarket {
+  assertValidMarket(market, field);
+  if (!isExchangeMarket(market)) {
+    throw new CalendarValidationError(
+      "invalid-market",
+      `${field} must be an exchange market ('US' | 'HK' | 'CN'), got '${market}'`,
+      field,
+    );
+  }
+  return market;
+}
+
+function assertValidYear(year: number, field = "year"): number {
+  if (typeof year !== "number" || !Number.isSafeInteger(year)) {
+    throw new CalendarValidationError("invalid-year", `${field} must be a safe integer year, got '${String(year)}'`, field);
+  }
+  return year;
+}
+
+function utcTimestampMs(year: number, month: number, day: number, hour = 0, minute = 0, second = 0, ms = 0): number {
+  const probe = new Date(0);
+  probe.setUTCFullYear(year, month - 1, day);
+  probe.setUTCHours(hour, minute, second, ms);
+  return probe.getTime();
+}
+
+function getSessionsForDate(market: ExchangeMarket, localDate: string): readonly TradingWindow[] {
+  const spec = EXCHANGE_SPECS[market];
+  return spec.earlyCloseSessions.get(localDate) ?? spec.sessions;
+}
+
 export function isExchangeMarket(market: Market): market is ExchangeMarket {
   return market === "US" || market === "HK" || market === "CN";
 }
 
 export function getMarketTimeZone(market: Market): string {
+  assertValidMarket(market);
   if (isExchangeMarket(market)) {
     return EXCHANGE_SPECS[market].timeZone;
   }
@@ -396,54 +529,98 @@ export function getMarketTimeZone(market: Market): string {
 }
 
 export function isCalendarYearPackaged(market: Market, year: number): boolean {
+  assertValidMarket(market);
+  assertValidYear(year);
   if (!isExchangeMarket(market)) return true;
-  return Number.isInteger(year) && year >= PACKAGED_CALENDAR_YEAR_RANGE.min && year <= PACKAGED_CALENDAR_YEAR_RANGE.max;
+  return year >= PACKAGED_CALENDAR_YEAR_RANGE.min && year <= PACKAGED_CALENDAR_YEAR_RANGE.max;
 }
 
 /**
- * Validates that `dayTz` is a canonical IANA timezone identifier (e.g. `'Asia/Shanghai'`, `'America/New_York'`, `'UTC'`).
- * Rejects empty strings, raw offsets (`'+08:00'`, `'UTC+8'`), legacy abbreviations (`'EST'`), and unknown zones.
+ * Returns confidence level for a market's holiday/half-day calendar in `year`:
+ * - `official`: statutory/exchange-published schedule (`US` 2024–2028, `HK`/`CN` 2024–2027, `CRYPTO`/`OTHER` all years)
+ * - `provisional`: projected schedule not yet officially announced by exchange (`HK`/`CN` 2028)
+ * - `fallback`: outside packaged years (falls back to Mon–Fri weekday rule)
  */
-export function assertValidTimeZone(dayTz: string): string {
-  if (typeof dayTz !== "string" || dayTz.length === 0 || dayTz.trim() !== dayTz) {
-    throw new CalendarValidationError("invalid-timezone", `dayTz must be a non-empty IANA timezone, got '${String(dayTz)}'`);
+export function getCalendarYearConfidence(market: Market, year: number): CalendarYearConfidence {
+  assertValidMarket(market);
+  assertValidYear(year);
+  if (!isExchangeMarket(market)) return "official";
+  if (year < PACKAGED_CALENDAR_YEAR_RANGE.min || year > PACKAGED_CALENDAR_YEAR_RANGE.max) {
+    return "fallback";
   }
-  if (!SUPPORTED_IANA_TIMEZONES.has(dayTz)) {
-    throw new CalendarValidationError("invalid-timezone", `invalid or non-IANA timezone '${dayTz}'`);
+  if ((market === "HK" || market === "CN") && year === 2028) {
+    return "provisional";
+  }
+  return "official";
+}
+
+/**
+ * Validates that `dayTz` is a valid IANA timezone identifier or link (e.g. `'Asia/Shanghai'`,
+ * `'America/New_York'`, `'Asia/Kolkata'`, `'Asia/Kathmandu'`, `'America/Nuuk'`, `'UTC'`).
+ * Explicitly rejects raw offsets (`'+08:00'`, `'UTC+8'`, `'GMT+8'`, `'Etc/GMT+8'`) and non-IANA
+ * short abbreviations (`'EST'`, `'PST'`, `'CST'`, etc.).
+ */
+export function assertValidTimeZone(dayTz: string, field = "dayTz"): string {
+  if (typeof dayTz !== "string" || dayTz.length === 0 || dayTz.trim() !== dayTz) {
+    throw new CalendarValidationError(
+      "invalid-timezone",
+      `${field} must be a non-empty IANA timezone, got '${String(dayTz)}'`,
+      field,
+    );
+  }
+  if (RAW_OFFSET_PATTERN.test(dayTz) || UTC_GMT_OFFSET_PATTERN.test(dayTz) || ETC_GMT_OFFSET_PATTERN.test(dayTz)) {
+    throw new CalendarValidationError("invalid-timezone", `raw offset timezone is not allowed: '${dayTz}'`, field);
+  }
+  if (dayTz !== "UTC") {
+    const segments = dayTz.split("/");
+    if (
+      segments.length < 2 ||
+      !VALID_IANA_AREAS.has(segments[0] ?? "") ||
+      segments.some((seg) => seg.length === 0 || !IANA_SEGMENT_PATTERN.test(seg))
+    ) {
+      throw new CalendarValidationError("invalid-timezone", `invalid or non-IANA timezone '${dayTz}'`, field);
+    }
   }
   try {
     getFormatter(dayTz);
   } catch {
-    throw new CalendarValidationError("invalid-timezone", `invalid timezone '${dayTz}'`);
+    throw new CalendarValidationError("invalid-timezone", `invalid timezone '${dayTz}'`, field);
   }
   return dayTz;
 }
 
 function assertValidInstant(instant: Instant, field: string): Instant {
   if (typeof instant !== "string") {
-    throw new CalendarValidationError("invalid-instant", `${field} must be a valid Instant`);
+    throw new CalendarValidationError("invalid-instant", `${field} must be a valid Instant`, field);
   }
   const parsed = parseInstant(instant);
   if (!parsed.ok) {
     throw new CalendarValidationError(
       "invalid-instant",
       `${field} must be a valid Instant (${parsed.error.expected}), got '${instant}'`,
+      field,
     );
   }
   return parsed.value;
 }
 
-export function parseCalendarDate(date: string): { readonly year: number; readonly month: number; readonly day: number } {
+export function parseCalendarDate(
+  date: string,
+  field = "date",
+): { readonly year: number; readonly month: number; readonly day: number } {
+  if (typeof date !== "string") {
+    throw new CalendarValidationError("invalid-date", `${field} must match YYYY-MM-DD, got '${String(date)}'`, field);
+  }
   const match = CALENDAR_DATE_PATTERN.exec(date);
   if (!match) {
-    throw new CalendarValidationError("invalid-date", `date must match YYYY-MM-DD, got '${date}'`);
+    throw new CalendarValidationError("invalid-date", `${field} must match YYYY-MM-DD, got '${date}'`, field);
   }
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  const probe = new Date(Date.UTC(year, month - 1, day));
+  const probe = new Date(utcTimestampMs(year, month, day));
   if (probe.getUTCFullYear() !== year || probe.getUTCMonth() + 1 !== month || probe.getUTCDate() !== day) {
-    throw new CalendarValidationError("invalid-date", `invalid calendar date '${date}'`);
+    throw new CalendarValidationError("invalid-date", `invalid calendar date '${date}'`, field);
   }
   return { year, month, day };
 }
@@ -454,13 +631,13 @@ function formatCalendarDate(year: number, month: number, day: number): string {
 
 function shiftCalendarDate(date: string, deltaDays: number): string {
   const { year, month, day } = parseCalendarDate(date);
-  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const shifted = new Date(utcTimestampMs(year, month, day + deltaDays));
   return formatCalendarDate(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, shifted.getUTCDate());
 }
 
 function dayOfWeekUtc(date: string): number {
   const { year, month, day } = parseCalendarDate(date);
-  return new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  return new Date(utcTimestampMs(year, month, day)).getUTCDay();
 }
 
 type LocalDateTimeParts = {
@@ -475,7 +652,28 @@ type LocalDateTimeParts = {
 };
 
 function getLocalDateTimePartsFromMs(utcMs: number, timeZone: string): LocalDateTimeParts {
+  if (timeZone === "UTC" || timeZone === "Etc/UTC") {
+    const d = new Date(utcMs);
+    const year = d.getUTCFullYear();
+    const month = d.getUTCMonth() + 1;
+    const day = d.getUTCDate();
+    const hour = d.getUTCHours();
+    const minute = d.getUTCMinutes();
+    const second = d.getUTCSeconds();
+    return {
+      date: formatCalendarDate(year, month, day),
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+      minuteOfDay: hour * 60 + minute,
+    };
+  }
+
   const parts = getFormatter(timeZone).formatToParts(new Date(utcMs));
+  let era = "AD";
   let year = 0;
   let month = 0;
   let day = 0;
@@ -484,12 +682,16 @@ function getLocalDateTimePartsFromMs(utcMs: number, timeZone: string): LocalDate
   let second = 0;
 
   for (const part of parts) {
-    if (part.type === "year") year = Number(part.value);
+    if (part.type === "era") era = part.value;
+    else if (part.type === "year") year = Number(part.value);
     else if (part.type === "month") month = Number(part.value);
     else if (part.type === "day") day = Number(part.value);
     else if (part.type === "hour") hour = Number(part.value) % 24;
     else if (part.type === "minute") minute = Number(part.value);
     else if (part.type === "second") second = Number(part.value);
+  }
+  if (era === "BC" || era === "B") {
+    year = 1 - year;
   }
 
   return {
@@ -505,11 +707,11 @@ function getLocalDateTimePartsFromMs(utcMs: number, timeZone: string): LocalDate
 }
 
 function localWallTimeToUtcMs(year: number, month: number, day: number, hour: number, minute: number, timeZone: string): number {
-  const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const targetAsUtc = utcTimestampMs(year, month, day, hour, minute, 0, 0);
   let candidate = targetAsUtc;
   for (let i = 0; i < 3; i += 1) {
     const actual = getLocalDateTimePartsFromMs(candidate, timeZone);
-    const actualAsUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, actual.second, 0);
+    const actualAsUtc = utcTimestampMs(actual.year, actual.month, actual.day, actual.hour, actual.minute, actual.second, 0);
     const diff = targetAsUtc - actualAsUtc;
     if (diff === 0) break;
     candidate += diff;
@@ -522,12 +724,13 @@ function localWallTimeToUtcMs(year: number, month: number, day: number, hour: nu
  */
 export function instantToLocalDate(instant: Instant, dayTz: string): string {
   const validInstant = assertValidInstant(instant, "instant");
-  const validTz = assertValidTimeZone(dayTz);
+  const validTz = assertValidTimeZone(dayTz, "dayTz");
   return getLocalDateTimePartsFromMs(Date.parse(validInstant), validTz).date;
 }
 
 export function isMarketHoliday(market: Market, localDate: string): boolean {
-  parseCalendarDate(localDate);
+  assertValidMarket(market);
+  parseCalendarDate(localDate, "localDate");
   if (!isExchangeMarket(market)) return false;
   return EXCHANGE_SPECS[market].holidays.has(localDate);
 }
@@ -537,7 +740,8 @@ export function isMarketHoliday(market: Market, localDate: string): boolean {
  * Years outside the packaged 2024–2028 holiday tables fall back to the weekday (Mon–Fri) rule.
  */
 export function isMarketTradingDay(market: Market, localDate: string): boolean {
-  parseCalendarDate(localDate);
+  assertValidMarket(market);
+  parseCalendarDate(localDate, "localDate");
   if (!isExchangeMarket(market)) return true;
   const dow = dayOfWeekUtc(localDate);
   if (dow === 0 || dow === 6) return false;
@@ -548,7 +752,8 @@ export function isMarketTradingDay(market: Market, localDate: string): boolean {
  * Finds the previous trading day strictly before `localDate` for an exchange market.
  */
 export function previousTradingDay(market: ExchangeMarket, localDate: string): string {
-  parseCalendarDate(localDate);
+  assertExchangeMarket(market);
+  parseCalendarDate(localDate, "localDate");
   let cursor = shiftCalendarDate(localDate, -1);
   // Bounded guard (longest statutory holiday span is ~10 days; 60 days is far above any real closure).
   for (let i = 0; i < 60; i += 1) {
@@ -559,13 +764,18 @@ export function previousTradingDay(market: ExchangeMarket, localDate: string): s
 }
 
 /**
- * Returns the trading session `[openAt, closeAt]` for a given exchange market and local trading date.
+ * Returns the trading session `[openAt, closeAt]` for a given exchange market and local trading date,
+ * accounting for scheduled half-day early closes (US 13:00 ET, HK 12:00 HKT).
  */
 export function getTradingSessionBounds(market: ExchangeMarket, localDate: string): MarketTradingSession {
-  const { year, month, day } = parseCalendarDate(localDate);
+  assertExchangeMarket(market);
+  const { year, month, day } = parseCalendarDate(localDate, "localDate");
   const spec = EXCHANGE_SPECS[market];
-  const openMs = localWallTimeToUtcMs(year, month, day, Math.floor(spec.openMinute / 60), spec.openMinute % 60, spec.timeZone);
-  const closeMs = localWallTimeToUtcMs(year, month, day, Math.floor(spec.closeMinute / 60), spec.closeMinute % 60, spec.timeZone);
+  const sessions = getSessionsForDate(market, localDate);
+  const openMinute = sessions[0]?.startMinute ?? 9 * 60 + 30;
+  const closeMinute = sessions[sessions.length - 1]?.endMinute ?? 16 * 60;
+  const openMs = localWallTimeToUtcMs(year, month, day, Math.floor(openMinute / 60), openMinute % 60, spec.timeZone);
+  const closeMs = localWallTimeToUtcMs(year, month, day, Math.floor(closeMinute / 60), closeMinute % 60, spec.timeZone);
   return {
     market,
     date: localDate,
@@ -579,9 +789,11 @@ export function getTradingSessionBounds(market: ExchangeMarket, localDate: strin
 /**
  * Returns the market's session status at `at`:
  * - `CRYPTO` / `OTHER`: `'continuous'`
- * - `US` / `HK` / `CN`: `'holiday'` on statutory market holidays, `'open'` during active trading hours, `'closed'` otherwise.
+ * - `US` / `HK` / `CN`: `'holiday'` on statutory market holidays, `'open'` during active trading hours
+ *   (respecting half-day early closes), `'closed'` otherwise.
  */
 export function getMarketSessionStatus(market: Market, at: Instant): MarketSessionStatus {
+  assertValidMarket(market);
   const validAt = assertValidInstant(at, "at");
   if (!isExchangeMarket(market)) return "continuous";
 
@@ -592,7 +804,8 @@ export function getMarketSessionStatus(market: Market, at: Instant): MarketSessi
   const dow = dayOfWeekUtc(parts.date);
   if (dow === 0 || dow === 6) return "closed";
 
-  for (const window of spec.sessions) {
+  const sessions = getSessionsForDate(market, parts.date);
+  for (const window of sessions) {
     if (parts.minuteOfDay >= window.startMinute && parts.minuteOfDay < window.endMinute) {
       return "open";
     }
@@ -606,6 +819,7 @@ export function getMarketSessionStatus(market: Market, at: Instant): MarketSessi
  * if `cutoff` is pre-open, intraday (including midday break), weekend, or holiday, returns the previous trading day's session.
  */
 export function getMostRecentCompletedSession(market: ExchangeMarket, cutoff: Instant): MarketTradingSession {
+  assertExchangeMarket(market);
   const validCutoff = assertValidInstant(cutoff, "cutoff");
   const spec = EXCHANGE_SPECS[market];
   const cutoffMs = Date.parse(validCutoff);
@@ -623,16 +837,40 @@ export function getMostRecentCompletedSession(market: ExchangeMarket, cutoff: In
 }
 
 /**
+ * Returns the reference trading session for §8-J staleness evaluation at `cutoff`:
+ * - If `cutoff` is on a trading day at or after today's open (intraday, midday break, or post-close), returns today's session.
+ * - If `cutoff` is pre-open on a trading day, weekend, or statutory holiday, returns the most recent completed trading session.
+ */
+function getReferenceTradingSession(market: ExchangeMarket, cutoff: Instant): MarketTradingSession {
+  const spec = EXCHANGE_SPECS[market];
+  const cutoffMs = Date.parse(cutoff);
+  const parts = getLocalDateTimePartsFromMs(cutoffMs, spec.timeZone);
+
+  if (isMarketTradingDay(market, parts.date)) {
+    const todaySession = getTradingSessionBounds(market, parts.date);
+    if (cutoffMs >= Date.parse(todaySession.openAt)) {
+      return todaySession;
+    }
+  }
+
+  const prevDate = previousTradingDay(market, parts.date);
+  return getTradingSessionBounds(market, prevDate);
+}
+
+/**
  * Determines whether a price observed at `priceAsOf` is stale at `cutoff` (04 §7, §8-J):
  * - `CRYPTO`: stale iff `cutoff - priceAsOf > 24h`
  * - `OTHER`: stale iff `cutoff - priceAsOf > 7d`
- * - `US` / `HK` / `CN`: stale iff `priceAsOf` is earlier than the start (`openAt`) of the most recent completed trading session.
- *   Therefore:
- *   - During intraday trading (before today's close), yesterday's closing/intraday price and today's intraday price are NOT stale.
- *   - Across weekends and statutory holidays (e.g. CN 7-day Golden Week), the pre-holiday last trading day's close is NOT stale.
- *   - Once a new trading day has closed, a price from the previous trading day IS stale.
+ * - `US` / `HK` / `CN`: stale iff `priceAsOf` is earlier than the start (`openAt`) of the reference trading session:
+ *   - While a trading session is active (from open through midday break to close) or after today's close, the reference
+ *     session is today's session: today's intraday/close prices are fresh, while prior-session closes become stale once
+ *     the market opens.
+ *   - During pre-market, weekends, and statutory holidays (e.g. CN Golden Week / Spring Festival), the reference session
+ *     is the most recent completed trading session: the pre-holiday close stays fresh throughout the holiday and turns
+ *     stale immediately when trading resumes.
  */
 export function isPriceStale(market: Market, priceAsOf: Instant, cutoff: Instant): boolean {
+  assertValidMarket(market);
   const validPriceAsOf = assertValidInstant(priceAsOf, "priceAsOf");
   const validCutoff = assertValidInstant(cutoff, "cutoff");
   const priceMs = Date.parse(validPriceAsOf);
@@ -647,23 +885,47 @@ export function isPriceStale(market: Market, priceAsOf: Instant, cutoff: Instant
     return cutoffMs - priceMs > OTHER_MAX_AGE_MS;
   }
 
-  const recentCompleted = getMostRecentCompletedSession(market, validCutoff);
-  return priceMs < Date.parse(recentCompleted.openAt);
+  const refSession = getReferenceTradingSession(market, validCutoff);
+  return priceMs < Date.parse(refSession.openAt);
 }
 
 /**
- * Determines whether a capture's `sourceAsOf` is missing or older than 1 market trading session relative to `captureAsOf` (04 §8-L).
+ * Determines whether a capture's `sourceAsOf` is missing or older than **more than 1 trading session**
+ * relative to `captureAsOf` (04 §8-L):
+ * - Missing (`null` / `undefined`): stale (`true`)
+ * - `CRYPTO`: stale iff `captureAsOf - sourceAsOf > 24h`
+ * - `OTHER`: stale iff `captureAsOf - sourceAsOf > 7d`
+ * - `US` / `HK` / `CN`: let `S_k` be the reference trading session at `captureAsOf` (current active or most recent
+ *   completed session), and `S_{k-1}` be the immediately preceding trading session. `sourceAsOf` is stale iff
+ *   `sourceAsOf < S_{k-1}.openAt`. Thus right after today's close, a `sourceAsOf` from the immediately preceding
+ *   session (`S_{k-1}`) is 1 session behind (NOT > 1 session) and is NOT falsely flagged as stale.
  */
 export function isSourceAsOfStale(market: Market, sourceAsOf: Instant | null | undefined, captureAsOf: Instant): boolean {
+  assertValidMarket(market);
   const validCaptureAsOf = assertValidInstant(captureAsOf, "captureAsOf");
   if (sourceAsOf == null) return true;
   const validSourceAsOf = assertValidInstant(sourceAsOf, "sourceAsOf");
-  return isPriceStale(market, validSourceAsOf, validCaptureAsOf);
+
+  const sourceMs = Date.parse(validSourceAsOf);
+  const captureMs = Date.parse(validCaptureAsOf);
+  if (sourceMs >= captureMs) return false;
+
+  if (market === "CRYPTO") {
+    return captureMs - sourceMs > CRYPTO_MAX_AGE_MS;
+  }
+  if (market === "OTHER") {
+    return captureMs - sourceMs > OTHER_MAX_AGE_MS;
+  }
+
+  const refSession = getReferenceTradingSession(market, validCaptureAsOf);
+  const prevSessionDate = previousTradingDay(market, refSession.date);
+  const prevSession = getTradingSessionBounds(market, prevSessionDate);
+  return sourceMs < Date.parse(prevSession.openAt);
 }
 
 /**
  * Checks whether two consecutive unadjusted prices `(previousPrice, nextPrice)` exhibit a jump
- * matching a simple split / reverse-split ratio (e.g. 2:1, 10:1, 1:10) within relative tolerance (default ±5%),
+ * matching a simple split / reverse-split ratio (e.g. 2:1, 3:2, 10:1, 1:10) within relative tolerance (default ±5%),
  * using exact BigInt Decimal arithmetic (04 §8-O).
  */
 export function detectSimpleFractionPriceJump(
@@ -671,18 +933,33 @@ export function detectSimpleFractionPriceJump(
   nextPrice: Decimal,
   options?: SimpleFractionJumpOptions,
 ): SimpleFractionJumpMatch | null {
-  if (!isDecimal(previousPrice)) {
+  if (typeof previousPrice !== "string" || !isDecimal(previousPrice)) {
     throw new CalendarValidationError(
       "invalid-decimal",
       `previousPrice must be a canonical Decimal, got '${String(previousPrice)}'`,
+      "previousPrice",
     );
   }
-  if (!isDecimal(nextPrice)) {
-    throw new CalendarValidationError("invalid-decimal", `nextPrice must be a canonical Decimal, got '${String(nextPrice)}'`);
+  if (typeof nextPrice !== "string" || !isDecimal(nextPrice)) {
+    throw new CalendarValidationError(
+      "invalid-decimal",
+      `nextPrice must be a canonical Decimal, got '${String(nextPrice)}'`,
+      "nextPrice",
+    );
+  }
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+    throw new CalendarValidationError("invalid-options", "options must be an object when provided", "options");
   }
   const tolerance = options?.tolerance ?? DEFAULT_SPLIT_TOLERANCE;
-  if (!isDecimal(tolerance) || compareDecimal(tolerance, ZERO_DECIMAL) < 0) {
-    throw new CalendarValidationError("invalid-decimal", `tolerance must be a non-negative Decimal, got '${String(tolerance)}'`);
+  if (typeof tolerance !== "string" || !isDecimal(tolerance) || compareDecimal(tolerance, ZERO_DECIMAL) < 0) {
+    throw new CalendarValidationError(
+      "invalid-decimal",
+      `tolerance must be a non-negative Decimal, got '${String(tolerance)}'`,
+      "options.tolerance",
+    );
+  }
+  if (options?.ratios !== undefined && !Array.isArray(options.ratios)) {
+    throw new CalendarValidationError("invalid-options", "options.ratios must be an array", "options.ratios");
   }
   if (compareDecimal(previousPrice, ZERO_DECIMAL) <= 0 || compareDecimal(nextPrice, ZERO_DECIMAL) <= 0) {
     return null;

@@ -4,11 +4,11 @@ import { join } from "node:path";
 import type { Currency, Decimal, Instant } from "@chaosland/kernel";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  CalendarValidationError,
   holdingsAt,
   LedgerValidationError,
   openLedgerReader,
   openLedgerWriter,
+  resolveHiddenAccountsAt,
   type ViewPolicy,
 } from "../src/index.js";
 
@@ -163,7 +163,8 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
         expect(histAcct?.status).toBe("carried-forward");
         expect(histAcct?.captureId).toBe(okCap.id);
         expect(histAcct?.usd).toBe("2000");
-        expect(histAcct?.incomplete).toBe(false);
+        // V3: source-failed / missed-slot gaps mark account & total incomplete while preserving valued amounts
+        expect(histAcct?.incomplete).toBe(true);
 
         const failAcct = view.accounts.find((a) => a.accountId === acctOnlyFailed.id);
         expect(failAcct?.status).toBe("failed-no-history");
@@ -314,7 +315,8 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
 
       // Spot updated to 2 BTC (100,000) + earn carried forward 10 ETH (30,000) = 130,000 USD
       expect(view.total.usd).toBe("130000");
-      expect(view.incomplete).toBe(false);
+      // V3: source-partial gap marks total incomplete while retaining exact carried-forward valuation
+      expect(view.incomplete).toBe(true);
       expect(view.gaps).toEqual([
         {
           kind: "source-partial",
@@ -642,17 +644,17 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
         outcome: { status: "failed", error: { code: "rate-limited", message: "429" }, wanted: [cnStock.id] },
       });
 
-      const goldenWeekView = holdingsAt(
-        writer.db,
-        {
-          cutoff: inst("2026-10-05T04:00:00.000Z"),
-          knownAt: null,
-          mode: "day",
-          slot: "2026-10-05",
-          policy: defaultPolicy({ display: ccy("CNY"), dayTz: "Asia/Shanghai" }),
-        },
-        { connectorCapabilityRank: { 20: 1, 10: 5 } },
-      );
+      const goldenWeekView = holdingsAt(writer.db, {
+        cutoff: inst("2026-10-05T04:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-10-05",
+        policy: defaultPolicy({
+          display: ccy("CNY"),
+          dayTz: "Asia/Shanghai",
+          connectorCapabilityRank: { 20: 1, 10: 5 },
+        }),
+      });
 
       // Must NOT emit stale-price during Golden Week!
       expect(goldenWeekView.gaps.filter((g) => g.kind === "stale-price")).toEqual([]);
@@ -669,22 +671,24 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
       expect(cnPos?.usd).toBe("2240"); // 10 * 1600 * 0.14 = 2240 USD
       // Total USD = 2240 (stock) + 500 (USD cash) + 140 (1000 CNY * 0.14) = 2880 USD
       expect(goldenWeekView.total.usd).toBe("2880");
-      expect(goldenWeekView.incomplete).toBe(false);
-      // Display in CNY = 2880 / 0.14
+      // V3: source-old + price-fetch-failed gaps mark total incomplete while preserving valued amounts
+      expect(goldenWeekView.incomplete).toBe(true);
+      // Display in CNY: cnStock (16000 CNY direct) + cnyCash (1000 CNY direct) + usdCash (500 / 0.14)
       expect(goldenWeekView.total.display?.currency).toBe("CNY");
+      expect(cnPos?.display).toEqual({ amount: "16000", currency: "CNY" });
 
       // After Oct 8 close (15:10 CST), Sep 30 price BECOMES stale
-      const postHolidayView = holdingsAt(
-        writer.db,
-        {
-          cutoff: inst("2026-10-08T07:10:00.000Z"),
-          knownAt: null,
-          mode: "day",
-          slot: "2026-10-08",
-          policy: defaultPolicy({ display: ccy("USD"), dayTz: "Asia/Shanghai" }),
-        },
-        { connectorCapabilityRank: { 20: 1, 10: 5 } },
-      );
+      const postHolidayView = holdingsAt(writer.db, {
+        cutoff: inst("2026-10-08T07:10:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-10-08",
+        policy: defaultPolicy({
+          display: ccy("USD"),
+          dayTz: "Asia/Shanghai",
+          connectorCapabilityRank: { 20: 1, 10: 5 },
+        }),
+      });
       expect(postHolidayView.gaps.filter((g) => g.kind === "stale-price").map((g) => g.instrumentId)).toEqual([
         cnStock.id,
         cnyCash.id,
@@ -1034,13 +1038,13 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
           ],
         },
       });
-      // Non-null STALE sourceAsOf (Mon Mar 9 close when capture is after Tue Mar 10 close): must emit source-old & fall back to market 210!
+      // Non-null STALE sourceAsOf (Fri Mar 6 close = >1 trading session prior to Tue Mar 10 close): must emit source-old & fall back to market 210!
       repo.insertCapture({
         accountId: acctStaleRep.id,
         asOf: inst("2026-03-10T22:00:04.000Z"),
         recordedAt: inst("2026-03-10T22:00:04.000Z"),
         slot: "2026-03-10",
-        sourceAsOf: inst("2026-03-09T20:00:00.000Z"),
+        sourceAsOf: inst("2026-03-06T21:00:00.000Z"),
         origin: { kind: "run", runId: runMar10.id },
         outcome: {
           status: "ok",
@@ -1080,7 +1084,7 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
         expect.objectContaining({
           kind: "source-old",
           accountId: acctStaleRep.id,
-          sourceAsOf: "2026-03-09T20:00:00.000Z",
+          sourceAsOf: "2026-03-06T21:00:00.000Z",
         }),
       );
 
@@ -1101,26 +1105,944 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
     }
   });
 
-  it("rejects invalid viewKey configurations with explicit validation errors", async () => {
+  it("enforces exact BigInt rational corporate actions, market-tz alignment, economic dedup, price/reported alignment, and suspected-CA ratio verification (§8-O)", async () => {
     const { writer } = await createTestLedger();
     try {
-      expect(() =>
-        holdingsAt(writer.db, {
-          cutoff: inst("2026-03-10T00:00:00.000Z"),
-          knownAt: null,
-          mode: "now",
-          slot: "2026-03-10",
-          policy: defaultPolicy(),
-        }),
-      ).toThrow(LedgerValidationError);
+      const { repo } = writer;
+      const usEq = repo.insertInstrument({
+        class: "equity",
+        symbol: "SPLIT",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Split Corp",
+      });
+      const tinyEq = repo.insertInstrument({
+        class: "equity",
+        symbol: "TINY",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Tiny Precision Corp",
+      });
+      const jumpEq = repo.insertInstrument({
+        class: "equity",
+        symbol: "JMP",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Jump Corp",
+      });
 
-      expect(() =>
-        holdingsAt(writer.db, {
-          cutoff: inst("2026-03-10T00:00:00.000Z"),
-          knownAt: null,
-          policy: defaultPolicy({ dayTz: "Invalid/Zone" }),
+      const acct = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "US Split Manual Acct",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const aSplit = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "SPLIT", rawName: "Split" });
+      const aTiny = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "TINY", rawName: "Tiny" });
+      const aJump = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "JMP", rawName: "Jump" });
+      for (const [aliasId, instrumentId] of [
+        [aSplit.id, usEq.id],
+        [aTiny.id, tinyEq.id],
+        [aJump.id, jumpEq.id],
+      ] as const) {
+        repo.insertAliasBinding({
+          aliasId,
+          recordedAt: inst("2026-03-01T00:00:00.000Z"),
+          instrumentId,
+          by: { kind: "user" },
+        });
+      }
+
+      // Manual screenshot capture on US market date 2026-03-09 (2026-03-09T21:00Z = 17:00 EDT = 2026-03-10 05:00 Asia/Shanghai!)
+      // Decoupling test: even with policy.dayTz = "Asia/Shanghai" where capture is already Mar 10 local date,
+      // US market date is Mar 9, so a 2026-03-10 split MUST apply!
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-09T21:00:00.000Z"),
+        recordedAt: inst("2026-03-09T21:00:00.000Z"),
+        origin: { kind: "import", draftId: "split-manual-1" },
+        outcome: {
+          status: "ok",
+          lines: [
+            { aliasId: aSplit.id, bucket: "main", qty: dec("10") },
+            { aliasId: aTiny.id, bucket: "main", qty: dec("1") },
+            { aliasId: aJump.id, bucket: "main", qty: dec("5") },
+          ],
+        },
+      });
+
+      // Economic event dedup on SPLIT 2026-03-10: two connectors report same date with different kinds (split 10:1 vs stock-dividend 2:1)
+      // Must NOT multiply to 20:1! Connector 20 has higher capability rank -> picks 10:1 ONLY.
+      repo.insertCorporateAction({
+        instrumentId: usEq.id,
+        effectiveDate: "2026-03-10",
+        recordedAt: inst("2026-03-10T01:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("10"),
+        ratioDen: dec("1"),
+        connectorId: 20,
+      });
+      repo.insertCorporateAction({
+        instrumentId: usEq.id,
+        effectiveDate: "2026-03-10",
+        recordedAt: inst("2026-03-10T02:00:00.000Z"),
+        kind: "stock-dividend",
+        ratioNum: dec("2"),
+        ratioDen: dec("1"),
+        connectorId: 10,
+      });
+
+      // Pre-split market price from 2026-03-09 ($100) — must NOT multiply post-split 100 shares * $100 = $10,000!
+      // Instead must value as $1,000 and mark priceRebasedForCorporateAction: true.
+      repo.insertPricePoint({
+        instrumentId: usEq.id,
+        asOf: inst("2026-03-09T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-09T20:05:00.000Z"),
+        price: { amount: dec("100"), currency: ccy("USD") },
+      });
+
+      // Exact BigInt rational test on TINY: 1 * (1/3) * 3 === 1 (exact!) + tiny terminating decimal 10^-19 never truncated to 0
+      repo.insertCorporateAction({
+        instrumentId: tinyEq.id,
+        effectiveDate: "2026-03-10",
+        recordedAt: inst("2026-03-10T01:00:00.000Z"),
+        kind: "reverse-split",
+        ratioNum: dec("1"),
+        ratioDen: dec("3"),
+        connectorId: 20,
+      });
+      repo.insertCorporateAction({
+        instrumentId: tinyEq.id,
+        effectiveDate: "2026-03-11",
+        recordedAt: inst("2026-03-11T01:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("3"),
+        ratioDen: dec("1"),
+        connectorId: 20,
+      });
+      repo.insertPricePoint({
+        instrumentId: tinyEq.id,
+        asOf: inst("2026-03-11T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-11T20:05:00.000Z"),
+        price: { amount: dec("0.0000000000000000001"), currency: ccy("USD") }, // 10^-19
+      });
+
+      // Suspected CA ratio mismatch on JMP: price jumps 100 -> 10 (10:1), but only a 2:1 corporate_action exists -> STILL emits suspected-corporate-action!
+      repo.insertPricePoint({
+        instrumentId: jumpEq.id,
+        asOf: inst("2026-03-09T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-09T20:05:00.000Z"),
+        price: { amount: dec("100"), currency: ccy("USD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: jumpEq.id,
+        asOf: inst("2026-03-10T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T20:05:00.000Z"),
+        price: { amount: dec("10"), currency: ccy("USD") },
+      });
+      repo.insertCorporateAction({
+        instrumentId: jumpEq.id,
+        effectiveDate: "2026-03-10",
+        recordedAt: inst("2026-03-10T01:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("2"),
+        ratioDen: dec("1"),
+        connectorId: 20,
+      });
+
+      // View on 2026-03-11 (using Asia/Shanghai dayTz to prove US market timezone decoupling)
+      const view = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-11T21:00:00.000Z"),
+        knownAt: null,
+        mode: "now",
+        policy: defaultPolicy({
+          dayTz: "Asia/Shanghai",
+          connectorCapabilityRank: { 20: 1, 10: 5 },
         }),
-      ).toThrow(CalendarValidationError);
+      });
+
+      const splitPos = view.positions.find((p) => p.instrumentId === usEq.id);
+      expect(splitPos?.qty).toBe("100"); // 10 * 10 (NOT 10 * 20!)
+      expect(splitPos?.usd).toBe("1000"); // aligned to pre-split price date (10 * $100), NOT 100 * $100 = $10,000!
+      expect(splitPos?.priceRebasedForCorporateAction).toBe(true);
+
+      const tinyPos = view.positions.find((p) => p.instrumentId === tinyEq.id);
+      expect(tinyPos?.qty).toBe("1"); // 1 * (1/3) * 3 === 1 EXACT
+      expect(tinyPos?.usd).toBe("0.0000000000000000001"); // 10^-19 preserved exactly, never truncated to 0
+
+      // JMP 100 -> 10 with only 2:1 CA MUST still emit suspected-corporate-action!
+      expect(view.gaps).toContainEqual(
+        expect.objectContaining({
+          kind: "suspected-corporate-action",
+          instrumentId: jumpEq.id,
+          suspectedRatio: [10, 1],
+        }),
+      );
+
+      // Same-day reportedValue (direct, never multiplied by split) & reportedPrice (rawQty * reportedPrice, never post-split qty * pre-split price)
+      const acctRep = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "US Rep Split Manual",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      // Capture at 2026-03-11 with a 2026-03-11 split effective on a separate stock
+      const repValStock = repo.insertInstrument({
+        class: "equity",
+        symbol: "RVAL",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "RepVal Corp",
+      });
+      const repPriceStock = repo.insertInstrument({
+        class: "equity",
+        symbol: "RPRC",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "RepPrice Corp",
+      });
+      const aRVal = repo.insertAlias({ scope: { kind: "account", ref: String(acctRep.id) }, rawKey: "RVAL", rawName: "RVal" });
+      const aRPrc = repo.insertAlias({ scope: { kind: "account", ref: String(acctRep.id) }, rawKey: "RPRC", rawName: "RPrc" });
+      repo.insertAliasBinding({
+        aliasId: aRVal.id,
+        recordedAt: inst("2026-03-01T00:00:00.000Z"),
+        instrumentId: repValStock.id,
+        by: { kind: "user" },
+      });
+      repo.insertAliasBinding({
+        aliasId: aRPrc.id,
+        recordedAt: inst("2026-03-01T00:00:00.000Z"),
+        instrumentId: repPriceStock.id,
+        by: { kind: "user" },
+      });
+      // Manual screenshot at 2026-03-11T01:00Z (Mar 10 in US NY, Mar 11 in UTC!) evaluated at 2026-03-11T18:00Z (Mar 11 in US NY and Mar 11 in UTC!)
+      // -> same day in dayTz="UTC" (so reportedValue/reportedPrice eligible) AND US market date advanced Mar 10 -> Mar 11 (so 2026-03-11 4:1 split applies to qty!)
+      repo.insertCorporateAction({
+        instrumentId: repValStock.id,
+        effectiveDate: "2026-03-11",
+        recordedAt: inst("2026-03-11T02:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("4"),
+        ratioDen: dec("1"),
+        connectorId: 20,
+      });
+      repo.insertCorporateAction({
+        instrumentId: repPriceStock.id,
+        effectiveDate: "2026-03-11",
+        recordedAt: inst("2026-03-11T02:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("4"),
+        ratioDen: dec("1"),
+        connectorId: 20,
+      });
+      repo.insertCapture({
+        accountId: acctRep.id,
+        asOf: inst("2026-03-11T01:00:00.000Z"), // US market date: 2026-03-10; UTC dayTz date: 2026-03-11
+        recordedAt: inst("2026-03-11T01:00:00.000Z"),
+        sourceAsOf: inst("2026-03-10T20:00:00.000Z"),
+        origin: { kind: "import", draftId: "rep-split-manual" },
+        outcome: {
+          status: "ok",
+          lines: [
+            {
+              aliasId: aRVal.id,
+              bucket: "main",
+              qty: dec("10"),
+              reportedValue: { amount: dec("500"), currency: ccy("USD") },
+            },
+            {
+              aliasId: aRPrc.id,
+              bucket: "main",
+              qty: dec("10"),
+              reportedPrice: { amount: dec("50"), currency: ccy("USD") },
+            },
+          ],
+        },
+      });
+      const repView = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-11T18:00:00.000Z"), // US market date: 2026-03-11; UTC dayTz date: 2026-03-11
+        knownAt: null,
+        mode: "day",
+        slot: "2026-03-11",
+        policy: defaultPolicy({ dayTz: "UTC" }),
+      });
+      const rValPos = repView.positions.find((p) => p.instrumentId === repValStock.id);
+      const rPrcPos = repView.positions.find((p) => p.instrumentId === repPriceStock.id);
+      expect(rValPos?.qty).toBe("40"); // 4:1 split applied to displayed qty
+      expect(rValPos?.usd).toBe("500"); // reportedValue direct, NOT 4 * 500
+      expect(rPrcPos?.qty).toBe("40"); // 4:1 split applied to displayed qty
+      expect(rPrcPos?.usd).toBe("500"); // rawQty (10) * reportedPrice (50), NOT 40 * 50 = 2000!
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("folds supersedes chains AFTER cutoff filtering (unslotted, multi-hop, failed & partial heads)", async () => {
+    const { writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const aapl = repo.insertInstrument({
+        class: "equity",
+        symbol: "AAPL",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Apple Inc.",
+      });
+      repo.insertPricePoint({
+        instrumentId: aapl.id,
+        asOf: inst("2026-03-10T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T20:05:00.000Z"),
+        price: { amount: dec("100"), currency: ccy("USD") },
+      });
+      const acct = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Manual Supersedes",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const alias = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "AAPL", rawName: "Apple" });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2026-03-01T00:00:00.000Z"),
+        instrumentId: aapl.id,
+        by: { kind: "user" },
+      });
+
+      // Multi-hop unslotted chain:
+      // C1 (asOf Mar 10, qty 10) <- C2 (asOf Mar 10, qty 12, partial) <- C3 (asOf Mar 12 > cutoff!, qty 99)
+      const c1 = repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-10T10:00:00.000Z"),
+        recordedAt: inst("2026-03-10T10:00:00.000Z"),
+        origin: { kind: "import", draftId: "d1" },
+        outcome: { status: "ok", lines: [{ aliasId: alias.id, bucket: "main", qty: dec("10") }] },
+      });
+      const c2 = repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-10T12:00:00.000Z"),
+        recordedAt: inst("2026-03-10T12:00:00.000Z"),
+        origin: { kind: "correction", supersedes: c1.id },
+        outcome: {
+          status: "partial",
+          lines: [{ aliasId: alias.id, bucket: "main", qty: dec("12") }],
+          missing: [{ bucket: "earn", error: { code: "err", message: "missing earn" } }],
+        },
+      });
+      // C3 has asOf = Mar 12 (> Mar 10 cutoff): MUST NOT collapse C2 out of the Mar 10 view!
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-12T10:00:00.000Z"),
+        recordedAt: inst("2026-03-12T10:00:00.000Z"),
+        origin: { kind: "correction", supersedes: c2.id },
+        outcome: { status: "ok", lines: [{ aliasId: alias.id, bucket: "main", qty: dec("99") }] },
+      });
+
+      const viewMar10 = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-10T23:00:00.000Z"),
+        knownAt: null,
+        mode: "now",
+        policy: defaultPolicy(),
+      });
+      expect(viewMar10.accounts[0]?.captureId).toBe(c2.id);
+      expect(viewMar10.total.usd).toBe("1200"); // C2 qty 12 * 100, NOT $0 + never-captured!
+      expect(viewMar10.gaps.some((g) => g.kind === "never-captured")).toBe(false);
+
+      // Failed chain head: C4 (asOf Mar 10) <- C5 (asOf Mar 13, failed) -> at Mar 10 C4 is still visible!
+      const acct2 = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Manual Failed Head",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const alias2 = repo.insertAlias({ scope: { kind: "account", ref: String(acct2.id) }, rawKey: "AAPL", rawName: "Apple" });
+      repo.insertAliasBinding({
+        aliasId: alias2.id,
+        recordedAt: inst("2026-03-01T00:00:00.000Z"),
+        instrumentId: aapl.id,
+        by: { kind: "user" },
+      });
+      const c4 = repo.insertCapture({
+        accountId: acct2.id,
+        asOf: inst("2026-03-10T10:00:00.000Z"),
+        recordedAt: inst("2026-03-10T10:00:00.000Z"),
+        origin: { kind: "import", draftId: "d4" },
+        outcome: { status: "ok", lines: [{ aliasId: alias2.id, bucket: "main", qty: dec("5") }] },
+      });
+      repo.insertCapture({
+        accountId: acct2.id,
+        asOf: inst("2026-03-13T10:00:00.000Z"),
+        recordedAt: inst("2026-03-13T10:00:00.000Z"),
+        origin: { kind: "correction", supersedes: c4.id },
+        outcome: { status: "failed", error: { code: "bad", message: "corrupted import" } },
+      });
+      const viewBoth = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-10T23:00:00.000Z"),
+        knownAt: null,
+        mode: "now",
+        policy: defaultPolicy(),
+      });
+      const a2 = viewBoth.accounts.find((a) => a.accountId === acct2.id);
+      expect(a2?.captureId).toBe(c4.id);
+      expect(a2?.usd).toBe("500");
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("handles §8-C same-slot retries (ok->failed, partial->partial->failed) and emits missed-slot when no run exists for slot D", async () => {
+    const { writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const btc = repo.insertInstrument({
+        class: "crypto",
+        symbol: "BTC",
+        venue: "BINANCE",
+        market: "CRYPTO",
+        currency: ccy("USD"),
+        name: "Bitcoin",
+      });
+      const eth = repo.insertInstrument({
+        class: "crypto",
+        symbol: "ETH",
+        venue: "BINANCE",
+        market: "CRYPTO",
+        currency: ccy("USD"),
+        name: "Ethereum",
+      });
+      repo.insertPricePoint({
+        instrumentId: btc.id,
+        asOf: inst("2026-03-10T10:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T10:00:00.000Z"),
+        price: { amount: dec("50000"), currency: ccy("USD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: eth.id,
+        asOf: inst("2026-03-10T10:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T10:00:00.000Z"),
+        price: { amount: dec("3000"), currency: ccy("USD") },
+      });
+
+      const aBtc = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "BTC", rawName: "BTC" });
+      const aEth = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "ETH", rawName: "ETH" });
+      repo.insertAliasBinding({
+        aliasId: aBtc.id,
+        recordedAt: inst("2026-03-01T00:00:00.000Z"),
+        instrumentId: btc.id,
+        by: { kind: "user" },
+      });
+      repo.insertAliasBinding({
+        aliasId: aEth.id,
+        recordedAt: inst("2026-03-01T00:00:00.000Z"),
+        instrumentId: eth.id,
+        by: { kind: "user" },
+      });
+
+      const acctOkThenFail = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "ok-fail" },
+        label: "OK Then Fail",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const acctPartialChain = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "partial-chain" },
+        label: "Partial Chain",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+
+      // D-1 baseline (qty 1 BTC)
+      const rD1 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-09",
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-03-09T08:00:00.000Z"),
+      });
+      repo.finishRun({ id: rD1.id, state: "succeeded", endedAt: inst("2026-03-09T08:01:00.000Z") });
+      repo.insertCapture({
+        accountId: acctOkThenFail.id,
+        asOf: inst("2026-03-09T08:00:30.000Z"),
+        recordedAt: inst("2026-03-09T08:00:30.000Z"),
+        slot: "2026-03-09",
+        sourceAsOf: inst("2026-03-09T08:00:00.000Z"),
+        origin: { kind: "run", runId: rD1.id },
+        outcome: { status: "ok", lines: [{ aliasId: aBtc.id, bucket: "spot", qty: dec("1") }] },
+      });
+
+      // Slot D (2026-03-10): 3 retry attempts
+      const rD_1 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-10",
+        attempt: 1,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-03-10T08:00:00.000Z"),
+      });
+      repo.finishRun({ id: rD_1.id, state: "succeeded", endedAt: inst("2026-03-10T08:01:00.000Z") });
+      const rD_2 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-10",
+        attempt: 2,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-03-10T09:00:00.000Z"),
+      });
+      repo.finishRun({ id: rD_2.id, state: "succeeded", endedAt: inst("2026-03-10T09:01:00.000Z") });
+      const rD_3 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-10",
+        attempt: 3,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-03-10T10:00:00.000Z"),
+      });
+      repo.finishRun({
+        id: rD_3.id,
+        state: "failed",
+        endedAt: inst("2026-03-10T10:01:00.000Z"),
+        error: { code: "e", message: "fail" },
+      });
+
+      // acctOkThenFail: attempt 1 ok (2 BTC = $100,000), attempt 3 failed -> MUST keep attempt 1's 2 BTC (NOT roll back to D-1's 1 BTC!) AND emit source-failed
+      const capD_ok = repo.insertCapture({
+        accountId: acctOkThenFail.id,
+        asOf: inst("2026-03-10T08:00:30.000Z"),
+        recordedAt: inst("2026-03-10T08:00:30.000Z"),
+        slot: "2026-03-10",
+        sourceAsOf: inst("2026-03-10T08:00:00.000Z"),
+        origin: { kind: "run", runId: rD_1.id },
+        outcome: { status: "ok", lines: [{ aliasId: aBtc.id, bucket: "spot", qty: dec("2") }] },
+      });
+      const capD_fail = repo.insertCapture({
+        accountId: acctOkThenFail.id,
+        asOf: inst("2026-03-10T10:00:30.000Z"),
+        recordedAt: inst("2026-03-10T10:00:30.000Z"),
+        slot: "2026-03-10",
+        origin: { kind: "run", runId: rD_3.id },
+        outcome: { status: "failed", error: { code: "503", message: "retry failed" } },
+      });
+
+      // acctPartialChain: attempt 1 partial(has spot 1 BTC, missing earn), attempt 2 partial(has earn 10 ETH, missing spot), attempt 3 failed
+      // -> MUST merge attempt 2 (earn) + attempt 1 (spot) within slot D!
+      const capP1 = repo.insertCapture({
+        accountId: acctPartialChain.id,
+        asOf: inst("2026-03-10T08:00:30.000Z"),
+        recordedAt: inst("2026-03-10T08:00:30.000Z"),
+        slot: "2026-03-10",
+        sourceAsOf: inst("2026-03-10T08:00:00.000Z"),
+        origin: { kind: "run", runId: rD_1.id },
+        outcome: {
+          status: "partial",
+          lines: [{ aliasId: aBtc.id, bucket: "spot", qty: dec("1") }],
+          missing: [{ bucket: "earn", error: { code: "e1", message: "earn timeout" } }],
+        },
+      });
+      repo.insertCapture({
+        accountId: acctPartialChain.id,
+        asOf: inst("2026-03-10T09:00:30.000Z"),
+        recordedAt: inst("2026-03-10T09:00:30.000Z"),
+        slot: "2026-03-10",
+        sourceAsOf: inst("2026-03-10T09:00:00.000Z"),
+        origin: { kind: "run", runId: rD_2.id },
+        outcome: {
+          status: "partial",
+          lines: [{ aliasId: aEth.id, bucket: "earn", qty: dec("10") }],
+          missing: [{ bucket: "spot", error: { code: "e2", message: "spot timeout" } }],
+        },
+      });
+      repo.insertCapture({
+        accountId: acctPartialChain.id,
+        asOf: inst("2026-03-10T10:00:30.000Z"),
+        recordedAt: inst("2026-03-10T10:00:30.000Z"),
+        slot: "2026-03-10",
+        origin: { kind: "run", runId: rD_3.id },
+        outcome: { status: "failed", error: { code: "503", message: "all down" } },
+      });
+
+      const viewD = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-10T12:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-03-10",
+        policy: defaultPolicy(),
+      });
+      const aOkFail = viewD.accounts.find((a) => a.accountId === acctOkThenFail.id);
+      expect(aOkFail?.captureId).toBe(capD_ok.id);
+      expect(aOkFail?.usd).toBe("100000"); // 2 BTC from slot D attempt 1!
+      expect(viewD.gaps).toContainEqual(
+        expect.objectContaining({ kind: "source-failed", accountId: acctOkThenFail.id, captureId: capD_fail.id }),
+      );
+
+      const aPartial = viewD.accounts.find((a) => a.accountId === acctPartialChain.id);
+      expect(aPartial?.usd).toBe("80000"); // 10 ETH ($30,000) + 1 BTC ($50,000 carried from capP1)
+      expect(viewD.gaps).toContainEqual(
+        expect.objectContaining({
+          kind: "source-partial",
+          accountId: acctPartialChain.id,
+          bucket: "spot",
+          carriedForwardCaptureId: capP1.id,
+        }),
+      );
+
+      // Day 2026-03-11: machine was off all day -> ZERO runs for slot "2026-03-11" -> MUST emit missed-slot (reason: "no-run")!
+      const viewNoRun = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-11T12:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-03-11",
+        policy: defaultPolicy(),
+      });
+      expect(viewNoRun.gaps).toContainEqual({
+        kind: "missed-slot",
+        accountId: acctOkThenFail.id,
+        slot: "2026-03-11",
+        runId: null,
+        reason: "no-run",
+      });
+      expect(viewNoRun.incomplete).toBe(true);
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("handles partial unseen buckets, per-bucket capture-old, duplicate missing buckets, fresh-fail vs stale-fail, independent source-old, cash reportedValue, price-fetch-failed recovery, and FX anti-shadowing", async () => {
+    const { writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const btc = repo.insertInstrument({
+        class: "crypto",
+        symbol: "BTC",
+        venue: "OKX",
+        market: "CRYPTO",
+        currency: ccy("USD"),
+        name: "Bitcoin",
+      });
+      const hkdCash1 = repo.insertInstrument({
+        class: "cash",
+        symbol: "HKD",
+        market: "HK",
+        currency: ccy("HKD"),
+        name: "HKD Primary",
+      });
+      // Second HKD cash instrument added later with NO price_point -> MUST NOT shadow hkdCash1!
+      repo.insertInstrument({
+        class: "cash",
+        symbol: "HKD-ALT",
+        market: "HK",
+        currency: ccy("HKD"),
+        name: "HKD Alt Unpriced",
+      });
+      repo.insertPricePoint({
+        instrumentId: hkdCash1.id,
+        asOf: inst("2026-03-10T08:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T08:00:00.000Z"),
+        price: { amount: dec("0.128"), currency: ccy("USD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: btc.id,
+        asOf: inst("2026-03-10T08:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T08:00:00.000Z"),
+        price: { amount: dec("50000"), currency: ccy("USD") },
+      });
+
+      const aBtc = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "BTC", rawName: "BTC" });
+      const aHkd = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "HKD", rawName: "HKD" });
+      repo.insertAliasBinding({
+        aliasId: aBtc.id,
+        recordedAt: inst("2026-02-01T00:00:00.000Z"),
+        instrumentId: btc.id,
+        by: { kind: "user" },
+      });
+      repo.insertAliasBinding({
+        aliasId: aHkd.id,
+        recordedAt: inst("2026-02-01T00:00:00.000Z"),
+        instrumentId: hkdCash1.id,
+        by: { kind: "user" },
+      });
+
+      // 1) Partial unseen bucket + 9-day-old carried-forward bucket + duplicate missing bucket
+      const acctPartial = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "p-edge" },
+        label: "Partial Edge",
+        createdAt: inst("2026-02-01T00:00:00.000Z"),
+      });
+      const rOld = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-01",
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-03-01T08:00:00.000Z"),
+      });
+      repo.finishRun({ id: rOld.id, state: "succeeded", endedAt: inst("2026-03-01T08:01:00.000Z") });
+      // Historical ok capture ONLY has "spot" and "margin" — NEVER "earn"
+      const capOld = repo.insertCapture({
+        accountId: acctPartial.id,
+        asOf: inst("2026-03-01T08:00:30.000Z"),
+        recordedAt: inst("2026-03-01T08:00:30.000Z"),
+        slot: "2026-03-01",
+        sourceAsOf: inst("2026-03-01T08:00:00.000Z"),
+        origin: { kind: "run", runId: rOld.id },
+        outcome: {
+          status: "ok",
+          lines: [
+            { aliasId: aBtc.id, bucket: "spot", qty: dec("1") },
+            { aliasId: aBtc.id, bucket: "margin", qty: dec("0.5") },
+          ],
+        },
+      });
+      const rNow = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-10",
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-03-10T08:00:00.000Z"),
+      });
+      repo.finishRun({ id: rNow.id, state: "succeeded", endedAt: inst("2026-03-10T08:01:00.000Z") });
+      // Today's partial capture: fresh spot, missing "margin" (exists in 9-day-old capOld -> emits per-bucket capture-old!),
+      // missing "earn" duplicated twice (NEVER seen in capOld -> carriedForwardCaptureId: null, deduped to 1 gap!)
+      // Also sourceAsOf is omitted on a line with NO reportedPrice/reportedValue -> MUST STILL emit independent source-old!
+      repo.insertCapture({
+        accountId: acctPartial.id,
+        asOf: inst("2026-03-10T08:00:30.000Z"),
+        recordedAt: inst("2026-03-10T08:00:30.000Z"),
+        slot: "2026-03-10",
+        origin: { kind: "run", runId: rNow.id },
+        outcome: {
+          status: "partial",
+          lines: [{ aliasId: aBtc.id, bucket: "spot", qty: dec("1") }],
+          missing: [
+            { bucket: "margin", error: { code: "m1", message: "margin err" } },
+            { bucket: "earn", error: { code: "e1", message: "earn err 1" } },
+            { bucket: "earn", error: { code: "e2", message: "earn err 2" } },
+          ],
+        },
+      });
+
+      // 2) Fresh failed attempt with no history -> source-failed ONLY (NO capture-old!)
+      const acctFreshFail = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "fresh-fail" },
+        label: "Fresh Fail",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      repo.insertCapture({
+        accountId: acctFreshFail.id,
+        asOf: inst("2026-03-10T08:00:30.000Z"),
+        recordedAt: inst("2026-03-10T08:00:30.000Z"),
+        slot: "2026-03-10",
+        origin: { kind: "run", runId: rNow.id },
+        outcome: { status: "failed", error: { code: "503", message: "just failed" } },
+      });
+
+      // 3) Cash same-day reportedValue preference (100 HKD reported as 13 USD with fresh sourceAsOf) + FX anti-shadowing
+      const acctCashRep = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "cash-rep" },
+        label: "Cash Reported",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      repo.insertCapture({
+        accountId: acctCashRep.id,
+        asOf: inst("2026-03-10T08:00:30.000Z"),
+        recordedAt: inst("2026-03-10T08:00:30.000Z"),
+        slot: "2026-03-10",
+        sourceAsOf: inst("2026-03-10T08:00:00.000Z"),
+        origin: { kind: "run", runId: rNow.id },
+        outcome: {
+          status: "ok",
+          lines: [
+            {
+              aliasId: aHkd.id,
+              bucket: "spot",
+              qty: dec("100"),
+              reportedValue: { amount: dec("13"), currency: ccy("USD") },
+            },
+            {
+              aliasId: aHkd.id,
+              bucket: "margin",
+              qty: dec("100"), // no reportedValue -> uses anti-shadowed hkdCash1 FX (0.128 -> $12.8)
+            },
+          ],
+        },
+      });
+
+      // 4) price-fetch-failed recovery by gotInstruments & price_point.recorded_at (even on reportedValue line!)
+      const pfFailBtc = repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-03-10T08:30:00.000Z"),
+        recordedAt: inst("2026-03-10T08:30:00.000Z"),
+        outcome: { status: "failed", error: { code: "429", message: "rate limit" }, wanted: [btc.id, hkdCash1.id] },
+      });
+      // Subsequent ok price_fetch recovers ONLY hkdCash1 (via gotInstruments) — MUST clear hkdCash1, MUST NOT clear btc!
+      repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-03-10T08:40:00.000Z"),
+        recordedAt: inst("2026-03-10T08:40:00.000Z"),
+        outcome: { status: "ok", got: 1, gotInstruments: [hkdCash1.id] },
+      });
+
+      const view = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-10T09:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-03-10",
+        policy: defaultPolicy({ display: ccy("HKD") }),
+      });
+
+      // Duplicate missing "earn" deduped to 1 gap with carriedForwardCaptureId: null (unseen bucket!)
+      const earnGaps = view.gaps.filter((g) => g.kind === "source-partial" && g.bucket === "earn");
+      expect(earnGaps).toHaveLength(1);
+      expect(earnGaps[0]).toMatchObject({ carriedForwardCaptureId: null });
+
+      // Carried-forward "margin" from 9-day-old capOld emits per-bucket capture-old!
+      expect(view.gaps).toContainEqual(
+        expect.objectContaining({ kind: "capture-old", accountId: acctPartial.id, captureId: capOld.id }),
+      );
+
+      // Independent source-old emitted even though acctPartial had NO reportedPrice/reportedValue
+      expect(view.gaps).toContainEqual(
+        expect.objectContaining({ kind: "source-old", accountId: acctPartial.id, sourceAsOf: null }),
+      );
+
+      // Fresh fail has source-failed, NOT capture-old
+      expect(view.gaps.filter((g) => g.kind === "source-failed" && g.accountId === acctFreshFail.id)).toHaveLength(1);
+      expect(view.gaps.filter((g) => g.kind === "capture-old" && g.accountId === acctFreshFail.id)).toHaveLength(0);
+
+      // Cash same-day reportedValue ($13) vs FX fallback ($12.8) + display HKD identity (100 HKD exact without USD round-trip)
+      const cashRepPos = view.positions.find((p) => p.accountId === acctCashRep.id && p.bucket === "spot");
+      const cashFxPos = view.positions.find((p) => p.accountId === acctCashRep.id && p.bucket === "margin");
+      expect(cashRepPos?.valuationSource).toBe("reported");
+      expect(cashRepPos?.usd).toBe("13");
+      expect(cashFxPos?.valuationSource).toBe("market");
+      expect(cashFxPos?.usd).toBe("12.8");
+      expect(cashFxPos?.display).toEqual({ amount: "100", currency: "HKD" });
+
+      // price-fetch-failed cleared for hkdCash1 (in gotInstruments), still active for btc!
+      expect(view.gaps.filter((g) => g.kind === "price-fetch-failed")).toEqual([
+        expect.objectContaining({ kind: "price-fetch-failed", instrumentId: btc.id, priceFetchId: pfFailBtc.id }),
+      ]);
+
+      // Now write a price_point for btc with as_of OLDER than pfFailBtc.at, but recorded_at NEWER than pfFailBtc.at -> MUST clear!
+      repo.insertPricePoint({
+        instrumentId: btc.id,
+        asOf: inst("2026-03-10T08:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-03-10T08:50:00.000Z"),
+        price: { amount: dec("50100"), currency: ccy("USD") },
+      });
+      const viewCleared = holdingsAt(writer.db, {
+        cutoff: inst("2026-03-10T09:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-03-10",
+        policy: defaultPolicy(),
+      });
+      expect(viewCleared.gaps.filter((g) => g.kind === "price-fetch-failed")).toEqual([]);
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("rejects all invalid viewKey / policy / resolveHiddenAccountsAt inputs with structured LedgerValidationError (never raw TypeError)", async () => {
+    const { writer } = await createTestLedger();
+    try {
+      const expectLedgerValidation = (fn: () => unknown, expectedCode?: string, expectedField?: string) => {
+        let caught: unknown;
+        try {
+          fn();
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(LedgerValidationError);
+        const err = caught as LedgerValidationError;
+        expect(err.code).toBeTruthy();
+        if (expectedCode) expect(err.code).toBe(expectedCode);
+        if (expectedField) expect(err.field).toBe(expectedField);
+      };
+
+      expectLedgerValidation(() => holdingsAt(null as never, {} as never), "INVALID_DATABASE", "db");
+      expectLedgerValidation(() => holdingsAt(writer.db, null as never), "INVALID_VIEW_KEY", "viewKey");
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            mode: "bogus" as never,
+            policy: defaultPolicy(),
+          }),
+        "INVALID_MODE",
+        "viewKey.mode",
+      );
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            mode: "now",
+            slot: "2026-03-10",
+            policy: defaultPolicy(),
+          }),
+        "INVALID_SLOT",
+        "viewKey.slot",
+      );
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            policy: defaultPolicy({ dayTz: "Invalid/Zone" }),
+          }),
+        "INVALID_TIMEZONE",
+        "viewKey.policy.dayTz",
+      );
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            policy: defaultPolicy({ hidden: "not-an-array" as never }),
+          }),
+        "INVALID_HIDDEN",
+        "viewKey.policy.hidden",
+      );
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            policy: defaultPolicy({ hidden: [Number.MAX_SAFE_INTEGER + 1] as never }),
+          }),
+        "INVALID_HIDDEN",
+        "viewKey.policy.hidden[0]",
+      );
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            policy: defaultPolicy({ manualMaxAgeDays: -1 }),
+          }),
+        "INVALID_THRESHOLD",
+        "viewKey.policy.manualMaxAgeDays",
+      );
+      expectLedgerValidation(
+        () =>
+          holdingsAt(writer.db, {
+            cutoff: inst("2026-03-10T00:00:00.000Z"),
+            knownAt: null,
+            policy: defaultPolicy({ connectorCapabilityRank: { 10: Number.NaN } }),
+          }),
+        "INVALID_CONNECTOR_RANK",
+        "viewKey.policy.connectorCapabilityRank.10",
+      );
+      expectLedgerValidation(() => resolveHiddenAccountsAt(writer.db, "not-an-instant" as never), "INVALID_INSTANT", "knownAt");
     } finally {
       writer.close();
     }

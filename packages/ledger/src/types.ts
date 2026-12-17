@@ -200,13 +200,14 @@ export type NewPricePoint = {
 export type PricePointRecord = NewPricePoint;
 
 export type PriceFetchOutcomeInput =
-  | { readonly status: "ok"; readonly got: number }
+  | { readonly status: "ok"; readonly got: number; readonly gotInstruments?: readonly InstrumentId[] }
   | { readonly status: "failed"; readonly error: SafeError; readonly wanted: readonly InstrumentId[] };
 
 export type NewPriceFetch = {
   readonly runId?: RunId | null;
   readonly connectorId: number;
   readonly at: Instant;
+  readonly recordedAt?: Instant;
   readonly outcome: PriceFetchOutcomeInput;
 };
 
@@ -215,6 +216,7 @@ export type PriceFetchRecord = {
   readonly runId: RunId | null;
   readonly connectorId: number;
   readonly at: Instant;
+  readonly recordedAt: Instant;
   readonly outcome: PriceFetchOutcomeInput;
 };
 

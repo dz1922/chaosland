@@ -49,53 +49,79 @@ const CALENDAR_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MASKED_NUMBER_PATTERN = /^(?:[A-Za-z]{0,4}[*•·]{2,}(?:[ -]?[*•·]{2,})*[ -]?)?\d{4}$/;
 const CANONICAL_POSITIVE_INT = /^[1-9]\d*$/;
 const ZERO_DECIMAL = "0" as Decimal;
+const INITIAL_INSTRUMENT_RECORDED_AT = "0000-01-01T00:00:00.000Z" as Instant;
 
 export class LedgerValidationError extends Error {
-  constructor(message: string) {
+  readonly code: string;
+  readonly field: string;
+
+  constructor(message: string, code = "LEDGER_VALIDATION_ERROR", field = "") {
     super(message);
     this.name = "LedgerValidationError";
+    this.code = code;
+    this.field = field;
   }
 }
 
 function assertNonEmpty(value: string, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
-    throw new LedgerValidationError(`${field} must be a non-empty string`);
+    throw new LedgerValidationError(`${field} must be a non-empty string`, "INVALID_STRING", field);
   }
   return value;
 }
 
 function assertMaskedNumber(value: string, field: string): string {
   if (typeof value !== "string") {
-    throw new LedgerValidationError(`${field} must be a masked account number string`);
+    throw new LedgerValidationError(`${field} must be a masked account number string`, "INVALID_MASKED_NUMBER", field);
   }
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > 32 || !MASKED_NUMBER_PATTERN.test(trimmed)) {
     throw new LedgerValidationError(
       `${field} must be a masked account number (last 4 digits or '*'/'•' mask ending in 4 digits), got unsafe format`,
+      "INVALID_MASKED_NUMBER",
+      field,
     );
   }
   return trimmed;
 }
 
 function assertInstant(value: string, field: string): Instant {
+  if (typeof value !== "string") {
+    throw new LedgerValidationError(`${field} must be a valid Instant string`, "INVALID_INSTANT", field);
+  }
   const parsed = parseInstant(value);
   if (!parsed.ok) {
-    throw new LedgerValidationError(`${field} must be a valid Instant (${parsed.error.expected}), got '${value}'`);
+    throw new LedgerValidationError(
+      `${field} must be a valid Instant (${parsed.error.expected}), got '${value}'`,
+      "INVALID_INSTANT",
+      field,
+    );
   }
   return parsed.value;
 }
 
 function assertCurrency(value: string, field: string): Currency {
+  if (typeof value !== "string") {
+    throw new LedgerValidationError(`${field} must be a valid Currency string`, "INVALID_CURRENCY", field);
+  }
   const parsed = parseCurrency(value);
   if (!parsed.ok) {
-    throw new LedgerValidationError(`${field} must be a valid Currency (${parsed.error.expected}), got '${value}'`);
+    throw new LedgerValidationError(
+      `${field} must be a valid Currency (${parsed.error.expected}), got '${value}'`,
+      "INVALID_CURRENCY",
+      field,
+    );
   }
   return parsed.value;
 }
 
 function assertDecimal(value: string, field: string): Decimal {
   if (typeof value !== "string" || !isDecimal(value)) {
-    throw new LedgerValidationError(`${field} must be a canonical Decimal string, got '${String(value)}'`);
+    throw new LedgerValidationError(
+      `${field} must be a canonical Decimal string, got '${String(value)}'`,
+      "INVALID_DECIMAL",
+      field,
+    );
   }
   return value;
 }
@@ -103,24 +129,74 @@ function assertDecimal(value: string, field: string): Decimal {
 function assertPositiveDecimal(value: string, field: string): Decimal {
   const dec = assertDecimal(value, field);
   if (compareDecimal(dec, ZERO_DECIMAL) <= 0) {
-    throw new LedgerValidationError(`${field} must be a positive Decimal, got '${dec}'`);
+    throw new LedgerValidationError(`${field} must be a positive Decimal, got '${dec}'`, "INVALID_DECIMAL", field);
   }
   return dec;
 }
 
 function assertCalendarDate(value: string, field: string): string {
+  if (typeof value !== "string") {
+    throw new LedgerValidationError(`${field} must match YYYY-MM-DD`, "INVALID_DATE", field);
+  }
   const match = CALENDAR_DATE.exec(value);
   if (!match) {
-    throw new LedgerValidationError(`${field} must match YYYY-MM-DD, got '${value}'`);
+    throw new LedgerValidationError(`${field} must match YYYY-MM-DD, got '${value}'`, "INVALID_DATE", field);
   }
   const year = Number(match[1]);
   const month = Number(match[2]);
   const day = Number(match[3]);
-  const probe = new Date(Date.UTC(year, month - 1, day));
+  const probe = new Date(0);
+  probe.setUTCFullYear(year, month - 1, day);
+  probe.setUTCHours(0, 0, 0, 0);
   if (probe.getUTCFullYear() !== year || probe.getUTCMonth() + 1 !== month || probe.getUTCDate() !== day) {
-    throw new LedgerValidationError(`${field} must be a real calendar date, got '${value}'`);
+    throw new LedgerValidationError(`${field} must be a real calendar date, got '${value}'`, "INVALID_DATE", field);
   }
   return value;
+}
+
+function assertPositiveSafeIntegerArray(values: readonly number[], field: string): number[] {
+  if (!Array.isArray(values)) {
+    throw new LedgerValidationError(`${field} must be an array`, "INVALID_ARRAY", field);
+  }
+  const result: number[] = [];
+  for (let i = 0; i < values.length; i += 1) {
+    if (!Object.hasOwn(values, i)) {
+      throw new LedgerValidationError(`${field}[${i}] must not be a sparse hole`, "INVALID_ARRAY", `${field}[${i}]`);
+    }
+    const v = values[i];
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 1) {
+      throw new LedgerValidationError(`${field}[${i}] must be a positive safe integer`, "INVALID_ID", `${field}[${i}]`);
+    }
+    result.push(v);
+  }
+  return result;
+}
+
+function nextMonotonicInstant(latestExisting: string | null): Instant {
+  const nowMs = Date.now();
+  if (latestExisting !== null) {
+    const existingMs = Date.parse(latestExisting);
+    if (Number.isFinite(existingMs) && existingMs >= nowMs) {
+      return new Date(existingMs + 1).toISOString() as Instant;
+    }
+  }
+  return new Date(nowMs).toISOString() as Instant;
+}
+
+function withSavepoint<T>(db: DatabaseSync, name: string, fn: () => T): T {
+  db.exec(`SAVEPOINT ${name};`);
+  try {
+    const out = fn();
+    db.exec(`RELEASE SAVEPOINT ${name};`);
+    return out;
+  } catch (error) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${name}; RELEASE SAVEPOINT ${name};`);
+    } catch {
+      // ignore rollback failure
+    }
+    throw error;
+  }
 }
 
 function assertMoney(money: Money, field: string): Money {
@@ -147,12 +223,12 @@ function toRowId(value: number | bigint): number {
  * Intentionally exposes NO update or delete methods for append-only tables.
  */
 export interface LedgerRepository {
-  insertInstrument(input: NewInstrument): InstrumentRecord;
-  updateInstrumentName(id: InstrumentId, name: string): void;
+  insertInstrument(input: NewInstrument, recordedAt?: Instant): InstrumentRecord;
+  updateInstrumentName(id: InstrumentId, name: string, recordedAt?: Instant): void;
   insertAlias(input: NewAlias): AliasRecord;
   insertAliasBinding(input: NewAliasBinding): AliasBindingRecord;
-  insertAccount(input: NewAccount): AccountRecord;
-  updateAccountMetadata(id: AccountId, patch: AccountMetadataPatch): void;
+  insertAccount(input: NewAccount, recordedAt?: Instant): AccountRecord;
+  updateAccountMetadata(id: AccountId, patch: AccountMetadataPatch, recordedAt?: Instant): void;
   insertAccountFlag(input: NewAccountFlag): AccountFlagRecord;
   insertRun(input: NewRun): RunRecord;
   finishRun(input: FinishRunInput): void;
@@ -185,6 +261,12 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
     "INSERT INTO instrument (class, symbol, venue, market, currency, name) VALUES (?, ?, ?, ?, ?, ?)",
   );
   const stmtUpdateInstrumentName = db.prepare("UPDATE instrument SET name = ? WHERE id = ?");
+  const stmtInsertInstrumentNameHistory = db.prepare(
+    "INSERT INTO instrument_name_history (instrument_id, recorded_at, name) VALUES (?, ?, ?)",
+  );
+  const stmtGetMaxInstrumentNameHistory = db.prepare(
+    "SELECT MAX(recorded_at) AS max_rec FROM instrument_name_history WHERE instrument_id = ?",
+  );
   const stmtGetInstrumentForPrice = db.prepare("SELECT class, currency FROM instrument WHERE id = ?");
 
   const stmtInsertAlias = db.prepare("INSERT INTO alias (scope_kind, scope_ref, raw_key, raw_name) VALUES (?, ?, ?, ?)");
@@ -198,6 +280,12 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
   );
   const stmtGetAccountMeta = db.prepare("SELECT label, institution, masked_number FROM account WHERE id = ?");
   const stmtUpdateAccountMeta = db.prepare("UPDATE account SET label = ?, institution = ?, masked_number = ? WHERE id = ?");
+  const stmtInsertAccountLabelHistory = db.prepare(
+    "INSERT INTO account_label_history (account_id, recorded_at, label) VALUES (?, ?, ?)",
+  );
+  const stmtGetMaxAccountLabelHistory = db.prepare(
+    "SELECT MAX(recorded_at) AS max_rec FROM account_label_history WHERE account_id = ?",
+  );
 
   const stmtInsertAccountFlag = db.prepare("INSERT INTO account_flag (account_id, recorded_at, hidden) VALUES (?, ?, ?)");
 
@@ -226,7 +314,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
     "INSERT INTO price_point (instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy) VALUES (?, ?, ?, ?, ?, ?)",
   );
   const stmtInsertPriceFetch = db.prepare(
-    "INSERT INTO price_fetch (run_id, connector_id, at, status, got, error_json, wanted_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO price_fetch (run_id, connector_id, at, recorded_at, status, got, got_instruments_json, error_json, wanted_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   const stmtInsertCorporateAction = db.prepare(
     "INSERT INTO corporate_action (instrument_id, effective_date, recorded_at, kind, ratio_num, ratio_den, connector_id, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -242,32 +330,51 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
   const stmtInsertPurgeLog = db.prepare("INSERT INTO purge_log (purged_at, note) VALUES (?, ?)");
 
   return {
-    insertInstrument(input) {
+    insertInstrument(input, recordedAt) {
       const symbol = assertNonEmpty(input.symbol, "instrument.symbol");
       const name = assertNonEmpty(input.name, "instrument.name");
       const currency = assertCurrency(input.currency, "instrument.currency");
       const venue = input.venue ?? "";
       if (input.class === "cash" && venue !== "") {
-        throw new LedgerValidationError(`instrument.venue must be empty for cash instruments, got '${venue}'`);
+        throw new LedgerValidationError(
+          `instrument.venue must be empty for cash instruments, got '${venue}'`,
+          "INVALID_VENUE",
+          "instrument.venue",
+        );
       }
-      const result = stmtInsertInstrument.run(input.class, symbol, venue, input.market, currency, name);
-      return {
-        id: toRowId(result.lastInsertRowid),
-        class: input.class,
-        symbol,
-        venue,
-        market: input.market,
-        currency,
-        name,
-      };
+      const historyAt =
+        recordedAt !== undefined ? assertInstant(recordedAt, "instrument.recordedAt") : INITIAL_INSTRUMENT_RECORDED_AT;
+      return withSavepoint(db, "sp_insert_instrument", () => {
+        const result = stmtInsertInstrument.run(input.class, symbol, venue, input.market, currency, name);
+        const id = toRowId(result.lastInsertRowid);
+        stmtInsertInstrumentNameHistory.run(id, historyAt, name);
+        return {
+          id,
+          class: input.class,
+          symbol,
+          venue,
+          market: input.market,
+          currency,
+          name,
+        };
+      });
     },
 
-    updateInstrumentName(id, name) {
+    updateInstrumentName(id, name, recordedAt) {
       const validName = assertNonEmpty(name, "instrument.name");
-      const result = stmtUpdateInstrumentName.run(validName, id);
-      if (result.changes === 0) {
-        throw new LedgerValidationError(`instrument ${id} not found`);
-      }
+      const explicitAt = recordedAt !== undefined ? assertInstant(recordedAt, "instrument.recordedAt") : null;
+      withSavepoint(db, "sp_update_instrument_name", () => {
+        const result = stmtUpdateInstrumentName.run(validName, id);
+        if (result.changes === 0) {
+          throw new LedgerValidationError(`instrument ${id} not found`, "NOT_FOUND", "instrument.id");
+        }
+        const historyAt =
+          explicitAt ??
+          nextMonotonicInstant(
+            (stmtGetMaxInstrumentNameHistory.get(id) as { max_rec: string | null } | undefined)?.max_rec ?? null,
+          );
+        stmtInsertInstrumentNameHistory.run(id, historyAt, validName);
+      });
     },
 
     insertAlias(input) {
@@ -304,50 +411,66 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       };
     },
 
-    insertAccount(input) {
+    insertAccount(input, recordedAt) {
       const label = assertNonEmpty(input.label, "account.label");
       const createdAt = assertInstant(input.createdAt, "account.createdAt");
+      const historyAt = recordedAt !== undefined ? assertInstant(recordedAt, "account.recordedAt") : createdAt;
       const connectorId = input.source.kind === "connector" ? input.source.connectorId : null;
       const externalKey =
         input.source.kind === "connector" ? assertNonEmpty(input.source.externalKey, "account.source.externalKey") : null;
       const institution = input.institution ?? null;
       const maskedNumber = input.maskedNumber != null ? assertMaskedNumber(input.maskedNumber, "account.maskedNumber") : null;
 
-      const result = stmtInsertAccount.run(
-        input.source.kind,
-        connectorId,
-        externalKey,
-        label,
-        institution,
-        maskedNumber,
-        createdAt,
-      );
-      return {
-        id: toRowId(result.lastInsertRowid),
-        source: input.source,
-        label,
-        institution,
-        maskedNumber,
-        createdAt,
-      };
+      return withSavepoint(db, "sp_insert_account", () => {
+        const result = stmtInsertAccount.run(
+          input.source.kind,
+          connectorId,
+          externalKey,
+          label,
+          institution,
+          maskedNumber,
+          createdAt,
+        );
+        const id = toRowId(result.lastInsertRowid);
+        stmtInsertAccountLabelHistory.run(id, historyAt, label);
+        return {
+          id,
+          source: input.source,
+          label,
+          institution,
+          maskedNumber,
+          createdAt,
+        };
+      });
     },
 
-    updateAccountMetadata(id, patch) {
-      const existing = stmtGetAccountMeta.get(id) as
-        | { label: string; institution: string | null; masked_number: string | null }
-        | undefined;
-      if (!existing) {
-        throw new LedgerValidationError(`account ${id} not found`);
-      }
-      const nextLabel = patch.label !== undefined ? assertNonEmpty(patch.label, "account.label") : existing.label;
-      const nextInstitution = patch.institution !== undefined ? patch.institution : existing.institution;
-      const nextMasked =
-        patch.maskedNumber !== undefined
-          ? patch.maskedNumber === null
-            ? null
-            : assertMaskedNumber(patch.maskedNumber, "account.maskedNumber")
-          : existing.masked_number;
-      stmtUpdateAccountMeta.run(nextLabel, nextInstitution, nextMasked, id);
+    updateAccountMetadata(id, patch, recordedAt) {
+      const explicitAt = recordedAt !== undefined ? assertInstant(recordedAt, "account.recordedAt") : null;
+      withSavepoint(db, "sp_update_account_meta", () => {
+        const existing = stmtGetAccountMeta.get(id) as
+          | { label: string; institution: string | null; masked_number: string | null }
+          | undefined;
+        if (!existing) {
+          throw new LedgerValidationError(`account ${id} not found`, "NOT_FOUND", "account.id");
+        }
+        const nextLabel = patch.label !== undefined ? assertNonEmpty(patch.label, "account.label") : existing.label;
+        const nextInstitution = patch.institution !== undefined ? patch.institution : existing.institution;
+        const nextMasked =
+          patch.maskedNumber !== undefined
+            ? patch.maskedNumber === null
+              ? null
+              : assertMaskedNumber(patch.maskedNumber, "account.maskedNumber")
+            : existing.masked_number;
+        stmtUpdateAccountMeta.run(nextLabel, nextInstitution, nextMasked, id);
+        if (patch.label !== undefined) {
+          const historyAt =
+            explicitAt ??
+            nextMonotonicInstant(
+              (stmtGetMaxAccountLabelHistory.get(id) as { max_rec: string | null } | undefined)?.max_rec ?? null,
+            );
+          stmtInsertAccountLabelHistory.run(id, historyAt, nextLabel);
+        }
+      });
     },
 
     insertAccountFlag(input) {
@@ -639,41 +762,54 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
 
     insertPriceFetch(input) {
       const at = assertInstant(input.at, "price_fetch.at");
+      const recordedAt = input.recordedAt !== undefined ? assertInstant(input.recordedAt, "price_fetch.recordedAt") : at;
       const runId = input.runId ?? null;
       if (input.outcome.status === "ok") {
-        if (!Number.isInteger(input.outcome.got) || input.outcome.got < 0) {
-          throw new LedgerValidationError(`price_fetch.got must be a non-negative integer, got ${String(input.outcome.got)}`);
+        if (!Number.isSafeInteger(input.outcome.got) || input.outcome.got < 0) {
+          throw new LedgerValidationError(
+            `price_fetch.got must be a non-negative integer, got ${String(input.outcome.got)}`,
+            "INVALID_NUMBER",
+            "price_fetch.outcome.got",
+          );
         }
-        const res = stmtInsertPriceFetch.run(runId, input.connectorId, at, "ok", input.outcome.got, null, null);
+        const gotInstruments =
+          input.outcome.gotInstruments !== undefined
+            ? assertPositiveSafeIntegerArray(input.outcome.gotInstruments, "price_fetch.outcome.gotInstruments")
+            : undefined;
+        const gotInstrumentsJson = gotInstruments !== undefined ? JSON.stringify(gotInstruments) : null;
+        const res = stmtInsertPriceFetch.run(
+          runId,
+          input.connectorId,
+          at,
+          recordedAt,
+          "ok",
+          input.outcome.got,
+          gotInstrumentsJson,
+          null,
+          null,
+        );
         return {
           id: toRowId(res.lastInsertRowid),
           runId,
           connectorId: input.connectorId,
           at,
-          outcome: input.outcome,
+          recordedAt,
+          outcome:
+            gotInstruments !== undefined
+              ? { status: "ok", got: input.outcome.got, gotInstruments }
+              : { status: "ok", got: input.outcome.got },
         };
       }
 
       const safeErr = normalizeSafeError(input.outcome.error, "price_fetch.outcome.error");
-      if (!Array.isArray(input.outcome.wanted)) {
-        throw new LedgerValidationError("price_fetch.outcome.wanted must be an array");
-      }
-      const wanted: number[] = [];
-      for (let i = 0; i < input.outcome.wanted.length; i += 1) {
-        if (!Object.hasOwn(input.outcome.wanted, i)) {
-          throw new LedgerValidationError(`price_fetch.outcome.wanted[${i}] must not be a sparse hole`);
-        }
-        const instId = input.outcome.wanted[i];
-        if (typeof instId !== "number" || !Number.isInteger(instId) || instId < 1) {
-          throw new LedgerValidationError(`price_fetch.outcome.wanted[${i}] must be a positive integer`);
-        }
-        wanted.push(instId);
-      }
+      const wanted = assertPositiveSafeIntegerArray(input.outcome.wanted, "price_fetch.outcome.wanted");
       const res = stmtInsertPriceFetch.run(
         runId,
         input.connectorId,
         at,
+        recordedAt,
         "failed",
+        null,
         null,
         JSON.stringify(safeErr),
         JSON.stringify(wanted),
@@ -683,6 +819,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
         runId,
         connectorId: input.connectorId,
         at,
+        recordedAt,
         outcome: { status: "failed", error: safeErr, wanted },
       };
     },

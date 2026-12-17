@@ -64,7 +64,7 @@ describe("ledger migrations", () => {
     const dbPath = join(dir, "chaosland.db");
     const backupDir = join(dir, "backups");
 
-    // 1. Initial migration to v1
+    // 1. Initial migration to v2 (applies v1 and v2)
     const db = openWriter(dbPath);
     try {
       const first = await migrateLedger(db, {
@@ -72,8 +72,8 @@ describe("ledger migrations", () => {
         backupDir,
         now: () => inst("2026-12-17T07:00:00.000Z"),
       });
-      expect(first.appliedVersions).toEqual([1]);
-      expect(first.currentVersion).toBe(1);
+      expect(first.appliedVersions).toEqual([1, 2]);
+      expect(first.currentVersion).toBe(2);
       expect(first.backupPath).not.toBeNull();
       if (first.backupPath) {
         expect(existsSync(first.backupPath)).toBe(true);
@@ -84,7 +84,7 @@ describe("ledger migrations", () => {
           pagesCopied: number;
         };
         expect(meta.fromVersion).toBe(0);
-        expect(meta.toVersion).toBe(1);
+        expect(meta.toVersion).toBe(2);
         expect(meta.pagesCopied).toBeGreaterThan(0);
       }
 
@@ -94,15 +94,15 @@ describe("ledger migrations", () => {
       // 2. Idempotent second run produces no pending migrations and no extra backup
       const second = await migrateLedger(db, { dbPath, backupDir });
       expect(second.appliedVersions).toEqual([]);
-      expect(second.currentVersion).toBe(1);
+      expect(second.currentVersion).toBe(2);
       expect(second.backupPath).toBeNull();
 
-      // 3. Failing v2 migration creates pre-migration backup and rolls back cleanly
+      // 3. Failing v3 migration creates pre-migration backup and rolls back cleanly
       const failingMigrations: readonly Migration[] = [
         ...LEDGER_MIGRATIONS,
         {
-          version: 2,
-          name: "0002_broken_migration",
+          version: 3,
+          name: "0003_broken_migration",
           sql: `
             CREATE TABLE should_not_exist (id INTEGER PRIMARY KEY);
             INSERT INTO should_not_exist (id) VALUES (1);
@@ -120,9 +120,10 @@ describe("ledger migrations", () => {
         }),
       ).rejects.toThrow(/syntax error/i);
 
-      // Verify state rolled back cleanly to v1 and stored checksum matches v1 SQL
+      // Verify state rolled back cleanly to v2 and stored checksums match v1 & v2 SQL
       const v1 = LEDGER_MIGRATIONS[0];
-      if (!v1) throw new Error("expected v1 migration");
+      const v2 = LEDGER_MIGRATIONS[1];
+      if (!v1 || !v2) throw new Error("expected v1 and v2 migrations");
       const versions = db.prepare("SELECT version, name, checksum FROM schema_migration ORDER BY version").all() as Array<{
         version: number;
         name: string;
@@ -134,21 +135,104 @@ describe("ledger migrations", () => {
           name: v1.name,
           checksum: computeMigrationChecksum(v1.sql),
         },
+        {
+          version: 2,
+          name: v2.name,
+          checksum: computeMigrationChecksum(v2.sql),
+        },
       ]);
       const rogueTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_not_exist'").get();
       expect(rogueTable).toBeUndefined();
       const setting = db.prepare("SELECT value FROM setting WHERE key = 'display_ccy'").get() as { value: string };
       expect(setting.value).toBe("USD");
 
-      // Verify pre-v2 backup contains the v1 setting row
-      const preV2Backup = join(backupDir, "pre-migrate-v1-to-v2-2026-12-17T08-00-00-000Z.db");
-      expect(existsSync(preV2Backup)).toBe(true);
-      const backupDb = new DatabaseSync(preV2Backup, { readOnly: true });
+      // Verify pre-v3 backup contains the v2 setting row
+      const preV3Backup = join(backupDir, "pre-migrate-v2-to-v3-2026-12-17T08-00-00-000Z.db");
+      expect(existsSync(preV3Backup)).toBe(true);
+      const backupDb = new DatabaseSync(preV3Backup, { readOnly: true });
       try {
         expect(backupDb.prepare("SELECT value FROM setting WHERE key = 'display_ccy'").get()).toEqual({ value: "USD" });
       } finally {
         backupDb.close();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("upgrades an existing v1 ledger to v2 cleanly while preserving v1 checksum and backfilling bitemporal history", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "upgrade-v1-to-v2.db");
+    const db = openWriter(dbPath);
+    try {
+      const v1 = LEDGER_MIGRATIONS[0];
+      if (!v1) throw new Error("expected v1 migration");
+
+      // Step 1: Initialize strictly at v1
+      const initV1 = await migrateLedger(db, {
+        dbPath,
+        migrations: [v1],
+        now: () => inst("2026-12-01T00:00:00.000Z"),
+      });
+      expect(initV1.appliedVersions).toEqual([1]);
+      expect(initV1.currentVersion).toBe(1);
+      const v1ChecksumBefore = (
+        db.prepare("SELECT checksum FROM schema_migration WHERE version = 1").get() as { checksum: string }
+      ).checksum;
+
+      // Seed v1 rows before v2 exists
+      const instId = Number(
+        db
+          .prepare(
+            "INSERT INTO instrument (class, symbol, venue, market, currency, name) VALUES ('equity', 'AAPL', 'XNAS', 'US', 'USD', 'Apple Inc.')",
+          )
+          .run().lastInsertRowid,
+      );
+      const acctId = Number(
+        db
+          .prepare(
+            "INSERT INTO account (source_kind, label, created_at) VALUES ('manual', 'Core Manual', '2026-12-01T01:00:00.000Z')",
+          )
+          .run().lastInsertRowid,
+      );
+      db.prepare(
+        "INSERT INTO price_fetch (connector_id, at, status, got) VALUES (20, '2026-12-02T21:00:00.000Z', 'ok', 1)",
+      ).run();
+
+      // Step 2: Upgrade v1 -> v2 using full LEDGER_MIGRATIONS
+      const upgraded = await migrateLedger(db, {
+        dbPath,
+        now: () => inst("2026-12-03T00:00:00.000Z"),
+      });
+      expect(upgraded.appliedVersions).toEqual([2]);
+      expect(upgraded.currentVersion).toBe(2);
+
+      // v1 checksum is strictly untouched
+      const v1ChecksumAfter = (
+        db.prepare("SELECT checksum FROM schema_migration WHERE version = 1").get() as { checksum: string }
+      ).checksum;
+      expect(v1ChecksumAfter).toBe(v1ChecksumBefore);
+      expect(v1ChecksumAfter).toBe(computeMigrationChecksum(v1.sql));
+
+      // Backfilled price_fetch.recorded_at === at
+      const pfRow = db.prepare("SELECT at, recorded_at, got_instruments_json FROM price_fetch").get() as {
+        at: string;
+        recorded_at: string;
+        got_instruments_json: string | null;
+      };
+      expect(pfRow).toEqual({
+        at: "2026-12-02T21:00:00.000Z",
+        recorded_at: "2026-12-02T21:00:00.000Z",
+        got_instruments_json: null,
+      });
+
+      // Backfilled account_label_history and instrument_name_history
+      expect(db.prepare("SELECT account_id, recorded_at, label FROM account_label_history").all()).toEqual([
+        { account_id: acctId, recorded_at: "2026-12-01T01:00:00.000Z", label: "Core Manual" },
+      ]);
+      expect(db.prepare("SELECT instrument_id, recorded_at, name FROM instrument_name_history").all()).toEqual([
+        { instrument_id: instId, recorded_at: "0000-01-01T00:00:00.000Z", name: "Apple Inc." },
+      ]);
     } finally {
       db.close();
     }
@@ -215,9 +299,9 @@ describe("ledger migrations", () => {
       const result = await migrateLedger(db, {
         now: () => inst("2026-12-17T09:00:00.000Z"),
       });
-      expect(result.appliedVersions).toEqual([1]);
+      expect(result.appliedVersions).toEqual([1, 2]);
       expect(result.backupPath).not.toBeNull();
-      expect(result.backupPath).toBe(join(realpathSync(backupDir), "pre-migrate-v0-to-v1-2026-12-17T09-00-00-000Z.db"));
+      expect(result.backupPath).toBe(join(realpathSync(backupDir), "pre-migrate-v0-to-v2-2026-12-17T09-00-00-000Z.db"));
 
       const backupPath = result.backupPath;
       if (!backupPath) throw new Error("expected backupPath");

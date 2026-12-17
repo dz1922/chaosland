@@ -412,4 +412,259 @@ describe("[V4] bitemporal byte-for-byte reproducibility under fixed ViewKey + Vi
       writer.close();
     }
   });
+
+  it("isolates policy mutations, renames, post-knownAt missed runs, late-recorded price_fetch, unpriced cash instruments, and post-knownAt accounts via JSON-frozen ViewKey", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chaosland-v4-full-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "ledger.db");
+    const writer = await openLedgerWriter(dbPath);
+    try {
+      const { repo } = writer;
+      const t0 = inst("2026-06-10T20:30:00.000Z");
+      const cutoff = inst("2026-06-10T21:00:00.000Z");
+
+      const hkdCash = repo.insertInstrument({
+        class: "cash",
+        symbol: "HKD",
+        market: "HK",
+        currency: ccy("HKD"),
+        name: "HKD Original",
+      });
+      const stock = repo.insertInstrument({
+        class: "equity",
+        symbol: "0700",
+        venue: "XHKG",
+        market: "HK",
+        currency: ccy("HKD"),
+        name: "Tencent Original",
+      });
+
+      // Two competing market quotes at same as_of for connectorCapabilityRank sensitivity
+      repo.insertPricePoint({
+        instrumentId: stock.id,
+        asOf: inst("2026-06-10T08:00:00.000Z"),
+        connectorId: 10,
+        recordedAt: inst("2026-06-10T08:05:00.000Z"),
+        price: { amount: dec("400"), currency: ccy("HKD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: stock.id,
+        asOf: inst("2026-06-10T08:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-10T08:05:00.000Z"),
+        price: { amount: dec("410"), currency: ccy("HKD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: hkdCash.id,
+        asOf: inst("2026-06-10T08:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-10T08:05:00.000Z"),
+        price: { amount: dec("0.128"), currency: ccy("USD") },
+      });
+
+      const acctConn = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "hk-1" },
+        label: "HK Broker Original",
+        createdAt: inst("2026-05-01T00:00:00.000Z"),
+      });
+      const acctManual = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Manual Original",
+        createdAt: inst("2026-05-01T00:00:00.000Z"),
+      });
+      // Connector account with prior-day capture & an in-flight run at T0 (no slot=2026-06-10 capture yet)
+      const acctPending = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "hk-pending" },
+        label: "HK Pending",
+        createdAt: inst("2026-05-01T00:00:00.000Z"),
+      });
+
+      const aConn = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "0700", rawName: "Tencent" });
+      const aMan = repo.insertAlias({
+        scope: { kind: "account", ref: String(acctManual.id) },
+        rawKey: "0700",
+        rawName: "Tencent",
+      });
+      for (const aliasId of [aConn.id, aMan.id]) {
+        repo.insertAliasBinding({
+          aliasId,
+          recordedAt: inst("2026-05-01T00:00:00.000Z"),
+          instrumentId: stock.id,
+          by: { kind: "user" },
+        });
+      }
+
+      // Prior-day baseline for acctPending so it carries forward cleanly at T0
+      const rPrev = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-09",
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-06-09T12:00:00.000Z"),
+      });
+      repo.finishRun({ id: rPrev.id, state: "succeeded", endedAt: inst("2026-06-09T12:01:00.000Z") });
+      repo.insertCapture({
+        accountId: acctPending.id,
+        asOf: inst("2026-06-09T12:00:30.000Z"),
+        recordedAt: inst("2026-06-09T12:00:30.000Z"),
+        slot: "2026-06-09",
+        sourceAsOf: inst("2026-06-09T08:00:00.000Z"),
+        origin: { kind: "run", runId: rPrev.id },
+        outcome: { status: "ok", lines: [{ aliasId: aConn.id, bucket: "main", qty: dec("2") }] },
+      });
+
+      // Connector capture 20h old (sensitive to captureMaxAgeHours: 36 vs 12)
+      const rConn = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-10",
+        attempt: 1,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-06-10T00:00:00.000Z"),
+      });
+      repo.finishRun({ id: rConn.id, state: "succeeded", endedAt: inst("2026-06-10T00:01:00.000Z") });
+      repo.insertCapture({
+        accountId: acctConn.id,
+        asOf: inst("2026-06-10T00:00:30.000Z"),
+        recordedAt: inst("2026-06-10T00:00:30.000Z"),
+        slot: "2026-06-10",
+        sourceAsOf: inst("2026-06-10T08:00:00.000Z"),
+        origin: { kind: "run", runId: rConn.id },
+        outcome: { status: "ok", lines: [{ aliasId: aConn.id, bucket: "main", qty: dec("10") }] },
+      });
+      // In-flight retry run at T0 for slot 2026-06-10 (so acctPending is in-progress at T0, NOT missed-slot)
+      repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-10",
+        attempt: 2,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: inst("2026-06-10T20:00:00.000Z"),
+      });
+
+      // Manual capture 20 days old (sensitive to manualMaxAgeDays: 30 vs 10)
+      repo.insertCapture({
+        accountId: acctManual.id,
+        asOf: inst("2026-05-21T00:00:00.000Z"),
+        recordedAt: inst("2026-05-21T00:00:00.000Z"),
+        origin: { kind: "import", draftId: "m-1" },
+        outcome: { status: "ok", lines: [{ aliasId: aMan.id, bucket: "main", qty: dec("5") }] },
+      });
+
+      // 1. Freeze baseline at knownAt = T0
+      const baselineKey: ViewKey = {
+        cutoff,
+        knownAt: t0,
+        mode: "day",
+        slot: "2026-06-10",
+        policy: {
+          staleRule: "market-calendar",
+          manualMaxAgeDays: 30,
+          captureMaxAgeHours: 36,
+          hidden: [],
+          display: ccy("USD"),
+          dayTz: "America/New_York",
+          connectorCapabilityRank: { 20: 1, 10: 5 },
+        },
+      };
+      const baselineView = holdingsAt(writer.db, baselineKey);
+      const baselineJson = serializeHoldingsView(baselineView);
+      expect(baselineView.incomplete).toBe(false);
+      expect(baselineView.accounts.find((a) => a.accountId === acctConn.id)?.label).toBe("HK Broker Original");
+      expect(baselineView.holdings.find((h) => h.instrumentId === stock.id)?.name).toBe("Tencent Original");
+
+      // 2. Verify every ViewPolicy knob genuinely changes the view when altered
+      const withTightManual = serializeHoldingsView(
+        holdingsAt(writer.db, { ...baselineKey, policy: { ...baselineKey.policy, manualMaxAgeDays: 10 } }),
+      );
+      expect(withTightManual).not.toBe(baselineJson);
+
+      const withTightCapture = serializeHoldingsView(
+        holdingsAt(writer.db, { ...baselineKey, policy: { ...baselineKey.policy, captureMaxAgeHours: 12 } }),
+      );
+      expect(withTightCapture).not.toBe(baselineJson);
+
+      const withHkdDisplay = serializeHoldingsView(
+        holdingsAt(writer.db, { ...baselineKey, policy: { ...baselineKey.policy, display: ccy("HKD") } }),
+      );
+      expect(withHkdDisplay).not.toBe(baselineJson);
+
+      const withDifferentTz = serializeHoldingsView(
+        holdingsAt(writer.db, { ...baselineKey, policy: { ...baselineKey.policy, dayTz: "Asia/Shanghai" } }),
+      );
+      expect(withDifferentTz).not.toBe(baselineJson);
+
+      const withSwappedRank = serializeHoldingsView(
+        holdingsAt(writer.db, {
+          ...baselineKey,
+          policy: { ...baselineKey.policy, connectorCapabilityRank: { 10: 1, 20: 5 } },
+        }),
+      );
+      expect(withSwappedRank).not.toBe(baselineJson);
+
+      // 3. Apply ALL post-T0 mutations
+      repo.updateAccountMetadata(acctConn.id, { label: "HK Broker Renamed" }, inst("2026-06-11T00:00:00.000Z"));
+      repo.updateInstrumentName(stock.id, "Tencent Holdings Renamed", inst("2026-06-11T00:00:00.000Z"));
+
+      // Post-T0 missed run for the same slot (attempt 3)
+      repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-10",
+        attempt: 3,
+        triggerKind: "scheduled",
+        state: "missed",
+        startedAt: inst("2026-06-11T01:00:00.000Z"),
+        endedAt: inst("2026-06-11T01:00:00.000Z"),
+      });
+
+      // Failed price_fetch with at <= cutoff (20:45Z) BUT recordedAt > T0 (next day)
+      repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-06-10T20:45:00.000Z"),
+        recordedAt: inst("2026-06-11T02:00:00.000Z"),
+        outcome: { status: "failed", error: { code: "500", message: "late logged fetch failure" }, wanted: [stock.id] },
+      });
+
+      // Newer unpriced HKD cash instrument (must NOT shadow hkdCash FX)
+      repo.insertInstrument({
+        class: "cash",
+        symbol: "HKD-UNPRICED",
+        market: "HK",
+        currency: ccy("HKD"),
+        name: "HKD Unpriced",
+      });
+
+      // New account created at 20:45Z (<= cutoff 21:00Z, but > T0 20:30Z!)
+      const acctPostT0 = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Created After T0",
+        createdAt: inst("2026-06-10T20:45:00.000Z"),
+      });
+
+      // Verify latest view (knownAt: null) sees all post-T0 changes
+      const latestView = holdingsAt(writer.db, { ...baselineKey, knownAt: null });
+      const latestJson = serializeHoldingsView(latestView);
+      expect(latestJson).not.toBe(baselineJson);
+      expect(latestView.accounts.find((a) => a.accountId === acctConn.id)?.label).toBe("HK Broker Renamed");
+      expect(latestView.holdings.find((h) => h.instrumentId === stock.id)?.name).toBe("Tencent Holdings Renamed");
+      expect(latestView.accounts.some((a) => a.accountId === acctPostT0.id)).toBe(true);
+      expect(latestView.gaps.some((g) => g.kind === "price-fetch-failed" && g.instrumentId === stock.id)).toBe(true);
+      expect(
+        latestView.gaps.some((g) => g.kind === "missed-slot" && g.accountId === acctPending.id && g.reason === "run-missed"),
+      ).toBe(true);
+
+      // 4. Round-trip frozen ViewKey (including ViewPolicy) through JSON and verify byte-for-byte identity
+      const deserializedKey = JSON.parse(JSON.stringify(baselineView.key)) as ViewKey;
+      expect(serializeHoldingsView(holdingsAt(writer.db, deserializedKey))).toBe(baselineJson);
+
+      const reader = openLedgerReader(dbPath);
+      try {
+        expect(serializeHoldingsView(holdingsAt(reader, deserializedKey))).toBe(baselineJson);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
 });
