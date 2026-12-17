@@ -679,20 +679,26 @@ describe("[V4] bitemporal byte-for-byte reproducibility under fixed ViewKey + Vi
       const cutoff = inst("2025-06-10T21:00:00.000Z");
       const knownAt = inst("2025-06-10T21:00:00.000Z");
 
-      const stock = repo.insertInstrument({
-        class: "equity",
-        symbol: "META1",
-        venue: "XNAS",
-        market: "US",
-        currency: ccy("USD"),
-        name: "Initial Name",
-      });
-      // Initial account created <= cutoff, while its history row recorded_at defaults to wall-clock (> knownAt)
-      const acct = repo.insertAccount({
-        source: { kind: "manual" },
-        label: "Initial Label",
-        createdAt: inst("2025-06-01T00:00:00.000Z"),
-      });
+      const stock = repo.insertInstrument(
+        {
+          class: "equity",
+          symbol: "META1",
+          venue: "XNAS",
+          market: "US",
+          currency: ccy("USD"),
+          name: "Initial Name",
+        },
+        inst("2025-06-20T00:00:00.000Z"),
+      );
+      // Initial account created <= cutoff, while its initial history recorded_at is 2025-06-20 (> knownAt 2025-06-10!)
+      const acct = repo.insertAccount(
+        {
+          source: { kind: "manual" },
+          label: "Initial Label",
+          createdAt: inst("2025-06-01T00:00:00.000Z"),
+        },
+        inst("2025-06-20T00:00:00.000Z"),
+      );
       const alias = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "META1" });
       repo.insertAliasBinding({
         aliasId: alias.id,

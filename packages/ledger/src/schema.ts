@@ -932,13 +932,13 @@ BEGIN
   SELECT RAISE(ABORT, 'price_fetch.got_instruments_json must be a JSON array only when status = ok');
 END;
 
--- 2. account_label_history (WITHOUT ROWID): 3-layer append-only, purgeable with purge_grant
+-- 2. account_label_history (rowid table for immutable insertion order): 3-layer append-only, purgeable with purge_grant
 CREATE TABLE account_label_history (
   account_id INTEGER NOT NULL REFERENCES account(id) CHECK (typeof(account_id) = 'integer'),
   recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
   label TEXT NOT NULL CHECK (typeof(label) = 'text' AND length(label) > 0),
   PRIMARY KEY (account_id, recorded_at)
-) WITHOUT ROWID;
+);
 
 CREATE TRIGGER account_label_history_no_update
   BEFORE UPDATE ON account_label_history
@@ -967,13 +967,13 @@ END;
 INSERT INTO account_label_history (account_id, recorded_at, label)
 SELECT id, created_at, label FROM account;
 
--- 3. instrument_name_history (WITHOUT ROWID): 3-layer append-only
+-- 3. instrument_name_history (rowid table for immutable insertion order): 3-layer append-only
 CREATE TABLE instrument_name_history (
   instrument_id INTEGER NOT NULL REFERENCES instrument(id) CHECK (typeof(instrument_id) = 'integer'),
   recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
   name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(name) > 0),
   PRIMARY KEY (instrument_id, recorded_at)
-) WITHOUT ROWID;
+);
 
 CREATE TRIGGER instrument_name_history_no_update
   BEFORE UPDATE ON instrument_name_history

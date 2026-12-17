@@ -1894,26 +1894,36 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     if (recoveredByPricePoint) return false;
 
     // 2) Recovered if a newer visible ok price_fetch explicitly includes this instrument in got_instruments_json
-    //    (unless that connector only wrote older historical backfill quotes < latestMarketPrice.asOf after the failure),
+    //    (unless that specific ok fetch window only wrote older historical backfill quotes < latestMarketPrice.asOf;
+    //     subsequent historical backfills recorded AFTER okFetch.at never revoke an earlier recovery),
     //    or (for legacy rows without got_instruments_json) a same-connector ok fetch at/after failure that recorded
     //    a point at/after the latest effective asOf.
-    const recoveredByOkFetch = okFetches.some((okFetch) => {
-      const isAfterFailure = okFetch.at > latestFailed.at || (okFetch.at === latestFailed.at && okFetch.id > latestFailed.id);
-      if (!isAfterFailure) return false;
-      const pointsFromConnectorAfterFailure = rawPoints.filter(
-        (pp) => pp.connector_id === okFetch.connectorId && pp.recorded_at > latestFailed.at,
+    const okFetchesAfterFailureAsc = okFetches
+      .filter((okFetch) => okFetch.at > latestFailed.at || (okFetch.at === latestFailed.at && okFetch.id > latestFailed.id))
+      .sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.id - b.id));
+
+    const prevOkAtByConnector = new Map<number, Instant>();
+    const recoveredByOkFetch = okFetchesAfterFailureAsc.some((okFetch) => {
+      const windowStart = prevOkAtByConnector.get(okFetch.connectorId) ?? latestFailed.at;
+      prevOkAtByConnector.set(okFetch.connectorId, okFetch.at);
+
+      const pointsInOkWindow = rawPoints.filter(
+        (pp) => pp.connector_id === okFetch.connectorId && pp.recorded_at > windowStart && pp.recorded_at <= okFetch.at,
       );
       const onlyBackfilledOlderQuotes =
         latestMarketPrice !== null &&
-        pointsFromConnectorAfterFailure.length > 0 &&
-        pointsFromConnectorAfterFailure.every((pp) => pp.as_of < latestMarketPrice.asOf);
+        pointsInOkWindow.length > 0 &&
+        pointsInOkWindow.every((pp) => pp.as_of < latestMarketPrice.asOf);
       if (onlyBackfilledOlderQuotes) return false;
       if (okFetch.gotInstruments !== null) {
         return okFetch.gotInstruments.includes(instrumentId);
       }
       if (okFetch.connectorId !== latestFailed.connectorId) return false;
-      return pointsFromConnectorAfterFailure.some(
-        (pp) => pp.recorded_at >= okFetch.at && (latestMarketPrice === null || pp.as_of >= latestMarketPrice.asOf),
+      return rawPoints.some(
+        (pp) =>
+          pp.connector_id === okFetch.connectorId &&
+          pp.recorded_at >= okFetch.at &&
+          (latestMarketPrice === null || pp.as_of >= latestMarketPrice.asOf),
       );
     });
     if (recoveredByOkFetch) return false;

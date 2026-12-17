@@ -2376,6 +2376,89 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
       expect(viewAfterLowRankRecovery.gaps.some((g) => g.kind === "price-fetch-failed" && g.instrumentId === backfill.id)).toBe(
         false,
       );
+
+      // (7) Same-connector historical backfill AFTER an earlier ok(gotInstruments) recovery MUST NOT resurrect price-fetch-failed!
+      const stickyOk = repo.insertInstrument({
+        class: "equity",
+        symbol: "STKY",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Sticky Recovery Corp",
+      });
+      repo.insertPricePoint({
+        instrumentId: stickyOk.id,
+        asOf: inst("2026-06-12T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-12T20:05:00.000Z"),
+        price: { amount: dec("40"), currency: ccy("USD") },
+      });
+      repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-06-15T21:00:00.000Z"),
+        recordedAt: inst("2026-06-15T21:00:05.000Z"),
+        outcome: { status: "failed", error: { code: "503", message: "down" }, wanted: [stickyOk.id] },
+      });
+      // Connector 20 recovers cleanly at 21:30 via ok(gotInstruments)
+      repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-06-15T21:30:00.000Z"),
+        recordedAt: inst("2026-06-15T21:30:01.000Z"),
+        outcome: { status: "ok", got: 1, gotInstruments: [stickyOk.id] },
+      });
+      const aSticky = repo.insertAlias({ scope: { kind: "account", ref: String(acctBkfl.id) }, rawKey: "STKY" });
+      repo.insertAliasBinding({
+        aliasId: aSticky.id,
+        recordedAt: inst("2026-06-01T00:00:00.000Z"),
+        instrumentId: stickyOk.id,
+        by: { kind: "user" },
+      });
+      repo.insertCapture({
+        accountId: acctBkfl.id,
+        asOf: inst("2026-06-15T20:00:00.000Z"),
+        recordedAt: inst("2026-06-15T20:00:00.000Z"),
+        origin: { kind: "import", draftId: "stky-1" },
+        outcome: {
+          status: "ok",
+          lines: [
+            { aliasId: aBkfl.id, bucket: "main", qty: dec("2") },
+            { aliasId: aSticky.id, bucket: "main", qty: dec("1") },
+          ],
+        },
+      });
+      const viewClearedSticky = holdingsAt(writer.db, {
+        cutoff: inst("2026-06-15T23:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-06-15",
+        policy: defaultPolicy(),
+      });
+      expect(viewClearedSticky.gaps.some((g) => g.kind === "price-fetch-failed" && g.instrumentId === stickyOk.id)).toBe(false);
+
+      // Same connector 20 later backfills an older Jun 10 historical quote at 22:00 (with another ok fetch) -> MUST stay cleared!
+      repo.insertPricePoint({
+        instrumentId: stickyOk.id,
+        asOf: inst("2026-06-10T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-15T22:00:00.000Z"),
+        price: { amount: dec("38"), currency: ccy("USD") },
+      });
+      repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-06-15T22:00:01.000Z"),
+        recordedAt: inst("2026-06-15T22:00:02.000Z"),
+        outcome: { status: "ok", got: 1, gotInstruments: [stickyOk.id] },
+      });
+      const viewAfterSameConnBackfill = holdingsAt(writer.db, {
+        cutoff: inst("2026-06-15T23:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-06-15",
+        policy: defaultPolicy(),
+      });
+      expect(viewAfterSameConnBackfill.gaps.some((g) => g.kind === "price-fetch-failed" && g.instrumentId === stickyOk.id)).toBe(
+        false,
+      );
     } finally {
       writer.close();
     }
