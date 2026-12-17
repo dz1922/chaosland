@@ -897,10 +897,124 @@ CREATE INDEX idx_price_point_inst_asof_rec ON price_point (instrument_id, as_of 
 CREATE INDEX idx_corporate_action_inst_date ON corporate_action (instrument_id, effective_date);
 `;
 
+const MIGRATION_V2_BITEMPORAL_METADATA_SQL = `
+-- v2: bitemporal price_fetch metadata + append-only account_label_history & instrument_name_history
+
+-- 1. Extend price_fetch with recorded_at and got_instruments_json, backfilling existing rows
+ALTER TABLE price_fetch ADD COLUMN recorded_at TEXT;
+ALTER TABLE price_fetch ADD COLUMN got_instruments_json TEXT;
+
+DROP TRIGGER price_fetch_no_update;
+UPDATE price_fetch SET recorded_at = at WHERE recorded_at IS NULL;
+
+CREATE TRIGGER price_fetch_no_update
+  BEFORE UPDATE ON price_fetch
+BEGIN
+  SELECT RAISE(ABORT, 'price_fetch: append-only, update forbidden');
+END;
+
+CREATE TRIGGER price_fetch_recorded_at_check
+  BEFORE INSERT ON price_fetch
+  WHEN NEW.recorded_at IS NULL OR NOT (${instantCheck("NEW.recorded_at")})
+BEGIN
+  SELECT RAISE(ABORT, 'price_fetch.recorded_at must be a non-null valid Instant');
+END;
+
+CREATE TRIGGER price_fetch_got_instruments_check
+  BEFORE INSERT ON price_fetch
+  WHEN NEW.got_instruments_json IS NOT NULL
+    AND (
+      NEW.status != 'ok'
+      OR NOT json_valid(NEW.got_instruments_json)
+      OR json_type(NEW.got_instruments_json) != 'array'
+    )
+BEGIN
+  SELECT RAISE(ABORT, 'price_fetch.got_instruments_json must be a JSON array only when status = ok');
+END;
+
+-- 2. account_label_history (rowid table for immutable insertion order): 3-layer append-only, purgeable with purge_grant
+CREATE TABLE account_label_history (
+  account_id INTEGER NOT NULL REFERENCES account(id) CHECK (typeof(account_id) = 'integer'),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  label TEXT NOT NULL CHECK (typeof(label) = 'text' AND length(label) > 0),
+  PRIMARY KEY (account_id, recorded_at)
+);
+
+CREATE TRIGGER account_label_history_no_update
+  BEFORE UPDATE ON account_label_history
+BEGIN
+  SELECT RAISE(ABORT, 'account_label_history: append-only, update forbidden');
+END;
+
+CREATE TRIGGER account_label_history_no_delete
+  BEFORE DELETE ON account_label_history
+  WHEN NOT EXISTS (SELECT 1 FROM purge_grant WHERE account_id = OLD.account_id)
+BEGIN
+  SELECT RAISE(ABORT, 'account_label_history: append-only, delete forbidden without purge_grant');
+END;
+
+CREATE TRIGGER account_label_history_no_replace_pk
+  BEFORE INSERT ON account_label_history
+  WHEN EXISTS (
+    SELECT 1 FROM account_label_history
+    WHERE account_id = NEW.account_id AND recorded_at = NEW.recorded_at
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'account_label_history: primary key already exists');
+END;
+
+-- Backfill existing account labels using created_at
+INSERT INTO account_label_history (account_id, recorded_at, label)
+SELECT id, created_at, label FROM account;
+
+-- 3. instrument_name_history (rowid table for immutable insertion order): 3-layer append-only
+CREATE TABLE instrument_name_history (
+  instrument_id INTEGER NOT NULL REFERENCES instrument(id) CHECK (typeof(instrument_id) = 'integer'),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(name) > 0),
+  PRIMARY KEY (instrument_id, recorded_at)
+);
+
+CREATE TRIGGER instrument_name_history_no_update
+  BEFORE UPDATE ON instrument_name_history
+BEGIN
+  SELECT RAISE(ABORT, 'instrument_name_history: append-only, update forbidden');
+END;
+
+CREATE TRIGGER instrument_name_history_no_delete
+  BEFORE DELETE ON instrument_name_history
+BEGIN
+  SELECT RAISE(ABORT, 'instrument_name_history: append-only, delete forbidden');
+END;
+
+CREATE TRIGGER instrument_name_history_no_replace_pk
+  BEFORE INSERT ON instrument_name_history
+  WHEN EXISTS (
+    SELECT 1 FROM instrument_name_history
+    WHERE instrument_id = NEW.instrument_id AND recorded_at = NEW.recorded_at
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'instrument_name_history: primary key already exists');
+END;
+
+-- Backfill existing instrument names with epoch-0 sentinel
+INSERT INTO instrument_name_history (instrument_id, recorded_at, name)
+SELECT id, '0000-01-01T00:00:00.000Z', name FROM instrument;
+
+CREATE INDEX idx_account_label_history_acc_rec ON account_label_history (account_id, recorded_at DESC);
+CREATE INDEX idx_instrument_name_history_inst_rec ON instrument_name_history (instrument_id, recorded_at DESC);
+CREATE INDEX idx_price_fetch_at ON price_fetch (at DESC);
+`;
+
 export const LEDGER_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
     name: "0001_initial_ledger",
     sql: INITIAL_LEDGER_SQL,
+  },
+  {
+    version: 2,
+    name: "0002_bitemporal_metadata",
+    sql: MIGRATION_V2_BITEMPORAL_METADATA_SQL,
   },
 ];

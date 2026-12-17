@@ -90,6 +90,21 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
     matchTestName: (name) => name === V2_STUB_TEST_NAME,
   },
+  {
+    id: "V3",
+    description: "失败不当 0、过期要显示（交易日历、D 日槽位/补跑、partial 沿用、sourceAsOf、拆股与各类缺口）",
+    location: "CI",
+    expectedModules: ["packages/ledger/test/calendar.test.ts", "packages/ledger/test/v3-gaps-and-staleness.test.ts"],
+    matchModule: (id) =>
+      id === "packages/ledger/test/calendar.test.ts" || id === "packages/ledger/test/v3-gaps-and-staleness.test.ts",
+  },
+  {
+    id: "V4",
+    description: "双时态可复现（固定 ViewKey + ViewPolicy 重算结果逐字节一致）",
+    location: "CI",
+    expectedModules: ["packages/ledger/test/v4-bitemporal-reproducibility.test.ts"],
+    matchModule: (id) => id === "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
+  },
 ];
 
 function displayWidth(text: string): number {

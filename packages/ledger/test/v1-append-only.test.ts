@@ -56,6 +56,16 @@ async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string;
       .prepare("INSERT INTO instrument (class, symbol, venue, market, currency, name) VALUES (?, ?, ?, ?, ?, ?)")
       .run("cash", "CNY", "", "CN", "CNY", "Chinese Yuan").lastInsertRowid,
   );
+  db.prepare("INSERT INTO instrument_name_history (instrument_id, recorded_at, name) VALUES (?, ?, ?)").run(
+    eqId,
+    "0000-01-01T00:00:00.000Z",
+    "Apple Inc.",
+  );
+  db.prepare("INSERT INTO instrument_name_history (instrument_id, recorded_at, name) VALUES (?, ?, ?)").run(
+    cashId,
+    "0000-01-01T00:00:00.000Z",
+    "Chinese Yuan",
+  );
 
   const acct1Id = Number(
     db
@@ -70,6 +80,16 @@ async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string;
         "INSERT INTO account (source_kind, connector_id, external_key, label, institution, masked_number, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
       )
       .run("manual", null, null, "Manual 2", "LocalBroker", "****5678", "2026-12-01T00:00:00.000Z").lastInsertRowid,
+  );
+  db.prepare("INSERT INTO account_label_history (account_id, recorded_at, label) VALUES (?, ?, ?)").run(
+    acct1Id,
+    "2026-12-01T00:00:00.000Z",
+    "Broker 1",
+  );
+  db.prepare("INSERT INTO account_label_history (account_id, recorded_at, label) VALUES (?, ?, ?)").run(
+    acct2Id,
+    "2026-12-01T00:00:00.000Z",
+    "Manual 2",
   );
 
   const alias1Id = Number(
@@ -313,9 +333,9 @@ async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string;
   const priceFetchId = Number(
     db
       .prepare(
-        "INSERT INTO price_fetch (run_id, connector_id, at, status, got, error_json, wanted_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO price_fetch (run_id, connector_id, at, recorded_at, status, got, error_json, wanted_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(run1Id, 20, "2026-12-16T07:00:08.000Z", "ok", 1, null, null).lastInsertRowid,
+      .run(run1Id, 20, "2026-12-16T07:00:08.000Z", "2026-12-16T07:00:09.000Z", "ok", 1, null, null).lastInsertRowid,
   );
 
   const corpActionId = Number(
@@ -471,9 +491,9 @@ describe("[V1] append-only ledger invariants", () => {
           updateErr: /price_fetch: append-only, update forbidden/,
           deleteSql: `DELETE FROM price_fetch WHERE id = ${ids.priceFetchId}`,
           deleteErr: /price_fetch: append-only, delete forbidden/,
-          replacePkSql: `INSERT OR REPLACE INTO price_fetch (id, run_id, connector_id, at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', 'ok', 99)`,
+          replacePkSql: `INSERT OR REPLACE INTO price_fetch (id, run_id, connector_id, at, recorded_at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', '2026-12-16T07:00:09.000Z', 'ok', 99)`,
           replacePkErr: /price_fetch: primary key already exists/,
-          upsertPkSql: `INSERT INTO price_fetch (id, run_id, connector_id, at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', 'ok', 99) ON CONFLICT(id) DO UPDATE SET got = 99`,
+          upsertPkSql: `INSERT INTO price_fetch (id, run_id, connector_id, at, recorded_at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', '2026-12-16T07:00:09.000Z', 'ok', 99) ON CONFLICT(id) DO UPDATE SET got = 99`,
           upsertPkErr: /price_fetch: primary key already exists/,
         },
         {
@@ -508,6 +528,29 @@ describe("[V1] append-only ledger invariants", () => {
           replacePkErr: /purge_log: primary key already exists/,
           upsertPkSql: `INSERT INTO purge_log (id, purged_at, note) VALUES (${ids.purgeLogId}, '2026-12-01T01:00:00.000Z', 'tampered') ON CONFLICT(id) DO UPDATE SET note = 'tampered'`,
           upsertPkErr: /purge_log: primary key already exists/,
+        },
+        // v2 append-only metadata history tables
+        {
+          table: "account_label_history",
+          updateSql: `UPDATE account_label_history SET label = 'hacked' WHERE account_id = ${ids.acct1Id}`,
+          updateErr: /account_label_history: append-only, update forbidden/,
+          deleteSql: `DELETE FROM account_label_history WHERE account_id = ${ids.acct1Id}`,
+          deleteErr: /account_label_history: append-only, delete forbidden without purge_grant/,
+          replacePkSql: `INSERT OR REPLACE INTO account_label_history (account_id, recorded_at, label) VALUES (${ids.acct1Id}, '2026-12-01T00:00:00.000Z', 'hacked')`,
+          replacePkErr: /account_label_history: primary key already exists/,
+          upsertPkSql: `INSERT INTO account_label_history (account_id, recorded_at, label) VALUES (${ids.acct1Id}, '2026-12-01T00:00:00.000Z', 'hacked') ON CONFLICT(account_id, recorded_at) DO UPDATE SET label = 'hacked'`,
+          upsertPkErr: /account_label_history: primary key already exists/,
+        },
+        {
+          table: "instrument_name_history",
+          updateSql: `UPDATE instrument_name_history SET name = 'hacked' WHERE instrument_id = ${ids.eqId}`,
+          updateErr: /instrument_name_history: append-only, update forbidden/,
+          deleteSql: `DELETE FROM instrument_name_history WHERE instrument_id = ${ids.eqId}`,
+          deleteErr: /instrument_name_history: append-only, delete forbidden/,
+          replacePkSql: `INSERT OR REPLACE INTO instrument_name_history (instrument_id, recorded_at, name) VALUES (${ids.eqId}, '0000-01-01T00:00:00.000Z', 'hacked')`,
+          replacePkErr: /instrument_name_history: primary key already exists/,
+          upsertPkSql: `INSERT INTO instrument_name_history (instrument_id, recorded_at, name) VALUES (${ids.eqId}, '0000-01-01T00:00:00.000Z', 'hacked') ON CONFLICT(instrument_id, recorded_at) DO UPDATE SET name = 'hacked'`,
+          upsertPkErr: /instrument_name_history: primary key already exists/,
         },
         // 3 restricted-mutable tables
         {
@@ -1327,6 +1370,9 @@ describe("[V1] append-only ledger invariants", () => {
       expect(() => db.prepare("DELETE FROM account_flag WHERE account_id = ?").run(ids.acct2Id)).toThrow(
         /account_flag: append-only, delete forbidden without purge_grant/,
       );
+      expect(() => db.prepare("DELETE FROM account_label_history WHERE account_id = ?").run(ids.acct2Id)).toThrow(
+        /account_label_history: append-only, delete forbidden without purge_grant/,
+      );
       expect(() => db.prepare("DELETE FROM account WHERE id = ?").run(ids.acct2Id)).toThrow(
         /account: delete forbidden without purge_grant/,
       );
@@ -1361,6 +1407,7 @@ describe("[V1] append-only ledger invariants", () => {
       db.prepare("DELETE FROM position_line WHERE capture_id IN (SELECT id FROM capture WHERE account_id = ?)").run(ids.acct1Id);
       db.prepare("DELETE FROM capture WHERE account_id = ?").run(ids.acct1Id);
       db.prepare("DELETE FROM account_flag WHERE account_id = ?").run(ids.acct1Id);
+      db.prepare("DELETE FROM account_label_history WHERE account_id = ?").run(ids.acct1Id);
       expect(() => db.prepare("DELETE FROM account WHERE id = ?").run(ids.acct1Id)).toThrow(
         /account cannot be deleted while account-scoped aliases exist/,
       );
@@ -1376,6 +1423,12 @@ describe("[V1] append-only ledger invariants", () => {
 
       // Verify acct1, its purge_grant, and its account-scoped alias/binding are gone; shared alias & acct2 intact
       expect(db.prepare("SELECT COUNT(*) AS n FROM account WHERE id = ?").get(ids.acct1Id)).toEqual({ n: 0 });
+      expect(db.prepare("SELECT COUNT(*) AS n FROM account_label_history WHERE account_id = ?").get(ids.acct1Id)).toEqual({
+        n: 0,
+      });
+      expect(db.prepare("SELECT COUNT(*) AS n FROM account_label_history WHERE account_id = ?").get(ids.acct2Id)).toEqual({
+        n: 1,
+      });
       expect(db.prepare("SELECT COUNT(*) AS n FROM purge_grant WHERE account_id = ?").get(ids.acct1Id)).toEqual({ n: 0 });
       expect(db.prepare("SELECT COUNT(*) AS n FROM capture WHERE account_id = ?").get(ids.acct1Id)).toEqual({ n: 0 });
       expect(db.prepare("SELECT COUNT(*) AS n FROM alias WHERE id = ?").get(acct1AliasId)).toEqual({ n: 0 });
@@ -1450,6 +1503,34 @@ describe("[V1] append-only ledger invariants", () => {
           "INSERT INTO account (source_kind, label, masked_number, created_at) VALUES ('manual', 'Full Acct', '1234-5678-9012', '2026-12-18T00:00:00.000Z')",
         ),
       ).toThrow(/CHECK/);
+
+      // v2 triggers on price_fetch: NULL recorded_at, invalid recorded_at, and malformed got_instruments_json are rejected
+      expect(() =>
+        db
+          .prepare("INSERT INTO price_fetch (connector_id, at, status, got) VALUES (20, '2026-12-18T07:00:00.000Z', 'ok', 1)")
+          .run(),
+      ).toThrow(/price_fetch\.recorded_at must be a non-null valid Instant/);
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO price_fetch (connector_id, at, recorded_at, status, got) VALUES (20, '2026-12-18T07:00:00.000Z', 'bad-instant', 'ok', 1)",
+          )
+          .run(),
+      ).toThrow(/price_fetch\.recorded_at must be a non-null valid Instant/);
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO price_fetch (connector_id, at, recorded_at, status, got, got_instruments_json) VALUES (20, '2026-12-18T07:01:00.000Z', '2026-12-18T07:01:00.000Z', 'ok', 1, 'not-json')",
+          )
+          .run(),
+      ).toThrow(/price_fetch\.got_instruments_json/);
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO price_fetch (connector_id, at, recorded_at, status, error_json, got_instruments_json) VALUES (20, '2026-12-18T07:02:00.000Z', '2026-12-18T07:02:00.000Z', 'failed', '{\"code\":\"err\",\"message\":\"x\"}', '[1]')",
+          )
+          .run(),
+      ).toThrow(/price_fetch\.got_instruments_json/);
     } finally {
       db.close();
     }
