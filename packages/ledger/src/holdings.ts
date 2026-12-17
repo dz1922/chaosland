@@ -431,6 +431,7 @@ type PriceSeriesBucket = {
 };
 
 type LedgerSnapshotCache = {
+  readonly anchorStmt: ReturnType<DatabaseSync["prepare"]>;
   readonly dataVersion: number;
   readonly schemaVersion: number;
   readonly totalChanges: number;
@@ -455,11 +456,43 @@ function readDbVersionStamp(db: DatabaseSync): {
   return { dataVersion: dv, schemaVersion: sv, totalChanges: tc };
 }
 
+function isAnchorAlive(anchorStmt: ReturnType<DatabaseSync["prepare"]>): boolean {
+  try {
+    anchorStmt.get();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isDatabaseInTransaction(db: DatabaseSync): boolean {
+  const txFlag = (db as unknown as { readonly isTransaction?: unknown }).isTransaction;
+  return txFlag === true;
+}
+
+function createEphemeralSnapshotCache(db: DatabaseSync): LedgerSnapshotCache {
+  return {
+    anchorStmt: db.prepare("SELECT 1"),
+    dataVersion: -1,
+    schemaVersion: -1,
+    totalChanges: -1,
+    hasAnySupersedes: null,
+    priceBuckets: new Map(),
+  };
+}
+
 function getLedgerSnapshotCache(db: DatabaseSync): LedgerSnapshotCache {
+  // Never read from or populate the cross-call snapshot cache while inside an active transaction
+  // (including BEGIN and SAVEPOINT) so uncommitted writes rolled back later can never pollute the cache.
+  if (isDatabaseInTransaction(db)) {
+    return createEphemeralSnapshotCache(db);
+  }
+
   const stamp = readDbVersionStamp(db);
   const existing = snapshotCacheByDb.get(db);
   if (
     existing &&
+    isAnchorAlive(existing.anchorStmt) &&
     existing.dataVersion === stamp.dataVersion &&
     existing.schemaVersion === stamp.schemaVersion &&
     existing.totalChanges === stamp.totalChanges
@@ -467,6 +500,7 @@ function getLedgerSnapshotCache(db: DatabaseSync): LedgerSnapshotCache {
     return existing;
   }
   const fresh: LedgerSnapshotCache = {
+    anchorStmt: db.prepare("SELECT 1"),
     dataVersion: stamp.dataVersion,
     schemaVersion: stamp.schemaVersion,
     totalChanges: stamp.totalChanges,

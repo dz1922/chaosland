@@ -45,40 +45,84 @@ function inst(v: string): Instant {
   return r.value;
 }
 
+function shiftCalendarDate(isoDate: string, deltaDays: number): string {
+  const { year, month, day } = parseCalendarDate(isoDate, "date");
+  const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = String(shifted.getUTCFullYear()).padStart(4, "0");
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(shifted.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 function parseCliArgs(argv: readonly string[]): DemoArgs {
   let date = "2026-06-17";
-  let prev = "2026-06-16";
+  let prev: string | null = null;
   let displayRaw = "USD";
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--date" && argv[i + 1]) {
-      date = argv[i + 1] as string;
+    if (arg === undefined) continue;
+    if (arg === "--") continue;
+
+    if (arg === "--date") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--date 需要提供 YYYY-MM-DD 格式的日期参数");
+      }
+      date = next;
       i += 1;
-    } else if (arg?.startsWith("--date=")) {
-      date = arg.slice("--date=".length);
-    } else if (arg === "--prev" && argv[i + 1]) {
-      prev = argv[i + 1] as string;
+    } else if (arg.startsWith("--date=")) {
+      const val = arg.slice("--date=".length);
+      if (val.length === 0) {
+        throw new Error("--date= 需要提供 YYYY-MM-DD 格式的日期参数");
+      }
+      date = val;
+    } else if (arg === "--prev") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--prev 需要提供 YYYY-MM-DD 格式的日期参数");
+      }
+      prev = next;
       i += 1;
-    } else if (arg?.startsWith("--prev=")) {
-      prev = arg.slice("--prev=".length);
-    } else if (arg === "--display" && argv[i + 1]) {
-      displayRaw = (argv[i + 1] as string).toUpperCase();
+    } else if (arg.startsWith("--prev=")) {
+      const val = arg.slice("--prev=".length);
+      if (val.length === 0) {
+        throw new Error("--prev= 需要提供 YYYY-MM-DD 格式的日期参数");
+      }
+      prev = val;
+    } else if (arg === "--display") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--display 需要提供币种参数（USD | HKD | CNY）");
+      }
+      displayRaw = next.toUpperCase();
       i += 1;
-    } else if (arg?.startsWith("--display=")) {
-      displayRaw = arg.slice("--display=".length).toUpperCase();
+    } else if (arg.startsWith("--display=")) {
+      const val = arg.slice("--display=".length);
+      if (val.length === 0) {
+        throw new Error("--display= 需要提供币种参数（USD | HKD | CNY）");
+      }
+      displayRaw = val.toUpperCase();
     } else if (arg === "--help" || arg === "-h") {
       console.log("用法: pnpm demo:p1 -- [--date YYYY-MM-DD] [--prev YYYY-MM-DD] [--display USD|HKD|CNY]");
       process.exit(0);
+    } else {
+      throw new Error(
+        `未知参数: ${arg}（用法: pnpm demo:p1 -- [--date YYYY-MM-DD] [--prev YYYY-MM-DD] [--display USD|HKD|CNY]）`,
+      );
     }
   }
 
   parseCalendarDate(date, "--date");
-  parseCalendarDate(prev, "--prev");
+  const resolvedPrev = prev ?? shiftCalendarDate(date, -1);
+  parseCalendarDate(resolvedPrev, "--prev");
+  if (resolvedPrev >= date) {
+    throw new Error(`--prev（${resolvedPrev}）必须早于 --date（${date}）`);
+  }
   if (displayRaw !== "USD" && displayRaw !== "HKD" && displayRaw !== "CNY") {
     throw new Error(`--display 仅支持 USD | HKD | CNY，收到: ${displayRaw}`);
   }
-  return { date, prev, display: ccy(displayRaw) };
+  return { date, prev: resolvedPrev, display: ccy(displayRaw) };
 }
 
 function round2(amount: Decimal): Decimal {
@@ -239,12 +283,18 @@ function describeChange(
   }
 }
 
-async function seedDemoLedger(dbPath: string): Promise<{
+async function seedDemoLedger(
+  dbPath: string,
+  prevDate: string,
+  currDate: string,
+): Promise<{
   readonly accountLabels: ReadonlyMap<number, string>;
   readonly symbolByInst: ReadonlyMap<number, string>;
 }> {
+  const baseDate = shiftCalendarDate(prevDate, -1);
+  const createdDate = shiftCalendarDate(baseDate, -14);
   const writer = await openLedgerWriter(dbPath, {
-    now: () => inst("2026-06-15T00:00:00.000Z"),
+    now: () => inst(`${baseDate}T00:00:00.000Z`),
   });
 
   try {
@@ -319,32 +369,32 @@ async function seedDemoLedger(dbPath: string): Promise<{
       label: "美港综合券商（连接器）",
       institution: "示例海外券商",
       maskedNumber: "****1001",
-      createdAt: inst("2026-06-01T00:00:00.000Z"),
+      createdAt: inst(`${createdDate}T00:00:00.000Z`),
     });
     const accManualUs = repo.insertAccount({
       source: { kind: "manual" },
       label: "长期美股账户（手动截图）",
       institution: "示例美股托管",
       maskedNumber: "****2002",
-      createdAt: inst("2026-06-01T00:00:00.000Z"),
+      createdAt: inst(`${createdDate}T00:00:00.000Z`),
     });
     const accCn = repo.insertAccount({
       source: { kind: "connector", connectorId: 102, externalKey: "demo-broker-cn" },
       label: "A 股证券账户（连接器·含缺口演示）",
       institution: "示例内地券商",
       maskedNumber: "****3003",
-      createdAt: inst("2026-06-01T00:00:00.000Z"),
+      createdAt: inst(`${createdDate}T00:00:00.000Z`),
     });
     const accCrypto = repo.insertAccount({
       source: { kind: "connector", connectorId: 103, externalKey: "demo-exchange-crypto" },
       label: "加密资产账户（只读连接器）",
       institution: "示例交易所",
       maskedNumber: "****4004",
-      createdAt: inst("2026-06-01T00:00:00.000Z"),
+      createdAt: inst(`${createdDate}T00:00:00.000Z`),
     });
 
     // 3. 代码别名与绑定
-    const bindAt = inst("2026-06-01T01:00:00.000Z");
+    const bindAt = inst(`${createdDate}T01:00:00.000Z`);
     const aliasMsft = repo.insertAlias({
       scope: { kind: "connector", ref: "101" },
       rawKey: "US.MSFT",
@@ -394,11 +444,11 @@ async function seedDemoLedger(dbPath: string): Promise<{
     });
     repo.insertAliasBinding({ aliasId: aliasBtc.id, recordedAt: bindAt, instrumentId: instBtc.id, by: { kind: "user" } });
 
-    // 4. 拆股公司行动：AAPL 在 2026-06-17 执行 2:1 拆股（原始不复权价从 220 变为 113）
+    // 4. 拆股公司行动：AAPL 在对比当日执行 2:1 拆股（原始不复权价从 220 变为 113）
     repo.insertCorporateAction({
       instrumentId: instAapl.id,
-      effectiveDate: "2026-06-17",
-      recordedAt: inst("2026-06-17T06:00:00.000Z"),
+      effectiveDate: currDate,
+      recordedAt: inst(`${currDate}T06:00:00.000Z`),
       kind: "split",
       ratioNum: dec("2"),
       ratioDen: dec("1"),
@@ -409,8 +459,8 @@ async function seedDemoLedger(dbPath: string): Promise<{
     // 5. 连续 3 日市场行情与汇率（原始不复权价）
     const marketDays = [
       {
-        slot: "2026-06-15",
-        asOf: inst("2026-06-15T21:00:00.000Z"),
+        slot: baseDate,
+        asOf: inst(`${baseDate}T21:00:00.000Z`),
         aapl: "216",
         msft: "430",
         hk0700: "385",
@@ -420,8 +470,8 @@ async function seedDemoLedger(dbPath: string): Promise<{
         cnyToUsd: "0.1385",
       },
       {
-        slot: "2026-06-16",
-        asOf: inst("2026-06-16T21:00:00.000Z"),
+        slot: prevDate,
+        asOf: inst(`${prevDate}T21:00:00.000Z`),
         aapl: "220",
         msft: "438",
         hk0700: "392",
@@ -431,8 +481,8 @@ async function seedDemoLedger(dbPath: string): Promise<{
         cnyToUsd: "0.1382",
       },
       {
-        slot: "2026-06-17",
-        asOf: inst("2026-06-17T21:00:00.000Z"),
+        slot: currDate,
+        asOf: inst(`${currDate}T21:00:00.000Z`),
         aapl: "113", // 2:1 拆股后不复权价（相当于拆股前 226，上涨约 2.73%）
         msft: "445",
         hk0700: "404",
@@ -443,12 +493,12 @@ async function seedDemoLedger(dbPath: string): Promise<{
       },
     ] as const;
 
-    // 手动截图账户仅在 2026-06-15 录入 100 股 AAPL；到 2026-06-17 拆股日自动按拆股调整为 200 股！
+    // 手动截图账户仅在基准日录入 100 股 AAPL；到拆股日自动按拆股调整为 200 股
     repo.insertCapture({
       accountId: accManualUs.id,
-      asOf: inst("2026-06-15T20:30:00.000Z"),
-      recordedAt: inst("2026-06-15T20:35:00.000Z"),
-      origin: { kind: "import", draftId: "demo-draft-manual-us-0615" },
+      asOf: inst(`${baseDate}T20:30:00.000Z`),
+      recordedAt: inst(`${baseDate}T20:35:00.000Z`),
+      origin: { kind: "import", draftId: `demo-draft-manual-us-${baseDate}` },
       outcome: {
         status: "ok",
         lines: [{ aliasId: aliasManualAapl.id, bucket: "main", qty: dec("100") }],
@@ -517,9 +567,9 @@ async function seedDemoLedger(dbPath: string): Promise<{
         endedAt: day.asOf,
       });
 
-      // 美港综合券商：6月17日增持 5 股 MSFT，并动用部分 USD 现金
-      const msftQty = day.slot === "2026-06-17" ? "45" : "40";
-      const usdCashQty = day.slot === "2026-06-17" ? "7800" : "10000";
+      // 美港综合券商：当日增持 5 股 MSFT，并动用部分 USD 现金
+      const msftQty = day.slot === currDate ? "45" : "40";
+      const usdCashQty = day.slot === currDate ? "7800" : "10000";
       repo.insertCapture({
         accountId: accGlobal.id,
         asOf: day.asOf,
@@ -537,8 +587,8 @@ async function seedDemoLedger(dbPath: string): Promise<{
         },
       });
 
-      // A 股券商：6月17日模拟接口超时失败，验证「失败不当 0，沿用前日持仓并明确报缺口」
-      if (day.slot === "2026-06-17") {
+      // A 股券商：当日模拟接口超时失败，验证「失败不当 0，沿用前日持仓并明确报缺口」
+      if (day.slot === currDate) {
         repo.insertCapture({
           accountId: accCn.id,
           asOf: day.asOf,
@@ -612,7 +662,7 @@ export async function runP1Demo(argv: readonly string[] = process.argv.slice(2))
   const dbPath = join(workDir, "demo-ledger.db");
 
   try {
-    const { accountLabels, symbolByInst } = await seedDemoLedger(dbPath);
+    const { accountLabels, symbolByInst } = await seedDemoLedger(dbPath, args.prev, args.date);
     const reader = openLedgerReader(dbPath);
     try {
       const policy = {

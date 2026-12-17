@@ -1,16 +1,18 @@
+import { execFileSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   asUntrusted,
@@ -24,8 +26,10 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import {
   backupLedger,
+  computeMigrationChecksum,
   holdingsAt,
   LEDGER_MIGRATIONS,
+  LedgerMaintenanceError,
   LedgerMigrationRollbackError,
   LedgerValidationError,
   type Migration,
@@ -101,10 +105,89 @@ function snapshotDatabase(dbPath: string): DatabaseSnapshot {
   }
 }
 
+/**
+ * Extracts all rows belonging to `keepAccountId` or shared non-target tables for exact row-by-row parity checks after purge.
+ */
+function snapshotRetainedAccountState(
+  dbPath: string,
+  keepAccountId: number,
+  targetAccountId: number,
+): Record<string, readonly Record<string, unknown>[]> {
+  const db = openLedgerReader(dbPath);
+  try {
+    const sortRows = (rows: Record<string, unknown>[]) => rows.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+
+    const keepAccountStr = String(keepAccountId);
+    const targetAccountStr = String(targetAccountId);
+
+    return {
+      account: sortRows(db.prepare("SELECT * FROM account WHERE id = ?").all(keepAccountId) as Record<string, unknown>[]),
+      account_label_history: sortRows(
+        db.prepare("SELECT * FROM account_label_history WHERE account_id = ?").all(keepAccountId) as Record<string, unknown>[],
+      ),
+      account_flag: sortRows(
+        db.prepare("SELECT * FROM account_flag WHERE account_id = ?").all(keepAccountId) as Record<string, unknown>[],
+      ),
+      alias: sortRows(
+        db.prepare("SELECT * FROM alias WHERE NOT (scope_kind = 'account' AND scope_ref = ?)").all(targetAccountStr) as Record<
+          string,
+          unknown
+        >[],
+      ),
+      alias_binding: sortRows(
+        db
+          .prepare(
+            `SELECT ab.* FROM alias_binding ab
+             JOIN alias a ON a.id = ab.alias_id
+             WHERE NOT (a.scope_kind = 'account' AND a.scope_ref = ?)`,
+          )
+          .all(targetAccountStr) as Record<string, unknown>[],
+      ),
+      capture: sortRows(db.prepare("SELECT * FROM capture WHERE account_id = ?").all(keepAccountId) as Record<string, unknown>[]),
+      position_line: sortRows(
+        db
+          .prepare(
+            `SELECT pl.* FROM position_line pl
+             JOIN capture c ON c.id = pl.capture_id
+             WHERE c.account_id = ?`,
+          )
+          .all(keepAccountId) as Record<string, unknown>[],
+      ),
+      capture_waiver: sortRows(
+        db
+          .prepare(
+            `SELECT cw.* FROM capture_waiver cw
+             JOIN capture c ON c.id = cw.capture_id
+             WHERE c.account_id = ?`,
+          )
+          .all(keepAccountId) as Record<string, unknown>[],
+      ),
+      keep_account_aliases: sortRows(
+        db.prepare("SELECT * FROM alias WHERE scope_kind = 'account' AND scope_ref = ?").all(keepAccountStr) as Record<
+          string,
+          unknown
+        >[],
+      ),
+      instrument: sortRows(db.prepare("SELECT * FROM instrument").all() as Record<string, unknown>[]),
+      instrument_name_history: sortRows(db.prepare("SELECT * FROM instrument_name_history").all() as Record<string, unknown>[]),
+      price_point: sortRows(db.prepare("SELECT * FROM price_point").all() as Record<string, unknown>[]),
+      price_fetch: sortRows(db.prepare("SELECT * FROM price_fetch").all() as Record<string, unknown>[]),
+      corporate_action: sortRows(db.prepare("SELECT * FROM corporate_action").all() as Record<string, unknown>[]),
+      fundamental_point: sortRows(db.prepare("SELECT * FROM fundamental_point").all() as Record<string, unknown>[]),
+      run: sortRows(db.prepare("SELECT * FROM run").all() as Record<string, unknown>[]),
+      setting: sortRows(db.prepare("SELECT * FROM setting").all() as Record<string, unknown>[]),
+    };
+  } finally {
+    db.close();
+  }
+}
+
 async function seedTwoAccountLedger(dbPath: string): Promise<{
   readonly targetAccountId: number;
   readonly keepAccountId: number;
   readonly sharedConnectorAliasId: number;
+  readonly instAaplId: number;
+  readonly instMsftId: number;
   readonly targetDraftId: string;
   readonly viewKey: ViewKey;
   readonly canaryNeedles: readonly string[];
@@ -162,6 +245,11 @@ async function seedTwoAccountLedger(dbPath: string): Promise<{
       institution: "保留券商机构",
       maskedNumber: "****1234",
       createdAt: inst("2026-06-01T01:00:00.000Z"),
+    });
+    repo.insertAccountFlag({
+      accountId: keepAcc.id,
+      recordedAt: inst("2026-06-02T02:00:00.000Z"),
+      hidden: false,
     });
 
     // Shared connector-scoped alias (must NEVER be deleted when purging targetAcc)
@@ -245,7 +333,7 @@ async function seedTwoAccountLedger(dbPath: string): Promise<{
       origin: { kind: "run", runId: run.id },
       outcome: {
         status: "ok",
-        lines: [{ aliasId: sharedConnectorAlias.id, bucket: "main", qty: dec("20") }],
+        lines: [{ aliasId: sharedConnectorAlias.id, bucket: "main", qty: dec("20"), acceptedWarnings: ["KEEP_WARN"] }],
       },
     });
 
@@ -263,6 +351,10 @@ async function seedTwoAccountLedger(dbPath: string): Promise<{
       recordedAt: inst("2026-06-10T21:00:00.000Z"),
       price: { amount: dec("450"), currency: ccy("USD") },
     });
+    repo.setSetting("display_currency", "USD");
+
+    // Flush main DB pages so the .db file itself holds every ledger canary before any WAL test
+    writer.db.prepare("PRAGMA wal_checkpoint(FULL)").get();
 
     const viewKey: ViewKey = {
       cutoff: inst("2026-06-10T23:59:59.000Z"),
@@ -283,6 +375,8 @@ async function seedTwoAccountLedger(dbPath: string): Promise<{
       targetAccountId: targetAcc.id,
       keepAccountId: keepAcc.id,
       sharedConnectorAliasId: sharedConnectorAlias.id,
+      instAaplId: instAapl.id,
+      instMsftId: instMsft.id,
       targetDraftId,
       viewKey,
       canaryNeedles: [
@@ -299,6 +393,35 @@ async function seedTwoAccountLedger(dbPath: string): Promise<{
   } finally {
     writer.close();
   }
+}
+
+/**
+ * Populates an uncheckpointed `-wal` file containing every target-account canary page
+ * via a short-lived child process that exits without checkpointing/closing (leaving no active lock).
+ */
+function plantUncheckpointedWalWithAllCanaries(dbPath: string, targetAccountId: number): void {
+  const script = `
+    const { DatabaseSync } = require("node:sqlite");
+    const db = new DatabaseSync(${JSON.stringify(dbPath)});
+    db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;");
+    db.exec("BEGIN IMMEDIATE;");
+    // Force a real write to the account B-tree page so label/institution/external_key/masked_number are framed in -wal
+    const row = db.prepare("SELECT institution FROM account WHERE id = ?").get(${targetAccountId});
+    db.prepare("UPDATE account SET institution = ? WHERE id = ?").run(row.institution + "_WAL", ${targetAccountId});
+    db.prepare("UPDATE account SET institution = ? WHERE id = ?").run(row.institution, ${targetAccountId});
+    // Touch account_label_history page (brings both initial and updated canary labels into WAL)
+    db.prepare("INSERT INTO account_label_history (account_id, recorded_at, label) VALUES (?, '2026-06-03T01:00:00.000Z', 'WAL_TOUCH_LABEL')").run(${targetAccountId});
+    // Touch alias page (brings account-scoped canaryRawKey & canaryRawName page into WAL)
+    db.prepare("INSERT INTO alias (scope_kind, scope_ref, raw_key, raw_name) VALUES ('account', ?, 'WAL_TOUCH_KEY', 'WAL_TOUCH_NAME')").run(${JSON.stringify(String(targetAccountId))});
+    // Touch capture page (brings targetDraftId page into WAL)
+    db.prepare(\`
+      INSERT INTO capture (account_id, as_of, recorded_at, origin_kind, draft_id, status, line_count, waiver_count, error_json)
+      VALUES (?, '2026-06-11T21:00:00.000Z', '2026-06-11T21:05:00.000Z', 'import', 'WAL_TOUCH_DRAFT', 'failed', 0, 0, '{"code":"E","message":"M"}')
+    \`).run(${targetAccountId});
+    db.exec("COMMIT;");
+    process.exit(0);
+  `;
+  execFileSync(process.execPath, ["-e", script], { stdio: "pipe" });
 }
 
 afterEach(() => {
@@ -326,7 +449,6 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       readerBefore.close();
     }
 
-    // Create online backup from file path
     const backupRes = await backupLedger(dbPath, {
       backupDir,
       reason: "v14-drill",
@@ -374,7 +496,6 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       readerAfter.close();
     }
 
-    // Verify preserveExistingBackupDir snapshots current DB before overwriting
     const restoreWithPreserve = await restoreLedger(backupRes.backupPath, dbPath, {
       preserveExistingBackupDir: preservedDir,
       now: () => inst("2026-06-12T00:10:00.000Z"),
@@ -385,55 +506,6 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     }
   });
 
-  it("automatically rolls back database file from pre-migration backup on migration failure with 100% table parity", async () => {
-    const dir = createTempDir();
-    const dbPath = join(dir, "ledger.db");
-    const backupDir = join(dir, "backups");
-
-    await seedTwoAccountLedger(dbPath);
-    const beforeSnapshot = snapshotDatabase(dbPath);
-
-    // Intentionally craft a migration that breaks out of SQLite's transaction via COMMIT before failing,
-    // proving file-level restoreLedger rollback still restores the DB to 100% pre-migration state!
-    const brokenMigrations: readonly Migration[] = [
-      ...LEDGER_MIGRATIONS,
-      {
-        version: 3,
-        name: "0003_broken_midflight_migration",
-        sql: `
-          CREATE TABLE rogue_v3_table (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-          INSERT INTO rogue_v3_table (id, payload) VALUES (1, 'leaked-before-failure');
-          COMMIT;
-          INSERT INTO setting (key, value) VALUES ('broken_flag', 'should_be_rolled_back');
-          THIS_IS_INTENTIONALLY_INVALID_SQL_TO_TRIGGER_ROLLBACK;
-        `,
-      },
-    ];
-
-    let caught: unknown = null;
-    try {
-      await migrateLedgerWithRollback(dbPath, {
-        backupDir,
-        migrations: brokenMigrations,
-        now: () => inst("2026-06-13T00:00:00.000Z"),
-      });
-    } catch (error) {
-      caught = error;
-    }
-
-    expect(caught).toBeInstanceOf(LedgerMigrationRollbackError);
-    const rollbackErr = caught as LedgerMigrationRollbackError;
-    expect(rollbackErr.rolledBack).toBe(true);
-    expect(existsSync(rollbackErr.restoredFromBackupPath)).toBe(true);
-    expect(rollbackErr.fromVersion).toBe(2);
-    expect(rollbackErr.targetVersion).toBe(3);
-    expect(rollbackErr.cause).toBeTruthy();
-
-    const afterSnapshot = snapshotDatabase(dbPath);
-    expect(afterSnapshot).toEqual(beforeSnapshot);
-    expect(afterSnapshot.tables.rogue_v3_table).toBeUndefined();
-  });
-
   it("purges an account completely per §8-G and leaves zero raw-byte canary remnants across DB, WAL, backups, and screenshots", async () => {
     const dir = createTempDir();
     const dbPath = join(dir, "ledger.db");
@@ -441,8 +513,8 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     const screenshotsDir = join(dir, "screenshots");
 
     const seeded = await seedTwoAccountLedger(dbPath);
+    const retainedBefore = snapshotRetainedAccountState(dbPath, seeded.keepAccountId, seeded.targetAccountId);
 
-    // Measure keep-account view BEFORE purge (hiding target account so we can compare keep-account holdings 100% identically)
     const keepOnlyKey: ViewKey = {
       ...seeded.viewKey,
       policy: { ...seeded.viewKey.policy, hidden: [seeded.targetAccountId] },
@@ -455,7 +527,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       readerBefore.close();
     }
 
-    // Plant target account screenshots (both account-dir and draft-named file) + a keep-account screenshot that MUST survive
+    // Plant screenshots: target account subdir + draft file + keep account file
     const targetScreenshotCanary = "CANARY_SCREENSHOT_BYTES_99887766";
     const targetAccDir = join(screenshotsDir, `account-${seeded.targetAccountId}`);
     const keepAccDir = join(screenshotsDir, `account-${seeded.keepAccountId}`);
@@ -468,18 +540,49 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     writeFileSync(targetShotB, Buffer.from(targetScreenshotCanary, "utf16le"), { mode: 0o600 });
     writeFileSync(keepShot, Buffer.from("KEEP_ACCOUNT_SCREENSHOT_INTACT"), { mode: 0o600 });
 
-    // Create a historical pre-purge backup and confirm canaries ARE genuinely present before purge
+    // Create historical pre-purge backup + nested archive & non-.db backup copies (Important 1 / Regression #5)
     const prePurgeBackup = await backupLedger(dbPath, {
       backupDir,
       reason: "pre-purge-history",
       now: () => inst("2026-06-14T00:00:00.000Z"),
     });
+    const archiveDir = join(backupDir, "archive");
+    mkdirSync(archiveDir, { recursive: true, mode: 0o700 });
+    const nestedArchiveDb = join(archiveDir, "archive.db");
+    const manualSqliteCopy = join(backupDir, "manual.sqlite");
+    writeFileSync(nestedArchiveDb, readFileSync(prePurgeBackup.backupPath), { mode: 0o600 });
+    writeFileSync(manualSqliteCopy, readFileSync(prePurgeBackup.backupPath), { mode: 0o600 });
+
+    // Plant an uncheckpointed active -wal file containing every ledger canary
+    plantUncheckpointedWalWithAllCanaries(dbPath, seeded.targetAccountId);
+    const walPath = `${dbPath}-wal`;
+    expect(existsSync(walPath)).toBe(true);
+    expect(statSync(walPath).size).toBeGreaterThan(0);
+
+    // Pre-purge strict assertions: DB, uncheckpointed WAL, and old backup EACH hit ALL ledger canaries
+    const dbPreScan = scanFilesForSensitiveNeedles([dbPath], seeded.canaryNeedles);
+    const walPreScan = scanFilesForSensitiveNeedles([walPath], seeded.canaryNeedles);
+    const backupPreScan = scanFilesForSensitiveNeedles([prePurgeBackup.backupPath], seeded.canaryNeedles);
+
+    for (const needle of seeded.canaryNeedles) {
+      expect(
+        dbPreScan.matches.some((m) => m.needle === needle),
+        `main DB should contain canary ${needle}`,
+      ).toBe(true);
+      expect(
+        walPreScan.matches.some((m) => m.needle === needle),
+        `uncheckpointed WAL should contain canary ${needle}`,
+      ).toBe(true);
+      expect(
+        backupPreScan.matches.some((m) => m.needle === needle),
+        `old backup should contain canary ${needle}`,
+      ).toBe(true);
+    }
+
     const allCanaries = [...seeded.canaryNeedles, targetScreenshotCanary];
-    const preScan = scanFilesForSensitiveNeedles([dbPath, backupDir, screenshotsDir], allCanaries);
-    expect(preScan.clean).toBe(false);
-    expect(preScan.matches.some((m) => m.filePath === prePurgeBackup.backupPath)).toBe(true);
-    expect(preScan.matches.some((m) => m.filePath === targetShotA)).toBe(true);
-    expect(preScan.matches.some((m) => m.filePath === targetShotB && m.encoding === "utf16le")).toBe(true);
+    const shotPreScan = scanFilesForSensitiveNeedles([screenshotsDir], [targetScreenshotCanary]);
+    expect(shotPreScan.matches.some((m) => m.filePath === targetShotA)).toBe(true);
+    expect(shotPreScan.matches.some((m) => m.filePath === targetShotB && m.encoding === "utf16le")).toBe(true);
 
     // Execute §8-G account purge
     const expectedDeletedShots = [realpathSync(targetShotA), realpathSync(targetShotB)].sort();
@@ -491,25 +594,42 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
 
     expect(purgeRes.purgedAccountId).toBe(seeded.targetAccountId);
     expect(purgeRes.deletedCounts.account).toBe(1);
-    expect(purgeRes.deletedCounts.capture).toBe(2);
+    expect(purgeRes.deletedCounts.capture).toBe(3); // 2 seeded + 1 WAL touch capture
     expect(purgeRes.deletedCounts.positionLine).toBe(2);
     expect(purgeRes.deletedCounts.captureWaiver).toBe(2);
     expect(purgeRes.deletedCounts.accountFlag).toBe(1);
-    expect(purgeRes.deletedCounts.accountLabelHistory).toBe(2);
+    expect(purgeRes.deletedCounts.accountLabelHistory).toBe(3); // 2 seeded + 1 WAL touch label
     expect(purgeRes.deletedCounts.aliasBinding).toBe(1);
-    expect(purgeRes.deletedCounts.alias).toBe(1);
-    expect(purgeRes.deletedBackupPaths).toContain(prePurgeBackup.backupPath);
+    expect(purgeRes.deletedCounts.alias).toBe(2); // 1 seeded + 1 WAL touch alias
+    expect(purgeRes.removedScreenshotFiles).toBe(2);
     expect(purgeRes.deletedScreenshotPaths.sort()).toEqual(expectedDeletedShots);
+
+    // Historical backups (root, nested archive/archive.db, and non-.db manual.sqlite) all recursively erased
     expect(existsSync(prePurgeBackup.backupPath)).toBe(false);
     expect(existsSync(prePurgeBackup.metaPath)).toBe(false);
+    expect(existsSync(nestedArchiveDb)).toBe(false);
+    expect(existsSync(archiveDir)).toBe(false);
+    expect(existsSync(manualSqliteCopy)).toBe(false);
     expect(existsSync(purgeRes.freshBackupPath)).toBe(true);
+    expect(existsSync(`${purgeRes.freshBackupPath}.meta.json`)).toBe(true);
+    expect(readdirSync(backupDir).sort()).toEqual(
+      [purgeRes.freshBackupPath, `${purgeRes.freshBackupPath}.meta.json`].map((p) => basename(p)).sort(),
+    );
+
+    // Screenshots & accurate application-layer notice (Nit 2)
     expect(existsSync(targetShotA)).toBe(false);
     expect(existsSync(targetShotB)).toBe(false);
     expect(existsSync(keepShot)).toBe(true);
     expect(readFileSync(keepShot, "utf8")).toBe("KEEP_ACCOUNT_SCREENSHOT_INTACT");
     expect(purgeRes.timeMachineNotice).toContain("Time Machine");
+    expect(purgeRes.timeMachineNotice).toContain("APFS");
+    expect(purgeRes.timeMachineNotice).toContain("SSD");
 
-    // Verify fresh backup integrity_check === "ok"
+    // Table-by-table 100% parity for retained account across every table
+    const retainedAfter = snapshotRetainedAccountState(dbPath, seeded.keepAccountId, seeded.targetAccountId);
+    expect(retainedAfter).toEqual(retainedBefore);
+
+    // Verify fresh backup integrity and SQL state
     const freshBackupDb = openLedgerReader(purgeRes.freshBackupPath);
     try {
       expect(freshBackupDb.prepare("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
@@ -517,31 +637,12 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       freshBackupDb.close();
     }
 
-    // Verify SQL state: target account completely gone, shared connector alias & keep account 100% intact, purge_log clean
     const readerAfter = openLedgerReader(dbPath);
     try {
       expect(readerAfter.prepare("SELECT COUNT(*) AS c FROM account WHERE id = ?").get(seeded.targetAccountId)).toEqual({
         c: 0,
       });
-      expect(readerAfter.prepare("SELECT COUNT(*) AS c FROM capture WHERE account_id = ?").get(seeded.targetAccountId)).toEqual({
-        c: 0,
-      });
-      expect(
-        readerAfter
-          .prepare("SELECT COUNT(*) AS c FROM alias WHERE scope_kind = 'account' AND scope_ref = ?")
-          .get(String(seeded.targetAccountId)),
-      ).toEqual({ c: 0 });
       expect(readerAfter.prepare("SELECT COUNT(*) AS c FROM purge_grant").get()).toEqual({ c: 0 });
-
-      // Shared connector alias and keep account untouched
-      expect(readerAfter.prepare("SELECT COUNT(*) AS c FROM alias WHERE id = ?").get(seeded.sharedConnectorAliasId)).toEqual({
-        c: 1,
-      });
-      expect(readerAfter.prepare("SELECT COUNT(*) AS c FROM account WHERE id = ?").get(seeded.keepAccountId)).toEqual({
-        c: 1,
-      });
-
-      // purge_log entry exists and contains zero sensitive data
       const purgeLogs = readerAfter.prepare("SELECT id, purged_at, note FROM purge_log").all() as Array<{
         id: number;
         purged_at: string;
@@ -550,11 +651,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       expect(purgeLogs).toHaveLength(1);
       expect(purgeLogs[0]?.id).toBe(purgeRes.purgeLogId);
       expect(purgeLogs[0]?.note).toBe("account purged");
-      for (const needle of allCanaries) {
-        expect(purgeLogs[0]?.note ?? "").not.toContain(needle);
-      }
 
-      // Keep account holdingsAt result is 100% identical to pre-purge
       const keepAfterView = holdingsAt(readerAfter, seeded.viewKey);
       const keepBeforeView = JSON.parse(keepBeforeJson) as {
         accounts: unknown;
@@ -570,15 +667,524 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       readerAfter.close();
     }
 
-    // Core V14 raw-byte assertion: zero canary matches across DB, WAL/SHM, entire backups/, and entire screenshots/
-    const postScan = scanFilesForSensitiveNeedles(
-      [dbPath, `${dbPath}-wal`, `${dbPath}-shm`, backupDir, screenshotsDir],
-      allCanaries,
-    );
-    expect(postScan.scannedFiles).toContain(dbPath);
-    expect(postScan.scannedFiles).toContain(purgeRes.freshBackupPath);
+    // Post-purge raw-byte scan: zero matches across DB, WAL/SHM, backups/, and screenshots/
+    const postScan = scanFilesForSensitiveNeedles([dbPath, walPath, `${dbPath}-shm`, backupDir, screenshotsDir], allCanaries);
+    const scannedRealPaths = postScan.scannedFiles.map((f) => realpathSync(f));
+    expect(scannedRealPaths).toContain(realpathSync(dbPath));
+    expect(scannedRealPaths).toContain(realpathSync(purgeRes.freshBackupPath));
     expect(postScan.matches).toEqual([]);
     expect(postScan.clean).toBe(true);
+  });
+
+  // Regression #1: Active reader holding read transaction blocks purgeAccount with LEDGER_BUSY without damaging data
+  it("rejects purgeAccount with LEDGER_BUSY when an active reader holds a read transaction and leaves ledger intact", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "ledger.db");
+    const backupDir = join(dir, "backups");
+    const screenshotsDir = join(dir, "screenshots");
+    mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
+
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const beforeSnapshot = snapshotDatabase(dbPath);
+
+    const reader = openLedgerReader(dbPath);
+    try {
+      reader.exec("BEGIN;");
+      reader.prepare("SELECT COUNT(*) FROM account").get();
+
+      await expect(
+        purgeAccount(dbPath, seeded.targetAccountId, {
+          backupDir,
+          screenshotsDir,
+        }),
+      ).rejects.toMatchObject({
+        name: "LedgerMaintenanceError",
+        code: "LEDGER_BUSY",
+      });
+    } finally {
+      reader.exec("ROLLBACK;");
+      reader.close();
+    }
+
+    // Database must be 100% untouched
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+  });
+
+  // Regression #2: backupDir is a regular file or parent directory containing main DB -> pre-flight reject before touching DB
+  it("rejects purgeAccount before modifying DB when backupDir is a file or contains the main ledger DB", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "ledger.db");
+    const screenshotsDir = join(dir, "screenshots");
+    mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
+
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const beforeSnapshot = snapshotDatabase(dbPath);
+
+    const fileAsBackupDir = join(dir, "not-a-directory.txt");
+    writeFileSync(fileAsBackupDir, "regular-file", { mode: 0o600 });
+
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir: fileAsBackupDir,
+        screenshotsDir,
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_DIR",
+    });
+
+    // Parent directory containing dbPath itself
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir: dir,
+        screenshotsDir,
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_DIR",
+    });
+
+    expect(existsSync(dbPath)).toBe(true);
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+  });
+
+  // Regression #3: Screenshot strict ownership (draft vs draft-2), intermediate symlink escape, and missing screenshotsDir guard
+  it("enforces strict screenshot ownership matching, blocks intermediate symlink escapes, and guards missing screenshotsDir", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "ledger.db");
+    const backupDir = join(dir, "backups");
+    const screenshotsDir = join(dir, "screenshots");
+    const outsideDir = join(dir, "outside");
+    mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
+    mkdirSync(outsideDir, { recursive: true, mode: 0o700 });
+
+    const writer = await openLedgerWriter(dbPath, { now: () => inst("2026-06-01T00:00:00.000Z") });
+    let targetAccountId: number;
+    let noShotAccountId: number;
+    try {
+      const { repo } = writer;
+      const instAapl = repo.insertInstrument({
+        class: "equity",
+        symbol: "AAPL",
+        venue: "NASDAQ",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Apple",
+      });
+      const accShot = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Draft Account",
+        createdAt: inst("2026-06-01T00:00:00.000Z"),
+      });
+      const accNoShot = repo.insertAccount({
+        source: { kind: "connector", connectorId: 10, externalKey: "no-shot-ext" },
+        label: "Connector Account Without Shots",
+        createdAt: inst("2026-06-01T00:00:00.000Z"),
+      });
+      targetAccountId = accShot.id;
+      noShotAccountId = accNoShot.id;
+
+      const alias = repo.insertAlias({
+        scope: { kind: "account", ref: String(accShot.id) },
+        rawKey: "AAPL",
+      });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2026-06-01T00:00:00.000Z"),
+        instrumentId: instAapl.id,
+        by: { kind: "user" },
+      });
+      repo.insertCapture({
+        accountId: accShot.id,
+        asOf: inst("2026-06-02T00:00:00.000Z"),
+        recordedAt: inst("2026-06-02T00:01:00.000Z"),
+        origin: { kind: "import", draftId: "draft" },
+        outcome: { status: "ok", lines: [{ aliasId: alias.id, bucket: "main", qty: dec("1") }] },
+      });
+    } finally {
+      writer.close();
+    }
+
+    // 3a. Account WITH screenshot captures fails pre-commit when screenshotsDir is omitted
+    await expect(purgeAccount(dbPath, targetAccountId, { backupDir })).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SCREENSHOTS_DIR_REQUIRED",
+    });
+
+    // 3b. Account WITHOUT screenshot captures succeeds when screenshotsDir is omitted and returns removedScreenshotFiles: 0
+    const noShotRes = await purgeAccount(dbPath, noShotAccountId, { backupDir });
+    expect(noShotRes.removedScreenshotFiles).toBe(0);
+
+    // 3c. Intermediate directory symlink escaping screenshotsDir must be blocked before touching DB or outside file
+    const outsideSecret = join(outsideDir, "secret.png");
+    writeFileSync(outsideSecret, "OUTSIDE_SECRET", { mode: 0o600 });
+    const escapingDirLink = join(screenshotsDir, `account-${targetAccountId}`);
+    symlinkSync(outsideDir, escapingDirLink);
+
+    await expect(purgeAccount(dbPath, targetAccountId, { backupDir, screenshotsDir })).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "PATH_TRAVERSAL",
+    });
+    expect(existsSync(outsideSecret)).toBe(true);
+    expect(readFileSync(outsideSecret, "utf8")).toBe("OUTSIDE_SECRET");
+
+    // Also test intermediate symlink via extraScreenshotRelativePaths
+    rmSync(escapingDirLink, { force: true });
+    const midLink = join(screenshotsDir, "sublink");
+    symlinkSync(outsideDir, midLink);
+    await expect(
+      purgeAccount(dbPath, targetAccountId, {
+        backupDir,
+        screenshotsDir,
+        extraScreenshotRelativePaths: ["sublink/secret.png"],
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "PATH_TRAVERSAL",
+    });
+    expect(existsSync(outsideSecret)).toBe(true);
+    rmSync(midLink, { force: true });
+
+    // 3d. Strict ownership: draft must delete draft.png, draft_page1.png, draft-page-2.png, <id>_draft.png
+    //     and MUST NEVER delete draft-2.png or draft-2/keep.png
+    const exactShot = join(screenshotsDir, "draft.png");
+    const pageShot1 = join(screenshotsDir, "draft_page1.png");
+    const pageShot2 = join(screenshotsDir, "draft-page-2.jpg");
+    const accountDraftShot = join(screenshotsDir, `${targetAccountId}_draft.png`);
+    const innocentSibling = join(screenshotsDir, "draft-2.png");
+    const innocentDir = join(screenshotsDir, "draft-2");
+    mkdirSync(innocentDir, { recursive: true, mode: 0o700 });
+    const innocentNested = join(innocentDir, "other.png");
+
+    writeFileSync(exactShot, "target-exact", { mode: 0o600 });
+    writeFileSync(pageShot1, "target-p1", { mode: 0o600 });
+    writeFileSync(pageShot2, "target-p2", { mode: 0o600 });
+    writeFileSync(accountDraftShot, "target-acc-draft", { mode: 0o600 });
+    writeFileSync(innocentSibling, "DO_NOT_DELETE_DRAFT_2", { mode: 0o600 });
+    writeFileSync(innocentNested, "DO_NOT_DELETE_NESTED", { mode: 0o600 });
+
+    const purgeRes = await purgeAccount(dbPath, targetAccountId, { backupDir, screenshotsDir });
+    expect(purgeRes.removedScreenshotFiles).toBe(4);
+    expect(existsSync(exactShot)).toBe(false);
+    expect(existsSync(pageShot1)).toBe(false);
+    expect(existsSync(pageShot2)).toBe(false);
+    expect(existsSync(accountDraftShot)).toBe(false);
+    expect(existsSync(innocentSibling)).toBe(true);
+    expect(readFileSync(innocentSibling, "utf8")).toBe("DO_NOT_DELETE_DRAFT_2");
+    expect(existsSync(innocentNested)).toBe(true);
+    expect(readFileSync(innocentNested, "utf8")).toBe("DO_NOT_DELETE_NESTED");
+  });
+
+  // Regression #4 & #7: Same-file aliases, unknown v99 / forged schema_migration, missing sha256 meta,
+  // live-connection restore guard, directory .meta.json orphan prevention, and rejecting empty/non-ledger backupLedger
+  it("enforces same-file alias rejection, strict schema/meta verification, live-handle restore guard, and atomic backupLedger", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "ledger.db");
+    const backupDir = join(dir, "backups");
+
+    await seedTwoAccountLedger(dbPath);
+
+    // 4a. backupLedger same-file alias (direct & symlink) -> SAME_FILE_PATH
+    await expect(backupLedger(dbPath, { backupPath: dbPath })).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+    const aliasLink = join(dir, "ledger-symlink.db");
+    symlinkSync(dbPath, aliasLink);
+    await expect(backupLedger(dbPath, { backupPath: aliasLink })).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+
+    // 4b. backupLedger rejects empty file and non-ledger SQLite by default
+    const emptyFile = join(dir, "empty.db");
+    writeFileSync(emptyFile, Buffer.alloc(0), { mode: 0o600 });
+    await expect(backupLedger(emptyFile, { backupDir })).rejects.toBeInstanceOf(LedgerMaintenanceError);
+
+    const nonLedgerDbPath = join(dir, "non-ledger.db");
+    const bareDb = new DatabaseSync(nonLedgerDbPath);
+    bareDb.exec("CREATE TABLE dummy (id INTEGER PRIMARY KEY);");
+    bareDb.close();
+    await expect(backupLedger(nonLedgerDbPath, { backupDir })).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "MISSING_SCHEMA_MIGRATION",
+    });
+
+    // 7a. backupLedger when .meta.json target is a directory must fail and leave NO orphaned .db
+    const targetBackupWithDirMeta = join(dir, "orphan-check.db");
+    mkdirSync(`${targetBackupWithDirMeta}.meta.json`, { recursive: true, mode: 0o700 });
+    await expect(backupLedger(dbPath, { backupPath: targetBackupWithDirMeta })).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_PATH",
+    });
+    expect(existsSync(targetBackupWithDirMeta)).toBe(false);
+
+    // 4c. restoreLedger rejects non-ledger SQLite with unknown v99 schema_migration row
+    const forgedV99Path = join(dir, "forged-v99.db");
+    const forgedV99 = new DatabaseSync(forgedV99Path);
+    forgedV99.exec(`
+      CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL);
+      INSERT INTO schema_migration VALUES (99, '9999_unknown', '${"a".repeat(64)}', '2026-06-01T00:00:00.000Z');
+    `);
+    forgedV99.close();
+    await expect(restoreLedger(forgedV99Path, join(dir, "restored-v99.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "UNKNOWN_MIGRATION_VERSION",
+    });
+
+    // 4d. restoreLedger rejects SQLite that forges valid v1 migration row but lacks required core ledger tables
+    const forgedV1Path = join(dir, "forged-v1-no-tables.db");
+    const v1Migration = LEDGER_MIGRATIONS[0] as Migration;
+    const forgedV1 = new DatabaseSync(forgedV1Path);
+    forgedV1.exec(`
+      CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL);
+      INSERT INTO schema_migration VALUES (1, '${v1Migration.name}', '${computeMigrationChecksum(v1Migration.sql)}', '2026-06-01T00:00:00.000Z');
+    `);
+    forgedV1.close();
+    await expect(restoreLedger(forgedV1Path, join(dir, "restored-v1-forged.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "MISSING_CORE_TABLES",
+    });
+
+    // 4e. restoreLedger rejects existing .meta.json that lacks sha256 field (even if verifyMetaSha256 is false)
+    const validBackup = await backupLedger(dbPath, {
+      backupDir,
+      reason: "meta-check",
+      now: () => inst("2026-06-16T00:00:00.000Z"),
+    });
+    const noShaMeta = JSON.parse(readFileSync(validBackup.metaPath, "utf8")) as Record<string, unknown>;
+    delete noShaMeta.sha256;
+    writeFileSync(validBackup.metaPath, `${JSON.stringify(noShaMeta, null, 2)}\n`, { mode: 0o600 });
+    await expect(
+      restoreLedger(validBackup.backupPath, join(dir, "restored-nosha.db"), { verifyMetaSha256: false }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_META",
+    });
+
+    // Restore valid meta for live-connection test
+    const cleanBackup = await backupLedger(dbPath, {
+      backupDir,
+      reason: "live-conn-check",
+      now: () => inst("2026-06-16T01:00:00.000Z"),
+    });
+
+    // 4f. restoreLedger refuses overwriting a target DB held open by a live connection and leaves WAL/SHM untouched
+    const liveWriter = await openLedgerWriter(dbPath);
+    try {
+      liveWriter.repo.setSetting("live_guard", "still_open");
+      const walExistsBefore = existsSync(`${dbPath}-wal`);
+      await expect(restoreLedger(cleanBackup.backupPath, dbPath)).rejects.toMatchObject({
+        name: "LedgerMaintenanceError",
+        code: "LEDGER_BUSY",
+      });
+      if (walExistsBefore) {
+        expect(existsSync(`${dbPath}-wal`)).toBe(true);
+      }
+      expect(liveWriter.repo.getSetting("live_guard")).toBe("still_open");
+    } finally {
+      liveWriter.close();
+    }
+  });
+
+  // Regression #6: openLedgerWriter rollback after mid-flight COMMIT, corrupted rollback backup preserving cause,
+  // and non-existent dbPath leaving zero empty files on migration failure
+  it("automatically rolls back database file from pre-migration backup on migration failure with 100% table parity", async () => {
+    const dir = createTempDir();
+
+    // 6a. openLedgerWriter default migration rolls back even when broken migration executes COMMIT before failing
+    const dbPath = join(dir, "writer-rollback.db");
+    const backupDir = join(dir, "backups");
+    await seedTwoAccountLedger(dbPath);
+    const beforeSnapshot = snapshotDatabase(dbPath);
+
+    const brokenAfterCommit: readonly Migration[] = [
+      ...LEDGER_MIGRATIONS,
+      {
+        version: 3,
+        name: "0003_broken_after_commit",
+        sql: `
+          CREATE TABLE rogue_v3_table (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+          INSERT INTO rogue_v3_table (id, payload) VALUES (1, 'leaked-before-failure');
+          COMMIT;
+          INSERT INTO setting (key, value) VALUES ('broken_flag', 'should_be_rolled_back');
+          THIS_IS_INTENTIONALLY_INVALID_SQL_TO_TRIGGER_ROLLBACK;
+        `,
+      },
+    ];
+
+    let caughtWriterErr: unknown = null;
+    try {
+      await openLedgerWriter(dbPath, {
+        backupDir,
+        migrations: brokenAfterCommit,
+        now: () => inst("2026-06-13T00:00:00.000Z"),
+      });
+    } catch (error) {
+      caughtWriterErr = error;
+    }
+
+    expect(caughtWriterErr).toBeInstanceOf(LedgerMigrationRollbackError);
+    const writerRollbackErr = caughtWriterErr as LedgerMigrationRollbackError;
+    expect(writerRollbackErr.rolledBack).toBe(true);
+    expect(writerRollbackErr.fromVersion).toBe(2);
+    expect(writerRollbackErr.targetVersion).toBe(3);
+    expect(writerRollbackErr.cause).toBeTruthy();
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+
+    // 6b. When pre-migration backup is corrupted before rollback runs, preserve original migration error & report rolledBack: false
+    const corruptBackupDir = join(dir, "corrupt-rollback-backups");
+    const twoStepBroken: readonly Migration[] = [
+      ...LEDGER_MIGRATIONS,
+      {
+        version: 3,
+        name: "0003_step_one",
+        sql: `CREATE TABLE temp_v3_ok (id INTEGER PRIMARY KEY);`,
+      },
+      {
+        version: 4,
+        name: "0004_step_two_fails",
+        sql: `INVALID_SQL_STEP_FOUR_ORIGINAL_CAUSE;`,
+      },
+    ];
+    let nowCallCount = 0;
+    let caughtDoubleFail: unknown = null;
+    try {
+      await migrateLedgerWithRollback(dbPath, {
+        backupDir: corruptBackupDir,
+        migrations: twoStepBroken,
+        now: () => {
+          nowCallCount += 1;
+          // 1st call: pre-migration backup timestamp; 2nd call: right after v3 succeeds, corrupt backup on disk before v4 fails
+          if (nowCallCount === 2 && existsSync(corruptBackupDir)) {
+            for (const f of readdirSync(corruptBackupDir)) {
+              if (f.endsWith(".db")) {
+                writeFileSync(join(corruptBackupDir, f), Buffer.from("CORRUPTED_PRE_MIGRATION_BACKUP"), { mode: 0o600 });
+              }
+            }
+          }
+          return inst(`2026-06-14T00:00:0${nowCallCount}.000Z`);
+        },
+      });
+    } catch (error) {
+      caughtDoubleFail = error;
+    }
+
+    expect(caughtDoubleFail).toBeInstanceOf(LedgerMigrationRollbackError);
+    const doubleFailErr = caughtDoubleFail as LedgerMigrationRollbackError;
+    expect(doubleFailErr.rolledBack).toBe(false);
+    expect(doubleFailErr.rollbackError).toBeInstanceOf(LedgerMaintenanceError);
+    expect(String(doubleFailErr.cause)).toMatch(/INVALID_SQL_STEP_FOUR_ORIGINAL_CAUSE|syntax error/i);
+
+    // 6c. Non-existent dbPath: migration failure removes newly created DB and sidecars and reports rolledBack: true
+    const brandNewDbPath = join(dir, "never-existed.db");
+    expect(existsSync(brandNewDbPath)).toBe(false);
+    let caughtNewErr: unknown = null;
+    try {
+      await migrateLedgerWithRollback(brandNewDbPath, {
+        backupDir: join(dir, "new-backups"),
+        migrations: [
+          {
+            version: 1,
+            name: "0001_broken_initial",
+            sql: "THIS_IS_BROKEN_INITIAL_MIGRATION;",
+          },
+        ],
+        now: () => inst("2026-06-15T00:00:00.000Z"),
+      });
+    } catch (error) {
+      caughtNewErr = error;
+    }
+
+    expect(caughtNewErr).toBeInstanceOf(LedgerMigrationRollbackError);
+    const newRollbackErr = caughtNewErr as LedgerMigrationRollbackError;
+    expect(newRollbackErr.rolledBack).toBe(true);
+    expect(existsSync(brandNewDbPath)).toBe(false);
+    expect(existsSync(`${brandNewDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${brandNewDbPath}-shm`)).toBe(false);
+  });
+
+  // Regression #8: holdings.ts hot-read cache lifecycle across SAVEPOINT/ROLLBACK and DatabaseSync close()/open()
+  it("prevents holdingsAt snapshot cache pollution across SAVEPOINT/ROLLBACK and invalidates cache across DatabaseSync close()/open()", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "cache-lifecycle.db");
+    const seeded = await seedTwoAccountLedger(dbPath);
+
+    const viewKey: ViewKey = {
+      cutoff: inst("2026-06-10T23:59:59.000Z"),
+      knownAt: null,
+      mode: "day",
+      slot: "2026-06-10",
+      policy: {
+        staleRule: "market-calendar",
+        manualMaxAgeDays: 14,
+        captureMaxAgeHours: 36,
+        hidden: [],
+        display: ccy("USD"),
+        dayTz: "UTC",
+      },
+    };
+
+    // 8a. SAVEPOINT -> insert new price -> holdingsAt sees new price -> ROLLBACK -> same writer immediately reads back old price
+    const writer = await openLedgerWriter(dbPath);
+    try {
+      const beforeView = holdingsAt(writer.db, viewKey);
+      // 55 AAPL * 200 + 20 MSFT * 450 = 11000 + 9000 = 20000 USD
+      expect(beforeView.total.usd).toBe("20000");
+
+      writer.db.exec("SAVEPOINT sp_quote_probe;");
+      writer.repo.insertPricePoint({
+        instrumentId: seeded.instAaplId,
+        asOf: inst("2026-06-10T21:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-10T22:00:00.000Z"),
+        price: { amount: dec("300"), currency: ccy("USD") },
+      });
+
+      const insideSavepointView = holdingsAt(writer.db, viewKey);
+      // 55 * 300 + 20 * 450 = 16500 + 9000 = 25500 USD
+      expect(insideSavepointView.total.usd).toBe("25500");
+
+      writer.db.exec("ROLLBACK TO SAVEPOINT sp_quote_probe; RELEASE SAVEPOINT sp_quote_probe;");
+
+      const afterRollbackView = holdingsAt(writer.db, viewKey);
+      expect(afterRollbackView.total.usd).toBe("20000");
+    } finally {
+      writer.close();
+    }
+
+    // 8b. Same DatabaseSync object close() -> external writer commits new price -> open() -> immediately reads latest price
+    const reusableConn = openLedgerReader(dbPath);
+    try {
+      const v1 = holdingsAt(reusableConn, viewKey);
+      expect(v1.total.usd).toBe("20000");
+
+      reusableConn.close();
+
+      const externalWriter = await openLedgerWriter(dbPath);
+      try {
+        externalWriter.repo.insertPricePoint({
+          instrumentId: seeded.instMsftId,
+          asOf: inst("2026-06-10T21:00:00.000Z"),
+          connectorId: 20,
+          recordedAt: inst("2026-06-10T23:00:00.000Z"),
+          price: { amount: dec("500"), currency: ccy("USD") },
+        });
+      } finally {
+        externalWriter.close();
+      }
+
+      reusableConn.open();
+      reusableConn.exec("PRAGMA query_only = ON;");
+
+      const v2 = holdingsAt(reusableConn, viewKey);
+      // 55 * 200 + 20 * 500 = 11000 + 10000 = 21000 USD
+      expect(v2.total.usd).toBe("21000");
+    } finally {
+      if (reusableConn.isOpen) {
+        reusableConn.close();
+      }
+    }
   });
 
   it("safely rejects invalid accountId, missing or corrupted backups, and screenshot path-traversal attempts", async () => {
@@ -590,27 +1196,17 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
 
     const seeded = await seedTwoAccountLedger(dbPath);
 
-    // 1. Non-existent or invalid accountId
-    await expect(purgeAccount(dbPath, 999_999, { backupDir })).rejects.toThrow(LedgerValidationError);
-    await expect(purgeAccount(dbPath, 0, { backupDir })).rejects.toThrow(LedgerValidationError);
-    await expect(purgeAccount(dbPath, -1, { backupDir })).rejects.toThrow(LedgerValidationError);
-    await expect(purgeAccount(dbPath, 1.5, { backupDir })).rejects.toThrow(LedgerValidationError);
+    await expect(purgeAccount(dbPath, 999_999, { backupDir, screenshotsDir })).rejects.toThrow(LedgerValidationError);
+    await expect(purgeAccount(dbPath, 0, { backupDir, screenshotsDir })).rejects.toThrow(LedgerValidationError);
+    await expect(purgeAccount(dbPath, -1, { backupDir, screenshotsDir })).rejects.toThrow(LedgerValidationError);
+    await expect(purgeAccount(dbPath, 1.5, { backupDir, screenshotsDir })).rejects.toThrow(LedgerValidationError);
 
-    // 2. Missing backup path & corrupted backup file & SQLite DB missing schema_migration table
-    await expect(restoreLedger(join(dir, "does-not-exist.db"), dbPath)).rejects.toThrow(LedgerValidationError);
+    await expect(restoreLedger(join(dir, "does-not-exist.db"), dbPath)).rejects.toThrow(LedgerMaintenanceError);
 
     const corruptBackup = join(dir, "corrupt.db");
     writeFileSync(corruptBackup, Buffer.from("NOT_A_VALID_SQLITE_FILE_0123456789"), { mode: 0o600 });
-    await expect(restoreLedger(corruptBackup, dbPath)).rejects.toThrow(LedgerValidationError);
+    await expect(restoreLedger(corruptBackup, dbPath)).rejects.toThrow(LedgerMaintenanceError);
 
-    const emptySqlite = join(dir, "no-migrations.db");
-    const bareDb = new DatabaseSync(emptySqlite);
-    bareDb.exec("CREATE TABLE dummy (id INTEGER PRIMARY KEY);");
-    bareDb.close();
-    chmodSync(emptySqlite, 0o600);
-    await expect(restoreLedger(emptySqlite, dbPath)).rejects.toThrow(LedgerValidationError);
-
-    // 3. Tampered backup failing .meta.json sha256 verification
     const validBackup = await backupLedger(dbPath, {
       backupDir,
       reason: "tamper-test",
@@ -619,9 +1215,11 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     const tamperedMeta = JSON.parse(readFileSync(validBackup.metaPath, "utf8")) as Record<string, unknown>;
     tamperedMeta.sha256 = "0".repeat(64);
     writeFileSync(validBackup.metaPath, `${JSON.stringify(tamperedMeta, null, 2)}\n`, { mode: 0o600 });
-    await expect(restoreLedger(validBackup.backupPath, join(dir, "restored-tamper.db"))).rejects.toThrow(LedgerValidationError);
+    await expect(restoreLedger(validBackup.backupPath, join(dir, "restored-tamper.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "BACKUP_CHECKSUM_MISMATCH",
+    });
 
-    // 4. Screenshot path-traversal attempts must fail BEFORE modifying the DB or touching outside files
     const outsideSecret = join(dir, "outside-secret.txt");
     writeFileSync(outsideSecret, "DO_NOT_DELETE", { mode: 0o600 });
 
@@ -631,7 +1229,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
         screenshotsDir,
         extraScreenshotRelativePaths: ["../outside-secret.txt"],
       }),
-    ).rejects.toThrow(LedgerValidationError);
+    ).rejects.toThrow(LedgerMaintenanceError);
 
     await expect(
       purgeAccount(dbPath, seeded.targetAccountId, {
@@ -639,9 +1237,8 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
         screenshotsDir,
         extraScreenshotRelativePaths: [outsideSecret],
       }),
-    ).rejects.toThrow(LedgerValidationError);
+    ).rejects.toThrow(LedgerMaintenanceError);
 
-    // Outside file and target account must still be completely untouched
     expect(existsSync(outsideSecret)).toBe(true);
     expect(readFileSync(outsideSecret, "utf8")).toBe("DO_NOT_DELETE");
     const reader = openLedgerReader(dbPath);

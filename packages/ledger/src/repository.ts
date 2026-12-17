@@ -12,7 +12,9 @@ import {
   type SafeError,
   sanitizeError,
 } from "@chaosland/kernel";
-import { type MigrateOptions, type MigrateResult, migrateLedger } from "./migrate.js";
+import { LedgerValidationError } from "./errors.js";
+import { migrateLedgerWithRollback } from "./maintenance.js";
+import { type MigrateOptions, type MigrateResult, type MigrationBackupMeta, migrateLedger } from "./migrate.js";
 import type {
   AccountFlagRecord,
   AccountId,
@@ -51,17 +53,7 @@ const CANONICAL_POSITIVE_INT = /^[1-9]\d*$/;
 const ZERO_DECIMAL = "0" as Decimal;
 const INITIAL_INSTRUMENT_RECORDED_AT = "0000-01-01T00:00:00.000Z" as Instant;
 
-export class LedgerValidationError extends Error {
-  readonly code: string;
-  readonly field: string;
-
-  constructor(message: string, code = "LEDGER_VALIDATION_ERROR", field = "") {
-    super(message);
-    this.name = "LedgerValidationError";
-    this.code = code;
-    this.field = field;
-  }
-}
+export { LedgerValidationError };
 
 function assertNonEmpty(value: string, field: string): string {
   if (typeof value !== "string" || value.trim().length === 0) {
@@ -479,6 +471,11 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       return { accountId: input.accountId, recordedAt, hidden: input.hidden };
     },
 
+    /**
+     * `run` is a shared, immutable schedule table guarded by `run_no_delete` / `run_forward_only_update`.
+     * Callers must NEVER persist account-level PII (`accountId`, `externalKey`, `label`, `maskedNumber`)
+     * in `run.error_json`; account-specific failure details belong in `capture.error_json` so §8-G purge removes them.
+     */
     insertRun(input) {
       const startedAt = assertInstant(input.startedAt, "run.startedAt");
       const endedAt = input.endedAt != null ? assertInstant(input.endedAt, "run.endedAt") : null;
@@ -914,6 +911,44 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
 }
 
 export async function openLedgerWriter(dbPath: string, options?: Omit<MigrateOptions, "dbPath">): Promise<OpenedLedgerWriter> {
+  if (dbPath !== ":memory:" && !dbPath.startsWith("file:")) {
+    const rollbackRes = await migrateLedgerWithRollback(dbPath, options);
+    const backupMeta: MigrationBackupMeta | null =
+      rollbackRes.backupMeta !== null
+        ? {
+            fromVersion: rollbackRes.fromVersion,
+            toVersion: rollbackRes.currentVersion,
+            pendingVersions: rollbackRes.pendingVersions,
+            createdAt: rollbackRes.backupMeta.createdAt,
+            dbPath: rollbackRes.backupMeta.dbPath,
+            backupPath: rollbackRes.backupMeta.backupPath,
+            pagesCopied: rollbackRes.backupMeta.pagesCopied,
+          }
+        : null;
+    const migration: MigrateResult = {
+      appliedVersions: rollbackRes.appliedVersions,
+      currentVersion: rollbackRes.currentVersion,
+      backupPath: rollbackRes.backupPath,
+      backupMeta,
+    };
+
+    const db = openWriter(dbPath);
+    try {
+      const repo = createLedgerRepository(db);
+      return {
+        db,
+        repo,
+        migration,
+        close() {
+          db.close();
+        },
+      };
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
   const db = openWriter(dbPath);
   try {
     const migration = await migrateLedger(db, { ...options, dbPath });

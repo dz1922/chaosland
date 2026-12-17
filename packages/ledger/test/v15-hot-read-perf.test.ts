@@ -368,17 +368,20 @@ describe("[V15] hot-read performance & reader warmup", () => {
         `[V15 benchmark] paired holdingsAt+diff (n=${pairedBench.sampleCount}): p50=${pairedBench.p50Ms.toFixed(2)}ms p95=${pairedBench.p95Ms.toFixed(2)}ms p99=${pairedBench.p99Ms.toFixed(2)}ms max=${pairedBench.maxMs.toFixed(2)}ms`,
       );
 
-      // Assert every sample returned real non-empty holdings with exact USD conservation
+      // Assert every sample returned real non-empty holdings, non-null display totals, non-empty diffs, and exact USD conservation
       for (const sample of pairedBench.results) {
         expect(sample.view.accounts).toHaveLength(10);
         expect(sample.view.positions.length).toBeGreaterThanOrEqual(70);
         expect(compareDecimal(sample.view.total.usd, asUsd(dec("0")))).toBeGreaterThan(0);
+        expect(sample.view.total.display).not.toBeNull();
 
         const sumAccountUsd = sumDecimals(sample.view.accounts.map((a) => a.usd));
         expect(compareDecimal(sumAccountUsd, sample.view.total.usd)).toBe(0);
 
         expect(sample.diff).not.toBeNull();
         if (sample.diff) {
+          expect(sample.diff.changes.length).toBeGreaterThan(0);
+          expect(sample.diff.total.usdDelta).not.toBe("0");
           const sumChangeUsd = sumDecimals(sample.diff.changes.map((c) => c.usdEffect));
           const directDelta = subDecimal(sample.diff.total.afterUsd, sample.diff.total.beforeUsd);
           expect(compareDecimal(sumChangeUsd, sample.diff.total.usdDelta)).toBe(0);

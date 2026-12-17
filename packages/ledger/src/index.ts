@@ -77,6 +77,8 @@ export {
   type BackupLedgerResult,
   backupLedger,
   type LedgerBackupMeta,
+  LedgerMaintenanceError,
+  type LedgerMaintenanceErrorCode,
   LedgerMigrationRollbackError,
   type MigrateWithRollbackOptions,
   type MigrateWithRollbackResult,
