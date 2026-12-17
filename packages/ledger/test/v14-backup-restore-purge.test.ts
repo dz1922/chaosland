@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -40,6 +41,7 @@ import {
   restoreLedger,
   scanFilesForSensitiveNeedles,
   serializeHoldingsView,
+  TIME_MACHINE_PURGE_NOTICE_SKIPPED_SCREENSHOTS,
   type ViewKey,
 } from "../src/index.js";
 
@@ -1247,5 +1249,401 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     } finally {
       reader.close();
     }
+  });
+
+  // Review Round 2 Regression #1 (Blocker 1):
+  // screenshotsDir covering main DB dir, extraScreenshotRelativePaths pointing to ledger.db/hardlink/dir/backupDir,
+  // and cross-account subdirectory screenshotsDir/<otherAccountId>/draft.png must NEVER be deleted.
+  it("protects main DB/sidecars/backupDir from screenshotsDir and extraScreenshotRelativePaths and never enters other account subdirectories", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "ledger.db");
+    const backupDir = join(dir, "backups");
+    const screenshotsDir = join(dir, "screenshots");
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
+
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const beforeSnapshot = snapshotDatabase(dbPath);
+
+    // 1a. screenshotsDir covers main DB parent directory -> reject pre-commit with INVALID_SCREENSHOTS_DIR
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir,
+        screenshotsDir: dir,
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_SCREENSHOTS_DIR",
+    });
+    expect(existsSync(dbPath)).toBe(true);
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+
+    // 1b. extraScreenshotRelativePaths pointing directly to ledger.db (when screenshotsDir is parent) or via hardlink inside screenshotsDir
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir,
+        screenshotsDir: dir,
+        extraScreenshotRelativePaths: ["ledger.db"],
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_SCREENSHOTS_DIR",
+    });
+
+    const dbHardlinkInShots = join(screenshotsDir, "disguised-db.png");
+    linkSync(dbPath, dbHardlinkInShots);
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir,
+        screenshotsDir,
+        extraScreenshotRelativePaths: ["disguised-db.png"],
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_SCREENSHOTS_DIR",
+    });
+    rmSync(dbHardlinkInShots, { force: true });
+    expect(existsSync(dbPath)).toBe(true);
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+
+    // 1c. extraScreenshotRelativePaths pointing to a directory or hardlink to backupDir file -> reject pre-commit
+    const nestedDir = join(screenshotsDir, "nested-dir");
+    mkdirSync(nestedDir, { recursive: true, mode: 0o700 });
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir,
+        screenshotsDir,
+        extraScreenshotRelativePaths: ["nested-dir"],
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_SCREENSHOTS_DIR",
+    });
+
+    const existingBackupFile = join(backupDir, "existing.db");
+    writeFileSync(existingBackupFile, "EXISTING_BACKUP_CONTENT", { mode: 0o600 });
+    const backupHardlinkInShots = join(screenshotsDir, "backup-link.png");
+    linkSync(existingBackupFile, backupHardlinkInShots);
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir,
+        screenshotsDir,
+        extraScreenshotRelativePaths: ["backup-link.png"],
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_SCREENSHOTS_DIR",
+    });
+    rmSync(backupHardlinkInShots, { force: true });
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+
+    // 1d. Cross-account subdirectory screenshotsDir/<otherAccountId>/<targetDraftId>.png must NOT be deleted!
+    const otherAccDir = join(screenshotsDir, String(seeded.keepAccountId));
+    mkdirSync(otherAccDir, { recursive: true, mode: 0o700 });
+    const otherAccSameNameShot = join(otherAccDir, `${seeded.targetDraftId}.png`);
+    writeFileSync(otherAccSameNameShot, "OTHER_ACCOUNT_OWNED_PNG", { mode: 0o600 });
+
+    // Target account's own direct file & own direct subdir SHOULD be deleted
+    const targetRootShot = join(screenshotsDir, `${seeded.targetDraftId}_page1.png`);
+    const targetOwnDir = join(screenshotsDir, String(seeded.targetAccountId));
+    mkdirSync(targetOwnDir, { recursive: true, mode: 0o700 });
+    const targetOwnDirShot = join(targetOwnDir, "nested.png");
+    writeFileSync(targetRootShot, "TARGET_ROOT_PNG", { mode: 0o600 });
+    writeFileSync(targetOwnDirShot, "TARGET_SUBDIR_PNG", { mode: 0o600 });
+
+    const purgeRes = await purgeAccount(dbPath, seeded.targetAccountId, {
+      backupDir,
+      screenshotsDir,
+      now: () => inst("2026-06-17T00:00:00.000Z"),
+    });
+
+    expect(purgeRes.removedScreenshotFiles).toBe(2);
+    expect(existsSync(targetRootShot)).toBe(false);
+    expect(existsSync(targetOwnDirShot)).toBe(false);
+    expect(existsSync(targetOwnDir)).toBe(false);
+    expect(existsSync(otherAccSameNameShot)).toBe(true);
+    expect(readFileSync(otherAccSameNameShot, "utf8")).toBe("OTHER_ACCOUNT_OWNED_PNG");
+  });
+
+  // Review Round 2 Regression #2 (Blocker 2):
+  // Filenames starting with `..` (e.g. `..ledger.db`, `..historic.copy`) must be recognized as inside their parent dir.
+  it("correctly treats dot-dot prefixed filenames like ..ledger.db and ..historic.copy as inside their directory", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "..ledger.db");
+    const backupDir = join(dir, "backups");
+    const screenshotsDir = join(dir, "screenshots");
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
+
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const beforeSnapshot = snapshotDatabase(dbPath);
+
+    // 2a. Parent dir of `..ledger.db` MUST be rejected as backupDir
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir: dir,
+        screenshotsDir,
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_DIR",
+    });
+    expect(existsSync(dbPath)).toBe(true);
+    expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+
+    // 2b. Historical backup named `..historic.copy` inside backupDir MUST be wiped during purgeAccount
+    const dotDotBackup = join(backupDir, "..historic.copy");
+    writeFileSync(dotDotBackup, `HISTORIC_${seeded.canaryNeedles[0]}`, { mode: 0o600 });
+    expect(existsSync(dotDotBackup)).toBe(true);
+
+    const purgeRes = await purgeAccount(dbPath, seeded.targetAccountId, {
+      backupDir,
+      screenshotsDir,
+      now: () => inst("2026-06-17T01:00:00.000Z"),
+    });
+
+    expect(existsSync(dotDotBackup)).toBe(false);
+    expect(purgeRes.deletedBackupPaths.some((p) => basename(p) === "..historic.copy")).toBe(true);
+    expect(existsSync(purgeRes.freshBackupPath)).toBe(true);
+  });
+
+  // Review Round 2 Regression #3 (Blocker 3):
+  // Source backup placed at `${targetDbPath}-wal` is rejected with SAME_FILE_PATH leaving source backup intact,
+  // and restoring onto an existing empty target with an open DatabaseSync handle preserves inode coherency.
+  it("rejects restoreLedger when backupPath collides with target -wal sidecar and preserves source backup intact", async () => {
+    const dir = createTempDir();
+    const sourceDbPath = join(dir, "source.db");
+    const targetDbPath = join(dir, "target.db");
+    const walAsBackupPath = `${targetDbPath}-wal`;
+
+    await seedTwoAccountLedger(sourceDbPath);
+    const created = await backupLedger(sourceDbPath, {
+      backupPath: walAsBackupPath,
+      reason: "wal-collision-test",
+      now: () => inst("2026-06-17T02:00:00.000Z"),
+    });
+    const backupBytesBefore = readFileSync(created.backupPath);
+
+    await expect(restoreLedger(walAsBackupPath, targetDbPath)).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+
+    expect(existsSync(walAsBackupPath)).toBe(true);
+    expect(readFileSync(walAsBackupPath).equals(backupBytesBefore)).toBe(true);
+    expect(existsSync(created.metaPath)).toBe(true);
+
+    // Also verify restoring onto an existing empty target DB while a raw DatabaseSync handle is open on it
+    const emptyTargetPath = join(dir, "empty-target.db");
+    const openEmptyHandle = new DatabaseSync(emptyTargetPath);
+    try {
+      expect(existsSync(emptyTargetPath)).toBe(true);
+      expect(statSync(emptyTargetPath).size).toBe(0);
+
+      const safeBackup = await backupLedger(sourceDbPath, {
+        backupPath: join(dir, "safe.db"),
+        reason: "empty-target-restore",
+        now: () => inst("2026-06-17T02:01:00.000Z"),
+      });
+
+      await restoreLedger(safeBackup.backupPath, emptyTargetPath);
+      expect(existsSync(`${emptyTargetPath}-wal`)).toBe(false);
+      expect(existsSync(`${emptyTargetPath}-shm`)).toBe(false);
+      const countRow = openEmptyHandle.prepare("SELECT COUNT(*) AS c FROM account").get() as { c: number };
+      expect(countRow.c).toBe(2);
+    } finally {
+      openEmptyHandle.close();
+    }
+  });
+
+  // Review Round 2 Regression #4 (Important 1):
+  // Forged SQLite with same table names (`setting` with wrong columns) is rejected by restoreLedger.
+  it("rejects restoreLedger when a required table exists by name but has wrong or missing columns", async () => {
+    const dir = createTempDir();
+    const realDbPath = join(dir, "real.db");
+    await seedTwoAccountLedger(realDbPath);
+
+    const forgedBackupPath = join(dir, "forged-setting-cols.db");
+    const validBackup = await backupLedger(realDbPath, {
+      backupPath: forgedBackupPath,
+      reason: "forge-base",
+      now: () => inst("2026-06-17T03:00:00.000Z"),
+    });
+    // Remove sidecar meta so we test SQLite schema column validation directly
+    rmSync(validBackup.metaPath, { force: true });
+
+    const tamperDb = new DatabaseSync(forgedBackupPath);
+    try {
+      tamperDb.exec("DROP TABLE setting;");
+      tamperDb.exec("CREATE TABLE setting (wrong_col_a TEXT PRIMARY KEY, wrong_col_b TEXT NOT NULL);");
+    } finally {
+      tamperDb.close();
+    }
+
+    await expect(restoreLedger(forgedBackupPath, join(dir, "restored-bad-cols.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_TABLE_SCHEMA",
+    });
+  });
+
+  // Review Round 2 Regression #5 (Important 2):
+  // Overwriting an existing backup must preserve the previous usable backup+meta when .meta.json or .db publication fails.
+  it("preserves previous usable backup and metadata when overwriting backup publication fails", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "ledger.db");
+    const backupPath = join(dir, "latest.db");
+    await seedTwoAccountLedger(dbPath);
+
+    const firstBackup = await backupLedger(dbPath, {
+      backupPath,
+      reason: "first-good",
+      now: () => inst("2026-06-17T04:00:00.000Z"),
+    });
+    const firstDbBytes = readFileSync(firstBackup.backupPath);
+    const firstMetaBytes = readFileSync(firstBackup.metaPath);
+
+    // Mutate live DB so a second backup would differ
+    const writer = await openLedgerWriter(dbPath);
+    try {
+      writer.repo.setSetting("overwrite_probe", "second_version");
+    } finally {
+      writer.close();
+    }
+
+    // 5a. macOS immutable flag on .meta.json forces real renameSync EPERM on meta publication
+    if (process.platform === "darwin") {
+      execFileSync("chflags", ["uchg", firstBackup.metaPath]);
+      try {
+        await expect(
+          backupLedger(dbPath, {
+            backupPath,
+            reason: "second-meta-fail",
+            now: () => inst("2026-06-17T04:01:00.000Z"),
+          }),
+        ).rejects.toThrow();
+      } finally {
+        execFileSync("chflags", ["nouchg", firstBackup.metaPath]);
+      }
+
+      expect(readFileSync(firstBackup.backupPath).equals(firstDbBytes)).toBe(true);
+      expect(readFileSync(firstBackup.metaPath).equals(firstMetaBytes)).toBe(true);
+
+      // 5b. macOS immutable flag on .db forces real renameSync EPERM on DB publication AFTER meta was renamed -> meta rolls back!
+      execFileSync("chflags", ["uchg", firstBackup.backupPath]);
+      try {
+        await expect(
+          backupLedger(dbPath, {
+            backupPath,
+            reason: "second-db-fail",
+            now: () => inst("2026-06-17T04:02:00.000Z"),
+          }),
+        ).rejects.toThrow();
+      } finally {
+        execFileSync("chflags", ["nouchg", firstBackup.backupPath]);
+      }
+
+      expect(readFileSync(firstBackup.backupPath).equals(firstDbBytes)).toBe(true);
+      expect(readFileSync(firstBackup.metaPath).equals(firstMetaBytes)).toBe(true);
+    }
+
+    // Verify the preserved first backup is still 100% restorable and contains first-version state
+    const restoredPath = join(dir, "restored-from-preserved.db");
+    await restoreLedger(firstBackup.backupPath, restoredPath);
+    const reader = openLedgerReader(restoredPath);
+    try {
+      expect(reader.prepare("SELECT value FROM setting WHERE key = 'overwrite_probe'").get()).toBeUndefined();
+      expect(reader.prepare("SELECT COUNT(*) AS c FROM account").get()).toEqual({ c: 2 });
+    } finally {
+      reader.close();
+    }
+  });
+
+  // Review Round 2 Regression #6 (Important 3):
+  // migrateLedgerWithRollback on non-existent DB with backupDir pointing to a regular file must leave NO empty DB file behind.
+  it("leaves no empty database or sidecar files when migrateLedgerWithRollback fails during pre-migration backup on a new DB", async () => {
+    const dir = createTempDir();
+    const newDbPath = join(dir, "brand-new.db");
+    const regularFileAsBackupDir = join(dir, "backup-dir-is-file");
+    writeFileSync(regularFileAsBackupDir, "NOT_A_DIR", { mode: 0o600 });
+
+    expect(existsSync(newDbPath)).toBe(false);
+
+    await expect(
+      migrateLedgerWithRollback(newDbPath, {
+        backupDir: regularFileAsBackupDir,
+        now: () => inst("2026-06-17T05:00:00.000Z"),
+      }),
+    ).rejects.toThrow();
+
+    expect(existsSync(newDbPath)).toBe(false);
+    expect(existsSync(`${newDbPath}-wal`)).toBe(false);
+    expect(existsSync(`${newDbPath}-shm`)).toBe(false);
+    expect(existsSync(`${newDbPath}-journal`)).toBe(false);
+  });
+
+  // Review Round 2 Regression #7 (Important 4):
+  // purgeAccount on a DELETE journal_mode ledger with non-existent account fails with ACCOUNT_NOT_FOUND
+  // and leaves PRAGMA journal_mode strictly unchanged as `delete` (zero byte mutations).
+  it("keeps DELETE journal_mode and file bytes untouched when purgeAccount fails pre-flight with ACCOUNT_NOT_FOUND", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "delete-mode.db");
+    const backupDir = join(dir, "backups");
+    const screenshotsDir = join(dir, "screenshots");
+    mkdirSync(screenshotsDir, { recursive: true, mode: 0o700 });
+
+    await seedTwoAccountLedger(dbPath);
+
+    // Switch ledger to DELETE journal_mode
+    const modeConn = new DatabaseSync(dbPath);
+    try {
+      const modeRow = modeConn.prepare("PRAGMA journal_mode = DELETE").get() as { journal_mode: string };
+      expect(modeRow.journal_mode.toLowerCase()).toBe("delete");
+    } finally {
+      modeConn.close();
+    }
+
+    const bytesBefore = readFileSync(dbPath);
+
+    await expect(
+      purgeAccount(dbPath, 888_888, {
+        backupDir,
+        screenshotsDir,
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerValidationError",
+      code: "ACCOUNT_NOT_FOUND",
+    });
+
+    expect(readFileSync(dbPath).equals(bytesBefore)).toBe(true);
+    expect(existsSync(`${dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+    const checkConn = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const modeAfter = checkConn.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
+      expect(modeAfter.journal_mode.toLowerCase()).toBe("delete");
+    } finally {
+      checkConn.close();
+    }
+  });
+
+  // Review Round 2 Regression #8 (Nit 1):
+  // purgeAccount with allowSkipScreenshots: true returns an accurate timeMachineNotice that does not claim screenshots were erased.
+  it("returns an accurate timeMachineNotice stating screenshots were not cleaned when allowSkipScreenshots is true", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "skip-shots.db");
+    const backupDir = join(dir, "backups");
+
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const res = await purgeAccount(dbPath, seeded.targetAccountId, {
+      backupDir,
+      allowSkipScreenshots: true,
+      now: () => inst("2026-06-17T06:00:00.000Z"),
+    });
+
+    expect(res.removedScreenshotFiles).toBe(0);
+    expect(res.timeMachineNotice).toBe(TIME_MACHINE_PURGE_NOTICE_SKIPPED_SCREENSHOTS);
+    expect(res.timeMachineNotice).toContain("未清理本地截图文件");
+    expect(res.timeMachineNotice).not.toContain("匹配截图与历史本机备份目录中的旧副本已覆写删除");
   });
 });

@@ -13,7 +13,7 @@ import {
   sanitizeError,
 } from "@chaosland/kernel";
 import { LedgerValidationError } from "./errors.js";
-import { migrateLedgerWithRollback } from "./maintenance.js";
+import { migrateLedgerWithRollback, registerActiveLedgerConnection } from "./maintenance.js";
 import { type MigrateOptions, type MigrateResult, type MigrationBackupMeta, migrateLedger } from "./migrate.js";
 import type {
   AccountFlagRecord,
@@ -933,6 +933,7 @@ export async function openLedgerWriter(dbPath: string, options?: Omit<MigrateOpt
     };
 
     const db = openWriter(dbPath);
+    registerActiveLedgerConnection(dbPath, db);
     try {
       const repo = createLedgerRepository(db);
       return {
@@ -968,5 +969,7 @@ export async function openLedgerWriter(dbPath: string, options?: Omit<MigrateOpt
 }
 
 export function openLedgerReader(dbPath: string): DatabaseSync {
-  return openReader(dbPath);
+  const db = openReader(dbPath);
+  registerActiveLedgerConnection(dbPath, db);
+  return db;
 }

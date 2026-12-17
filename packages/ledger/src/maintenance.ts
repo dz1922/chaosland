@@ -43,33 +43,95 @@ CREATE TABLE IF NOT EXISTS schema_migration (
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 /**
- * Required core tables introduced by each known ledger migration version.
- * Used by backup/restore verification to reject non-ledger SQLite files even if they forge `schema_migration`.
+ * Required core tables and required column sets introduced by each known ledger migration version
+ * (matching `schema.ts` `0001_initial_ledger` and `0002_bitemporal_metadata` exactly).
+ * Used by backup/restore verification to reject non-ledger or column-mismatched SQLite files
+ * even if they forge `schema_migration`.
  */
-const REQUIRED_TABLES_BY_VERSION: Readonly<Record<number, readonly string[]>> = {
-  1: [
-    "instrument",
-    "account",
-    "purge_grant",
-    "alias",
-    "alias_binding",
-    "account_flag",
-    "run",
-    "capture",
-    "position_line",
-    "capture_waiver",
-    "price_point",
-    "price_fetch",
-    "corporate_action",
-    "fundamental_point",
-    "setting",
-    "purge_log",
-  ],
-  2: ["account_label_history", "instrument_name_history"],
+const REQUIRED_SCHEMA_MIGRATION_COLUMNS: readonly string[] = ["version", "name", "checksum", "applied_at"];
+
+const REQUIRED_TABLE_COLUMNS_BY_VERSION: Readonly<Record<number, Readonly<Record<string, readonly string[]>>>> = {
+  1: {
+    instrument: ["id", "class", "symbol", "venue", "market", "currency", "name"],
+    account: ["id", "source_kind", "connector_id", "external_key", "label", "institution", "masked_number", "created_at"],
+    purge_grant: ["account_id", "granted_at"],
+    alias: ["id", "scope_kind", "scope_ref", "raw_key", "raw_name"],
+    alias_binding: ["alias_id", "recorded_at", "instrument_id", "by_kind", "by_connector_id"],
+    account_flag: ["account_id", "recorded_at", "hidden"],
+    run: ["id", "schedule_id", "slot", "attempt", "trigger_kind", "state", "started_at", "ended_at", "boot_id", "error_json"],
+    capture: [
+      "id",
+      "account_id",
+      "as_of",
+      "recorded_at",
+      "slot",
+      "source_as_of",
+      "origin_kind",
+      "run_id",
+      "draft_id",
+      "supersedes",
+      "status",
+      "line_count",
+      "waiver_count",
+      "reported_total_amount",
+      "reported_total_ccy",
+      "missing_json",
+      "error_json",
+    ],
+    position_line: [
+      "capture_id",
+      "line_no",
+      "alias_id",
+      "bucket",
+      "qty",
+      "available_qty",
+      "cost_amount",
+      "cost_ccy",
+      "rep_price_amount",
+      "rep_price_ccy",
+      "rep_value_amount",
+      "rep_value_ccy",
+    ],
+    capture_waiver: ["capture_id", "line_no", "check_id"],
+    price_point: ["instrument_id", "as_of", "connector_id", "recorded_at", "price_amount", "price_ccy"],
+    price_fetch: ["id", "run_id", "connector_id", "at", "status", "got", "error_json", "wanted_json"],
+    corporate_action: [
+      "id",
+      "instrument_id",
+      "effective_date",
+      "recorded_at",
+      "kind",
+      "ratio_num",
+      "ratio_den",
+      "connector_id",
+      "note",
+    ],
+    fundamental_point: [
+      "instrument_id",
+      "metric",
+      "period",
+      "period_end",
+      "as_of",
+      "connector_id",
+      "recorded_at",
+      "value",
+      "unit",
+    ],
+    setting: ["key", "value"],
+    purge_log: ["id", "purged_at", "note"],
+  },
+  2: {
+    price_fetch: ["recorded_at", "got_instruments_json"],
+    account_label_history: ["account_id", "recorded_at", "label"],
+    instrument_name_history: ["instrument_id", "recorded_at", "name"],
+  },
 };
 
 export const TIME_MACHINE_PURGE_NOTICE =
   "该账户在账本主库中的应用层记录已删除并完成 SQLite secure_delete/VACUUM 与 WAL 截断，匹配截图与历史本机备份目录中的旧副本已覆写删除并重建干净备份。请注意：应用层文件清理无法覆盖底层 SSD 磨损均衡区块、APFS 本地快照，或 macOS Time Machine 等外部系统级备份中的历史副本；如需进一步处理系统级历史备份，请手动在 Time Machine 或系统快照中删除对应副本。";
+
+export const TIME_MACHINE_PURGE_NOTICE_SKIPPED_SCREENSHOTS =
+  "该账户在账本主库中的应用层记录已删除并完成 SQLite secure_delete/VACUUM 与 WAL 截断，历史本机备份目录中的旧副本已覆写删除并重建干净备份；本次调用已按 allowSkipScreenshots 跳过截图清理，未清理本地截图文件。请注意：应用层文件清理无法覆盖底层 SSD 磨损均衡区块、APFS 本地快照，或 macOS Time Machine 等外部系统级备份中的历史副本；如需进一步处理系统级历史备份，请手动在 Time Machine 或系统快照中删除对应副本。";
 
 export type LedgerBackupMeta = {
   readonly createdAt: Instant;
@@ -356,14 +418,60 @@ function assertDistinctFiles(pathA: string, pathB: string, fieldA: string, field
   }
 }
 
+const activeLedgerConnections = new Map<string, Set<WeakRef<DatabaseSync>>>();
+
+/**
+ * Registers an in-process ledger DatabaseSync handle so destructive maintenance operations
+ * (`restoreLedger`, `purgeAccount`) fail fast with `LEDGER_BUSY` even if the handle is idle.
+ */
+export function registerActiveLedgerConnection(dbPath: string, db: DatabaseSync): void {
+  if (dbPath === ":memory:" || dbPath.startsWith("file:")) return;
+  const canonical = resolveCanonicalPathForMaybeMissing(dbPath);
+  let refs = activeLedgerConnections.get(canonical);
+  if (!refs) {
+    refs = new Set<WeakRef<DatabaseSync>>();
+    activeLedgerConnections.set(canonical, refs);
+  }
+  for (const ref of refs) {
+    const existing = ref.deref();
+    if (!existing) {
+      refs.delete(ref);
+    } else if (existing === db) {
+      return;
+    }
+  }
+  refs.add(new WeakRef(db));
+}
+
+function hasActiveLedgerConnection(dbPath: string): boolean {
+  const canonical = resolveCanonicalPathForMaybeMissing(dbPath);
+  const refs = activeLedgerConnections.get(canonical);
+  if (!refs) return false;
+  let foundOpen = false;
+  for (const ref of refs) {
+    const db = ref.deref();
+    if (!db) {
+      refs.delete(ref);
+      continue;
+    }
+    if (db.isOpen) {
+      foundOpen = true;
+    }
+  }
+  if (refs.size === 0) {
+    activeLedgerConnections.delete(canonical);
+  }
+  return foundOpen;
+}
+
 function isPathSameOrInside(parentReal: string, candidateReal: string): boolean {
   const rel = relative(parentReal, candidateReal);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 function isPathStrictlyInside(parentReal: string, candidateReal: string): boolean {
   const rel = relative(parentReal, candidateReal);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 function createExclusiveTempPath(dir: string, prefix: string): string {
@@ -484,9 +592,10 @@ function assertDirectoryUsableOrCreatable(dirPath: string, field: string): strin
   }
 }
 
-function cleanupWalSidecars(dbPath: string): void {
+function cleanupOrphanedDbSidecars(dbPath: string): void {
   rmSync(`${dbPath}-wal`, { force: true });
   rmSync(`${dbPath}-shm`, { force: true });
+  rmSync(`${dbPath}-journal`, { force: true });
 }
 
 function openReadOnlySnapshot(filePath: string): DatabaseSync {
@@ -508,14 +617,24 @@ function openReadableSourceForBackup(dbPath: string): DatabaseSync {
 }
 
 function assertTargetDbNotBusy(targetDbPath: string): void {
+  if (hasActiveLedgerConnection(targetDbPath)) {
+    throw new LedgerMaintenanceError(
+      "LEDGER_BUSY",
+      `Target ledger database is currently open by an active connection in this process: ${targetDbPath}`,
+      "targetDbPath",
+    );
+  }
+
   const st = tryStat(targetDbPath);
-  if (!st?.isFile() || st.size === 0) return;
+  if (!st?.isFile()) return;
 
   let probe: DatabaseSync | null = null;
   let inTx = false;
   try {
     probe = new DatabaseSync(targetDbPath);
     probe.exec("PRAGMA busy_timeout = 0;");
+    // Read journal_mode in NORMAL mode first so SQLite maps -shm if WAL and detects active WAL connections.
+    pragma(probe, "journal_mode");
     probe.exec("PRAGMA locking_mode = EXCLUSIVE;");
     probe.exec("BEGIN EXCLUSIVE;");
     inTx = true;
@@ -530,6 +649,88 @@ function assertTargetDbNotBusy(targetDbPath: string): void {
       );
     }
     // Allow overwriting a corrupted/non-SQLite target file from a verified backup.
+  } finally {
+    if (probe !== null) {
+      if (inTx) {
+        try {
+          probe.exec("ROLLBACK;");
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        probe.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Inspects an existing target database under an exclusive SQLite lock before restore:
+ * - Rejects immediately with `LEDGER_BUSY` if any in-process or cross-process SQLite connection holds the target
+ *   (covering both non-empty and 0-byte SQLite files).
+ * - If the target is in WAL mode, checkpoints cleanly (`busy === 0`) and switches to `PRAGMA journal_mode = DELETE`
+ *   so SQLite itself safely removes `-wal` and `-shm` without any manual unlink window.
+ */
+function prepareTargetDbForRestore(targetDbPath: string): "missing" | "sqlite" | "corrupt" {
+  if (hasActiveLedgerConnection(targetDbPath)) {
+    throw new LedgerMaintenanceError(
+      "LEDGER_BUSY",
+      `Target ledger database is currently open by an active connection in this process: ${targetDbPath}`,
+      "targetDbPath",
+    );
+  }
+
+  const st = tryStat(targetDbPath);
+  if (st === null) return "missing";
+  if (!st.isFile()) {
+    throw new LedgerMaintenanceError(
+      "INVALID_BACKUP_PATH",
+      `targetDbPath must be a regular file: ${targetDbPath}`,
+      "targetDbPath",
+    );
+  }
+
+  let probe: DatabaseSync | null = null;
+  let inTx = false;
+  try {
+    probe = new DatabaseSync(targetDbPath);
+    probe.exec("PRAGMA busy_timeout = 0;");
+    // Read journal_mode in NORMAL locking mode first so SQLite maps -shm if the DB is in WAL mode.
+    const currentMode = String(pragma(probe, "journal_mode") ?? "").toLowerCase();
+    probe.exec("PRAGMA locking_mode = EXCLUSIVE;");
+    probe.exec("BEGIN EXCLUSIVE;");
+    inTx = true;
+    probe.exec("ROLLBACK;");
+    inTx = false;
+
+    if (currentMode === "wal") {
+      verifyExclusiveWalCheckpointTruncate(probe, targetDbPath);
+      const afterMode = String(pragma(probe, "journal_mode = DELETE") ?? "").toLowerCase();
+      if (afterMode !== "delete") {
+        throw new LedgerMaintenanceError(
+          "LEDGER_BUSY",
+          `Target ledger database could not exit WAL mode cleanly before restore (journal_mode=${afterMode}): ${targetDbPath}`,
+          "targetDbPath",
+        );
+      }
+    }
+    return "sqlite";
+  } catch (error) {
+    if (error instanceof LedgerMaintenanceError) {
+      throw error;
+    }
+    if (isSqliteBusyError(error)) {
+      throw new LedgerMaintenanceError(
+        "LEDGER_BUSY",
+        `Target ledger database is currently open or locked by another connection: ${targetDbPath}`,
+        "targetDbPath",
+      );
+    }
+    // Non-SQLite or corrupted target file can still be replaced atomically from a verified backup.
+    return "corrupt";
   } finally {
     if (probe !== null) {
       if (inTx) {
@@ -674,6 +875,17 @@ function verifySqliteSnapshot(
       return { schemaVersion: 0, hasSchemaMigrationTable: false };
     }
 
+    const migrationColRows = db.prepare(`PRAGMA table_info("schema_migration")`).all() as Array<{ name: string }>;
+    const migrationCols = new Set(migrationColRows.map((c) => c.name));
+    const missingMigrationCols = REQUIRED_SCHEMA_MIGRATION_COLUMNS.filter((col) => !migrationCols.has(col));
+    if (missingMigrationCols.length > 0) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCHEMA_MIGRATION",
+        `SQLite file ${filePath} schema_migration table is missing required columns: ${missingMigrationCols.join(", ")}`,
+        options.field,
+      );
+    }
+
     const rows = db
       .prepare("SELECT version, name, checksum, applied_at FROM schema_migration ORDER BY version ASC")
       .all() as unknown as AppliedMigrationRow[];
@@ -734,7 +946,8 @@ function verifySqliteSnapshot(
       );
     }
 
-    // Ensure contiguous migrations up to maxVersion and all required core tables exist
+    // Ensure contiguous migrations up to maxVersion and all required core tables AND columns exist.
+    const requiredColumnsByTable = new Map<string, Set<string>>();
     for (const migration of migrations) {
       if (migration.version > maxVersion) break;
       if (!appliedVersions.has(migration.version)) {
@@ -744,9 +957,9 @@ function verifySqliteSnapshot(
           options.field,
         );
       }
-      const requiredTables = REQUIRED_TABLES_BY_VERSION[migration.version];
-      if (requiredTables) {
-        const missingTables = requiredTables.filter((tableName) => !existingTables.has(tableName));
+      const versionTables = REQUIRED_TABLE_COLUMNS_BY_VERSION[migration.version];
+      if (versionTables) {
+        const missingTables = Object.keys(versionTables).filter((tableName) => !existingTables.has(tableName));
         if (missingTables.length > 0) {
           throw new LedgerMaintenanceError(
             "MISSING_CORE_TABLES",
@@ -754,6 +967,27 @@ function verifySqliteSnapshot(
             options.field,
           );
         }
+        for (const [tableName, cols] of Object.entries(versionTables)) {
+          let colSet = requiredColumnsByTable.get(tableName);
+          if (!colSet) {
+            colSet = new Set<string>();
+            requiredColumnsByTable.set(tableName, colSet);
+          }
+          for (const col of cols) colSet.add(col);
+        }
+      }
+    }
+
+    for (const [tableName, requiredCols] of requiredColumnsByTable.entries()) {
+      const colRows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
+      const existingCols = new Set(colRows.map((c) => c.name));
+      const missingCols = Array.from(requiredCols).filter((col) => !existingCols.has(col));
+      if (missingCols.length > 0) {
+        throw new LedgerMaintenanceError(
+          "INVALID_TABLE_SCHEMA",
+          `SQLite file ${filePath} table '${tableName}' is missing required columns: ${missingCols.join(", ")}`,
+          options.field,
+        );
       }
     }
 
@@ -983,8 +1217,10 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
   if (dbPath !== ":memory:") {
     assertDistinctFiles(dbPath, finalBackupPath, "source", "backupPath");
     assertDistinctFiles(dbPath, metaPath, "source", "metaPath");
-    assertDistinctFiles(`${dbPath}-wal`, finalBackupPath, "source-wal", "backupPath");
-    assertDistinctFiles(`${dbPath}-shm`, finalBackupPath, "source-shm", "backupPath");
+    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+      assertDistinctFiles(`${dbPath}${suffix}`, finalBackupPath, `source${suffix}`, "backupPath");
+      assertDistinctFiles(`${dbPath}${suffix}`, metaPath, `source${suffix}`, "metaPath");
+    }
   }
 
   ensurePrivateDir(backupDir);
@@ -998,6 +1234,8 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
   let tmpMetaPath: string | null = null;
   let dbPublished = false;
   let metaPublished = false;
+  let priorMetaContent: Buffer | null = null;
+  let hadPriorMeta = false;
 
   try {
     tmpDbPath = createExclusiveTempPath(backupDir, basename(finalBackupPath));
@@ -1033,19 +1271,28 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
       );
     }
 
-    // Re-check targets right before publication so a directory target cannot orphan a published .db
+    // Re-check targets right before publication so a directory target cannot orphan a published artifact
     assertNotDirectoryTarget(finalBackupPath, "backupPath");
     assertNotDirectoryTarget(metaPath, "metaPath");
 
-    renameSync(tmpDbPath, finalBackupPath);
-    dbPublished = true;
-    tmpDbPath = null;
-    ensurePrivateFile(finalBackupPath);
+    // Snapshot any prior metadata before overwriting so a failed DB rename restores the previous working backup+meta pair.
+    const priorMetaLst = tryLstat(metaPath);
+    if (priorMetaLst?.isFile()) {
+      priorMetaContent = readFileSync(metaPath);
+      hadPriorMeta = true;
+    }
 
+    // Publish .meta.json FIRST: if this rename fails (e.g., EPERM/EISDIR), any prior finalBackupPath stays completely intact.
     renameSync(tmpMetaPath, metaPath);
     metaPublished = true;
     tmpMetaPath = null;
     ensurePrivateFile(metaPath);
+
+    // Publish .db SECOND: if this rename fails, catch block restores prior metaPath (or removes newly created metaPath).
+    renameSync(tmpDbPath, finalBackupPath);
+    dbPublished = true;
+    tmpDbPath = null;
+    ensurePrivateFile(finalBackupPath);
 
     return {
       ...meta,
@@ -1055,13 +1302,31 @@ export async function backupLedger(source: DatabaseSync | string, options?: Back
   } catch (error) {
     if (tmpDbPath !== null) {
       rmSync(tmpDbPath, { force: true });
-      cleanupWalSidecars(tmpDbPath);
+      cleanupOrphanedDbSidecars(tmpDbPath);
     }
     if (tmpMetaPath !== null) {
       rmSync(tmpMetaPath, { force: true });
     }
-    if (dbPublished && !metaPublished) {
-      rmSync(finalBackupPath, { force: true });
+    if (metaPublished && !dbPublished) {
+      try {
+        if (hadPriorMeta && priorMetaContent !== null) {
+          const restoreTmp = writeExclusivePrivateFile(
+            backupDir,
+            `${basename(metaPath)}.rollback`,
+            priorMetaContent.toString("utf8"),
+          );
+          try {
+            renameSync(restoreTmp, metaPath);
+            ensurePrivateFile(metaPath);
+          } catch {
+            rmSync(restoreTmp, { force: true });
+          }
+        } else {
+          rmSync(metaPath, { force: true });
+        }
+      } catch {
+        // Best-effort rollback of metadata when DB rename fails.
+      }
     }
     throw error;
   } finally {
@@ -1081,67 +1346,90 @@ async function restoreLedgerInternal(
   const metaPath = `${resolvedBackupPath}.meta.json`;
   const migrations = options.migrations ?? LEDGER_MIGRATIONS;
 
-  // Reject same-file aliases via canonical realpath & (dev, ino)
+  // Reject same-file aliases via canonical realpath & (dev, ino) across target DB and ALL sidecars (-wal/-shm/-journal)
   assertDistinctFiles(resolvedBackupPath, resolvedTargetPath, "backupPath", "targetDbPath");
   assertDistinctFiles(metaPath, resolvedTargetPath, "backupMetaPath", "targetDbPath");
   assertDistinctFiles(resolvedBackupPath, `${resolvedTargetPath}.meta.json`, "backupPath", "targetMetaPath");
+  for (const suffix of ["-wal", "-shm", "-journal"] as const) {
+    assertDistinctFiles(resolvedBackupPath, `${resolvedTargetPath}${suffix}`, "backupPath", `targetDbPath${suffix}`);
+    assertDistinctFiles(metaPath, `${resolvedTargetPath}${suffix}`, "backupMetaPath", `targetDbPath${suffix}`);
+  }
   assertNotDirectoryTarget(resolvedTargetPath, "targetDbPath");
 
   if (!existsSync(resolvedBackupPath)) {
     throw new LedgerMaintenanceError("BACKUP_NOT_FOUND", `Backup file does not exist: ${resolvedBackupPath}`, "backupPath");
   }
 
-  // Whenever a sidecar .meta.json exists, strictly validate JSON structure, valid 64-hex sha256, and file hash match.
-  verifyBackupMetaFileStrict(resolvedBackupPath, metaPath);
-
-  const verifiedSource = verifySqliteSnapshot(resolvedBackupPath, {
-    requireInitializedLedger: options.requireInitializedLedger,
-    field: "backupPath",
-    migrations,
-  });
-
-  // Refuse replacing a target DB that is actively held open by another SQLite connection (never unlink WAL/SHM under live handles)
-  if (existsSync(resolvedTargetPath)) {
-    assertTargetDbNotBusy(resolvedTargetPath);
-  }
-
-  let preservedBackupPath: string | null = null;
-  if (options.preserveExistingBackupDir !== undefined && existsSync(resolvedTargetPath)) {
-    const preserveDir = assertFilePath(options.preserveExistingBackupDir, "options.preserveExistingBackupDir");
-    const preserved = await backupLedger(resolvedTargetPath, {
-      backupDir: preserveDir,
-      reason: "pre-restore",
-      allowUninitialized: !options.requireInitializedLedger,
-      migrations,
-      ...(options.now !== undefined ? { now: options.now } : {}),
-    });
-    preservedBackupPath = preserved.backupPath;
-  }
-
+  // Eliminate TOCTOU: copy backupPath ONCE to a private staged file in targetDir, then run ALL verification strictly on stagedPath.
   const targetDir = dirname(resolvedTargetPath);
   ensurePrivateDir(targetDir);
-  const tmpTarget = createExclusiveTempPath(targetDir, `${basename(resolvedTargetPath)}.restore`);
+  const stagedPath = createExclusiveTempPath(targetDir, `${basename(resolvedTargetPath)}.restore`);
 
   try {
-    copyFileSync(resolvedBackupPath, tmpTarget);
-    ensurePrivateFile(tmpTarget);
+    copyFileSync(resolvedBackupPath, stagedPath);
+    ensurePrivateFile(stagedPath);
 
-    verifySqliteSnapshot(tmpTarget, {
+    // Whenever a sidecar .meta.json exists, strictly validate JSON structure, valid 64-hex sha256, and hash of stagedPath.
+    verifyBackupMetaFileStrict(stagedPath, metaPath);
+
+    const verifiedStaged = verifySqliteSnapshot(stagedPath, {
       requireInitializedLedger: options.requireInitializedLedger,
-      field: "targetDbPath.tmp",
+      field: "backupPath",
       migrations,
     });
 
-    // Re-verify target is still not busy right before swapping
+    // Refuse replacing a target DB that is actively held open by another SQLite connection
     if (existsSync(resolvedTargetPath)) {
       assertTargetDbNotBusy(resolvedTargetPath);
     }
 
-    // Remove stale WAL/SHM sidecars only after verifying no live connection holds the target database
-    cleanupWalSidecars(resolvedTargetPath);
-    renameSync(tmpTarget, resolvedTargetPath);
-    ensurePrivateFile(resolvedTargetPath);
-    cleanupWalSidecars(resolvedTargetPath);
+    let preservedBackupPath: string | null = null;
+    if (options.preserveExistingBackupDir !== undefined && existsSync(resolvedTargetPath)) {
+      const preserveDir = assertFilePath(options.preserveExistingBackupDir, "options.preserveExistingBackupDir");
+      const preserved = await backupLedger(resolvedTargetPath, {
+        backupDir: preserveDir,
+        reason: "pre-restore",
+        allowUninitialized: !options.requireInitializedLedger,
+        migrations,
+        ...(options.now !== undefined ? { now: options.now } : {}),
+      });
+      preservedBackupPath = preserved.backupPath;
+    }
+
+    // Re-verify target is still not busy right before publishing, and let SQLite itself remove -wal/-shm via journal_mode = DELETE.
+    const targetKind = prepareTargetDbForRestore(resolvedTargetPath);
+
+    if (targetKind === "sqlite") {
+      // Restore into existing SQLite inode via SQLite's native online backup API (atomic, honors SQLite locks, no split-brain inode).
+      let stagedDb: DatabaseSync | null = null;
+      try {
+        stagedDb = openReadOnlySnapshot(stagedPath);
+        await backup(stagedDb, resolvedTargetPath);
+      } catch (error) {
+        if (isSqliteBusyError(error)) {
+          throw new LedgerMaintenanceError(
+            "LEDGER_BUSY",
+            `Target ledger database became busy during restore: ${resolvedTargetPath}`,
+            "targetDbPath",
+          );
+        }
+        throw error;
+      } finally {
+        stagedDb?.close();
+      }
+      ensurePrivateFile(resolvedTargetPath);
+      rmSync(stagedPath, { force: true });
+      cleanupOrphanedDbSidecars(stagedPath);
+    } else if (targetKind === "missing") {
+      // Target DB file does not exist on disk, so any leftover sidecars are orphaned and safe to clear before atomic rename.
+      cleanupOrphanedDbSidecars(resolvedTargetPath);
+      renameSync(stagedPath, resolvedTargetPath);
+      ensurePrivateFile(resolvedTargetPath);
+    } else {
+      // Target was a corrupted/non-SQLite regular file: replace atomically with the verified staged snapshot.
+      renameSync(stagedPath, resolvedTargetPath);
+      ensurePrivateFile(resolvedTargetPath);
+    }
 
     const verifiedTarget = verifySqliteSnapshot(resolvedTargetPath, {
       requireInitializedLedger: options.requireInitializedLedger,
@@ -1152,12 +1440,12 @@ async function restoreLedgerInternal(
     return {
       backupPath: resolvedBackupPath,
       targetDbPath: resolvedTargetPath,
-      schemaVersion: verifiedTarget.schemaVersion || verifiedSource.schemaVersion,
+      schemaVersion: verifiedTarget.schemaVersion || verifiedStaged.schemaVersion,
       preservedBackupPath,
     };
   } catch (error) {
-    rmSync(tmpTarget, { force: true });
-    cleanupWalSidecars(tmpTarget);
+    rmSync(stagedPath, { force: true });
+    cleanupOrphanedDbSidecars(stagedPath);
     throw error;
   }
 }
@@ -1204,8 +1492,7 @@ export async function migrateLedgerWithRollback(
     });
   }
 
-  let db: DatabaseSync | null = openWriter(resolvedDbPath);
-  ensurePrivateFile(resolvedDbPath);
+  let db: DatabaseSync | null = null;
 
   let currentVersion = 0;
   let targetVersion = 0;
@@ -1213,6 +1500,9 @@ export async function migrateLedgerWithRollback(
   const pending: Array<{ readonly migration: Migration; readonly checksum: string }> = [];
 
   try {
+    db = openWriter(resolvedDbPath);
+    ensurePrivateFile(resolvedDbPath);
+
     const hasMigrationTable =
       db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migration'").get() !== undefined;
     const appliedRows = hasMigrationTable
@@ -1311,7 +1601,7 @@ export async function migrateLedgerWithRollback(
         if (!existedBefore) {
           // Database did not exist before this call: remove the newly created DB and sidecars to restore pre-call filesystem state.
           rmSync(resolvedDbPath, { force: true });
-          cleanupWalSidecars(resolvedDbPath);
+          cleanupOrphanedDbSidecars(resolvedDbPath);
           if (existsSync(resolvedDbPath)) {
             throw new LedgerMaintenanceError(
               "INVALID_SQLITE_FILE",
@@ -1373,6 +1663,21 @@ export async function migrateLedgerWithRollback(
       backupPath: preBackup.backupPath,
       backupMeta: preBackup.meta,
     };
+  } catch (error) {
+    if (db !== null) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+      db = null;
+    }
+    if (!existedBefore) {
+      // Never leave behind a freshly created empty SQLite file or sidecars if pre-migration setup/backup/migration fails.
+      rmSync(resolvedDbPath, { force: true });
+      cleanupOrphanedDbSidecars(resolvedDbPath);
+    }
+    throw error;
   } finally {
     if (db !== null) {
       db.close();
@@ -1445,14 +1750,152 @@ function buildAccountScreenshotFileMatcher(
   };
 }
 
+type ScreenshotProtectionScope = {
+  readonly dbProtectedCanonicalPaths: ReadonlySet<string>;
+  readonly dbProtectedInodes: ReadonlySet<string>;
+  readonly plannedRealBackupDir: string;
+  readonly backupDirProtectedInodes: ReadonlySet<string>;
+};
+
+function collectDirectoryFileInodes(dirPath: string): Set<string> {
+  const inodes = new Set<string>();
+  const st = tryStat(dirPath);
+  if (!st?.isDirectory()) return inodes;
+
+  const visited = new Set<string>();
+  const walk = (dir: string): void => {
+    let realDir: string;
+    try {
+      realDir = realpathSync(dir);
+    } catch {
+      return;
+    }
+    if (visited.has(realDir)) return;
+    visited.add(realDir);
+
+    let names: string[];
+    try {
+      names = readdirSync(realDir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const fullPath = join(realDir, name);
+      const lst = tryLstat(fullPath);
+      if (lst === null) continue;
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        walk(fullPath);
+      } else if (lst.isFile()) {
+        inodes.add(inodeKey({ dev: lst.dev, ino: lst.ino }));
+      }
+    }
+  };
+  walk(dirPath);
+  return inodes;
+}
+
+function assertScreenshotTargetNotProtected(candidatePath: string, scope: ScreenshotProtectionScope, field: string): void {
+  const canonical = resolveCanonicalPathForMaybeMissing(candidatePath);
+  if (scope.dbProtectedCanonicalPaths.has(canonical)) {
+    throw new LedgerMaintenanceError(
+      "INVALID_SCREENSHOTS_DIR",
+      `${field} resolves to the ledger database or one of its SQLite sidecars (${canonical})`,
+      field,
+    );
+  }
+  if (isPathSameOrInside(scope.plannedRealBackupDir, canonical)) {
+    throw new LedgerMaintenanceError(
+      "INVALID_SCREENSHOTS_DIR",
+      `${field} resolves inside options.backupDir (${canonical})`,
+      field,
+    );
+  }
+
+  const lst = tryLstat(candidatePath);
+  if (lst !== null) {
+    const lKey = inodeKey({ dev: lst.dev, ino: lst.ino });
+    if (scope.dbProtectedInodes.has(lKey)) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `${field} shares an inode with the ledger database or one of its SQLite sidecars (${candidatePath})`,
+        field,
+      );
+    }
+    if (scope.backupDirProtectedInodes.has(lKey)) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `${field} shares an inode with a file inside options.backupDir (${candidatePath})`,
+        field,
+      );
+    }
+  }
+
+  const st = tryStat(candidatePath);
+  if (st !== null) {
+    const sKey = inodeKey({ dev: st.dev, ino: st.ino });
+    if (scope.dbProtectedInodes.has(sKey)) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `${field} target shares an inode with the ledger database or one of its SQLite sidecars (${candidatePath})`,
+        field,
+      );
+    }
+    if (scope.backupDirProtectedInodes.has(sKey)) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `${field} target shares an inode with a file inside options.backupDir (${candidatePath})`,
+        field,
+      );
+    }
+  }
+}
+
+function assertScreenshotsDirSafe(screenshotsDir: string, scope: ScreenshotProtectionScope): string {
+  const resolvedRoot = assertFilePath(screenshotsDir, "options.screenshotsDir");
+  const lst = tryLstat(resolvedRoot);
+  if (lst !== null) {
+    const targetStat = lst.isSymbolicLink() ? tryStat(resolvedRoot) : lst;
+    if (!targetStat?.isDirectory()) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `options.screenshotsDir must be a directory: ${resolvedRoot}`,
+        "options.screenshotsDir",
+      );
+    }
+    if (scope.dbProtectedInodes.has(inodeKey({ dev: targetStat.dev, ino: targetStat.ino }))) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `options.screenshotsDir resolves to the same inode as the ledger database`,
+        "options.screenshotsDir",
+      );
+    }
+  }
+
+  const canonicalRoot = resolveCanonicalPathForMaybeMissing(resolvedRoot);
+  for (const protectedDbPath of scope.dbProtectedCanonicalPaths) {
+    if (isPathSameOrInside(canonicalRoot, protectedDbPath)) {
+      throw new LedgerMaintenanceError(
+        "INVALID_SCREENSHOTS_DIR",
+        `options.screenshotsDir (${canonicalRoot}) must not contain the ledger database or its sidecars (${protectedDbPath})`,
+        "options.screenshotsDir",
+      );
+    }
+  }
+  return canonicalRoot;
+}
+
 function collectAccountScreenshotTargets(
   screenshotsDir: string,
   accountId: AccountId,
   captureIds: readonly CaptureId[],
   draftIds: readonly string[],
   extraRelativePaths: readonly string[],
+  protectionScope: ScreenshotProtectionScope,
 ): { readonly rootReal: string | null; readonly filesToErase: string[]; readonly dirsToRemove: string[] } {
   const resolvedRoot = assertFilePath(screenshotsDir, "options.screenshotsDir");
+  const canonicalRoot = assertScreenshotsDirSafe(resolvedRoot, protectionScope);
+
   const safeDraftIds: string[] = [];
   for (const draftId of draftIds) {
     safeDraftIds.push(assertSafeIdentifierForFilename(draftId, "capture.draft_id"));
@@ -1460,23 +1903,18 @@ function collectAccountScreenshotTargets(
   const safeDraftSet = new Set<string>(safeDraftIds);
 
   if (!existsSync(resolvedRoot)) {
-    // Still validate caller-supplied paths so traversal attempts are rejected even if directory doesn't exist yet.
+    // Still validate caller-supplied paths so traversal / protected targets are rejected even if directory doesn't exist yet.
     for (let i = 0; i < extraRelativePaths.length; i += 1) {
       const rel = extraRelativePaths[i] as string;
+      const field = `options.extraScreenshotRelativePaths[${i}]`;
       if (typeof rel !== "string" || rel.trim().length === 0 || rel.includes("\0") || isAbsolute(rel)) {
-        throw new LedgerMaintenanceError(
-          "PATH_TRAVERSAL",
-          `options.extraScreenshotRelativePaths[${i}] must be a safe relative path`,
-          `options.extraScreenshotRelativePaths[${i}]`,
-        );
+        throw new LedgerMaintenanceError("PATH_TRAVERSAL", `${field} must be a safe relative path`, field);
       }
-      if (!isPathStrictlyInside(resolvedRoot, resolve(join(resolvedRoot, rel)))) {
-        throw new LedgerMaintenanceError(
-          "PATH_TRAVERSAL",
-          `options.extraScreenshotRelativePaths[${i}] escapes allowed root directory (${resolvedRoot})`,
-          `options.extraScreenshotRelativePaths[${i}]`,
-        );
+      const candidate = resolve(join(canonicalRoot, rel));
+      if (!isPathStrictlyInside(canonicalRoot, candidate)) {
+        throw new LedgerMaintenanceError("PATH_TRAVERSAL", `${field} escapes allowed root directory (${canonicalRoot})`, field);
       }
+      assertScreenshotTargetNotProtected(candidate, protectionScope, field);
     }
     return { rootReal: null, filesToErase: [], dirsToRemove: [] };
   }
@@ -1530,6 +1968,8 @@ function collectAccountScreenshotTargets(
             "options.screenshotsDir",
           );
         }
+        assertScreenshotTargetNotProtected(fullPath, protectionScope, "options.screenshotsDir");
+        assertScreenshotTargetNotProtected(realTarget, protectionScope, "options.screenshotsDir");
         filesSet.add(fullPath);
         continue;
       }
@@ -1539,6 +1979,16 @@ function collectAccountScreenshotTargets(
           throw new LedgerMaintenanceError(
             "PATH_TRAVERSAL",
             `Subdirectory escapes allowed root directory (${rootReal}): ${realDir}`,
+            "options.screenshotsDir",
+          );
+        }
+        if (
+          isPathSameOrInside(realDir, protectionScope.plannedRealBackupDir) ||
+          isPathSameOrInside(protectionScope.plannedRealBackupDir, realDir)
+        ) {
+          throw new LedgerMaintenanceError(
+            "INVALID_SCREENSHOTS_DIR",
+            `Owned screenshot directory overlaps options.backupDir: ${realDir}`,
             "options.screenshotsDir",
           );
         }
@@ -1553,6 +2003,7 @@ function collectAccountScreenshotTargets(
             "options.screenshotsDir",
           );
         }
+        assertScreenshotTargetNotProtected(realFile, protectionScope, "options.screenshotsDir");
         filesSet.add(realFile);
       }
     }
@@ -1560,103 +2011,127 @@ function collectAccountScreenshotTargets(
 
   for (let i = 0; i < extraRelativePaths.length; i += 1) {
     const rel = extraRelativePaths[i] as string;
+    const field = `options.extraScreenshotRelativePaths[${i}]`;
     if (typeof rel !== "string" || rel.trim().length === 0 || rel.includes("\0") || isAbsolute(rel)) {
-      throw new LedgerMaintenanceError(
-        "PATH_TRAVERSAL",
-        `options.extraScreenshotRelativePaths[${i}] must be a safe relative path`,
-        `options.extraScreenshotRelativePaths[${i}]`,
-      );
+      throw new LedgerMaintenanceError("PATH_TRAVERSAL", `${field} must be a safe relative path`, field);
     }
-    const safeCandidate = assertNoSymlinkEscapeAndWithinRoot(
-      rootReal,
-      join(rootReal, rel),
-      `options.extraScreenshotRelativePaths[${i}]`,
-    );
+    const safeCandidate = assertNoSymlinkEscapeAndWithinRoot(rootReal, join(rootReal, rel), field);
+    assertScreenshotTargetNotProtected(safeCandidate, protectionScope, field);
+
     const lst = tryLstat(safeCandidate);
     if (lst !== null) {
-      if (lst.isSymbolicLink() || lst.isFile()) {
-        filesSet.add(lst.isSymbolicLink() ? safeCandidate : realpathSync(safeCandidate));
-      } else if (lst.isDirectory()) {
-        const realDir = realpathSync(safeCandidate);
-        collectRealFilesInDirStrict(realDir);
-        dirsSet.add(realDir);
+      if (lst.isDirectory()) {
+        throw new LedgerMaintenanceError(
+          "INVALID_SCREENSHOTS_DIR",
+          `${field} must not point to a directory: ${safeCandidate}`,
+          field,
+        );
+      }
+      if (lst.isSymbolicLink()) {
+        const realTarget = realpathSync(safeCandidate);
+        if (statSync(realTarget).isDirectory()) {
+          throw new LedgerMaintenanceError(
+            "INVALID_SCREENSHOTS_DIR",
+            `${field} symlink target must not be a directory: ${safeCandidate} -> ${realTarget}`,
+            field,
+          );
+        }
+        assertScreenshotTargetNotProtected(realTarget, protectionScope, field);
+        filesSet.add(safeCandidate);
+      } else if (lst.isFile()) {
+        const realFile = realpathSync(safeCandidate);
+        assertScreenshotTargetNotProtected(realFile, protectionScope, field);
+        filesSet.add(realFile);
       }
     }
   }
 
-  // Walk screenshotsDir checking every entry via lstatSync (never following directory symlinks).
-  const walk = (dir: string, depth: number): void => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
-      const fullPath = join(dir, entry.name);
-      const lst = lstatSync(fullPath);
+  // Strictly inspect ONLY depth-0 direct children of screenshotsDir:
+  // - Direct subdirectories matching `<accountId>`, `account-<accountId>`, or `<draftId>` are collected recursively.
+  // - Direct files in screenshotsDir root matching owned draftId/captureId patterns are collected.
+  // - NEVER enter other subdirectories (e.g. `screenshotsDir/<otherAccountId>/draft.png`).
+  const rootEntries = readdirSync(rootReal, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+  for (const entry of rootEntries) {
+    const fullPath = join(rootReal, entry.name);
+    const lst = lstatSync(fullPath);
 
-      if (lst.isSymbolicLink()) {
-        // Check whether this symlink has a matching owned name (direct subdir or file) or escapes rootReal.
-        const ownedDirName = depth === 0 && isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet);
-        const ownedFileName = matchesOwnedFile(entry.name);
-        if (ownedDirName || ownedFileName) {
-          let realTarget: string;
-          try {
-            realTarget = realpathSync(fullPath);
-          } catch {
-            throw new LedgerMaintenanceError(
-              "PATH_TRAVERSAL",
-              `Matched screenshot symlink is broken: ${fullPath}`,
-              "options.screenshotsDir",
-            );
-          }
-          if (!isPathStrictlyInside(rootReal, realTarget)) {
-            throw new LedgerMaintenanceError(
-              "PATH_TRAVERSAL",
-              `Matched screenshot symlink escapes root (${rootReal}): ${fullPath} -> ${realTarget}`,
-              "options.screenshotsDir",
-            );
-          }
-          const targetStat = statSync(realTarget);
-          if (targetStat.isDirectory()) {
-            throw new LedgerMaintenanceError(
-              "PATH_TRAVERSAL",
-              `Refusing to traverse matched directory symlink: ${fullPath}`,
-              "options.screenshotsDir",
-            );
-          }
-          filesSet.add(fullPath);
+    if (lst.isSymbolicLink()) {
+      const ownedDirName = isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet);
+      const ownedFileName = matchesOwnedFile(entry.name);
+      if (ownedDirName || ownedFileName) {
+        let realTarget: string;
+        try {
+          realTarget = realpathSync(fullPath);
+        } catch {
+          throw new LedgerMaintenanceError(
+            "PATH_TRAVERSAL",
+            `Matched screenshot symlink is broken: ${fullPath}`,
+            "options.screenshotsDir",
+          );
         }
-        // Unmatched symlinks (including symlinks pointing outside rootReal) are never followed.
+        if (!isPathStrictlyInside(rootReal, realTarget)) {
+          throw new LedgerMaintenanceError(
+            "PATH_TRAVERSAL",
+            `Matched screenshot symlink escapes root (${rootReal}): ${fullPath} -> ${realTarget}`,
+            "options.screenshotsDir",
+          );
+        }
+        const targetStat = statSync(realTarget);
+        if (targetStat.isDirectory()) {
+          throw new LedgerMaintenanceError(
+            "PATH_TRAVERSAL",
+            `Refusing to traverse matched directory symlink: ${fullPath}`,
+            "options.screenshotsDir",
+          );
+        }
+        assertScreenshotTargetNotProtected(fullPath, protectionScope, "options.screenshotsDir");
+        assertScreenshotTargetNotProtected(realTarget, protectionScope, "options.screenshotsDir");
+        filesSet.add(fullPath);
+      }
+      // Unmatched symlinks (including symlinks pointing outside rootReal) are never followed.
+      continue;
+    }
+
+    if (lst.isDirectory()) {
+      if (!isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet)) {
+        // Never descend into unrelated / other-account subdirectories.
         continue;
       }
-
-      if (lst.isDirectory()) {
-        const realDir = realpathSync(fullPath);
-        if (!isPathStrictlyInside(rootReal, realDir)) {
-          throw new LedgerMaintenanceError(
-            "PATH_TRAVERSAL",
-            `Directory escapes root (${rootReal}): ${realDir}`,
-            "options.screenshotsDir",
-          );
-        }
-        if (depth === 0 && isOwnedDirectScreenshotDir(entry.name, accountId, safeDraftSet)) {
-          collectRealFilesInDirStrict(realDir);
-          dirsSet.add(realDir);
-        } else {
-          walk(realDir, depth + 1);
-        }
-      } else if (lst.isFile() && matchesOwnedFile(entry.name)) {
-        const realFile = realpathSync(fullPath);
-        if (!isPathStrictlyInside(rootReal, realFile)) {
-          throw new LedgerMaintenanceError(
-            "PATH_TRAVERSAL",
-            `File escapes root (${rootReal}): ${realFile}`,
-            "options.screenshotsDir",
-          );
-        }
-        filesSet.add(realFile);
+      const realDir = realpathSync(fullPath);
+      if (!isPathStrictlyInside(rootReal, realDir)) {
+        throw new LedgerMaintenanceError(
+          "PATH_TRAVERSAL",
+          `Directory escapes root (${rootReal}): ${realDir}`,
+          "options.screenshotsDir",
+        );
       }
+      if (
+        isPathSameOrInside(realDir, protectionScope.plannedRealBackupDir) ||
+        isPathSameOrInside(protectionScope.plannedRealBackupDir, realDir)
+      ) {
+        throw new LedgerMaintenanceError(
+          "INVALID_SCREENSHOTS_DIR",
+          `Owned screenshot directory overlaps options.backupDir: ${realDir}`,
+          "options.screenshotsDir",
+        );
+      }
+      collectRealFilesInDirStrict(realDir);
+      dirsSet.add(realDir);
+    } else if (lst.isFile() && matchesOwnedFile(entry.name)) {
+      const realFile = realpathSync(fullPath);
+      if (!isPathStrictlyInside(rootReal, realFile)) {
+        throw new LedgerMaintenanceError(
+          "PATH_TRAVERSAL",
+          `File escapes root (${rootReal}): ${realFile}`,
+          "options.screenshotsDir",
+        );
+      }
+      assertScreenshotTargetNotProtected(realFile, protectionScope, "options.screenshotsDir");
+      filesSet.add(realFile);
     }
-  };
-
-  walk(rootReal, 0);
+  }
 
   const filesToErase = Array.from(filesSet).sort();
   // Remove deepest directories first
@@ -1757,25 +2232,38 @@ export async function purgeAccount(
 
   // Pre-flight 1: Resolve real DB path & protected inodes BEFORE touching the database
   const realDbPath = realpathSync(resolvedDbPath);
+  const dbProtectedCanonicalPaths = new Set<string>([
+    realDbPath,
+    `${realDbPath}-wal`,
+    `${realDbPath}-shm`,
+    `${realDbPath}-journal`,
+  ]);
   const dbProtectedInodes = new Set<string>();
   dbProtectedInodes.add(inodeKey({ dev: dbStat.dev, ino: dbStat.ino }));
-  for (const sidecar of [`${resolvedDbPath}-wal`, `${resolvedDbPath}-shm`, `${realDbPath}-wal`, `${realDbPath}-shm`]) {
+  for (const sidecar of [
+    `${resolvedDbPath}-wal`,
+    `${resolvedDbPath}-shm`,
+    `${resolvedDbPath}-journal`,
+    `${realDbPath}-wal`,
+    `${realDbPath}-shm`,
+    `${realDbPath}-journal`,
+  ]) {
     const s = tryStat(sidecar);
     if (s) dbProtectedInodes.add(inodeKey({ dev: s.dev, ino: s.ino }));
   }
 
-  // Pre-flight 2: Strictly validate backupDir (not a file/bad symlink, writable, and NEVER contains main DB or WAL/SHM)
+  // Pre-flight 2: Strictly validate backupDir (not a file/bad symlink, writable, and NEVER contains main DB or sidecars)
   const backupDir =
     options?.backupDir !== undefined
       ? assertFilePath(options.backupDir, "options.backupDir")
       : join(dirname(resolvedDbPath), "backups");
   const plannedRealBackupDir = assertDirectoryUsableOrCreatable(backupDir, "options.backupDir");
 
-  for (const protectedPath of [realDbPath, `${realDbPath}-wal`, `${realDbPath}-shm`]) {
+  for (const protectedPath of dbProtectedCanonicalPaths) {
     if (isPathSameOrInside(plannedRealBackupDir, protectedPath)) {
       throw new LedgerMaintenanceError(
         "INVALID_BACKUP_DIR",
-        `options.backupDir (${plannedRealBackupDir}) must not contain the ledger database or its WAL/SHM files (${protectedPath})`,
+        `options.backupDir (${plannedRealBackupDir}) must not contain the ledger database or its sidecar files (${protectedPath})`,
         "options.backupDir",
       );
     }
@@ -1801,14 +2289,102 @@ export async function purgeAccount(
     );
   }
 
-  let db: DatabaseSync | null = null;
-  let dbClosed = false;
+  const screenshotProtectionScope: ScreenshotProtectionScope = {
+    dbProtectedCanonicalPaths,
+    dbProtectedInodes,
+    plannedRealBackupDir,
+    backupDirProtectedInodes: collectDirectoryFileInodes(backupDir),
+  };
+
+  if (options?.screenshotsDir !== undefined) {
+    assertScreenshotsDirSafe(options.screenshotsDir, screenshotProtectionScope);
+  }
+
+  // Pre-flight 3 (strictly READ-ONLY): verify account existence, gather capture/draft metadata,
+  // enforce screenshotsDir requirements, and validate all screenshot targets BEFORE opening a writer
+  // or executing any mutating PRAGMA (e.g., PRAGMA journal_mode = WAL).
   let screenshotTargets: { readonly rootReal: string | null; readonly filesToErase: string[]; readonly dirsToRemove: string[] } =
     {
       rootReal: null,
       filesToErase: [],
       dirsToRemove: [],
     };
+
+  let roDb: DatabaseSync | null = null;
+  try {
+    roDb = new DatabaseSync(resolvedDbPath, { readOnly: true });
+    roDb.exec("PRAGMA query_only = ON;");
+    roDb.exec("PRAGMA busy_timeout = 0;");
+
+    const existsRow = roDb.prepare("SELECT id FROM account WHERE id = ?").get(accountId);
+    if (!existsRow) {
+      throw new LedgerValidationError(`Account ${accountId} does not exist`, "ACCOUNT_NOT_FOUND", "accountId");
+    }
+
+    const captureColumns = roDb.prepare("PRAGMA table_info(capture)").all() as Array<{ name: string }>;
+    const hasSourceTypeColumn = captureColumns.some((col) => col.name === "source_type");
+
+    const captureRows = (
+      hasSourceTypeColumn
+        ? roDb.prepare("SELECT id, draft_id, source_type FROM capture WHERE account_id = ?").all(accountId)
+        : roDb.prepare("SELECT id, draft_id FROM capture WHERE account_id = ?").all(accountId)
+    ) as Array<{ id: number; draft_id: string | null; source_type?: string | null }>;
+
+    const captureIds = captureRows.map((row) => row.id);
+    const draftIds = Array.from(
+      new Set(captureRows.map((row) => row.draft_id).filter((d): d is string => typeof d === "string" && d.length > 0)),
+    );
+    const hasScreenshotCaptures = captureRows.some(
+      (row) => row.source_type === "screenshot" || (typeof row.draft_id === "string" && row.draft_id.length > 0),
+    );
+
+    if (hasScreenshotCaptures && options?.screenshotsDir === undefined && options?.allowSkipScreenshots !== true) {
+      throw new LedgerMaintenanceError(
+        "SCREENSHOTS_DIR_REQUIRED",
+        `Account ${accountId} has screenshot/import captures; provide options.screenshotsDir or explicitly pass allowSkipScreenshots: true`,
+        "options.screenshotsDir",
+      );
+    }
+
+    if (options?.screenshotsDir !== undefined) {
+      screenshotTargets = collectAccountScreenshotTargets(
+        options.screenshotsDir,
+        accountId,
+        captureIds,
+        draftIds,
+        extraScreenshots,
+        screenshotProtectionScope,
+      );
+    }
+  } catch (error) {
+    if (error instanceof LedgerValidationError) {
+      throw error;
+    }
+    if (isSqliteBusyError(error)) {
+      throw new LedgerMaintenanceError(
+        "LEDGER_BUSY",
+        `Ledger database is currently locked by another connection: ${resolvedDbPath}`,
+        "dbPath",
+      );
+    }
+    throw error;
+  } finally {
+    if (roDb !== null) {
+      roDb.close();
+    }
+  }
+
+  // Reject before opening writer if any in-process reader/writer handle is still open.
+  if (hasActiveLedgerConnection(resolvedDbPath)) {
+    throw new LedgerMaintenanceError(
+      "LEDGER_BUSY",
+      `Cannot purge account ${accountId}: ledger database is currently open by another active connection in this process`,
+      "dbPath",
+    );
+  }
+
+  let db: DatabaseSync | null = null;
+  let dbClosed = false;
   let deletedCounts: PurgeDeletedCounts;
   let purgeLogId: PurgeLogId;
 
@@ -1875,7 +2451,6 @@ export async function purgeAccount(
         (row) => row.source_type === "screenshot" || (typeof row.draft_id === "string" && row.draft_id.length > 0),
       );
 
-      // Blocker 3: Refuse silently skipping screenshot cleanup when screenshot/import captures exist.
       if (hasScreenshotCaptures && options?.screenshotsDir === undefined && options?.allowSkipScreenshots !== true) {
         throw new LedgerMaintenanceError(
           "SCREENSHOTS_DIR_REQUIRED",
@@ -1884,7 +2459,7 @@ export async function purgeAccount(
         );
       }
 
-      // Pre-validate screenshot targets BEFORE modifying any table row so path-traversal / symlink escapes abort cleanly.
+      // Re-validate screenshot targets under the exclusive lock before modifying any table row.
       if (options?.screenshotsDir !== undefined) {
         screenshotTargets = collectAccountScreenshotTargets(
           options.screenshotsDir,
@@ -1892,6 +2467,7 @@ export async function purgeAccount(
           captureIds,
           draftIds,
           extraScreenshots,
+          screenshotProtectionScope,
         );
       }
 
@@ -1952,10 +2528,28 @@ export async function purgeAccount(
       throw error;
     }
 
-    // Under exclusive lock: truncate WAL, rebuild entire DB via VACUUM, and verify WAL truncate strictly.
+    // Under exclusive lock: truncate WAL, rebuild entire DB via VACUUM, verify WAL truncate strictly,
+    // then let SQLite itself remove `-wal` and `-shm` cleanly via `journal_mode = DELETE -> WAL` (zero manual unlink).
     verifyExclusiveWalCheckpointTruncate(db, resolvedDbPath);
     db.exec("VACUUM;");
     verifyExclusiveWalCheckpointTruncate(db, resolvedDbPath);
+
+    const deleteMode = String(pragma(db, "journal_mode = DELETE") ?? "").toLowerCase();
+    if (deleteMode !== "delete") {
+      throw new LedgerMaintenanceError(
+        "WAL_CHECKPOINT_BUSY",
+        `Failed to switch ${resolvedDbPath} to DELETE journal_mode to clean WAL/SHM sidecars (got '${deleteMode}')`,
+        "dbPath",
+      );
+    }
+    const walMode = String(pragma(db, "journal_mode = WAL") ?? "").toLowerCase();
+    if (walMode !== "wal") {
+      throw new LedgerMaintenanceError(
+        "WAL_CHECKPOINT_BUSY",
+        `Failed to restore ${resolvedDbPath} to WAL journal_mode after sidecar cleanup (got '${walMode}')`,
+        "dbPath",
+      );
+    }
 
     db.close();
     dbClosed = true;
@@ -1965,22 +2559,15 @@ export async function purgeAccount(
     }
   }
 
-  // Only inspect/clean WAL/SHM after the exclusive connection has closed cleanly.
+  // Read-only verification only (never manually unlink -wal/-shm after closing).
   const walPath = `${resolvedDbPath}-wal`;
-  const shmPath = `${resolvedDbPath}-shm`;
   const walStat = tryStat(walPath);
-  if (walStat !== null) {
-    if (walStat.size > 0) {
-      throw new LedgerMaintenanceError(
-        "WAL_CHECKPOINT_BUSY",
-        `WAL file ${walPath} is still non-empty (${walStat.size} bytes) after exclusive VACUUM and close`,
-        "dbPath",
-      );
-    }
-    rmSync(walPath, { force: true });
-  }
-  if (existsSync(shmPath)) {
-    rmSync(shmPath, { force: true });
+  if (walStat !== null && walStat.size > 0) {
+    throw new LedgerMaintenanceError(
+      "WAL_CHECKPOINT_BUSY",
+      `WAL file ${walPath} is still non-empty (${walStat.size} bytes) after exclusive VACUUM and journal_mode cleanup`,
+      "dbPath",
+    );
   }
   ensurePrivateFile(resolvedDbPath);
 
@@ -1989,6 +2576,7 @@ export async function purgeAccount(
   for (const filePath of screenshotTargets.filesToErase) {
     const lst = tryLstat(filePath);
     if (lst === null) continue;
+    assertScreenshotTargetNotProtected(filePath, screenshotProtectionScope, "options.screenshotsDir");
     if (screenshotTargets.rootReal !== null && !lst.isSymbolicLink()) {
       const realFile = realpathSync(filePath);
       if (!isPathStrictlyInside(screenshotTargets.rootReal, realFile)) {
@@ -1998,6 +2586,7 @@ export async function purgeAccount(
           "options.screenshotsDir",
         );
       }
+      assertScreenshotTargetNotProtected(realFile, screenshotProtectionScope, "options.screenshotsDir");
     }
     secureOverwriteAndUnlink(filePath);
     deletedScreenshotPaths.push(filePath);
@@ -2008,13 +2597,13 @@ export async function purgeAccount(
     }
   }
 
-  // Blocker 2 & Important 1: Safe clean backup replacement order:
+  // Safe clean backup replacement order:
   // 1) Create and verify the new clean backup inside a private staging dir first.
   // 2) Only after the clean backup passes integrity/schema/meta verification, recursively wipe old backups.
   // 3) Atomically publish the new clean backup + .meta.json into backupDir.
   ensurePrivateDir(backupDir);
   const realBackupDir = realpathSync(backupDir);
-  for (const protectedPath of [realDbPath, `${realDbPath}-wal`, `${realDbPath}-shm`]) {
+  for (const protectedPath of dbProtectedCanonicalPaths) {
     if (isPathSameOrInside(realBackupDir, protectedPath)) {
       throw new LedgerMaintenanceError(
         "INVALID_BACKUP_DIR",
@@ -2047,7 +2636,7 @@ export async function purgeAccount(
       now: () => createdAt,
     });
 
-    // Protect main DB, WAL/SHM, and staged backup files by (dev, ino) before recursive cleanup.
+    // Protect main DB, WAL/SHM/journal, and staged backup files by (dev, ino) before recursive cleanup.
     const protectedInodes = new Set<string>(dbProtectedInodes);
     for (const p of [realStagingDir, stagedBackup.backupPath, stagedBackup.metaPath]) {
       const s = tryStat(p);
@@ -2066,14 +2655,14 @@ export async function purgeAccount(
       `${JSON.stringify(finalMeta, null, 2)}\n`,
     );
 
-    renameSync(stagedBackup.backupPath, finalBackupPath);
-    publishedDb = true;
-    ensurePrivateFile(finalBackupPath);
-
     renameSync(publishedMetaTmp, finalMetaPath);
     publishedMeta = true;
     publishedMetaTmp = null;
     ensurePrivateFile(finalMetaPath);
+
+    renameSync(stagedBackup.backupPath, finalBackupPath);
+    publishedDb = true;
+    ensurePrivateFile(finalBackupPath);
 
     // Final verification of published clean backup + metadata
     verifyBackupMetaFileStrict(finalBackupPath, finalMetaPath);
@@ -2081,13 +2670,15 @@ export async function purgeAccount(
     if (publishedMetaTmp !== null) {
       rmSync(publishedMetaTmp, { force: true });
     }
-    if (publishedDb && !publishedMeta) {
-      rmSync(finalBackupPath, { force: true });
+    if (publishedMeta && !publishedDb) {
+      rmSync(finalMetaPath, { force: true });
     }
     throw error;
   } finally {
     rmSync(realStagingDir, { recursive: true, force: true });
   }
+
+  const skippedScreenshots = options?.allowSkipScreenshots === true && options?.screenshotsDir === undefined;
 
   return {
     purgedAccountId: accountId,
@@ -2097,7 +2688,7 @@ export async function purgeAccount(
     removedScreenshotFiles: deletedScreenshotPaths.length,
     freshBackupPath: finalBackupPath,
     purgeLogId,
-    timeMachineNotice: TIME_MACHINE_PURGE_NOTICE,
+    timeMachineNotice: skippedScreenshots ? TIME_MACHINE_PURGE_NOTICE_SKIPPED_SCREENSHOTS : TIME_MACHINE_PURGE_NOTICE,
   };
 }
 

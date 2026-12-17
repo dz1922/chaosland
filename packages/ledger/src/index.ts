@@ -95,6 +95,7 @@ export {
   type SensitiveScanResult,
   scanFilesForSensitiveNeedles,
   TIME_MACHINE_PURGE_NOTICE,
+  TIME_MACHINE_PURGE_NOTICE_SKIPPED_SCREENSHOTS,
 } from "./maintenance.js";
 export {
   computeMigrationChecksum,

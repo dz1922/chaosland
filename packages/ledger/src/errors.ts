@@ -32,6 +32,7 @@ export type LedgerMaintenanceErrorCode =
   | "UNKNOWN_MIGRATION_VERSION"
   | "MIGRATION_CHECKSUM_MISMATCH"
   | "MISSING_CORE_TABLES"
+  | "INVALID_TABLE_SCHEMA"
   | "ROLLBACK_VERSION_MISMATCH";
 
 export class LedgerMaintenanceError extends LedgerValidationError {
