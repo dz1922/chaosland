@@ -2,13 +2,14 @@ import { describe, expect, it, vi } from "vitest";
 import type { TestModule } from "vitest/node";
 import { parseInstant } from "../../kernel/src/instant.js";
 import {
+  type CheckDefinition,
   CheckReporter,
   type CollectedTestSummary,
   createMockConnector,
   evaluateChecks,
   formatCheckTable,
+  REGISTERED_CHECKS,
   SAMPLE_FIXTURES,
-  V2_STUB_TEST_NAME,
 } from "../src/index.js";
 
 function createAllPassingModules(): CollectedTestSummary[] {
@@ -69,6 +70,11 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: [{ fullName: "v1AppendOnly", state: "passed" }],
     },
     {
+      relativeModuleId: "packages/ledger/test/v2-daily-change.test.ts",
+      ok: true,
+      tests: [{ fullName: "v2DailyChange", state: "passed" }],
+    },
+    {
       relativeModuleId: "packages/ledger/test/calendar.test.ts",
       ok: true,
       tests: [{ fullName: "calendar", state: "passed" }],
@@ -82,11 +88,6 @@ function createAllPassingModules(): CollectedTestSummary[] {
       relativeModuleId: "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
       ok: true,
       tests: [{ fullName: "v4Bitemporal", state: "passed" }],
-    },
-    {
-      relativeModuleId: "packages/testkit/test/v1-v2.stub.test.ts",
-      ok: true,
-      tests: [{ fullName: V2_STUB_TEST_NAME, state: "skipped" }],
     },
   ];
 }
@@ -116,7 +117,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS only when every expected module ran and passed, including V1, and STUB for V2", () => {
+  it("reports PASS for all 10 checks including V1, V2, V3, and V4 with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -128,7 +129,7 @@ describe("check reporter evaluation and formatting", () => {
       ["P0-TESTKIT", "PASS", "CI"],
       ["P1-MIGRATE", "PASS", "CI"],
       ["V1", "PASS", "CI"],
-      ["V2", "STUB", "CI"],
+      ["V2", "PASS", "CI"],
       ["V3", "PASS", "CI"],
       ["V4", "PASS", "CI"],
     ]);
@@ -137,10 +138,10 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("检查编号");
     expect(table).toContain("P0-DB");
     expect(table).toContain("V1");
+    expect(table).toContain("V2");
     expect(table).toContain("V3");
     expect(table).toContain("V4");
-    expect(table).toContain("STUB");
-    expect(table).toContain("汇总：PASS 9 | FAIL 0 | STUB 1");
+    expect(table).toContain("汇总：PASS 10 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -212,38 +213,70 @@ describe("check reporter evaluation and formatting", () => {
     }
   });
 
-  it("fails and sets non-zero exitCode when an unregistered skipped or todo test appears inside the stub file", () => {
-    const withUnregisteredStubSkip = createAllPassingModules().map((mod) =>
-      mod.relativeModuleId === "packages/testkit/test/v1-v2.stub.test.ts"
+  it("fails and sets non-zero exitCode when an unregistered skipped or todo test appears inside a stub file", () => {
+    const sampleStubName = "Sample stubs > [VX] registered stub";
+    const defsWithStub: readonly CheckDefinition[] = [
+      ...REGISTERED_CHECKS,
+      {
+        id: "VX",
+        description: "synthetic stub check",
+        location: "CI",
+        stub: true,
+        stubTestName: sampleStubName,
+        expectedModules: ["packages/testkit/test/sample.stub.test.ts"],
+        matchModule: (id) => id === "packages/testkit/test/sample.stub.test.ts",
+        matchTestName: (name) => name === sampleStubName,
+      },
+    ];
+
+    const withValidStub: CollectedTestSummary[] = [
+      ...createAllPassingModules(),
+      {
+        relativeModuleId: "packages/testkit/test/sample.stub.test.ts",
+        ok: true,
+        tests: [{ fullName: sampleStubName, state: "skipped" }],
+      },
+    ];
+    const validStubResult = evaluateChecks(withValidStub, 0, defsWithStub);
+    expect(validStubResult.hasFailure).toBe(false);
+    expect(validStubResult.rows.find((row) => row.id === "VX")?.status).toBe("STUB");
+
+    const withUnregisteredStubSkip = withValidStub.map((mod) =>
+      mod.relativeModuleId === "packages/testkit/test/sample.stub.test.ts"
         ? {
             ...mod,
-            tests: [
-              ...mod.tests,
-              { fullName: "P0 verification stubs > [V1] unregistered extra skip", state: "skipped" as const },
-            ],
+            tests: [...mod.tests, { fullName: "Sample stubs > unregistered extra skip", state: "skipped" as const }],
           }
         : mod,
     );
-    const evaluated = evaluateChecks(withUnregisteredStubSkip, 0);
+    const evaluated = evaluateChecks(withUnregisteredStubSkip, 0, defsWithStub);
     expect(evaluated.hasFailure).toBe(true);
     expect(evaluated.rows.some((row) => row.id === "UNREGISTERED-STUB" && row.status === "FAIL")).toBe(true);
 
-    const withUnregisteredPending = createAllPassingModules().map((mod) =>
-      mod.relativeModuleId === "packages/testkit/test/v1-v2.stub.test.ts"
+    const withUnregisteredPending = withValidStub.map((mod) =>
+      mod.relativeModuleId === "packages/testkit/test/sample.stub.test.ts"
         ? {
             ...mod,
-            tests: [...mod.tests, { fullName: "P0 verification stubs > unregistered todo", state: "pending" as const }],
+            tests: [...mod.tests, { fullName: "Sample stubs > unregistered todo", state: "pending" as const }],
           }
         : mod,
     );
-    expect(evaluateChecks(withUnregisteredPending, 0).hasFailure).toBe(true);
+    expect(evaluateChecks(withUnregisteredPending, 0, defsWithStub).hasFailure).toBe(true);
 
+    // Also verify CheckReporter sets exitCode = 1 when an unmapped failing/skipped test file appears
     const reporter = new CheckReporter();
     const previousExitCode = process.exitCode;
     const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     try {
       process.exitCode = undefined;
-      const fakeModules = withUnregisteredStubSkip.map(
+      const fakeModules = [
+        ...createAllPassingModules(),
+        {
+          relativeModuleId: "packages/testkit/test/unmapped-extra.test.ts",
+          ok: true,
+          tests: [{ fullName: "unmapped skip", state: "skipped" as const }],
+        },
+      ].map(
         (mod) =>
           ({
             relativeModuleId: mod.relativeModuleId,
