@@ -1106,8 +1106,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           resolvedAccountLabels.set(row.account_id, row.label);
         }
       }
-      // If an account has no history row <= knownAt, fall back to its earliest immutable history row
-      // (never to mutable account.label, so subsequent renames cannot alter a locked ViewKey).
+      // If an account has no history row <= knownAt, fall back to its first-inserted immutable history row (lowest rowid)
+      // (never to mutable account.label or ORDER BY recorded_at, so subsequent backdated/future inserts cannot alter a locked ViewKey).
       const missingLabelIds = acctIds.filter((id) => !resolvedAccountLabels.has(id));
       if (missingLabelIds.length > 0) {
         const missingPh = makePlaceholders(missingLabelIds.length);
@@ -1116,7 +1116,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             `SELECT account_id, recorded_at, label
              FROM account_label_history
              WHERE account_id IN (${missingPh})
-             ORDER BY account_id ASC, recorded_at ASC`,
+             ORDER BY account_id ASC, rowid ASC`,
           )
           .all(...missingLabelIds) as Array<{ account_id: number; recorded_at: string; label: string }>;
         for (const row of earliestRows) {
@@ -1713,8 +1713,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           resolvedInstrumentNames.set(row.instrument_id, row.name);
         }
       }
-      // If an instrument has no history row <= knownAt, fall back to its earliest immutable history row
-      // (never to mutable instrument.name, so subsequent renames cannot alter a locked ViewKey).
+      // If an instrument has no history row <= knownAt, fall back to its first-inserted immutable history row (lowest rowid)
+      // (never to mutable instrument.name or ORDER BY recorded_at, so subsequent backdated/future inserts cannot alter a locked ViewKey).
       const missingInstIds = allInstIds.filter((id) => !resolvedInstrumentNames.has(id));
       if (missingInstIds.length > 0) {
         const missingPh = makePlaceholders(missingInstIds.length);
@@ -1723,7 +1723,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             `SELECT instrument_id, recorded_at, name
              FROM instrument_name_history
              WHERE instrument_id IN (${missingPh})
-             ORDER BY instrument_id ASC, recorded_at ASC`,
+             ORDER BY instrument_id ASC, rowid ASC`,
           )
           .all(...missingInstIds) as Array<{ instrument_id: number; recorded_at: string; name: string }>;
         for (const row of earliestRows) {
@@ -1885,26 +1885,35 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     const rawPoints = rawPricesByInstrument.get(instrumentId) ?? [];
     const latestMarketPrice = selectLatestMarketPrice(instrumentId);
 
-    // 1) Recovered if the effective latest market price itself was recorded AFTER failedFetch.at.
-    //    Backfilling an older historical price (asOf < latestMarketPrice.asOf) does NOT clear a current fetch failure.
-    const recoveredByLatestPrice = latestMarketPrice !== null && latestMarketPrice.recordedAt > latestFailed.at;
-    if (recoveredByLatestPrice) return false;
+    // 1) Recovered if ANY visible price_point (regardless of connector rank) was recorded AFTER failedFetch.at
+    //    for a timestamp at or after the current latest effective market quote (or when no prior quote existed).
+    //    Backfilling an older historical quote (asOf < latestMarketPrice.asOf) does NOT clear a current fetch failure.
+    const recoveredByPricePoint = rawPoints.some(
+      (pp) => pp.recorded_at > latestFailed.at && (latestMarketPrice === null || pp.as_of >= latestMarketPrice.asOf),
+    );
+    if (recoveredByPricePoint) return false;
 
-    // 2) Recovered if a newer visible ok price_fetch explicitly includes this instrument in got_instruments_json,
+    // 2) Recovered if a newer visible ok price_fetch explicitly includes this instrument in got_instruments_json
+    //    (unless that connector only wrote older historical backfill quotes < latestMarketPrice.asOf after the failure),
     //    or (for legacy rows without got_instruments_json) a same-connector ok fetch at/after failure that recorded
-    //    a point at/after the latest effective asOf (not an ancient backfill).
+    //    a point at/after the latest effective asOf.
     const recoveredByOkFetch = okFetches.some((okFetch) => {
       const isAfterFailure = okFetch.at > latestFailed.at || (okFetch.at === latestFailed.at && okFetch.id > latestFailed.id);
       if (!isAfterFailure) return false;
+      const pointsFromConnectorAfterFailure = rawPoints.filter(
+        (pp) => pp.connector_id === okFetch.connectorId && pp.recorded_at > latestFailed.at,
+      );
+      const onlyBackfilledOlderQuotes =
+        latestMarketPrice !== null &&
+        pointsFromConnectorAfterFailure.length > 0 &&
+        pointsFromConnectorAfterFailure.every((pp) => pp.as_of < latestMarketPrice.asOf);
+      if (onlyBackfilledOlderQuotes) return false;
       if (okFetch.gotInstruments !== null) {
         return okFetch.gotInstruments.includes(instrumentId);
       }
       if (okFetch.connectorId !== latestFailed.connectorId) return false;
-      return rawPoints.some(
-        (pp) =>
-          pp.connector_id === okFetch.connectorId &&
-          pp.recorded_at >= okFetch.at &&
-          (latestMarketPrice === null || pp.as_of >= latestMarketPrice.asOf),
+      return pointsFromConnectorAfterFailure.some(
+        (pp) => pp.recorded_at >= okFetch.at && (latestMarketPrice === null || pp.as_of >= latestMarketPrice.asOf),
       );
     });
     if (recoveredByOkFetch) return false;

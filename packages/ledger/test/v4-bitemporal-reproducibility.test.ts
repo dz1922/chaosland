@@ -742,7 +742,9 @@ describe("[V4] bitemporal byte-for-byte reproducibility under fixed ViewKey + Vi
         reason: "usd-to-display",
       });
 
-      // Mutation A: rename account and instrument later (even though initial recorded_at > knownAt)
+      // Mutation A: rename account and instrument later — including an EARLIER-timestamped rename between knownAt and initial recorded_at!
+      repo.updateAccountMetadata(acct.id, { label: "Backdated Between KnownAt And Initial" }, inst("2025-06-19T00:00:00.000Z"));
+      repo.updateInstrumentName(stock.id, "Backdated Name", inst("2025-06-19T00:00:00.000Z"));
       repo.updateAccountMetadata(acct.id, { label: "Later Label" }, inst("2026-06-11T00:00:00.000Z"));
       repo.updateInstrumentName(stock.id, "Later Name", inst("2026-06-11T00:00:00.000Z"));
 

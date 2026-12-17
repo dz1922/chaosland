@@ -277,16 +277,23 @@ describe("trading calendar & timezone utilities", () => {
     expect(detectSimpleFractionPriceJump(dec("-10"), dec("100"))).toBeNull();
   });
 
-  it("accepts valid IANA aliases like US/Eastern, rejects negative local calendar years, and validates options.ratios elements", () => {
+  it("accepts valid IANA aliases like US/Eastern and Japan, rejects negative local calendar years, and validates options.ratios elements even for zero prices", () => {
     expect(assertValidTimeZone("US/Eastern")).toBe("US/Eastern");
+    expect(assertValidTimeZone("Japan")).toBe("Japan");
     expect(instantToLocalDate(inst("2026-03-10T02:00:00.000Z"), "US/Eastern")).toBe("2026-03-09");
+    expect(instantToLocalDate(inst("2026-03-10T16:00:00.000Z"), "Japan")).toBe("2026-03-11");
 
     // 0000-01-01T00:00:00.000Z in America/New_York shifts into year -1 -> must throw CalendarValidationError instead of "00-1-12-31"
     expect(() => instantToLocalDate(inst("0000-01-01T00:00:00.000Z"), "America/New_York")).toThrow(CalendarValidationError);
 
-    // Malformed ratios elements must throw CalendarValidationError (never raw TypeError)
+    // Malformed ratios elements must throw CalendarValidationError (never raw TypeError), even when prices are zero
     expect(() =>
       detectSimpleFractionPriceJump(dec("100"), dec("50"), {
+        ratios: [null as unknown as readonly [number, number]],
+      }),
+    ).toThrow(CalendarValidationError);
+    expect(() =>
+      detectSimpleFractionPriceJump(dec("0"), dec("50"), {
         ratios: [null as unknown as readonly [number, number]],
       }),
     ).toThrow(CalendarValidationError);

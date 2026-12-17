@@ -2274,13 +2274,19 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
         recordedAt: inst("2026-06-15T21:00:05.000Z"),
         outcome: { status: "failed", error: { code: "503", message: "quote down" }, wanted: [backfill.id] },
       });
-      // Another connector backfills an older Jun 10 historical quote AFTER the Jun 15 failure
+      // Another connector backfills an older Jun 10 historical quote AFTER the Jun 15 failure AND logs ok(gotInstruments)
       repo.insertPricePoint({
         instrumentId: backfill.id,
         asOf: inst("2026-06-10T20:00:00.000Z"),
         connectorId: 10,
         recordedAt: inst("2026-06-15T22:00:00.000Z"),
         price: { amount: dec("48"), currency: ccy("USD") },
+      });
+      repo.insertPriceFetch({
+        connectorId: 10,
+        at: inst("2026-06-15T22:00:01.000Z"),
+        recordedAt: inst("2026-06-15T22:00:02.000Z"),
+        outcome: { status: "ok", got: 1, gotInstruments: [backfill.id] },
       });
       const acctBkfl = repo.insertAccount({
         source: { kind: "manual" },
@@ -2343,13 +2349,32 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
       // Total USD: $0 (liq) + $3000 (combo) + $1 (third) + $100 (bkfl 2 * $50) = exact "3101"
       expect(view.total.usd).toBe("3101");
 
-      // (5) Jun 10 backfill did NOT clear Jun 15 price-fetch-failed on backfill
+      // (5) Jun 10 backfill (even with ok gotInstruments!) did NOT clear Jun 15 price-fetch-failed on backfill
       expect(view.gaps).toContainEqual(
         expect.objectContaining({
           kind: "price-fetch-failed",
           instrumentId: backfill.id,
           priceFetchId: pfFailBkfl.id,
         }),
+      );
+
+      // (6) Lower-rank connector writing a same-asOf (Jun 12) recovery quote AFTER the Jun 15 failure MUST clear price-fetch-failed!
+      repo.insertPricePoint({
+        instrumentId: backfill.id,
+        asOf: inst("2026-06-12T20:00:00.000Z"),
+        connectorId: 10,
+        recordedAt: inst("2026-06-15T22:30:00.000Z"),
+        price: { amount: dec("50.5"), currency: ccy("USD") },
+      });
+      const viewAfterLowRankRecovery = holdingsAt(writer.db, {
+        cutoff: inst("2026-06-15T23:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-06-15",
+        policy: defaultPolicy({ connectorCapabilityRank: { 20: 1, 10: 5 } }),
+      });
+      expect(viewAfterLowRankRecovery.gaps.some((g) => g.kind === "price-fetch-failed" && g.instrumentId === backfill.id)).toBe(
+        false,
       );
     } finally {
       writer.close();

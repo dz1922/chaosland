@@ -547,6 +547,26 @@ export function getCalendarYearConfidence(market: Market, year: number): Calenda
  * Explicitly rejects raw offsets (`'+08:00'`, `'UTC+8'`, `'GMT+8'`, `'Etc/GMT+8'`) and non-IANA
  * short abbreviations (`'EST'`, `'PST'`, `'CST'`, etc.).
  */
+const DISALLOWED_TZ_ABBREVIATIONS = new Set([
+  "EST",
+  "EDT",
+  "CST",
+  "CDT",
+  "MST",
+  "MDT",
+  "PST",
+  "PDT",
+  "HST",
+  "CET",
+  "EET",
+  "MET",
+  "WET",
+  "EST5EDT",
+  "CST6CDT",
+  "MST7MDT",
+  "PST8PDT",
+]);
+
 export function assertValidTimeZone(dayTz: string, field = "dayTz"): string {
   if (typeof dayTz !== "string" || dayTz.length === 0 || dayTz.trim() !== dayTz) {
     throw new CalendarValidationError(
@@ -555,14 +575,21 @@ export function assertValidTimeZone(dayTz: string, field = "dayTz"): string {
       field,
     );
   }
-  if (RAW_OFFSET_PATTERN.test(dayTz) || UTC_GMT_OFFSET_PATTERN.test(dayTz) || ETC_GMT_OFFSET_PATTERN.test(dayTz)) {
-    throw new CalendarValidationError("invalid-timezone", `raw offset timezone is not allowed: '${dayTz}'`, field);
+  if (
+    RAW_OFFSET_PATTERN.test(dayTz) ||
+    UTC_GMT_OFFSET_PATTERN.test(dayTz) ||
+    ETC_GMT_OFFSET_PATTERN.test(dayTz) ||
+    DISALLOWED_TZ_ABBREVIATIONS.has(dayTz.toUpperCase())
+  ) {
+    throw new CalendarValidationError(
+      "invalid-timezone",
+      `raw offset or ambiguous abbreviation timezone is not allowed: '${dayTz}'`,
+      field,
+    );
   }
-  if (dayTz !== "UTC") {
-    const segments = dayTz.split("/");
-    if (segments.length < 2 || segments.some((seg) => seg.length === 0 || !IANA_SEGMENT_PATTERN.test(seg))) {
-      throw new CalendarValidationError("invalid-timezone", `invalid or non-IANA timezone '${dayTz}'`, field);
-    }
+  const segments = dayTz.split("/");
+  if (segments.some((seg) => seg.length === 0 || !IANA_SEGMENT_PATTERN.test(seg))) {
+    throw new CalendarValidationError("invalid-timezone", `invalid or non-IANA timezone '${dayTz}'`, field);
   }
   try {
     getFormatter(dayTz);
@@ -951,17 +978,7 @@ export function detectSimpleFractionPriceJump(
   if (options?.ratios !== undefined && !Array.isArray(options.ratios)) {
     throw new CalendarValidationError("invalid-options", "options.ratios must be an array", "options.ratios");
   }
-  if (compareDecimal(previousPrice, ZERO_DECIMAL) <= 0 || compareDecimal(nextPrice, ZERO_DECIMAL) <= 0) {
-    return null;
-  }
-
   const ratios = options?.ratios ?? DEFAULT_SIMPLE_SPLIT_RATIOS;
-  let bestMatch: SimpleFractionJumpMatch | null = null;
-  // Track best relative error as `errNum / errDen` compared via cross-multiplication:
-  // relative error = |prev * den - next * num| / (next * num)
-  let bestErrNum: Decimal | null = null;
-  let bestErrDen: Decimal | null = null;
-
   for (let i = 0; i < ratios.length; i += 1) {
     const entry = ratios[i];
     if (!Array.isArray(entry) || entry.length !== 2) {
@@ -979,6 +996,19 @@ export function detectSimpleFractionPriceJump(
         `options.ratios[${i}]`,
       );
     }
+  }
+
+  if (compareDecimal(previousPrice, ZERO_DECIMAL) <= 0 || compareDecimal(nextPrice, ZERO_DECIMAL) <= 0) {
+    return null;
+  }
+
+  let bestMatch: SimpleFractionJumpMatch | null = null;
+  // Track best relative error as `errNum / errDen` compared via cross-multiplication:
+  // relative error = |prev * den - next * num| / (next * num)
+  let bestErrNum: Decimal | null = null;
+  let bestErrDen: Decimal | null = null;
+
+  for (const [num, den] of ratios) {
     if (num <= 0 || den <= 0 || num === den) {
       continue;
     }
