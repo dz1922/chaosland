@@ -2037,4 +2037,62 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       code: "INVALID_TABLE_SCHEMA",
     });
   });
+
+  // Review Round 6 Regression #1 (Blocker):
+  // When targetDbPath contains `linked-dir/../alias.db` where lexical resolution maps to `D/alias.db -> D/actual.db`,
+  // restoring from `D/actual.db-wal` MUST still reject with SAME_FILE_PATH before touching the source backup.
+  it("detects -wal collisions on the resolved target symlink when targetDbPath traverses '..'", async () => {
+    const dir = createTempDir();
+    const nestedDir = join(dir, "tree", "nested");
+    mkdirSync(nestedDir, { recursive: true, mode: 0o700 });
+
+    const actualDb = join(dir, "actual.db");
+    await seedTwoAccountLedger(actualDb);
+    symlinkSync(nestedDir, join(dir, "linked-dir"));
+    symlinkSync(actualDb, join(dir, "alias.db"));
+
+    const actualWal = `${actualDb}-wal`;
+    writeFileSync(actualWal, "NOT_A_SQLITE_FILE_SENTINEL", { mode: 0o600 });
+
+    await expect(restoreLedger(actualWal, `${dir}/linked-dir/../alias.db`)).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+    expect(readFileSync(actualWal, "utf8")).toBe("NOT_A_SQLITE_FILE_SENTINEL");
+  });
+
+  // Review Round 6 Regression #2 (Important):
+  // On POSIX, a literal backslash in a dangling symlink target (`sub\\real.db`) is a filename character, NOT a path separator,
+  // so it must not falsely collide with `sub/real.db-wal`.
+  it("does not treat literal backslashes as path separators on POSIX when checking dangling symlink targets", async () => {
+    if (process.platform === "win32") {
+      return;
+    }
+    const dir = createTempDir();
+    const sourceDb = join(dir, "bs-source.db");
+    await seedTwoAccountLedger(sourceDb);
+
+    const subDir = join(dir, "sub");
+    mkdirSync(subDir, { recursive: true, mode: 0o700 });
+    const walNamedBackup = join(subDir, "real.db-wal");
+    await backupLedger(sourceDb, {
+      backupPath: walNamedBackup,
+      reason: "posix-backslash-distinct",
+      now: () => inst("2026-06-19T05:00:00.000Z"),
+    });
+
+    const aliasWithBackslashTarget = join(dir, "alias-bs.db");
+    symlinkSync("sub\\real.db", aliasWithBackslashTarget);
+
+    const restored = await restoreLedger(walNamedBackup, aliasWithBackslashTarget);
+    expect(restored.schemaVersion).toBe(2);
+    expect(existsSync(walNamedBackup)).toBe(true);
+    expect(existsSync(aliasWithBackslashTarget)).toBe(true);
+    const reader = openLedgerReader(aliasWithBackslashTarget);
+    try {
+      expect(reader.prepare("SELECT COUNT(*) AS c FROM account").get()).toEqual({ c: 2 });
+    } finally {
+      reader.close();
+    }
+  });
 });

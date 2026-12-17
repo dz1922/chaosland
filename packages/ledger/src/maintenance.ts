@@ -374,7 +374,8 @@ function splitPathRawSegments(rawPath: string): { readonly root: string; readonl
   const parsed = parsePath(rawPath);
   const root = parsed.root;
   const remainder = root.length > 0 ? rawPath.slice(root.length) : rawPath;
-  const segments = remainder.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  const sepRe = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+  const segments = remainder.split(sepRe).filter((seg) => seg.length > 0);
   return { root, segments };
 }
 
@@ -1512,9 +1513,13 @@ async function restoreLedgerInternal(
   const metaPath = `${resolvedBackupPath}.meta.json`;
   const migrations = options.migrations ?? LEDGER_MIGRATIONS;
 
-  // Reject same-file aliases via canonical realpath & (dev, ino) across BOTH alias & canonical target DB and ALL sidecars (-wal/-shm/-journal)
+  // Reject same-file aliases via canonical realpath & (dev, ino) across BOTH alias & canonical target DB (both resolved & raw) and ALL sidecars (-wal/-shm/-journal)
   const targetBases = Array.from(
-    new Set([resolvedTargetPath, resolveTargetThroughSymlinks(targetDbPath.trim()).finalTargetPath]),
+    new Set([
+      resolvedTargetPath,
+      resolveTargetThroughSymlinks(resolvedTargetPath).finalTargetPath,
+      resolveTargetThroughSymlinks(targetDbPath.trim()).finalTargetPath,
+    ]),
   );
   for (const targetBase of targetBases) {
     assertDistinctFiles(resolvedBackupPath, targetBase, "backupPath", "targetDbPath");
