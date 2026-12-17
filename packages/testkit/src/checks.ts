@@ -103,6 +103,28 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     expectedModules: ["packages/ledger/test/v4-bitemporal-reproducibility.test.ts"],
     matchModule: (id) => id === "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
   },
+  {
+    id: "V14",
+    description: "在线备份、恢复、迁移失败自动回滚与账户彻底清除（§8-G 原始字节零残留）",
+    location: "CI",
+    expectedModules: ["packages/ledger/test/v14-backup-restore-purge.test.ts"],
+    requiredTests: [
+      "[V14] online backup, restore, migration rollback & §8-G account purge > backs up online, deletes DB and WAL/SHM, restores atomically, and preserves every table, trigger, index, and query result",
+      "[V14] online backup, restore, migration rollback & §8-G account purge > automatically rolls back database file from pre-migration backup on migration failure with 100% table parity",
+      "[V14] online backup, restore, migration rollback & §8-G account purge > purges an account completely per §8-G and leaves zero raw-byte canary remnants across DB, WAL, backups, and screenshots",
+    ],
+    matchModule: (id) => id === "packages/ledger/test/v14-backup-restore-purge.test.ts",
+  },
+  {
+    id: "V15",
+    description: "热读性能基准与预热（10 账户 × 60+ 标的 × 365 天日期切换 p95 < 100ms）",
+    location: "CI",
+    expectedModules: ["packages/ledger/test/v15-hot-read-perf.test.ts"],
+    requiredTests: [
+      "[V15] hot-read performance & reader warmup > meets hot-read p95 < 100ms across 60+ date switches on a 10-account x 64-instrument x 365-day read-only ledger",
+    ],
+    matchModule: (id) => id === "packages/ledger/test/v15-hot-read-perf.test.ts",
+  },
 ];
 
 function displayWidth(text: string): number {
