@@ -366,11 +366,15 @@ function isSqliteBusyError(error: unknown): boolean {
   return /database is locked|database table is locked|SQLITE_BUSY/i.test(message);
 }
 
+function canonicalRealpath(targetPath: string): string {
+  return realpathSync.native(targetPath);
+}
+
 function resolveCanonicalPathForMaybeMissing(targetPath: string): string {
   const resolved = resolve(targetPath);
   const existingStat = tryStat(resolved);
   if (existingStat !== null) {
-    return realpathSync(resolved);
+    return canonicalRealpath(resolved);
   }
   // If path is a dangling symlink or does not exist, walk up to the nearest existing ancestor
   const trailingSegments: string[] = [];
@@ -378,7 +382,7 @@ function resolveCanonicalPathForMaybeMissing(targetPath: string): string {
   while (true) {
     const parent = dirname(cursor);
     if (tryStat(cursor) !== null) {
-      const realAncestor = realpathSync(cursor);
+      const realAncestor = canonicalRealpath(cursor);
       return trailingSegments.length === 0 ? realAncestor : join(realAncestor, ...trailingSegments.reverse());
     }
     if (parent === cursor) {
@@ -403,12 +407,19 @@ function resolveTargetThroughSymlinks(filePath: string): {
 
   let cursor = resolvedPath;
   for (let hop = 0; hop < 40; hop += 1) {
-    const lst = tryLstat(cursor);
+    // Per POSIX namei() semantics, canonicalize parent directory symlinks BEFORE resolving a relative symlink target.
+    const parentDir = dirname(cursor);
+    const baseName = basename(cursor);
+    const realParent = parentDir === cursor ? cursor : resolveCanonicalPathForMaybeMissing(parentDir);
+    const normalizedCursor = parentDir === cursor ? cursor : join(realParent, baseName);
+
+    const lst = tryLstat(normalizedCursor);
     if (lst === null || !lst.isSymbolicLink()) {
+      cursor = normalizedCursor;
       break;
     }
-    const linkTarget = readlinkSync(cursor);
-    cursor = resolve(dirname(cursor), linkTarget);
+    const linkTarget = readlinkSync(normalizedCursor);
+    cursor = resolve(realParent, linkTarget);
   }
   const finalTargetPath = resolveCanonicalPathForMaybeMissing(cursor);
   const targetExistedBefore = existsSync(finalTargetPath);
@@ -434,6 +445,9 @@ function resolveCanonicalFileIdentity(filePath: string): CanonicalFileIdentity {
 
 function areSameFile(a: CanonicalFileIdentity, b: CanonicalFileIdentity): boolean {
   if (a.canonicalPath === b.canonicalPath) return true;
+  if (CASE_INSENSITIVE_FS_DEFAULT && a.canonicalPath.toLowerCase() === b.canonicalPath.toLowerCase()) {
+    return true;
+  }
   if (a.inode !== null && b.inode !== null) {
     return a.inode.dev === b.inode.dev && a.inode.ino === b.inode.ino;
   }
@@ -498,9 +512,18 @@ function hasActiveLedgerConnection(dbPath: string): boolean {
   return foundOpen;
 }
 
+const CASE_INSENSITIVE_FS_DEFAULT = process.platform === "darwin" || process.platform === "win32";
+
 function isPathSameOrInside(parentReal: string, candidateReal: string): boolean {
   const rel = relative(parentReal, candidateReal);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) {
+    return true;
+  }
+  if (CASE_INSENSITIVE_FS_DEFAULT) {
+    const relLower = relative(parentReal.toLowerCase(), candidateReal.toLowerCase());
+    return relLower === "" || (relLower !== ".." && !relLower.startsWith(`..${sep}`) && !isAbsolute(relLower));
+  }
+  return false;
 }
 
 function isPathStrictlyInside(parentReal: string, candidateReal: string): boolean {
@@ -909,12 +932,12 @@ function verifySqliteSnapshot(
       return { schemaVersion: 0, hasSchemaMigrationTable: false };
     }
 
-    const migrationColRows = db.prepare(`PRAGMA table_info("schema_migration")`).all() as Array<{ name: string }>;
+    const migrationColRows = db.prepare(`PRAGMA table_xinfo("schema_migration")`).all() as Array<{ name: string }>;
     const migrationCols = new Set(migrationColRows.map((c) => c.name));
     const missingMigrationCols = REQUIRED_SCHEMA_MIGRATION_COLUMNS.filter((col) => !migrationCols.has(col));
     if (missingMigrationCols.length > 0) {
       throw new LedgerMaintenanceError(
-        "INVALID_SCHEMA_MIGRATION",
+        "INVALID_TABLE_SCHEMA",
         `SQLite file ${filePath} schema_migration table is missing required columns: ${missingMigrationCols.join(", ")}`,
         options.field,
       );
@@ -923,7 +946,7 @@ function verifySqliteSnapshot(
     const unexpectedMigrationCols = Array.from(migrationCols).filter((col) => !requiredMigrationColSet.has(col));
     if (unexpectedMigrationCols.length > 0) {
       throw new LedgerMaintenanceError(
-        "INVALID_SCHEMA_MIGRATION",
+        "INVALID_TABLE_SCHEMA",
         `SQLite file ${filePath} schema_migration table has unexpected extra columns: ${unexpectedMigrationCols.join(", ")}`,
         options.field,
       );
@@ -1022,7 +1045,8 @@ function verifySqliteSnapshot(
     }
 
     for (const [tableName, requiredCols] of requiredColumnsByTable.entries()) {
-      const colRows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>;
+      // Use PRAGMA table_xinfo (not table_info) so VIRTUAL/STORED generated columns and hidden columns are inspected too.
+      const colRows = db.prepare(`PRAGMA table_xinfo("${tableName}")`).all() as Array<{ name: string }>;
       const existingCols = new Set(colRows.map((c) => c.name));
       const missingCols = Array.from(requiredCols).filter((col) => !existingCols.has(col));
       if (missingCols.length > 0) {

@@ -1842,4 +1842,125 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     expect(existsSync(`${realTarget}-wal`)).toBe(false);
     expect(existsSync(`${realTarget}-shm`)).toBe(false);
   });
+
+  // Review Round 4 Regression #1 (Blocker 1):
+  // Relative symlink inside a symlinked directory (`linked-dir -> tree/nested`, `linked-dir/alias.db -> ../real.db`)
+  // resolves relative to the REAL parent (`tree/nested`), so `tree/real.db-wal` MUST be rejected as SAME_FILE_PATH.
+  it("rejects restoring when a relative symlink inside a symlinked parent resolves to the source backup's -wal sibling", async () => {
+    const dir = createTempDir();
+    const treeDir = join(dir, "tree");
+    const nestedDir = join(treeDir, "nested");
+    mkdirSync(nestedDir, { recursive: true, mode: 0o700 });
+
+    const realDbPath = join(treeDir, "real.db");
+    await seedTwoAccountLedger(realDbPath);
+
+    const linkedDir = join(dir, "linked-dir");
+    symlinkSync(nestedDir, linkedDir);
+    const aliasDbPath = join(linkedDir, "alias.db");
+    symlinkSync("../real.db", aliasDbPath);
+
+    const validBackup = await backupLedger(realDbPath, {
+      backupDir: join(dir, "backups"),
+      reason: "relative-symlink-parent-wal",
+      now: () => inst("2026-06-19T01:00:00.000Z"),
+    });
+
+    const realWalPath = `${realDbPath}-wal`;
+    copyFileSync(validBackup.backupPath, realWalPath);
+    copyFileSync(validBackup.metaPath, `${realWalPath}.meta.json`);
+    const sourceBytesBefore = readFileSync(realWalPath);
+
+    await expect(restoreLedger(realWalPath, aliasDbPath)).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+
+    expect(existsSync(realWalPath)).toBe(true);
+    expect(readFileSync(realWalPath).equals(sourceBytesBefore)).toBe(true);
+  });
+
+  // Review Round 4 Regression #2 (Blocker 2):
+  // On case-insensitive macOS/Windows volumes, `screenshotsDir=screenshots` and `backupDir=Screenshots/account-2`
+  // must be rejected pre-flight as overlapping directories so account 2's screenshots are never deleted.
+  it("rejects overlapping backupDir and screenshotsDir regardless of path casing on case-insensitive volumes", async () => {
+    if (process.platform !== "darwin" && process.platform !== "win32") {
+      return;
+    }
+    const dir = createTempDir();
+    const dbPath = join(dir, "case-overlap.db");
+    const screenshotsDir = join(dir, "screenshots");
+    const seeded = await seedTwoAccountLedger(dbPath);
+    const otherAccDir = join(screenshotsDir, `account-${seeded.keepAccountId}`);
+    const otherShot = join(otherAccDir, "draft.png");
+    mkdirSync(otherAccDir, { recursive: true, mode: 0o700 });
+    writeFileSync(otherShot, "KEEP_CASE_INSENSITIVE", { mode: 0o600 });
+
+    const casedBackupDir = join(dir, "Screenshots", `account-${seeded.keepAccountId}`);
+    await expect(
+      purgeAccount(dbPath, seeded.targetAccountId, {
+        backupDir: casedBackupDir,
+        screenshotsDir,
+        now: () => inst("2026-06-19T02:00:00.000Z"),
+      }),
+    ).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_BACKUP_DIR",
+    });
+
+    expect(existsSync(otherShot)).toBe(true);
+    expect(readFileSync(otherShot, "utf8")).toBe("KEEP_CASE_INSENSITIVE");
+    const reader = openLedgerReader(dbPath);
+    try {
+      expect(reader.prepare("SELECT COUNT(*) AS c FROM account").get()).toEqual({ c: 2 });
+    } finally {
+      reader.close();
+    }
+  });
+
+  // Review Round 4 Regression #3 (Important 1):
+  // PRAGMA table_xinfo rejects extra VIRTUAL generated columns on business tables AND extra columns on schema_migration with INVALID_TABLE_SCHEMA.
+  it("rejects restoring snapshots with extra VIRTUAL generated columns or extra schema_migration columns", async () => {
+    const dir = createTempDir();
+    const sourceDb = join(dir, "xinfo-source.db");
+    await seedTwoAccountLedger(sourceDb);
+
+    // 3a. Extra VIRTUAL generated column on `setting`
+    const genColBackup = join(dir, "gen-col-backup.db");
+    const snap1 = await backupLedger(sourceDb, {
+      backupPath: genColBackup,
+      reason: "xinfo-gen-col",
+      now: () => inst("2026-06-19T03:00:00.000Z"),
+    });
+    rmSync(snap1.metaPath, { force: true });
+    const mut1 = new DatabaseSync(genColBackup);
+    try {
+      mut1.exec("ALTER TABLE setting ADD COLUMN extra TEXT GENERATED ALWAYS AS ('generated') VIRTUAL NOT NULL;");
+    } finally {
+      mut1.close();
+    }
+    await expect(restoreLedger(genColBackup, join(dir, "target-gen.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_TABLE_SCHEMA",
+    });
+
+    // 3b. Extra column on `schema_migration`
+    const migColBackup = join(dir, "mig-col-backup.db");
+    const snap2 = await backupLedger(sourceDb, {
+      backupPath: migColBackup,
+      reason: "xinfo-mig-col",
+      now: () => inst("2026-06-19T03:01:00.000Z"),
+    });
+    rmSync(snap2.metaPath, { force: true });
+    const mut2 = new DatabaseSync(migColBackup);
+    try {
+      mut2.exec("ALTER TABLE schema_migration ADD COLUMN extra TEXT NOT NULL DEFAULT '';");
+    } finally {
+      mut2.close();
+    }
+    await expect(restoreLedger(migColBackup, join(dir, "target-mig.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_TABLE_SCHEMA",
+    });
+  });
 });
