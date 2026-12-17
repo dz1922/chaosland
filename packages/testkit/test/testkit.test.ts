@@ -69,6 +69,21 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: [{ fullName: "v1AppendOnly", state: "passed" }],
     },
     {
+      relativeModuleId: "packages/ledger/test/calendar.test.ts",
+      ok: true,
+      tests: [{ fullName: "calendar", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/ledger/test/v3-gaps-and-staleness.test.ts",
+      ok: true,
+      tests: [{ fullName: "v3GapsAndStaleness", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
+      ok: true,
+      tests: [{ fullName: "v4Bitemporal", state: "passed" }],
+    },
+    {
       relativeModuleId: "packages/testkit/test/v1-v2.stub.test.ts",
       ok: true,
       tests: [{ fullName: V2_STUB_TEST_NAME, state: "skipped" }],
@@ -114,14 +129,18 @@ describe("check reporter evaluation and formatting", () => {
       ["P1-MIGRATE", "PASS", "CI"],
       ["V1", "PASS", "CI"],
       ["V2", "STUB", "CI"],
+      ["V3", "PASS", "CI"],
+      ["V4", "PASS", "CI"],
     ]);
 
     const table = formatCheckTable(clean.rows);
     expect(table).toContain("检查编号");
     expect(table).toContain("P0-DB");
     expect(table).toContain("V1");
+    expect(table).toContain("V3");
+    expect(table).toContain("V4");
     expect(table).toContain("STUB");
-    expect(table).toContain("汇总：PASS 7 | FAIL 0 | STUB 1");
+    expect(table).toContain("汇总：PASS 9 | FAIL 0 | STUB 1");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
