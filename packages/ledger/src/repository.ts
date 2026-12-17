@@ -762,7 +762,10 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
 
     insertPriceFetch(input) {
       const at = assertInstant(input.at, "price_fetch.at");
-      const recordedAt = input.recordedAt !== undefined ? assertInstant(input.recordedAt, "price_fetch.recordedAt") : at;
+      const recordedAt =
+        input.recordedAt !== undefined
+          ? assertInstant(input.recordedAt, "price_fetch.recordedAt")
+          : (new Date().toISOString() as Instant);
       const runId = input.runId ?? null;
       if (input.outcome.status === "ok") {
         if (!Number.isSafeInteger(input.outcome.got) || input.outcome.got < 0) {

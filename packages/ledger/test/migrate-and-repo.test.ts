@@ -180,11 +180,18 @@ describe("ledger migrations", () => {
         db.prepare("SELECT checksum FROM schema_migration WHERE version = 1").get() as { checksum: string }
       ).checksum;
 
-      // Seed v1 rows before v2 exists
+      // Seed v1 rows before v2 exists (including valid v1 whitespace-only label/name that pass v1 CHECK length(...) > 0)
       const instId = Number(
         db
           .prepare(
             "INSERT INTO instrument (class, symbol, venue, market, currency, name) VALUES ('equity', 'AAPL', 'XNAS', 'US', 'USD', 'Apple Inc.')",
+          )
+          .run().lastInsertRowid,
+      );
+      const whitespaceInstId = Number(
+        db
+          .prepare(
+            "INSERT INTO instrument (class, symbol, venue, market, currency, name) VALUES ('equity', 'SPACE', 'XNAS', 'US', 'USD', ' ')",
           )
           .run().lastInsertRowid,
       );
@@ -193,6 +200,11 @@ describe("ledger migrations", () => {
           .prepare(
             "INSERT INTO account (source_kind, label, created_at) VALUES ('manual', 'Core Manual', '2026-12-01T01:00:00.000Z')",
           )
+          .run().lastInsertRowid,
+      );
+      const whitespaceAcctId = Number(
+        db
+          .prepare("INSERT INTO account (source_kind, label, created_at) VALUES ('manual', ' ', '2026-12-01T01:00:00.000Z')")
           .run().lastInsertRowid,
       );
       db.prepare(
@@ -206,6 +218,12 @@ describe("ledger migrations", () => {
       });
       expect(upgraded.appliedVersions).toEqual([2]);
       expect(upgraded.currentVersion).toBe(2);
+      expect(
+        db.prepare("SELECT label FROM account_label_history WHERE account_id = ?").get(whitespaceAcctId) as { label: string },
+      ).toEqual({ label: " " });
+      expect(
+        db.prepare("SELECT name FROM instrument_name_history WHERE instrument_id = ?").get(whitespaceInstId) as { name: string },
+      ).toEqual({ name: " " });
 
       // v1 checksum is strictly untouched
       const v1ChecksumAfter = (
@@ -227,11 +245,15 @@ describe("ledger migrations", () => {
       });
 
       // Backfilled account_label_history and instrument_name_history
-      expect(db.prepare("SELECT account_id, recorded_at, label FROM account_label_history").all()).toEqual([
+      expect(db.prepare("SELECT account_id, recorded_at, label FROM account_label_history ORDER BY account_id").all()).toEqual([
         { account_id: acctId, recorded_at: "2026-12-01T01:00:00.000Z", label: "Core Manual" },
+        { account_id: whitespaceAcctId, recorded_at: "2026-12-01T01:00:00.000Z", label: " " },
       ]);
-      expect(db.prepare("SELECT instrument_id, recorded_at, name FROM instrument_name_history").all()).toEqual([
+      expect(
+        db.prepare("SELECT instrument_id, recorded_at, name FROM instrument_name_history ORDER BY instrument_id").all(),
+      ).toEqual([
         { instrument_id: instId, recorded_at: "0000-01-01T00:00:00.000Z", name: "Apple Inc." },
+        { instrument_id: whitespaceInstId, recorded_at: "0000-01-01T00:00:00.000Z", name: " " },
       ]);
     } finally {
       db.close();

@@ -6,7 +6,6 @@ import {
   type Decimal,
   type Instant,
   type Money,
-  mulDecimal,
   parseCurrency,
   parseInstant,
   type SafeError,
@@ -226,7 +225,7 @@ export type Gap =
       readonly accountId: AccountId;
       readonly slot: string;
       readonly runId: RunId | null;
-      readonly reason: "run-missed" | "run-failed" | "capture-failed" | "no-run";
+      readonly reason: "run-missed" | "run-failed" | "capture-failed" | "no-run" | "missing-account-capture";
     }
   | {
       readonly kind: "capture-old";
@@ -477,6 +476,22 @@ function decimalToRational(value: Decimal): BigRational {
   const digits = BigInt(intPart + fracPart);
   const den = 10n ** BigInt(fracPart.length);
   return normalizeRational(negative ? -digits : digits, den);
+}
+
+const ZERO_RATIONAL: BigRational = { num: 0n, den: 1n };
+
+function addRational(a: BigRational, b: BigRational): BigRational {
+  if (a.num === 0n) return b;
+  if (b.num === 0n) return a;
+  return normalizeRational(a.num * b.den + b.num * a.den, a.den * b.den);
+}
+
+function sumRationals(values: readonly BigRational[]): BigRational {
+  let acc = ZERO_RATIONAL;
+  for (const v of values) {
+    acc = addRational(acc, v);
+  }
+  return acc;
 }
 
 function mulRational(a: BigRational, b: BigRational): BigRational {
@@ -1011,29 +1026,6 @@ function foldAccountCaptures(
   return folded.sort(compareCapturesDesc);
 }
 
-function convertUsdToDisplay(usd: Usd, displayCurrency: Currency, displayFxRate: Decimal | null): Money | null {
-  if (displayCurrency === USD_CURRENCY) {
-    return { amount: usd, currency: USD_CURRENCY };
-  }
-  if (displayFxRate === null || compareDecimal(displayFxRate, ZERO_DECIMAL) <= 0) {
-    return null;
-  }
-  const amount = rationalToDecimal(divRational(decimalToRational(usd), decimalToRational(displayFxRate)));
-  return { amount, currency: displayCurrency };
-}
-
-function computePositionDisplay(
-  localValue: Money,
-  posUsd: Usd,
-  displayCurrency: Currency,
-  displayFxRate: Decimal | null,
-): Money | null {
-  if (localValue.currency === displayCurrency) {
-    return localValue;
-  }
-  return convertUsdToDisplay(posUsd, displayCurrency, displayFxRate);
-}
-
 function gapSortKey(gap: Gap): string {
   switch (gap.kind) {
     case "never-captured":
@@ -1114,6 +1106,25 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           resolvedAccountLabels.set(row.account_id, row.label);
         }
       }
+      // If an account has no history row <= knownAt, fall back to its earliest immutable history row
+      // (never to mutable account.label, so subsequent renames cannot alter a locked ViewKey).
+      const missingLabelIds = acctIds.filter((id) => !resolvedAccountLabels.has(id));
+      if (missingLabelIds.length > 0) {
+        const missingPh = makePlaceholders(missingLabelIds.length);
+        const earliestRows = db
+          .prepare(
+            `SELECT account_id, recorded_at, label
+             FROM account_label_history
+             WHERE account_id IN (${missingPh})
+             ORDER BY account_id ASC, recorded_at ASC`,
+          )
+          .all(...missingLabelIds) as Array<{ account_id: number; recorded_at: string; label: string }>;
+        for (const row of earliestRows) {
+          if (!resolvedAccountLabels.has(row.account_id)) {
+            resolvedAccountLabels.set(row.account_id, row.label);
+          }
+        }
+      }
     }
     for (const acct of visibleAccounts) {
       if (!resolvedAccountLabels.has(acct.id)) {
@@ -1154,7 +1165,11 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
   // Inspect scheduled/catch-up runs for targetSlot (bitemporal)
   let slotDRunOutcome:
     | { readonly kind: "in-progress" }
-    | { readonly kind: "missed"; readonly runId: RunId | null; readonly reason: "run-missed" | "run-failed" | "no-run" } = {
+    | {
+        readonly kind: "missed";
+        readonly runId: RunId | null;
+        readonly reason: "run-missed" | "run-failed" | "no-run" | "missing-account-capture";
+      } = {
     kind: "missed",
     runId: null,
     reason: "no-run",
@@ -1169,6 +1184,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     const missedRun = states.find((s) => s.state === "missed");
     const failedRun = states.find((s) => s.state === "failed" || s.state === "abandoned");
     const runningRun = states.find((s) => s.state === "running");
+    const succeededRun = states.find((s) => s.state === "succeeded");
 
     if (missedRun) {
       slotDRunOutcome = { kind: "missed", runId: missedRun.run.id, reason: "run-missed" };
@@ -1176,6 +1192,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       slotDRunOutcome = { kind: "missed", runId: failedRun.run.id, reason: "run-failed" };
     } else if (runningRun) {
       slotDRunOutcome = { kind: "in-progress" };
+    } else if (succeededRun) {
+      slotDRunOutcome = { kind: "missed", runId: succeededRun.run.id, reason: "missing-account-capture" };
     } else {
       slotDRunOutcome = { kind: "missed", runId: null, reason: "no-run" };
     }
@@ -1491,16 +1509,34 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
 
       if (pre.dataCapture.status === "partial") {
         for (const missingEntry of pre.dataCapture.missing) {
-          // A candidate donor is valid ONLY if it was not itself missing that bucket AND actually contains lines for that bucket
-          // (never fabricate 0 for a bucket never observed in any historical capture).
-          const donor =
-            pre.olderPartialCandidates.find((c) => {
-              if (c.status === "partial" && c.missing.some((m) => m.bucket === missingEntry.bucket)) {
-                return false;
+          // Find the latest historical capture that was NOT missing this bucket.
+          // - If it contains lines for the bucket, carry forward from it.
+          // - If it has 0 lines for the bucket, check whether ANY older historical capture ever observed this bucket:
+          //   * If yes, the latest non-missing capture represents an intentional liquidation (carry forward its 0 lines,
+          //     never jumping past it to resurrect a liquidated position!).
+          //   * If never observed in history, we have no evidence of empty vs unobserved -> donor = null (incomplete).
+          const latestNonMissing =
+            pre.olderPartialCandidates.find(
+              (c) => !(c.status === "partial" && c.missing.some((m) => m.bucket === missingEntry.bucket)),
+            ) ?? null;
+
+          let donor: FoldedCapture | null = null;
+          if (latestNonMissing !== null) {
+            const latestLines = linesByCapture.get(latestNonMissing.id) ?? [];
+            if (latestLines.some((l) => l.bucket === missingEntry.bucket)) {
+              donor = latestNonMissing;
+            } else {
+              const bucketEverObserved = pre.olderPartialCandidates.some((c) => {
+                if (c.status === "partial" && c.missing.some((m) => m.bucket === missingEntry.bucket)) {
+                  return false;
+                }
+                return (linesByCapture.get(c.id) ?? []).some((l) => l.bucket === missingEntry.bucket);
+              });
+              if (bucketEverObserved) {
+                donor = latestNonMissing;
               }
-              const candLines = linesByCapture.get(c.id) ?? [];
-              return candLines.some((l) => l.bucket === missingEntry.bucket);
-            }) ?? null;
+            }
+          }
 
           partialBucketSources.set(missingEntry.bucket, donor);
           gaps.push({
@@ -1677,6 +1713,25 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           resolvedInstrumentNames.set(row.instrument_id, row.name);
         }
       }
+      // If an instrument has no history row <= knownAt, fall back to its earliest immutable history row
+      // (never to mutable instrument.name, so subsequent renames cannot alter a locked ViewKey).
+      const missingInstIds = allInstIds.filter((id) => !resolvedInstrumentNames.has(id));
+      if (missingInstIds.length > 0) {
+        const missingPh = makePlaceholders(missingInstIds.length);
+        const earliestRows = db
+          .prepare(
+            `SELECT instrument_id, recorded_at, name
+             FROM instrument_name_history
+             WHERE instrument_id IN (${missingPh})
+             ORDER BY instrument_id ASC, recorded_at ASC`,
+          )
+          .all(...missingInstIds) as Array<{ instrument_id: number; recorded_at: string; name: string }>;
+        for (const row of earliestRows) {
+          if (!resolvedInstrumentNames.has(row.instrument_id)) {
+            resolvedInstrumentNames.set(row.instrument_id, row.name);
+          }
+        }
+      }
     }
     for (const [id, inst] of instrumentById) {
       if (!resolvedInstrumentNames.has(id)) {
@@ -1768,7 +1823,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     return series.length > 0 ? (series[series.length - 1] ?? null) : null;
   }
 
-  // 9. Batch-load bitemporal price_fetch rows: COALESCE(recorded_at, at) <= knownAt AND at <= cutoff
+  // 9. Batch-load bitemporal price_fetch rows: recorded_at <= knownAt AND at <= cutoff
   type FailedFetchEntry = {
     readonly id: PriceFetchId;
     readonly connectorId: number;
@@ -1789,7 +1844,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       knownAt !== null
         ? `SELECT id, connector_id, at, recorded_at, status, error_json, wanted_json, got_instruments_json
            FROM price_fetch
-           WHERE at <= ? AND COALESCE(recorded_at, at) <= ?
+           WHERE at <= ? AND recorded_at <= ?
            ORDER BY at DESC, id DESC`
         : `SELECT id, connector_id, at, recorded_at, status, error_json, wanted_json, got_instruments_json
            FROM price_fetch
@@ -1828,13 +1883,16 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     if (!latestFailed) return false;
 
     const rawPoints = rawPricesByInstrument.get(instrumentId) ?? [];
+    const latestMarketPrice = selectLatestMarketPrice(instrumentId);
 
-    // 1) Recovered if any visible price_point for this instrument was recorded AFTER failedFetch.at
-    const recoveredByPricePoint = rawPoints.some((pp) => pp.recorded_at > latestFailed.at);
-    if (recoveredByPricePoint) return false;
+    // 1) Recovered if the effective latest market price itself was recorded AFTER failedFetch.at.
+    //    Backfilling an older historical price (asOf < latestMarketPrice.asOf) does NOT clear a current fetch failure.
+    const recoveredByLatestPrice = latestMarketPrice !== null && latestMarketPrice.recordedAt > latestFailed.at;
+    if (recoveredByLatestPrice) return false;
 
     // 2) Recovered if a newer visible ok price_fetch explicitly includes this instrument in got_instruments_json,
-    // or (for legacy rows without got_instruments_json) a same-connector ok fetch at/after failure with a matching price_point recorded_at >= okFetch.at
+    //    or (for legacy rows without got_instruments_json) a same-connector ok fetch at/after failure that recorded
+    //    a point at/after the latest effective asOf (not an ancient backfill).
     const recoveredByOkFetch = okFetches.some((okFetch) => {
       const isAfterFailure = okFetch.at > latestFailed.at || (okFetch.at === latestFailed.at && okFetch.id > latestFailed.id);
       if (!isAfterFailure) return false;
@@ -1842,7 +1900,12 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         return okFetch.gotInstruments.includes(instrumentId);
       }
       if (okFetch.connectorId !== latestFailed.connectorId) return false;
-      return rawPoints.some((pp) => pp.connector_id === okFetch.connectorId && pp.recorded_at >= okFetch.at);
+      return rawPoints.some(
+        (pp) =>
+          pp.connector_id === okFetch.connectorId &&
+          pp.recorded_at >= okFetch.at &&
+          (latestMarketPrice === null || pp.as_of >= latestMarketPrice.asOf),
+      );
     });
     if (recoveredByOkFetch) return false;
 
@@ -1944,10 +2007,16 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     }
 
     if (!best) {
+      let visibleCandidateId: InstrumentId | null = null;
       for (const cashInst of candidates) {
-        checkPriceFetchFailure(cashInst.id);
+        const hasVisibleFetchFail = checkPriceFetchFailure(cashInst.id);
+        if (visibleCandidateId === null && (heldInstrumentIds.has(cashInst.id) || hasVisibleFetchFail)) {
+          visibleCandidateId = cashInst.id;
+        }
       }
-      recordMissingFx(currency, candidates[0]?.id ?? null, reason);
+      // Only attribute missing-fx to a cash instrument that has visible facts in this (cutoff, knownAt) view;
+      // otherwise leave instrumentId = null so a later unquoted cash instrument cannot mutate a locked ViewKey.
+      recordMissingFx(currency, visibleCandidateId, reason);
       return { ok: false };
     }
 
@@ -2000,37 +2069,62 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     }
 
     for (const [instId, instRows] of groupedByInst) {
-      // Step 1: Collapse restatements per (effective_date, connector_id) -> latest recorded_at DESC, id DESC
-      const byDateConnector = new Map<string, CorporateActionRow>();
+      // Step 1: Collapse restatements per (effective_date, connector_id, kind) -> latest recorded_at DESC, id DESC.
+      // Preserves distinct independent events from the SAME connector on the same day (e.g. 2:1 split + 3:2 stock-dividend).
+      const byDateConnectorKind = new Map<string, CorporateActionRow>();
       for (const row of instRows) {
-        const k = `${row.effective_date}|${row.connector_id}`;
-        const prev = byDateConnector.get(k);
+        const k = `${row.effective_date}|${row.connector_id}|${row.kind}`;
+        const prev = byDateConnectorKind.get(k);
         if (!prev || row.recorded_at > prev.recorded_at || (row.recorded_at === prev.recorded_at && row.id > prev.id)) {
-          byDateConnector.set(k, row);
+          byDateConnectorKind.set(k, row);
         }
       }
 
-      // Step 2: Merge economic event per effective_date across all connectors & kinds:
-      // lowest connectorCapabilityRank ASC -> latest recorded_at DESC -> id DESC
-      const bestByDate = new Map<string, CorporateActionRow>();
-      for (const row of byDateConnector.values()) {
-        const prev = bestByDate.get(row.effective_date);
-        if (!prev) {
-          bestByDate.set(row.effective_date, row);
-          continue;
+      // Step 2: Across different connectors reporting the same effective_date (e.g. one says split, another says stock-dividend),
+      // pick the single highest-priority connector for that date (connectorCapabilityRank ASC -> latest recorded_at DESC -> connector_id ASC)
+      // and retain all deduplicated actions from that winning connector on that date.
+      const rowsByDate = new Map<string, CorporateActionRow[]>();
+      for (const row of byDateConnectorKind.values()) {
+        const list = rowsByDate.get(row.effective_date);
+        if (list) list.push(row);
+        else rowsByDate.set(row.effective_date, [row]);
+      }
+
+      const selected: CorporateActionRow[] = [];
+      for (const dateRows of rowsByDate.values()) {
+        const byConnector = new Map<number, CorporateActionRow[]>();
+        for (const row of dateRows) {
+          const list = byConnector.get(row.connector_id);
+          if (list) list.push(row);
+          else byConnector.set(row.connector_id, [row]);
         }
-        const rowRank = getConnectorRank(row.connector_id, rankConfig);
-        const prevRank = getConnectorRank(prev.connector_id, rankConfig);
-        if (
-          rowRank < prevRank ||
-          (rowRank === prevRank &&
-            (row.recorded_at > prev.recorded_at || (row.recorded_at === prev.recorded_at && row.id > prev.id)))
-        ) {
-          bestByDate.set(row.effective_date, row);
+
+        let winningConnectorId: number | null = null;
+        let winningRank = Number.POSITIVE_INFINITY;
+        let winningLatestRecordedAt = "";
+        for (const [connId, connRows] of byConnector) {
+          const rank = getConnectorRank(connId, rankConfig);
+          let latestRec = "";
+          for (const r of connRows) {
+            if (r.recorded_at > latestRec) latestRec = r.recorded_at;
+          }
+          if (
+            winningConnectorId === null ||
+            rank < winningRank ||
+            (rank === winningRank &&
+              (latestRec > winningLatestRecordedAt || (latestRec === winningLatestRecordedAt && connId < winningConnectorId)))
+          ) {
+            winningConnectorId = connId;
+            winningRank = rank;
+            winningLatestRecordedAt = latestRec;
+          }
+        }
+        if (winningConnectorId !== null) {
+          selected.push(...(byConnector.get(winningConnectorId) ?? []));
         }
       }
 
-      const sorted = Array.from(bestByDate.values()).sort((a, b) => {
+      const sorted = selected.sort((a, b) => {
         const dateDiff = compareStrings(a.effective_date, b.effective_date);
         if (dateDiff !== 0) return dateDiff;
         return a.id - b.id;
@@ -2108,13 +2202,40 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
   }
 
   // 12. Value every effective position line and build account summaries
+  type ExactPositionRationals = {
+    readonly qtyRat: BigRational;
+    readonly usdRat: BigRational | null;
+    readonly displayRat: BigRational | null;
+  };
+  const displayFxRateRat: BigRational | null = displayFxRate !== null ? decimalToRational(displayFxRate) : null;
+  const computeDisplayRational = (
+    localValRat: BigRational,
+    localCurrency: Currency,
+    usdRat: BigRational,
+  ): { readonly rat: BigRational; readonly money: Money } | null => {
+    if (localCurrency === policy.display) {
+      return { rat: localValRat, money: { amount: rationalToDecimal(localValRat), currency: policy.display } };
+    }
+    if (policy.display === USD_CURRENCY) {
+      return { rat: usdRat, money: { amount: rationalToDecimal(usdRat), currency: USD_CURRENCY } };
+    }
+    if (displayFxRateRat === null) {
+      return null;
+    }
+    const rat = divRational(usdRat, displayFxRateRat);
+    return { rat, money: { amount: rationalToDecimal(rat), currency: policy.display } };
+  };
+
   const allPositions: PositionValuation[] = [];
+  const exactRationalsByPos = new Map<PositionValuation, ExactPositionRationals>();
   const accountSummaries: AccountHoldingsSummary[] = [];
+  const allAccountUsdRats: BigRational[] = [];
+  const allAccountDisplayRats: BigRational[] = [];
 
   for (const sel of accountSelections) {
     const items = effectiveLinesByAccount.get(sel.account.id) ?? [];
-    const accountUsdAmounts: Decimal[] = [];
-    const accountDisplayAmounts: Decimal[] = [];
+    const accountUsdRats: BigRational[] = [];
+    const accountDisplayRats: BigRational[] = [];
     let allPricedHaveDisplay = true;
     let accountIncomplete = sel.accountIncomplete;
 
@@ -2127,6 +2248,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
 
       const rawQty = line.qty;
       const rawQtyRat = decimalToRational(rawQty);
+      let adjustedQtyRat = rawQtyRat;
       let adjustedQty = rawQty;
       let priceRebasedForCorporateAction = false;
       const adjustments: CorporateActionAdjustment[] = [];
@@ -2176,7 +2298,9 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           why: "unbound-alias",
         };
         let posUsd: Usd | null = null;
+        let posUsdRat: BigRational | null = null;
         let posDisplay: Money | null = null;
+        let posDisplayRat: BigRational | null = null;
         let valuationSource: ValuationSource | null = null;
 
         const hasReported = line.rep_value_amount !== null || line.rep_price_amount !== null;
@@ -2195,13 +2319,14 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               });
             }
           } else {
-            const localValue: Money =
+            const localValRat =
               line.rep_value_amount !== null && line.rep_value_ccy !== null
-                ? { amount: line.rep_value_amount, currency: line.rep_value_ccy }
-                : {
-                    amount: mulDecimal(rawQty, line.rep_price_amount as Decimal),
-                    currency: line.rep_price_ccy as Currency,
-                  };
+                ? decimalToRational(line.rep_value_amount)
+                : mulRational(rawQtyRat, decimalToRational(line.rep_price_amount as Decimal));
+            const localCurrency = (
+              line.rep_value_amount !== null && line.rep_value_ccy !== null ? line.rep_value_ccy : line.rep_price_ccy
+            ) as Currency;
+            const localValue: Money = { amount: rationalToDecimal(localValRat), currency: localCurrency };
             const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
             if (!fx.ok) {
               valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
@@ -2210,14 +2335,17 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
                 accountIncomplete = true;
                 viewIncomplete = true;
               }
-              posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-              posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
-              if (posDisplay === null) {
+              posUsdRat = mulRational(localValRat, decimalToRational(fx.rate));
+              posUsd = asUsd(rationalToDecimal(posUsdRat));
+              const disp = computeDisplayRational(localValRat, localValue.currency, posUsdRat);
+              if (disp === null) {
                 allPricedHaveDisplay = false;
                 accountIncomplete = true;
                 viewIncomplete = true;
               } else {
-                accountDisplayAmounts.push(posDisplay.amount);
+                posDisplay = disp.money;
+                posDisplayRat = disp.rat;
+                accountDisplayRats.push(disp.rat);
               }
               valuationSource = "reported";
               valuation = {
@@ -2231,12 +2359,12 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
                 display: posDisplay,
                 stale: fx.stale,
               };
-              accountUsdAmounts.push(posUsd);
+              accountUsdRats.push(posUsdRat);
             }
           }
         }
 
-        allPositions.push({
+        const posEntry: PositionValuation = {
           accountId: sel.account.id,
           captureId: lineCapture.id,
           lineNo: line.line_no,
@@ -2260,7 +2388,9 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           valuation,
           usd: posUsd,
           display: posDisplay,
-        });
+        };
+        allPositions.push(posEntry);
+        exactRationalsByPos.set(posEntry, { qtyRat: adjustedQtyRat, usdRat: posUsdRat, displayRat: posDisplayRat });
         continue;
       }
 
@@ -2293,19 +2423,23 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           }
         }
         if (adjustments.length > 0) {
-          adjustedQty = rationalToDecimal(mulRational(rawQtyRat, cumFactor));
+          adjustedQtyRat = mulRational(rawQtyRat, cumFactor);
+          adjustedQty = rationalToDecimal(adjustedQtyRat);
         }
       }
 
       let valuation: PositionValuationDetail;
       let posUsd: Usd | null = null;
+      let posUsdRat: BigRational | null = null;
       let posDisplay: Money | null = null;
+      let posDisplayRat: BigRational | null = null;
       let valuationSource: ValuationSource | null = null;
 
       if (instrument.class === "cash") {
         // Cash branch: prefer same-day reportedValue when sourceAsOf is fresh (04 §7 / §8-L)
         const hasCashReportedValue = line.rep_value_amount !== null && line.rep_value_ccy !== null;
         if (isSameDay && hasCashReportedValue && reportedSourceFresh) {
+          const localValRat = decimalToRational(line.rep_value_amount as Decimal);
           const localValue: Money = {
             amount: line.rep_value_amount as Decimal,
             currency: line.rep_value_ccy as Currency,
@@ -2321,14 +2455,17 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               accountIncomplete = true;
               viewIncomplete = true;
             }
-            posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-            posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
-            if (posDisplay === null) {
+            posUsdRat = mulRational(localValRat, decimalToRational(fx.rate));
+            posUsd = asUsd(rationalToDecimal(posUsdRat));
+            const disp = computeDisplayRational(localValRat, localValue.currency, posUsdRat);
+            if (disp === null) {
               allPricedHaveDisplay = false;
               accountIncomplete = true;
               viewIncomplete = true;
             } else {
-              accountDisplayAmounts.push(posDisplay.amount);
+              posDisplay = disp.money;
+              posDisplayRat = disp.rat;
+              accountDisplayRats.push(disp.rat);
             }
             valuationSource = "reported";
             valuation = {
@@ -2342,18 +2479,21 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               display: posDisplay,
               stale: fx.stale,
             };
-            accountUsdAmounts.push(posUsd);
+            accountUsdRats.push(posUsdRat);
           }
         } else if (instrument.currency === USD_CURRENCY) {
           const localValue: Money = { amount: adjustedQty, currency: USD_CURRENCY };
+          posUsdRat = adjustedQtyRat;
           posUsd = asUsd(adjustedQty);
-          posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
-          if (posDisplay === null) {
+          const disp = computeDisplayRational(adjustedQtyRat, USD_CURRENCY, posUsdRat);
+          if (disp === null) {
             allPricedHaveDisplay = false;
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
-            accountDisplayAmounts.push(posDisplay.amount);
+            posDisplay = disp.money;
+            posDisplayRat = disp.rat;
+            accountDisplayRats.push(disp.rat);
           }
           valuationSource = "market";
           valuation = {
@@ -2367,7 +2507,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             stale: false,
             priceRebasedForCorporateAction: false,
           };
-          accountUsdAmounts.push(posUsd);
+          accountUsdRats.push(posUsdRat);
         } else {
           // Non-USD cash falls back to shared anti-shadowing FX selector
           const fx = resolveFxToUsd(instrument.currency, "cash-to-usd");
@@ -2382,14 +2522,17 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               viewIncomplete = true;
             }
             const localValue: Money = { amount: adjustedQty, currency: instrument.currency };
-            posUsd = asUsd(mulDecimal(adjustedQty, fx.rate));
-            posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
-            if (posDisplay === null) {
+            posUsdRat = mulRational(adjustedQtyRat, decimalToRational(fx.rate));
+            posUsd = asUsd(rationalToDecimal(posUsdRat));
+            const disp = computeDisplayRational(adjustedQtyRat, instrument.currency, posUsdRat);
+            if (disp === null) {
               allPricedHaveDisplay = false;
               accountIncomplete = true;
               viewIncomplete = true;
             } else {
-              accountDisplayAmounts.push(posDisplay.amount);
+              posDisplay = disp.money;
+              posDisplayRat = disp.rat;
+              accountDisplayRats.push(disp.rat);
             }
             valuationSource = "market";
             valuation = {
@@ -2403,7 +2546,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               stale: fx.stale,
               priceRebasedForCorporateAction: false,
             };
-            accountUsdAmounts.push(posUsd);
+            accountUsdRats.push(posUsdRat);
           }
         }
       } else {
@@ -2435,13 +2578,14 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         if (useReported) {
           // Same-day reportedValue is used directly (never multiplied by split ratio);
           // same-day reportedPrice is multiplied by rawQty at capture time (never post-split adjustedQty).
-          const localValue: Money =
+          const localValRat =
             line.rep_value_amount !== null && line.rep_value_ccy !== null
-              ? { amount: line.rep_value_amount, currency: line.rep_value_ccy }
-              : {
-                  amount: mulDecimal(rawQty, line.rep_price_amount as Decimal),
-                  currency: line.rep_price_ccy as Currency,
-                };
+              ? decimalToRational(line.rep_value_amount)
+              : mulRational(rawQtyRat, decimalToRational(line.rep_price_amount as Decimal));
+          const localCurrency = (
+            line.rep_value_amount !== null && line.rep_value_ccy !== null ? line.rep_value_ccy : line.rep_price_ccy
+          ) as Currency;
+          const localValue: Money = { amount: rationalToDecimal(localValRat), currency: localCurrency };
           const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
           if (!fx.ok) {
             valuationSource = "reported";
@@ -2453,14 +2597,17 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               accountIncomplete = true;
               viewIncomplete = true;
             }
-            posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-            posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
-            if (posDisplay === null) {
+            posUsdRat = mulRational(localValRat, decimalToRational(fx.rate));
+            posUsd = asUsd(rationalToDecimal(posUsdRat));
+            const disp = computeDisplayRational(localValRat, localValue.currency, posUsdRat);
+            if (disp === null) {
               allPricedHaveDisplay = false;
               accountIncomplete = true;
               viewIncomplete = true;
             } else {
-              accountDisplayAmounts.push(posDisplay.amount);
+              posDisplay = disp.money;
+              posDisplayRat = disp.rat;
+              accountDisplayRats.push(disp.rat);
             }
             valuationSource = "reported";
             valuation = {
@@ -2474,7 +2621,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               display: posDisplay,
               stale: fx.stale,
             };
-            accountUsdAmounts.push(posUsd);
+            accountUsdRats.push(posUsdRat);
           }
         } else {
           // Market price valuation with priceMarketDate-aligned quantity (never multiply post-split qty by pre-split price)
@@ -2526,9 +2673,9 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               );
             }
 
-            const localAmount = rationalToDecimal(mulRational(valuationQtyRat, decimalToRational(pricePoint.price.amount)));
+            const localValRat = mulRational(valuationQtyRat, decimalToRational(pricePoint.price.amount));
             const localValue: Money = {
-              amount: localAmount,
+              amount: rationalToDecimal(localValRat),
               currency: pricePoint.price.currency,
             };
             const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
@@ -2542,14 +2689,17 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
                 accountIncomplete = true;
                 viewIncomplete = true;
               }
-              posUsd = asUsd(mulDecimal(localValue.amount, fx.rate));
-              posDisplay = computePositionDisplay(localValue, posUsd, policy.display, displayFxRate);
-              if (posDisplay === null) {
+              posUsdRat = mulRational(localValRat, decimalToRational(fx.rate));
+              posUsd = asUsd(rationalToDecimal(posUsdRat));
+              const disp = computeDisplayRational(localValRat, localValue.currency, posUsdRat);
+              if (disp === null) {
                 allPricedHaveDisplay = false;
                 accountIncomplete = true;
                 viewIncomplete = true;
               } else {
-                accountDisplayAmounts.push(posDisplay.amount);
+                posDisplay = disp.money;
+                posDisplayRat = disp.rat;
+                accountDisplayRats.push(disp.rat);
               }
               valuationSource = "market";
               valuation = {
@@ -2563,13 +2713,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
                 stale: priceStale || fx.stale,
                 priceRebasedForCorporateAction,
               };
-              accountUsdAmounts.push(posUsd);
+              accountUsdRats.push(posUsdRat);
             }
           }
         }
       }
 
-      allPositions.push({
+      const posEntry: PositionValuation = {
         accountId: sel.account.id,
         captureId: lineCapture.id,
         lineNo: line.line_no,
@@ -2593,16 +2743,25 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         valuation,
         usd: posUsd,
         display: posDisplay,
-      });
+      };
+      allPositions.push(posEntry);
+      exactRationalsByPos.set(posEntry, { qtyRat: adjustedQtyRat, usdRat: posUsdRat, displayRat: posDisplayRat });
     }
 
-    const accountUsd = asUsd(sumDecimals(accountUsdAmounts));
-    const accountDisplay: Money | null =
-      policy.display === USD_CURRENCY
-        ? { amount: accountUsd, currency: USD_CURRENCY }
-        : !allPricedHaveDisplay || (accountDisplayAmounts.length === 0 && displayFxRate === null)
-          ? null
-          : { amount: sumDecimals(accountDisplayAmounts), currency: policy.display };
+    const accountUsdRat = sumRationals(accountUsdRats);
+    const accountUsd = asUsd(rationalToDecimal(accountUsdRat));
+    allAccountUsdRats.push(accountUsdRat);
+    let accountDisplay: Money | null;
+    if (policy.display === USD_CURRENCY) {
+      accountDisplay = { amount: accountUsd, currency: USD_CURRENCY };
+      allAccountDisplayRats.push(accountUsdRat);
+    } else if (!allPricedHaveDisplay || (accountDisplayRats.length === 0 && displayFxRate === null)) {
+      accountDisplay = null;
+    } else {
+      const accountDisplayRat = sumRationals(accountDisplayRats);
+      accountDisplay = { amount: rationalToDecimal(accountDisplayRat), currency: policy.display };
+      allAccountDisplayRats.push(accountDisplayRat);
+    }
     if (policy.display !== USD_CURRENCY && accountDisplay === null) {
       accountIncomplete = true;
       viewIncomplete = true;
@@ -2635,7 +2794,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
   });
   accountSummaries.sort((a, b) => a.accountId - b.accountId);
 
-  // 13. Aggregate holdings by instrumentId (never merging instrumentId === null)
+  // 13. Aggregate holdings by instrumentId using exact BigInt rationals (never merging instrumentId === null)
   const boundGroups = new Map<InstrumentId, PositionValuation[]>();
   const unboundPositions: PositionValuation[] = [];
 
@@ -2655,12 +2814,25 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     const lines = boundGroups.get(instId) ?? [];
     const inst = instrumentById.get(instId);
     const rawQty = sumDecimals(lines.map((l) => l.rawQty));
-    const qty = sumDecimals(lines.map((l) => l.qty));
+    const qty = rationalToDecimal(sumRationals(lines.map((l) => exactRationalsByPos.get(l)?.qtyRat ?? decimalToRational(l.qty))));
     const allPriced = lines.every((l) => l.usd !== null);
-    const holdingUsd = allPriced ? asUsd(sumDecimals(lines.map((l) => l.usd as Decimal))) : null;
+    const holdingUsd = allPriced
+      ? asUsd(
+          rationalToDecimal(
+            sumRationals(lines.map((l) => exactRationalsByPos.get(l)?.usdRat ?? decimalToRational(l.usd as Decimal))),
+          ),
+        )
+      : null;
     const allHaveDisplay = allPriced && lines.every((l) => l.display !== null);
     const holdingDisplay: Money | null = allHaveDisplay
-      ? { amount: sumDecimals(lines.map((l) => (l.display as Money).amount)), currency: policy.display }
+      ? {
+          amount: rationalToDecimal(
+            sumRationals(
+              lines.map((l) => exactRationalsByPos.get(l)?.displayRat ?? decimalToRational((l.display as Money).amount)),
+            ),
+          ),
+          currency: policy.display,
+        }
       : null;
     const accounts = Array.from(new Set(lines.map((l) => l.accountId))).sort((a, b) => a - b);
 
@@ -2720,14 +2892,14 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     viewIncomplete = true;
   }
 
-  const totalUsd = asUsd(sumDecimals(accountSummaries.map((a) => a.usd)));
+  const totalUsd = asUsd(rationalToDecimal(sumRationals(allAccountUsdRats)));
   const allAccountsHaveDisplay = accountSummaries.every((a) => a.display !== null);
   const totalDisplay: Money | null =
     policy.display === USD_CURRENCY
       ? { amount: totalUsd, currency: USD_CURRENCY }
       : !allAccountsHaveDisplay || (accountSummaries.length === 0 && displayFxRate === null)
         ? null
-        : { amount: sumDecimals(accountSummaries.map((a) => (a.display as Money).amount)), currency: policy.display };
+        : { amount: rationalToDecimal(sumRationals(allAccountDisplayRats)), currency: policy.display };
   if (policy.display !== USD_CURRENCY && totalDisplay === null) {
     viewIncomplete = true;
   }

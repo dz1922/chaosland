@@ -915,9 +915,9 @@ END;
 
 CREATE TRIGGER price_fetch_recorded_at_check
   BEFORE INSERT ON price_fetch
-  WHEN NEW.recorded_at IS NOT NULL AND NOT (${instantCheck("NEW.recorded_at")})
+  WHEN NEW.recorded_at IS NULL OR NOT (${instantCheck("NEW.recorded_at")})
 BEGIN
-  SELECT RAISE(ABORT, 'price_fetch.recorded_at must be a valid Instant');
+  SELECT RAISE(ABORT, 'price_fetch.recorded_at must be a non-null valid Instant');
 END;
 
 CREATE TRIGGER price_fetch_got_instruments_check
@@ -936,7 +936,7 @@ END;
 CREATE TABLE account_label_history (
   account_id INTEGER NOT NULL REFERENCES account(id) CHECK (typeof(account_id) = 'integer'),
   recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
-  label TEXT NOT NULL CHECK (typeof(label) = 'text' AND length(trim(label)) > 0),
+  label TEXT NOT NULL CHECK (typeof(label) = 'text' AND length(label) > 0),
   PRIMARY KEY (account_id, recorded_at)
 ) WITHOUT ROWID;
 
@@ -971,7 +971,7 @@ SELECT id, created_at, label FROM account;
 CREATE TABLE instrument_name_history (
   instrument_id INTEGER NOT NULL REFERENCES instrument(id) CHECK (typeof(instrument_id) = 'integer'),
   recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
-  name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0),
+  name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(name) > 0),
   PRIMARY KEY (instrument_id, recorded_at)
 ) WITHOUT ROWID;
 

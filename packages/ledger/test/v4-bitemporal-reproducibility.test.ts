@@ -667,4 +667,113 @@ describe("[V4] bitemporal byte-for-byte reproducibility under fixed ViewKey + Vi
       writer.close();
     }
   });
+
+  it("blocks post-knownAt metadata fallback leakage, late unquoted FX cash instruments, and backdated insertPriceFetch without recordedAt", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chaosland-v4-edge-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "ledger.db");
+    const writer = await openLedgerWriter(dbPath);
+    try {
+      const { repo } = writer;
+      // Historical knownAt strictly earlier than current wall-clock time (and earlier than initial history recorded_at)
+      const cutoff = inst("2025-06-10T21:00:00.000Z");
+      const knownAt = inst("2025-06-10T21:00:00.000Z");
+
+      const stock = repo.insertInstrument({
+        class: "equity",
+        symbol: "META1",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Initial Name",
+      });
+      // Initial account created <= cutoff, while its history row recorded_at defaults to wall-clock (> knownAt)
+      const acct = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Initial Label",
+        createdAt: inst("2025-06-01T00:00:00.000Z"),
+      });
+      const alias = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "META1" });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2025-06-01T00:00:00.000Z"),
+        instrumentId: stock.id,
+        by: { kind: "user" },
+      });
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2025-06-10T18:00:00.000Z"),
+        recordedAt: inst("2025-06-10T18:00:00.000Z"),
+        origin: { kind: "import", draftId: "meta-1" },
+        outcome: { status: "ok", lines: [{ aliasId: alias.id, bucket: "main", qty: dec("10") }] },
+      });
+      repo.insertPricePoint({
+        instrumentId: stock.id,
+        asOf: inst("2025-06-10T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2025-06-10T20:01:00.000Z"),
+        price: { amount: dec("100"), currency: ccy("USD") },
+      });
+
+      // Lock report in HKD display (no HKD FX exists yet -> missing-fx with instrumentId: null)
+      const lockedKey: ViewKey = {
+        cutoff,
+        knownAt,
+        mode: "day",
+        slot: "2025-06-10",
+        policy: {
+          staleRule: "market-calendar",
+          manualMaxAgeDays: 30,
+          captureMaxAgeHours: 36,
+          hidden: [],
+          display: ccy("HKD"),
+          dayTz: "America/New_York",
+          connectorCapabilityRank: { 20: 1 },
+        },
+      };
+      const beforeView = holdingsAt(writer.db, lockedKey);
+      const beforeJson = serializeHoldingsView(beforeView);
+      expect(beforeView.accounts[0]?.label).toBe("Initial Label");
+      expect(beforeView.holdings[0]?.name).toBe("Initial Name");
+      expect(beforeView.gaps).toContainEqual({
+        kind: "missing-fx",
+        currency: ccy("HKD"),
+        instrumentId: null,
+        reason: "usd-to-display",
+      });
+
+      // Mutation A: rename account and instrument later (even though initial recorded_at > knownAt)
+      repo.updateAccountMetadata(acct.id, { label: "Later Label" }, inst("2026-06-11T00:00:00.000Z"));
+      repo.updateInstrumentName(stock.id, "Later Name", inst("2026-06-11T00:00:00.000Z"));
+
+      // Mutation B: insert an unquoted HKD cash instrument later
+      repo.insertInstrument({
+        class: "cash",
+        symbol: "HKD",
+        market: "HK",
+        currency: ccy("HKD"),
+        name: "HKD Cash Late",
+      });
+
+      // Mutation C: call insertPriceFetch with backdated at < knownAt and OMIT recordedAt
+      const lateFetch = repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2025-06-10T20:30:00.000Z"),
+        outcome: { status: "failed", error: { code: "500", message: "late backdated failure" }, wanted: [stock.id] },
+      });
+      expect(lateFetch.recordedAt > knownAt).toBe(true);
+
+      // Latest view (knownAt: null) sees all 3 post-lock mutations
+      const latestView = holdingsAt(writer.db, { ...lockedKey, knownAt: null });
+      expect(latestView.accounts[0]?.label).toBe("Later Label");
+      expect(latestView.holdings[0]?.name).toBe("Later Name");
+      expect(latestView.gaps.some((g) => g.kind === "price-fetch-failed" && g.instrumentId === stock.id)).toBe(true);
+
+      // Locked ViewKey MUST remain byte-for-byte identical!
+      const afterView = holdingsAt(writer.db, lockedKey);
+      expect(serializeHoldingsView(afterView)).toBe(beforeJson);
+    } finally {
+      writer.close();
+    }
+  });
 });

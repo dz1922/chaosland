@@ -333,9 +333,9 @@ async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string;
   const priceFetchId = Number(
     db
       .prepare(
-        "INSERT INTO price_fetch (run_id, connector_id, at, status, got, error_json, wanted_json) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO price_fetch (run_id, connector_id, at, recorded_at, status, got, error_json, wanted_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       )
-      .run(run1Id, 20, "2026-12-16T07:00:08.000Z", "ok", 1, null, null).lastInsertRowid,
+      .run(run1Id, 20, "2026-12-16T07:00:08.000Z", "2026-12-16T07:00:09.000Z", "ok", 1, null, null).lastInsertRowid,
   );
 
   const corpActionId = Number(
@@ -491,9 +491,9 @@ describe("[V1] append-only ledger invariants", () => {
           updateErr: /price_fetch: append-only, update forbidden/,
           deleteSql: `DELETE FROM price_fetch WHERE id = ${ids.priceFetchId}`,
           deleteErr: /price_fetch: append-only, delete forbidden/,
-          replacePkSql: `INSERT OR REPLACE INTO price_fetch (id, run_id, connector_id, at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', 'ok', 99)`,
+          replacePkSql: `INSERT OR REPLACE INTO price_fetch (id, run_id, connector_id, at, recorded_at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', '2026-12-16T07:00:09.000Z', 'ok', 99)`,
           replacePkErr: /price_fetch: primary key already exists/,
-          upsertPkSql: `INSERT INTO price_fetch (id, run_id, connector_id, at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', 'ok', 99) ON CONFLICT(id) DO UPDATE SET got = 99`,
+          upsertPkSql: `INSERT INTO price_fetch (id, run_id, connector_id, at, recorded_at, status, got) VALUES (${ids.priceFetchId}, ${ids.run1Id}, 20, '2026-12-16T07:00:08.000Z', '2026-12-16T07:00:09.000Z', 'ok', 99) ON CONFLICT(id) DO UPDATE SET got = 99`,
           upsertPkErr: /price_fetch: primary key already exists/,
         },
         {
@@ -1504,14 +1504,19 @@ describe("[V1] append-only ledger invariants", () => {
         ),
       ).toThrow(/CHECK/);
 
-      // v2 triggers on price_fetch: invalid recorded_at and malformed got_instruments_json are rejected
+      // v2 triggers on price_fetch: NULL recorded_at, invalid recorded_at, and malformed got_instruments_json are rejected
+      expect(() =>
+        db
+          .prepare("INSERT INTO price_fetch (connector_id, at, status, got) VALUES (20, '2026-12-18T07:00:00.000Z', 'ok', 1)")
+          .run(),
+      ).toThrow(/price_fetch\.recorded_at must be a non-null valid Instant/);
       expect(() =>
         db
           .prepare(
             "INSERT INTO price_fetch (connector_id, at, recorded_at, status, got) VALUES (20, '2026-12-18T07:00:00.000Z', 'bad-instant', 'ok', 1)",
           )
           .run(),
-      ).toThrow(/price_fetch\.recorded_at must be a valid Instant/);
+      ).toThrow(/price_fetch\.recorded_at must be a non-null valid Instant/);
       expect(() =>
         db
           .prepare(

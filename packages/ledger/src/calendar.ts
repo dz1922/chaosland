@@ -65,19 +65,6 @@ const CALENDAR_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ZERO_DECIMAL = "0" as Decimal;
 const DEFAULT_SPLIT_TOLERANCE = "0.05" as Decimal;
 const VALID_MARKETS: ReadonlySet<string> = new Set(["US", "HK", "CN", "CRYPTO", "OTHER"]);
-const VALID_IANA_AREAS: ReadonlySet<string> = new Set([
-  "Africa",
-  "America",
-  "Antarctica",
-  "Arctic",
-  "Asia",
-  "Atlantic",
-  "Australia",
-  "Europe",
-  "Indian",
-  "Pacific",
-  "Etc",
-]);
 const IANA_SEGMENT_PATTERN = /^[A-Za-z0-9_+-]+$/;
 const RAW_OFFSET_PATTERN = /^[+-]\d{2}:?\d{2}$/;
 const UTC_GMT_OFFSET_PATTERN = /^(?:UTC|GMT)[+-]\d+(?::\d{2})?$/i;
@@ -573,11 +560,7 @@ export function assertValidTimeZone(dayTz: string, field = "dayTz"): string {
   }
   if (dayTz !== "UTC") {
     const segments = dayTz.split("/");
-    if (
-      segments.length < 2 ||
-      !VALID_IANA_AREAS.has(segments[0] ?? "") ||
-      segments.some((seg) => seg.length === 0 || !IANA_SEGMENT_PATTERN.test(seg))
-    ) {
+    if (segments.length < 2 || segments.some((seg) => seg.length === 0 || !IANA_SEGMENT_PATTERN.test(seg))) {
       throw new CalendarValidationError("invalid-timezone", `invalid or non-IANA timezone '${dayTz}'`, field);
     }
   }
@@ -692,6 +675,13 @@ function getLocalDateTimePartsFromMs(utcMs: number, timeZone: string): LocalDate
   }
   if (era === "BC" || era === "B") {
     year = 1 - year;
+  }
+  if (year < 0 || year > 9999) {
+    throw new CalendarValidationError(
+      "invalid-date",
+      `local calendar year out of representable YYYY-MM-DD range (0000–9999): ${year}`,
+      "instant",
+    );
   }
 
   return {
@@ -972,8 +962,24 @@ export function detectSimpleFractionPriceJump(
   let bestErrNum: Decimal | null = null;
   let bestErrDen: Decimal | null = null;
 
-  for (const [num, den] of ratios) {
-    if (!Number.isInteger(num) || !Number.isInteger(den) || num <= 0 || den <= 0 || num === den) {
+  for (let i = 0; i < ratios.length; i += 1) {
+    const entry = ratios[i];
+    if (!Array.isArray(entry) || entry.length !== 2) {
+      throw new CalendarValidationError(
+        "invalid-options",
+        `options.ratios[${i}] must be a [num, den] tuple`,
+        `options.ratios[${i}]`,
+      );
+    }
+    const [num, den] = entry;
+    if (typeof num !== "number" || typeof den !== "number" || !Number.isSafeInteger(num) || !Number.isSafeInteger(den)) {
+      throw new CalendarValidationError(
+        "invalid-options",
+        `options.ratios[${i}] entries must be safe integers`,
+        `options.ratios[${i}]`,
+      );
+    }
+    if (num <= 0 || den <= 0 || num === den) {
       continue;
     }
     const numDec = String(num) as Decimal;

@@ -276,4 +276,19 @@ describe("trading calendar & timezone utilities", () => {
     expect(detectSimpleFractionPriceJump(dec("0"), dec("100"))).toBeNull();
     expect(detectSimpleFractionPriceJump(dec("-10"), dec("100"))).toBeNull();
   });
+
+  it("accepts valid IANA aliases like US/Eastern, rejects negative local calendar years, and validates options.ratios elements", () => {
+    expect(assertValidTimeZone("US/Eastern")).toBe("US/Eastern");
+    expect(instantToLocalDate(inst("2026-03-10T02:00:00.000Z"), "US/Eastern")).toBe("2026-03-09");
+
+    // 0000-01-01T00:00:00.000Z in America/New_York shifts into year -1 -> must throw CalendarValidationError instead of "00-1-12-31"
+    expect(() => instantToLocalDate(inst("0000-01-01T00:00:00.000Z"), "America/New_York")).toThrow(CalendarValidationError);
+
+    // Malformed ratios elements must throw CalendarValidationError (never raw TypeError)
+    expect(() =>
+      detectSimpleFractionPriceJump(dec("100"), dec("50"), {
+        ratios: [null as unknown as readonly [number, number]],
+      }),
+    ).toThrow(CalendarValidationError);
+  });
 });

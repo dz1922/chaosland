@@ -641,6 +641,7 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
       const failedFetch = repo.insertPriceFetch({
         connectorId: 20,
         at: inst("2026-10-04T08:00:00.000Z"),
+        recordedAt: inst("2026-10-04T08:00:05.000Z"),
         outcome: { status: "failed", error: { code: "rate-limited", message: "429" }, wanted: [cnStock.id] },
       });
 
@@ -694,7 +695,7 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
         cnyCash.id,
       ]);
 
-      // Display currency HKD with missing FX -> emits missing-fx and incomplete: true
+      // Display currency HKD with missing FX -> emits missing-fx (instrumentId: null since unquoted hkdCash has no visible facts) and incomplete: true
       const missingDisplayFxView = holdingsAt(writer.db, {
         cutoff: inst("2026-10-05T04:00:00.000Z"),
         knownAt: null,
@@ -707,7 +708,7 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
       expect(missingDisplayFxView.gaps).toContainEqual({
         kind: "missing-fx",
         currency: ccy("HKD"),
-        instrumentId: hkdCash.id,
+        instrumentId: null,
         reason: "usd-to-display",
       });
     } finally {
@@ -987,11 +988,13 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
       const pfBefore = repo.insertPriceFetch({
         connectorId: 9,
         at: inst("2026-03-10T21:00:00.000Z"),
+        recordedAt: inst("2026-03-10T21:00:05.000Z"),
         outcome: { status: "failed", error: { code: "not-found", message: "symbol missing" }, wanted: [unpriced.id] },
       });
       repo.insertPriceFetch({
         connectorId: 9,
         at: inst("2026-03-10T23:59:00.000Z"),
+        recordedAt: inst("2026-03-10T23:59:05.000Z"),
         outcome: { status: "failed", error: { code: "timeout", message: "future fail" }, wanted: [aapl.id] },
       });
 
@@ -2043,6 +2046,311 @@ describe("[V3] failures never read as zero, staleness & §8 C/J/L/O gap semantic
         "viewKey.policy.connectorCapabilityRank.10",
       );
       expectLedgerValidation(() => resolveHiddenAccountsAt(writer.db, "not-an-instant" as never), "INVALID_INSTANT", "knownAt");
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("prevents partial backfill resurrection, preserves multi-kind same-connector actions & exact cross-account rational totals, rejects historical-backfill price-fetch recovery, and reports missing-account-capture", async () => {
+    const { writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+
+      // 1) Partial backfill must NEVER resurrect a liquidated bucket:
+      //    ok(earn=100) -> ok(empty) -> partial(missing earn) => $0, NOT $100!
+      const token = repo.insertInstrument({
+        class: "crypto",
+        symbol: "TKN",
+        venue: "OKX",
+        market: "CRYPTO",
+        currency: ccy("USD"),
+        name: "Token",
+      });
+      repo.insertPricePoint({
+        instrumentId: token.id,
+        asOf: inst("2026-06-15T10:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-15T10:00:00.000Z"),
+        price: { amount: dec("1"), currency: ccy("USD") },
+      });
+      const acctLiq = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "liq-acct" },
+        label: "Liquidated Earn",
+        createdAt: inst("2026-06-01T00:00:00.000Z"),
+      });
+      const aTkn = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "TKN" });
+      repo.insertAliasBinding({
+        aliasId: aTkn.id,
+        recordedAt: inst("2026-06-01T00:00:00.000Z"),
+        instrumentId: token.id,
+        by: { kind: "user" },
+      });
+
+      const run13 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-13",
+        triggerKind: "scheduled",
+        state: "succeeded",
+        startedAt: inst("2026-06-13T10:00:00.000Z"),
+        endedAt: inst("2026-06-13T10:01:00.000Z"),
+      });
+      repo.insertCapture({
+        accountId: acctLiq.id,
+        asOf: inst("2026-06-13T10:00:30.000Z"),
+        recordedAt: inst("2026-06-13T10:00:30.000Z"),
+        slot: "2026-06-13",
+        sourceAsOf: inst("2026-06-13T10:00:00.000Z"),
+        origin: { kind: "run", runId: run13.id },
+        outcome: { status: "ok", lines: [{ aliasId: aTkn.id, bucket: "earn", qty: dec("100") }] },
+      });
+
+      const run14 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-14",
+        triggerKind: "scheduled",
+        state: "succeeded",
+        startedAt: inst("2026-06-14T10:00:00.000Z"),
+        endedAt: inst("2026-06-14T10:01:00.000Z"),
+      });
+      const capEmpty14 = repo.insertCapture({
+        accountId: acctLiq.id,
+        asOf: inst("2026-06-14T10:00:30.000Z"),
+        recordedAt: inst("2026-06-14T10:00:30.000Z"),
+        slot: "2026-06-14",
+        sourceAsOf: inst("2026-06-14T10:00:00.000Z"),
+        origin: { kind: "run", runId: run14.id },
+        outcome: { status: "ok", lines: [] },
+      });
+
+      const run15 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-06-15",
+        triggerKind: "scheduled",
+        state: "succeeded",
+        startedAt: inst("2026-06-15T10:00:00.000Z"),
+        endedAt: inst("2026-06-15T10:01:00.000Z"),
+      });
+      repo.insertCapture({
+        accountId: acctLiq.id,
+        asOf: inst("2026-06-15T10:00:30.000Z"),
+        recordedAt: inst("2026-06-15T10:00:30.000Z"),
+        slot: "2026-06-15",
+        sourceAsOf: inst("2026-06-15T10:00:00.000Z"),
+        origin: { kind: "run", runId: run15.id },
+        outcome: {
+          status: "partial",
+          lines: [],
+          missing: [{ bucket: "earn", error: { code: "timeout", message: "earn timeout" } }],
+        },
+      });
+
+      // 2) Connector account with NO capture on slot 2026-06-15 despite run15 succeeded -> reason: "missing-account-capture"
+      const acctSilent = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "silent-acct" },
+        label: "Silent Connector",
+        createdAt: inst("2026-06-01T00:00:00.000Z"),
+      });
+
+      // 3) Same-connector multi-kind actions on same date (2:1 split + 3:2 stock-dividend -> 3x => 100 -> 300)
+      const combo = repo.insertInstrument({
+        class: "equity",
+        symbol: "COMBO",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Combo Corp",
+      });
+      repo.insertPricePoint({
+        instrumentId: combo.id,
+        asOf: inst("2026-06-15T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-15T20:01:00.000Z"),
+        price: { amount: dec("10"), currency: ccy("USD") },
+      });
+      repo.insertCorporateAction({
+        instrumentId: combo.id,
+        effectiveDate: "2026-06-15",
+        recordedAt: inst("2026-06-15T01:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("2"),
+        ratioDen: dec("1"),
+        connectorId: 20,
+      });
+      repo.insertCorporateAction({
+        instrumentId: combo.id,
+        effectiveDate: "2026-06-15",
+        recordedAt: inst("2026-06-15T01:05:00.000Z"),
+        kind: "stock-dividend",
+        ratioNum: dec("3"),
+        ratioDen: dec("2"),
+        connectorId: 20,
+      });
+      const acctCombo = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Combo Manual",
+        createdAt: inst("2026-06-01T00:00:00.000Z"),
+      });
+      const aCombo = repo.insertAlias({ scope: { kind: "account", ref: String(acctCombo.id) }, rawKey: "COMBO" });
+      repo.insertAliasBinding({
+        aliasId: aCombo.id,
+        recordedAt: inst("2026-06-01T00:00:00.000Z"),
+        instrumentId: combo.id,
+        by: { kind: "user" },
+      });
+      repo.insertCapture({
+        accountId: acctCombo.id,
+        asOf: inst("2026-06-12T20:00:00.000Z"),
+        recordedAt: inst("2026-06-12T20:00:00.000Z"),
+        origin: { kind: "import", draftId: "combo-1" },
+        outcome: { status: "ok", lines: [{ aliasId: aCombo.id, bucket: "main", qty: dec("100") }] },
+      });
+
+      // 4) Exact cross-account rational aggregation: 3 manual accounts x 1 share x 1:3 reverse-split @ $1 => exact qty="1", usd="1"
+      const third = repo.insertInstrument({
+        class: "equity",
+        symbol: "THIRD",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Third Corp",
+      });
+      repo.insertPricePoint({
+        instrumentId: third.id,
+        asOf: inst("2026-06-15T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-15T20:01:00.000Z"),
+        price: { amount: dec("1"), currency: ccy("USD") },
+      });
+      repo.insertCorporateAction({
+        instrumentId: third.id,
+        effectiveDate: "2026-06-15",
+        recordedAt: inst("2026-06-15T01:00:00.000Z"),
+        kind: "reverse-split",
+        ratioNum: dec("1"),
+        ratioDen: dec("3"),
+        connectorId: 20,
+      });
+      for (const idx of [1, 2, 3]) {
+        const a = repo.insertAccount({
+          source: { kind: "manual" },
+          label: `Third Acct ${idx}`,
+          createdAt: inst("2026-06-01T00:00:00.000Z"),
+        });
+        const al = repo.insertAlias({ scope: { kind: "account", ref: String(a.id) }, rawKey: "THIRD" });
+        repo.insertAliasBinding({
+          aliasId: al.id,
+          recordedAt: inst("2026-06-01T00:00:00.000Z"),
+          instrumentId: third.id,
+          by: { kind: "user" },
+        });
+        repo.insertCapture({
+          accountId: a.id,
+          asOf: inst("2026-06-12T20:00:00.000Z"),
+          recordedAt: inst("2026-06-12T20:00:00.000Z"),
+          origin: { kind: "import", draftId: `third-${idx}` },
+          outcome: { status: "ok", lines: [{ aliasId: al.id, bucket: "main", qty: dec("1") }] },
+        });
+      }
+
+      // 5) Historical backfill (Jun 10 quote recorded on Jun 15 22:00Z) must NOT clear Jun 15 21:00Z price-fetch-failed (latest quote is Jun 12)
+      const backfill = repo.insertInstrument({
+        class: "equity",
+        symbol: "BKFL",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Backfill Corp",
+      });
+      repo.insertPricePoint({
+        instrumentId: backfill.id,
+        asOf: inst("2026-06-12T20:00:00.000Z"),
+        connectorId: 20,
+        recordedAt: inst("2026-06-12T20:05:00.000Z"),
+        price: { amount: dec("50"), currency: ccy("USD") },
+      });
+      const pfFailBkfl = repo.insertPriceFetch({
+        connectorId: 20,
+        at: inst("2026-06-15T21:00:00.000Z"),
+        recordedAt: inst("2026-06-15T21:00:05.000Z"),
+        outcome: { status: "failed", error: { code: "503", message: "quote down" }, wanted: [backfill.id] },
+      });
+      // Another connector backfills an older Jun 10 historical quote AFTER the Jun 15 failure
+      repo.insertPricePoint({
+        instrumentId: backfill.id,
+        asOf: inst("2026-06-10T20:00:00.000Z"),
+        connectorId: 10,
+        recordedAt: inst("2026-06-15T22:00:00.000Z"),
+        price: { amount: dec("48"), currency: ccy("USD") },
+      });
+      const acctBkfl = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Backfill Acct",
+        createdAt: inst("2026-06-01T00:00:00.000Z"),
+      });
+      const aBkfl = repo.insertAlias({ scope: { kind: "account", ref: String(acctBkfl.id) }, rawKey: "BKFL" });
+      repo.insertAliasBinding({
+        aliasId: aBkfl.id,
+        recordedAt: inst("2026-06-01T00:00:00.000Z"),
+        instrumentId: backfill.id,
+        by: { kind: "user" },
+      });
+      repo.insertCapture({
+        accountId: acctBkfl.id,
+        asOf: inst("2026-06-12T20:00:00.000Z"),
+        recordedAt: inst("2026-06-12T20:00:00.000Z"),
+        origin: { kind: "import", draftId: "bkfl-1" },
+        outcome: { status: "ok", lines: [{ aliasId: aBkfl.id, bucket: "main", qty: dec("2") }] },
+      });
+
+      const view = holdingsAt(writer.db, {
+        cutoff: inst("2026-06-15T23:00:00.000Z"),
+        knownAt: null,
+        mode: "day",
+        slot: "2026-06-15",
+        policy: defaultPolicy(),
+      });
+
+      // (1) Liquidated earn stays $0 and carries forward capEmpty14 (NOT run13's $100!)
+      const liqSummary = view.accounts.find((a) => a.accountId === acctLiq.id);
+      expect(liqSummary?.usd).toBe("0");
+      expect(view.gaps).toContainEqual(
+        expect.objectContaining({
+          kind: "source-partial",
+          accountId: acctLiq.id,
+          bucket: "earn",
+          carriedForwardCaptureId: capEmpty14.id,
+        }),
+      );
+
+      // (2) Silent connector reports reason: "missing-account-capture" with run15.id (not "no-run")
+      expect(view.gaps).toContainEqual({
+        kind: "missed-slot",
+        accountId: acctSilent.id,
+        slot: "2026-06-15",
+        runId: run15.id,
+        reason: "missing-account-capture",
+      });
+
+      // (3) Same-connector 2:1 split + 3:2 stock-dividend multiplies to 300 shares ($3000)
+      const comboHolding = view.holdings.find((h) => h.instrumentId === combo.id);
+      expect(comboHolding?.qty).toBe("300");
+      expect(comboHolding?.usd).toBe("3000");
+
+      // (4) 3 accounts x 1 share x 1/3 reverse-split @ $1 sums to exact "1" share & exact "1" USD
+      const thirdHolding = view.holdings.find((h) => h.instrumentId === third.id);
+      expect(thirdHolding?.qty).toBe("1");
+      expect(thirdHolding?.usd).toBe("1");
+      // Total USD: $0 (liq) + $3000 (combo) + $1 (third) + $100 (bkfl 2 * $50) = exact "3101"
+      expect(view.total.usd).toBe("3101");
+
+      // (5) Jun 10 backfill did NOT clear Jun 15 price-fetch-failed on backfill
+      expect(view.gaps).toContainEqual(
+        expect.objectContaining({
+          kind: "price-fetch-failed",
+          instrumentId: backfill.id,
+          priceFetchId: pfFailBkfl.id,
+        }),
+      );
     } finally {
       writer.close();
     }
