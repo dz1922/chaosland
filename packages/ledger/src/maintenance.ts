@@ -21,7 +21,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { openReader, openWriter, pragma } from "@chaosland/host/db";
@@ -370,27 +370,94 @@ function canonicalRealpath(targetPath: string): string {
   return realpathSync.native(targetPath);
 }
 
+function splitPathRawSegments(rawPath: string): { readonly root: string; readonly segments: string[] } {
+  const parsed = parsePath(rawPath);
+  const root = parsed.root;
+  const remainder = root.length > 0 ? rawPath.slice(root.length) : rawPath;
+  const segments = remainder.split(/[\\/]+/).filter((seg) => seg.length > 0);
+  return { root, segments };
+}
+
+/**
+ * Resolves a path component-by-component following POSIX namei() semantics so that
+ * symlinked directories and relative targets containing `..` (e.g. `jump/../real.db`)
+ * expand symlinks BEFORE folding `..`, even when the final target does not yet exist.
+ */
 function resolveCanonicalPathForMaybeMissing(targetPath: string): string {
-  const resolved = resolve(targetPath);
-  const existingStat = tryStat(resolved);
-  if (existingStat !== null) {
-    return canonicalRealpath(resolved);
+  if (tryStat(targetPath) !== null) {
+    return canonicalRealpath(targetPath);
   }
-  // If path is a dangling symlink or does not exist, walk up to the nearest existing ancestor
-  const trailingSegments: string[] = [];
-  let cursor = resolved;
-  while (true) {
-    const parent = dirname(cursor);
-    if (tryStat(cursor) !== null) {
-      const realAncestor = canonicalRealpath(cursor);
-      return trailingSegments.length === 0 ? realAncestor : join(realAncestor, ...trailingSegments.reverse());
-    }
-    if (parent === cursor) {
-      return resolved;
-    }
-    trailingSegments.push(basename(cursor));
-    cursor = parent;
+
+  let root: string;
+  let resolvedStack: string[];
+  const queue: string[] = [];
+
+  if (isAbsolute(targetPath)) {
+    const split = splitPathRawSegments(targetPath);
+    root = split.root;
+    resolvedStack = [];
+    queue.push(...split.segments);
+  } else {
+    const cwdReal = canonicalRealpath(process.cwd());
+    const cwdSplit = splitPathRawSegments(cwdReal);
+    root = cwdSplit.root;
+    resolvedStack = [...cwdSplit.segments];
+    queue.push(...splitPathRawSegments(targetPath).segments);
   }
+
+  let symlinkHops = 0;
+  let missingPrefix = false;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (resolvedStack.length > 0) {
+        resolvedStack.pop();
+        // After stepping back up, re-check existence on the next component
+        missingPrefix = false;
+      }
+      continue;
+    }
+
+    if (missingPrefix) {
+      resolvedStack.push(seg);
+      continue;
+    }
+
+    const candidate = join(root, ...resolvedStack, seg);
+    const lst = tryLstat(candidate);
+    if (lst === null) {
+      missingPrefix = true;
+      resolvedStack.push(seg);
+      continue;
+    }
+
+    if (lst.isSymbolicLink()) {
+      symlinkHops += 1;
+      if (symlinkHops > 40) {
+        resolvedStack.push(seg);
+        break;
+      }
+      const linkTarget = readlinkSync(candidate);
+      const targetSplit = splitPathRawSegments(linkTarget);
+      if (isAbsolute(linkTarget)) {
+        root = targetSplit.root;
+        resolvedStack = [];
+      }
+      queue.unshift(...targetSplit.segments);
+      missingPrefix = false;
+      continue;
+    }
+
+    // Existing non-symlink entry: normalize casing via realpathSync.native
+    const real = canonicalRealpath(candidate);
+    const realSplit = splitPathRawSegments(real);
+    root = realSplit.root;
+    resolvedStack = [...realSplit.segments];
+  }
+
+  return join(root, ...resolvedStack);
 }
 
 function resolveTargetThroughSymlinks(filePath: string): {
@@ -401,27 +468,10 @@ function resolveTargetThroughSymlinks(filePath: string): {
   readonly targetExistedBefore: boolean;
 } {
   const resolvedPath = resolve(filePath);
-  const firstLst = tryLstat(resolvedPath);
+  const firstLst = tryLstat(filePath);
   const entryExistedBefore = firstLst !== null;
   const entryWasSymlink = firstLst?.isSymbolicLink() === true;
-
-  let cursor = resolvedPath;
-  for (let hop = 0; hop < 40; hop += 1) {
-    // Per POSIX namei() semantics, canonicalize parent directory symlinks BEFORE resolving a relative symlink target.
-    const parentDir = dirname(cursor);
-    const baseName = basename(cursor);
-    const realParent = parentDir === cursor ? cursor : resolveCanonicalPathForMaybeMissing(parentDir);
-    const normalizedCursor = parentDir === cursor ? cursor : join(realParent, baseName);
-
-    const lst = tryLstat(normalizedCursor);
-    if (lst === null || !lst.isSymbolicLink()) {
-      cursor = normalizedCursor;
-      break;
-    }
-    const linkTarget = readlinkSync(normalizedCursor);
-    cursor = resolve(realParent, linkTarget);
-  }
-  const finalTargetPath = resolveCanonicalPathForMaybeMissing(cursor);
+  const finalTargetPath = resolveCanonicalPathForMaybeMissing(filePath);
   const targetExistedBefore = existsSync(finalTargetPath);
   return {
     resolvedPath,
@@ -433,11 +483,10 @@ function resolveTargetThroughSymlinks(filePath: string): {
 }
 
 function resolveCanonicalFileIdentity(filePath: string): CanonicalFileIdentity {
-  const resolvedPath = resolve(filePath);
-  const st = tryStat(resolvedPath);
-  const canonicalPath = resolveCanonicalPathForMaybeMissing(resolvedPath);
+  const st = tryStat(filePath);
+  const canonicalPath = resolveCanonicalPathForMaybeMissing(filePath);
   return {
-    resolvedPath,
+    resolvedPath: canonicalPath,
     canonicalPath,
     inode: st ? { dev: st.dev, ino: st.ino } : null,
   };
@@ -932,7 +981,18 @@ function verifySqliteSnapshot(
       return { schemaVersion: 0, hasSchemaMigrationTable: false };
     }
 
-    const migrationColRows = db.prepare(`PRAGMA table_xinfo("schema_migration")`).all() as Array<{ name: string }>;
+    const migrationColRows = db.prepare(`PRAGMA table_xinfo("schema_migration")`).all() as Array<{
+      name: string;
+      hidden: number;
+    }>;
+    const hiddenMigrationCols = migrationColRows.filter((c) => c.hidden !== 0).map((c) => c.name);
+    if (hiddenMigrationCols.length > 0) {
+      throw new LedgerMaintenanceError(
+        "INVALID_TABLE_SCHEMA",
+        `SQLite file ${filePath} schema_migration table has hidden or generated columns: ${hiddenMigrationCols.join(", ")}`,
+        options.field,
+      );
+    }
     const migrationCols = new Set(migrationColRows.map((c) => c.name));
     const missingMigrationCols = REQUIRED_SCHEMA_MIGRATION_COLUMNS.filter((col) => !migrationCols.has(col));
     if (missingMigrationCols.length > 0) {
@@ -1045,8 +1105,20 @@ function verifySqliteSnapshot(
     }
 
     for (const [tableName, requiredCols] of requiredColumnsByTable.entries()) {
-      // Use PRAGMA table_xinfo (not table_info) so VIRTUAL/STORED generated columns and hidden columns are inspected too.
-      const colRows = db.prepare(`PRAGMA table_xinfo("${tableName}")`).all() as Array<{ name: string }>;
+      // Use PRAGMA table_xinfo (not table_info) and require hidden === 0 so VIRTUAL/STORED generated or hidden columns
+      // (even with the exact same name as a real column) are rejected.
+      const colRows = db.prepare(`PRAGMA table_xinfo("${tableName}")`).all() as Array<{
+        name: string;
+        hidden: number;
+      }>;
+      const hiddenCols = colRows.filter((c) => c.hidden !== 0).map((c) => c.name);
+      if (hiddenCols.length > 0) {
+        throw new LedgerMaintenanceError(
+          "INVALID_TABLE_SCHEMA",
+          `SQLite file ${filePath} table '${tableName}' has hidden or generated columns: ${hiddenCols.join(", ")}`,
+          options.field,
+        );
+      }
       const existingCols = new Set(colRows.map((c) => c.name));
       const missingCols = Array.from(requiredCols).filter((col) => !existingCols.has(col));
       if (missingCols.length > 0) {
@@ -1441,7 +1513,9 @@ async function restoreLedgerInternal(
   const migrations = options.migrations ?? LEDGER_MIGRATIONS;
 
   // Reject same-file aliases via canonical realpath & (dev, ino) across BOTH alias & canonical target DB and ALL sidecars (-wal/-shm/-journal)
-  const targetBases = Array.from(new Set([resolvedTargetPath, resolveTargetThroughSymlinks(resolvedTargetPath).finalTargetPath]));
+  const targetBases = Array.from(
+    new Set([resolvedTargetPath, resolveTargetThroughSymlinks(targetDbPath.trim()).finalTargetPath]),
+  );
   for (const targetBase of targetBases) {
     assertDistinctFiles(resolvedBackupPath, targetBase, "backupPath", "targetDbPath");
     assertDistinctFiles(metaPath, targetBase, "backupMetaPath", "targetDbPath");

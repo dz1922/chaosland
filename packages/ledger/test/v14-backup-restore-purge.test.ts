@@ -1963,4 +1963,78 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
       code: "INVALID_TABLE_SCHEMA",
     });
   });
+
+  // Review Round 5 Regression #1 (Blocker):
+  // Symlink target containing `jump/../real.db` where `jump` itself is a symlink to `other/child`:
+  // POSIX namei() expands `jump` BEFORE applying `..`, resolving to `other/real.db` -> `other/real.db-wal` MUST be rejected as SAME_FILE_PATH.
+  it("resolves nested symlink segments before folding '..' when detecting target -wal collisions", async () => {
+    const dir = createTempDir();
+    const otherDir = join(dir, "other");
+    const otherChildDir = join(otherDir, "child");
+    const nestedDir = join(dir, "tree", "nested");
+    mkdirSync(otherChildDir, { recursive: true, mode: 0o700 });
+    mkdirSync(nestedDir, { recursive: true, mode: 0o700 });
+
+    const realDbPath = join(otherDir, "real.db");
+    await seedTwoAccountLedger(realDbPath);
+
+    const linkedDir = join(dir, "linked-dir");
+    symlinkSync(nestedDir, linkedDir);
+    symlinkSync(otherChildDir, join(nestedDir, "jump"));
+    const aliasDbPath = join(nestedDir, "alias.db");
+    symlinkSync("jump/../real.db", aliasDbPath);
+
+    const validBackup = await backupLedger(realDbPath, {
+      backupDir: join(dir, "backups"),
+      reason: "jump-dotdot-wal",
+      now: () => inst("2026-06-19T04:00:00.000Z"),
+    });
+
+    const realWalPath = `${realDbPath}-wal`;
+    copyFileSync(validBackup.backupPath, realWalPath);
+    copyFileSync(validBackup.metaPath, `${realWalPath}.meta.json`);
+    const sourceBytesBefore = readFileSync(realWalPath);
+
+    await expect(restoreLedger(realWalPath, join(linkedDir, "alias.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "SAME_FILE_PATH",
+    });
+
+    expect(existsSync(realWalPath)).toBe(true);
+    expect(readFileSync(realWalPath).equals(sourceBytesBefore)).toBe(true);
+  });
+
+  // Review Round 5 Regression #2 (Important):
+  // Replacing a required column with a same-named GENERATED ALWAYS AS (...) VIRTUAL column must be rejected via table_xinfo hidden !== 0.
+  it("rejects restoring snapshots where a required column was replaced by a same-named generated column", async () => {
+    const dir = createTempDir();
+    const sourceDb = join(dir, "same-name-gen-source.db");
+    await seedTwoAccountLedger(sourceDb);
+
+    const mutatedBackup = join(dir, "same-name-gen-backup.db");
+    const snap = await backupLedger(sourceDb, {
+      backupPath: mutatedBackup,
+      reason: "same-name-generated-col",
+      now: () => inst("2026-06-19T04:05:00.000Z"),
+    });
+    rmSync(snap.metaPath, { force: true });
+
+    const mut = new DatabaseSync(mutatedBackup);
+    try {
+      mut.exec(`
+        DROP TABLE setting;
+        CREATE TABLE setting (
+          key TEXT PRIMARY KEY,
+          value TEXT GENERATED ALWAYS AS ('generated') VIRTUAL NOT NULL
+        );
+      `);
+    } finally {
+      mut.close();
+    }
+
+    await expect(restoreLedger(mutatedBackup, join(dir, "target-same-name-gen.db"))).rejects.toMatchObject({
+      name: "LedgerMaintenanceError",
+      code: "INVALID_TABLE_SCHEMA",
+    });
+  });
 });
