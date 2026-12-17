@@ -8,6 +8,7 @@ import {
   divDecimal,
   isDecimal,
   isZeroDecimal,
+  MAX_DECIMAL_SCALE,
   mulDecimal,
   negateDecimal,
   parseDecimal,
@@ -19,6 +20,11 @@ import {
 function d(input: string): Decimal {
   const result = parseDecimal(input);
   if (!result.ok) throw new Error(`invalid test decimal: ${input}`);
+  return result.value;
+}
+
+function unwrap<T>(result: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: unknown }): T {
+  if (!result.ok) throw new Error(`unexpected error result: ${JSON.stringify(result.error)}`);
   return result.value;
 }
 
@@ -62,42 +68,48 @@ describe("exact BigInt Decimal arithmetic", () => {
     expect(sumDecimals([d("100.125"), d("-50.0005"), d("0.0005"), d("25")])).toBe("75.125");
   });
 
-  it("rounds accurately under half-up, half-even, and trunc modes for positive and negative values", () => {
+  it("rounds accurately under half-up, half-even, and trunc modes and returns Result errors for invalid or extreme scales", () => {
     // Ties at .5
-    expect(roundDecimal(d("2.5"), 0, "half-up")).toBe("3");
-    expect(roundDecimal(d("3.5"), 0, "half-up")).toBe("4");
-    expect(roundDecimal(d("-2.5"), 0, "half-up")).toBe("-3");
-    expect(roundDecimal(d("-3.5"), 0, "half-up")).toBe("-4");
+    expect(unwrap(roundDecimal(d("2.5"), 0, "half-up"))).toBe("3");
+    expect(unwrap(roundDecimal(d("3.5"), 0, "half-up"))).toBe("4");
+    expect(unwrap(roundDecimal(d("-2.5"), 0, "half-up"))).toBe("-3");
+    expect(unwrap(roundDecimal(d("-3.5"), 0, "half-up"))).toBe("-4");
 
-    expect(roundDecimal(d("2.5"), 0, "half-even")).toBe("2");
-    expect(roundDecimal(d("3.5"), 0, "half-even")).toBe("4");
-    expect(roundDecimal(d("-2.5"), 0, "half-even")).toBe("-2");
-    expect(roundDecimal(d("-3.5"), 0, "half-even")).toBe("-4");
+    expect(unwrap(roundDecimal(d("2.5"), 0, "half-even"))).toBe("2");
+    expect(unwrap(roundDecimal(d("3.5"), 0, "half-even"))).toBe("4");
+    expect(unwrap(roundDecimal(d("-2.5"), 0, "half-even"))).toBe("-2");
+    expect(unwrap(roundDecimal(d("-3.5"), 0, "half-even"))).toBe("-4");
 
-    expect(roundDecimal(d("2.99"), 0, "trunc")).toBe("2");
-    expect(roundDecimal(d("-2.99"), 0, "trunc")).toBe("-2");
-    expect(roundDecimal(d("-0.49"), 0, "trunc")).toBe("0");
-    expect(roundDecimal(d("-0.49"), 0, "half-up")).toBe("0");
+    expect(unwrap(roundDecimal(d("2.99"), 0, "trunc"))).toBe("2");
+    expect(unwrap(roundDecimal(d("-2.99"), 0, "trunc"))).toBe("-2");
+    expect(unwrap(roundDecimal(d("-0.49"), 0, "trunc"))).toBe("0");
+    expect(unwrap(roundDecimal(d("-0.49"), 0, "half-up"))).toBe("0");
 
     // Fractional scale and already-canonical lower scale
-    expect(roundDecimal(d("1.235"), 2, "half-even")).toBe("1.24");
-    expect(roundDecimal(d("1.225"), 2, "half-even")).toBe("1.22");
-    expect(roundDecimal(d("1.225"), 2, "half-up")).toBe("1.23");
-    expect(roundDecimal(d("1.2"), 4, "half-even")).toBe("1.2");
-    expect(roundDecimal(d("1.999"), 2, "half-up")).toBe("2");
+    expect(unwrap(roundDecimal(d("1.235"), 2, "half-even"))).toBe("1.24");
+    expect(unwrap(roundDecimal(d("1.225"), 2, "half-even"))).toBe("1.22");
+    expect(unwrap(roundDecimal(d("1.225"), 2, "half-up"))).toBe("1.23");
+    expect(unwrap(roundDecimal(d("1.2"), 4, "half-even"))).toBe("1.2");
+    expect(unwrap(roundDecimal(d("1.999"), 2, "half-up"))).toBe("2");
+    expect(unwrap(roundDecimal(d("1.23"), MAX_DECIMAL_SCALE, "half-even"))).toBe("1.23");
 
-    expect(() => roundDecimal(d("1.23"), -1, "half-even")).toThrow(RangeError);
-    expect(() => roundDecimal(d("1.23"), 1.5, "half-even")).toThrow(RangeError);
+    for (const badScale of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_DECIMAL_SCALE + 1, 1e9, Number.MAX_SAFE_INTEGER]) {
+      const res = roundDecimal(d("1.23"), badScale, "half-even");
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error.code).toBe("invalid-scale");
+    }
   });
 
-  it("supports divDecimal with division-by-zero, rounding modes, and trapInexact", () => {
+  it("supports divDecimal with division-by-zero, rounding modes, trapInexact, and extreme scale guards", () => {
     const divZero = divDecimal(d("10"), d("0"), { scale: 2 });
     expect(divZero.ok).toBe(false);
     if (!divZero.ok) expect(divZero.error.code).toBe("division-by-zero");
 
-    const badScale = divDecimal(d("10"), d("2"), { scale: -1 });
-    expect(badScale.ok).toBe(false);
-    if (!badScale.ok) expect(badScale.error.code).toBe("invalid-scale");
+    for (const badScale of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_DECIMAL_SCALE + 1, 1e9, Number.MAX_SAFE_INTEGER]) {
+      const badRes = divDecimal(d("10"), d("2"), { scale: badScale });
+      expect(badRes.ok).toBe(false);
+      if (!badRes.ok) expect(badRes.error.code).toBe("invalid-scale");
+    }
 
     expect(divDecimal(d("1"), d("4"), { scale: 2, trapInexact: true })).toEqual({ ok: true, value: "0.25" });
     expect(divDecimal(d("10"), d("0.5"), { scale: 0, trapInexact: true })).toEqual({ ok: true, value: "20" });
@@ -118,26 +130,35 @@ describe("exact BigInt Decimal arithmetic", () => {
     expect(divDecimal(d("-5"), d("-2"), { scale: 0, rounding: "trunc" })).toEqual({ ok: true, value: "2" });
   });
 
-  it("allocates largest remainders cleanly for positive, negative, and mixed items", () => {
-    expect(allocateLargestRemainder([], 2)).toEqual([]);
+  it("allocates largest remainders cleanly for positive, negative, mixed, high-scale, and invalid-scale inputs", () => {
+    expect(unwrap(allocateLargestRemainder([], 2))).toEqual([]);
+
+    for (const badScale of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_DECIMAL_SCALE + 1, 1e9, Number.MAX_SAFE_INTEGER]) {
+      const res = allocateLargestRemainder([d("1.23")], badScale);
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error.code).toBe("invalid-scale");
+    }
+
+    // No-op fast path when all items already have <= scale decimal places (avoids 10^1000 BigInt scaling)
+    expect(unwrap(allocateLargestRemainder([d("0.1"), d("0.2"), d("-0.3")], MAX_DECIMAL_SCALE))).toEqual(["0.1", "0.2", "-0.3"]);
 
     // Classic 3-way split of 1.00
-    const thirds = allocateLargestRemainder([d("0.3333"), d("0.3333"), d("0.3334")], 2);
+    const thirds = unwrap(allocateLargestRemainder([d("0.3333"), d("0.3333"), d("0.3334")], 2));
     expect(thirds).toEqual(["0.33", "0.33", "0.34"]);
     expect(sumDecimals(thirds)).toBe("1");
 
     // Negative items
-    const negThirds = allocateLargestRemainder([d("-0.334"), d("-0.334"), d("-0.334")], 2);
+    const negThirds = unwrap(allocateLargestRemainder([d("-0.334"), d("-0.334"), d("-0.334")], 2));
     expect(negThirds).toEqual(["-0.33", "-0.33", "-0.34"]);
     expect(sumDecimals(negThirds)).toBe("-1");
 
     // Mixed positive/negative canceling to 0 — exact items untouched, nearest rounding chosen
-    const mixedZero = allocateLargestRemainder([d("-1"), d("0.334"), d("0.334"), d("0.334")], 2);
+    const mixedZero = unwrap(allocateLargestRemainder([d("-1"), d("0.334"), d("0.334"), d("0.334")], 2));
     expect(mixedZero[0]).toBe("-1");
     expect(sumDecimals(mixedZero)).toBe("0");
 
-    expect(allocateLargestRemainder([d("-0.334"), d("0.334")], 2)).toEqual(["-0.33", "0.33"]);
-    expect(allocateLargestRemainder([d("-0.336"), d("0.336")], 2)).toEqual(["-0.34", "0.34"]);
+    expect(unwrap(allocateLargestRemainder([d("-0.334"), d("0.334")], 2))).toEqual(["-0.33", "0.33"]);
+    expect(unwrap(allocateLargestRemainder([d("-0.336"), d("0.336")], 2))).toEqual(["-0.34", "0.34"]);
 
     // Deterministic pseudo-random property test over 200 cases
     let seed = 0x12345678;
@@ -158,13 +179,13 @@ describe("exact BigInt Decimal arithmetic", () => {
         items.push(d(`${sign}${whole}.${frac}`));
       }
 
-      const allocated = allocateLargestRemainder(items, scale);
+      const allocated = unwrap(allocateLargestRemainder(items, scale));
       expect(allocated.length).toBe(items.length);
       for (const value of allocated) {
         expect(isDecimal(value)).toBe(true);
       }
 
-      const expectedSum = roundDecimal(sumDecimals(items), scale, "half-even");
+      const expectedSum = unwrap(roundDecimal(sumDecimals(items), scale, "half-even"));
       expect(sumDecimals(allocated)).toBe(expectedSum);
 
       for (let i = 0; i < items.length; i += 1) {

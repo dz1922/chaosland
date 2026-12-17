@@ -46,6 +46,8 @@ import type {
 } from "./types.js";
 
 const CALENDAR_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const MASKED_NUMBER_PATTERN = /^(?:[A-Za-z]{0,4}[*•·]{2,}(?:[ -]?[*•·]{2,})*[ -]?)?\d{4}$/;
+const CANONICAL_POSITIVE_INT = /^[1-9]\d*$/;
 const ZERO_DECIMAL = "0" as Decimal;
 
 export class LedgerValidationError extends Error {
@@ -60,6 +62,19 @@ function assertNonEmpty(value: string, field: string): string {
     throw new LedgerValidationError(`${field} must be a non-empty string`);
   }
   return value;
+}
+
+function assertMaskedNumber(value: string, field: string): string {
+  if (typeof value !== "string") {
+    throw new LedgerValidationError(`${field} must be a masked account number string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 32 || !MASKED_NUMBER_PATTERN.test(trimmed)) {
+    throw new LedgerValidationError(
+      `${field} must be a masked account number (last 4 digits or '*'/'•' mask ending in 4 digits), got unsafe format`,
+    );
+  }
+  return trimmed;
 }
 
 function assertInstant(value: string, field: string): Instant {
@@ -120,7 +135,7 @@ function normalizeSafeError(error: SafeError, field: string): SafeError {
   if (typeof error.message !== "string") {
     throw new LedgerValidationError(`${field}.message must be a string`);
   }
-  return sanitizeError(error.code, error.message);
+  return sanitizeError(error.code, error.message, error.cause);
 }
 
 function toRowId(value: number | bigint): number {
@@ -173,6 +188,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
   const stmtGetInstrumentForPrice = db.prepare("SELECT class, currency FROM instrument WHERE id = ?");
 
   const stmtInsertAlias = db.prepare("INSERT INTO alias (scope_kind, scope_ref, raw_key, raw_name) VALUES (?, ?, ?, ?)");
+  const stmtHasAccount = db.prepare("SELECT 1 AS ok FROM account WHERE id = ?");
   const stmtInsertAliasBinding = db.prepare(
     "INSERT INTO alias_binding (alias_id, recorded_at, instrument_id, by_kind, by_connector_id) VALUES (?, ?, ?, ?, ?)",
   );
@@ -188,14 +204,15 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
   const stmtInsertRun = db.prepare(
     "INSERT INTO run (schedule_id, slot, attempt, trigger_kind, state, started_at, ended_at, boot_id, error_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
+  const stmtGetRunSlot = db.prepare("SELECT slot FROM run WHERE id = ?");
   const stmtFinishRun = db.prepare("UPDATE run SET state = ?, ended_at = ?, error_json = ? WHERE id = ?");
 
   const stmtInsertCapture = db.prepare(
     `INSERT INTO capture (
       account_id, as_of, recorded_at, slot, source_as_of,
       origin_kind, run_id, draft_id, supersedes,
-      status, line_count, reported_total_amount, reported_total_ccy, missing_json, error_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      status, line_count, waiver_count, reported_total_amount, reported_total_ccy, missing_json, error_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const stmtInsertPositionLine = db.prepare(
     `INSERT INTO position_line (
@@ -230,6 +247,9 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       const name = assertNonEmpty(input.name, "instrument.name");
       const currency = assertCurrency(input.currency, "instrument.currency");
       const venue = input.venue ?? "";
+      if (input.class === "cash" && venue !== "") {
+        throw new LedgerValidationError(`instrument.venue must be empty for cash instruments, got '${venue}'`);
+      }
       const result = stmtInsertInstrument.run(input.class, symbol, venue, input.market, currency, name);
       return {
         id: toRowId(result.lastInsertRowid),
@@ -252,6 +272,15 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
 
     insertAlias(input) {
       const ref = assertNonEmpty(input.scope.ref, "alias.scope.ref");
+      if (input.scope.kind === "account") {
+        if (!CANONICAL_POSITIVE_INT.test(ref)) {
+          throw new LedgerValidationError(`alias.scope.ref must be a canonical account id for account scope, got '${ref}'`);
+        }
+        const accountExists = stmtHasAccount.get(Number(ref));
+        if (!accountExists) {
+          throw new LedgerValidationError(`alias.scope.ref references non-existent account ${ref}`);
+        }
+      }
       const rawKey = assertNonEmpty(input.rawKey, "alias.rawKey");
       const rawName = input.rawName ?? null;
       const result = stmtInsertAlias.run(input.scope.kind, ref, rawKey, rawName);
@@ -282,7 +311,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       const externalKey =
         input.source.kind === "connector" ? assertNonEmpty(input.source.externalKey, "account.source.externalKey") : null;
       const institution = input.institution ?? null;
-      const maskedNumber = input.maskedNumber ?? null;
+      const maskedNumber = input.maskedNumber != null ? assertMaskedNumber(input.maskedNumber, "account.maskedNumber") : null;
 
       const result = stmtInsertAccount.run(
         input.source.kind,
@@ -312,7 +341,12 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       }
       const nextLabel = patch.label !== undefined ? assertNonEmpty(patch.label, "account.label") : existing.label;
       const nextInstitution = patch.institution !== undefined ? patch.institution : existing.institution;
-      const nextMasked = patch.maskedNumber !== undefined ? patch.maskedNumber : existing.masked_number;
+      const nextMasked =
+        patch.maskedNumber !== undefined
+          ? patch.maskedNumber === null
+            ? null
+            : assertMaskedNumber(patch.maskedNumber, "account.maskedNumber")
+          : existing.masked_number;
       stmtUpdateAccountMeta.run(nextLabel, nextInstitution, nextMasked, id);
     },
 
@@ -333,6 +367,16 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       const scheduleId = input.scheduleId ?? null;
       const slot = input.slot ?? null;
       const bootId = input.bootId ?? null;
+
+      if (input.triggerKind === "manual") {
+        if (scheduleId !== null || slot !== null) {
+          throw new LedgerValidationError("manual run must have scheduleId = null and slot = null");
+        }
+      } else {
+        if (scheduleId === null || scheduleId.trim().length === 0 || slot === null || slot.trim().length === 0) {
+          throw new LedgerValidationError(`${input.triggerKind} run must provide non-empty scheduleId and slot`);
+        }
+      }
 
       const result = stmtInsertRun.run(
         scheduleId,
@@ -378,7 +422,20 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       const draftId = input.origin.kind === "import" ? assertNonEmpty(input.origin.draftId, "capture.origin.draftId") : null;
       const supersedes = input.origin.kind === "correction" ? input.origin.supersedes : null;
 
+      if (runId !== null) {
+        const runRow = stmtGetRunSlot.get(runId) as { slot: string | null } | undefined;
+        if (!runRow) {
+          throw new LedgerValidationError(`capture.origin.runId ${runId} not found`);
+        }
+        if (slot !== runRow.slot) {
+          throw new LedgerValidationError(`capture.slot (${String(slot)}) must match run ${runId} slot (${String(runRow.slot)})`);
+        }
+      } else if (slot !== null) {
+        throw new LedgerValidationError(`capture.slot must be null when origin is '${input.origin.kind}', got '${slot}'`);
+      }
+
       let lineCount = 0;
+      let waiverCount = 0;
       let reportedTotal: Money | null = null;
       let missingJson: string | null = null;
       let errorJson: string | null = null;
@@ -405,20 +462,39 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
           reportedTotal = assertMoney(input.outcome.reportedTotal, "capture.outcome.reportedTotal");
         }
         if (input.outcome.status === "partial") {
-          if (input.outcome.missing.length === 0) {
-            throw new LedgerValidationError("capture.outcome.missing must be non-empty for partial captures");
+          if (!Array.isArray(input.outcome.missing) || input.outcome.missing.length === 0) {
+            throw new LedgerValidationError("capture.outcome.missing must be a non-empty array for partial captures");
           }
-          const sanitizedMissing = input.outcome.missing.map((entry, idx) => ({
-            bucket: assertNonEmpty(entry.bucket, `capture.outcome.missing[${idx}].bucket`),
-            error: normalizeSafeError(entry.error, `capture.outcome.missing[${idx}].error`),
-          }));
+          const sanitizedMissing: Array<{ bucket: string; error: SafeError }> = [];
+          for (let idx = 0; idx < input.outcome.missing.length; idx += 1) {
+            if (!Object.hasOwn(input.outcome.missing, idx)) {
+              throw new LedgerValidationError(`capture.outcome.missing[${idx}] must not be a sparse hole`);
+            }
+            const entry = input.outcome.missing[idx];
+            if (entry == null || typeof entry !== "object") {
+              throw new LedgerValidationError(`capture.outcome.missing[${idx}] must be an object`);
+            }
+            sanitizedMissing.push({
+              bucket: assertNonEmpty(entry.bucket, `capture.outcome.missing[${idx}].bucket`),
+              error: normalizeSafeError(entry.error, `capture.outcome.missing[${idx}].error`),
+            });
+          }
           missingJson = JSON.stringify(sanitizedMissing);
+        }
+
+        if (!Array.isArray(input.outcome.lines)) {
+          throw new LedgerValidationError("capture.outcome.lines must be an array");
         }
 
         lineCount = input.outcome.lines.length;
         for (let i = 0; i < input.outcome.lines.length; i += 1) {
+          if (!Object.hasOwn(input.outcome.lines, i)) {
+            throw new LedgerValidationError(`capture.outcome.lines[${i}] must not be a sparse hole`);
+          }
           const line = input.outcome.lines[i];
-          if (!line) continue;
+          if (line == null || typeof line !== "object") {
+            throw new LedgerValidationError(`capture.outcome.lines[${i}] must be a position line object`);
+          }
           const prefix = `capture.outcome.lines[${i}]`;
           const bucket = assertNonEmpty(line.bucket, `${prefix}.bucket`);
           const qty = assertDecimal(line.qty, `${prefix}.qty`);
@@ -426,9 +502,30 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
           const costBasis = line.costBasis != null ? assertMoney(line.costBasis, `${prefix}.costBasis`) : null;
           const reportedPrice = line.reportedPrice != null ? assertMoney(line.reportedPrice, `${prefix}.reportedPrice`) : null;
           const reportedValue = line.reportedValue != null ? assertMoney(line.reportedValue, `${prefix}.reportedValue`) : null;
-          const acceptedWarnings = (line.acceptedWarnings ?? []).map((checkId, wIdx) =>
-            assertNonEmpty(checkId, `${prefix}.acceptedWarnings[${wIdx}]`),
-          );
+
+          const rawWarnings = line.acceptedWarnings ?? [];
+          if (!Array.isArray(rawWarnings)) {
+            throw new LedgerValidationError(`${prefix}.acceptedWarnings must be an array`);
+          }
+          const acceptedWarnings: string[] = [];
+          const seenWarnings = new Set<string>();
+          for (let wIdx = 0; wIdx < rawWarnings.length; wIdx += 1) {
+            if (!Object.hasOwn(rawWarnings, wIdx)) {
+              throw new LedgerValidationError(`${prefix}.acceptedWarnings[${wIdx}] must not be a sparse hole`);
+            }
+            const rawCheckId = rawWarnings[wIdx];
+            if (typeof rawCheckId !== "string") {
+              throw new LedgerValidationError(`${prefix}.acceptedWarnings[${wIdx}] must be a non-empty string`);
+            }
+            const checkId = assertNonEmpty(rawCheckId, `${prefix}.acceptedWarnings[${wIdx}]`);
+            if (seenWarnings.has(checkId)) {
+              throw new LedgerValidationError(`${prefix}.acceptedWarnings contains duplicate checkId '${checkId}'`);
+            }
+            seenWarnings.add(checkId);
+            acceptedWarnings.push(checkId);
+          }
+
+          waiverCount += acceptedWarnings.length;
           preparedLines.push({
             lineNo: i + 1,
             aliasId: line.aliasId,
@@ -457,6 +554,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
           supersedes,
           input.outcome.status,
           lineCount,
+          waiverCount,
           reportedTotal?.amount ?? null,
           reportedTotal?.currency ?? null,
           missingJson,
@@ -495,6 +593,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
           origin: input.origin,
           status: input.outcome.status,
           lineCount,
+          waiverCount,
         };
       } catch (error) {
         try {
@@ -556,6 +655,20 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
       }
 
       const safeErr = normalizeSafeError(input.outcome.error, "price_fetch.outcome.error");
+      if (!Array.isArray(input.outcome.wanted)) {
+        throw new LedgerValidationError("price_fetch.outcome.wanted must be an array");
+      }
+      const wanted: number[] = [];
+      for (let i = 0; i < input.outcome.wanted.length; i += 1) {
+        if (!Object.hasOwn(input.outcome.wanted, i)) {
+          throw new LedgerValidationError(`price_fetch.outcome.wanted[${i}] must not be a sparse hole`);
+        }
+        const instId = input.outcome.wanted[i];
+        if (typeof instId !== "number" || !Number.isInteger(instId) || instId < 1) {
+          throw new LedgerValidationError(`price_fetch.outcome.wanted[${i}] must be a positive integer`);
+        }
+        wanted.push(instId);
+      }
       const res = stmtInsertPriceFetch.run(
         runId,
         input.connectorId,
@@ -563,14 +676,14 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
         "failed",
         null,
         JSON.stringify(safeErr),
-        JSON.stringify(input.outcome.wanted),
+        JSON.stringify(wanted),
       );
       return {
         id: toRowId(res.lastInsertRowid),
         runId,
         connectorId: input.connectorId,
         at,
-        outcome: { status: "failed", error: safeErr, wanted: input.outcome.wanted },
+        outcome: { status: "failed", error: safeErr, wanted },
       };
     },
 

@@ -10,6 +10,7 @@ export {
   type DivDecimalOptions,
   divDecimal,
   isZeroDecimal,
+  MAX_DECIMAL_SCALE,
   mulDecimal,
   negateDecimal,
   type RoundingMode,
@@ -17,6 +18,16 @@ export {
   subDecimal,
   sumDecimals,
 } from "./decimal-math.js";
-export { asUntrusted, asUsd, type SafeError, sanitizeError, type Untrusted, type Usd } from "./domain.js";
+export {
+  asUntrusted,
+  asUsd,
+  isSafeErrorCode,
+  SAFE_ERROR_CODES,
+  type SafeError,
+  type SafeErrorCode,
+  sanitizeError,
+  type Untrusted,
+  type Usd,
+} from "./domain.js";
 export { type Instant, instantFromDate, parseInstant } from "./instant.js";
 export { err, ok, type Result } from "./result.js";

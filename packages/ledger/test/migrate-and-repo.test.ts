@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -14,12 +14,15 @@ import {
 } from "@chaosland/kernel";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  computeMigrationChecksum,
   LEDGER_MIGRATIONS,
+  LedgerMigrationError,
   LedgerValidationError,
   type Migration,
   migrateLedger,
   openLedgerReader,
   openLedgerWriter,
+  type PositionLineInput,
 } from "../src/index.js";
 
 const tempDirs: string[] = [];
@@ -115,11 +118,23 @@ describe("ledger migrations", () => {
           migrations: failingMigrations,
           now: () => inst("2026-12-17T08:00:00.000Z"),
         }),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/syntax error/i);
 
-      // Verify state rolled back cleanly to v1
-      const versions = db.prepare("SELECT version FROM schema_migration ORDER BY version").all() as { version: number }[];
-      expect(versions).toEqual([{ version: 1 }]);
+      // Verify state rolled back cleanly to v1 and stored checksum matches v1 SQL
+      const v1 = LEDGER_MIGRATIONS[0];
+      if (!v1) throw new Error("expected v1 migration");
+      const versions = db.prepare("SELECT version, name, checksum FROM schema_migration ORDER BY version").all() as Array<{
+        version: number;
+        name: string;
+        checksum: string;
+      }>;
+      expect(versions).toEqual([
+        {
+          version: 1,
+          name: v1.name,
+          checksum: computeMigrationChecksum(v1.sql),
+        },
+      ]);
       const rogueTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_not_exist'").get();
       expect(rogueTable).toBeUndefined();
       const setting = db.prepare("SELECT value FROM setting WHERE key = 'display_ccy'").get() as { value: string };
@@ -134,6 +149,109 @@ describe("ledger migrations", () => {
       } finally {
         backupDb.close();
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects checksum drift, name drift, and unknown higher versions recorded in schema_migration", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "drift.db");
+    const db = openWriter(dbPath);
+    try {
+      await migrateLedger(db);
+      const v1 = LEDGER_MIGRATIONS[0];
+      if (!v1) throw new Error("expected v1 migration");
+
+      // 1. Checksum drift (code SQL changed for already-applied v1)
+      const modifiedMigrations: readonly Migration[] = [
+        {
+          ...v1,
+          sql: `${v1.sql}\n-- drifted`,
+        },
+      ];
+      await expect(migrateLedger(db, { migrations: modifiedMigrations })).rejects.toMatchObject({
+        name: "LedgerMigrationError",
+        code: "migration-checksum-mismatch",
+      });
+
+      // 2. Name drift
+      const renamedMigrations: readonly Migration[] = [
+        {
+          ...v1,
+          name: "0001_renamed",
+        },
+      ];
+      await expect(migrateLedger(db, { migrations: renamedMigrations })).rejects.toMatchObject({
+        name: "LedgerMigrationError",
+        code: "migration-checksum-mismatch",
+      });
+
+      // 3. Unknown higher version already present in database
+      db.prepare("INSERT INTO schema_migration (version, name, checksum, applied_at) VALUES (99, '0099_future', ?, ?)").run(
+        "deadbeef".repeat(8),
+        "2026-12-18T00:00:00.000Z",
+      );
+      await expect(migrateLedger(db)).rejects.toBeInstanceOf(LedgerMigrationError);
+      await expect(migrateLedger(db)).rejects.toMatchObject({
+        code: "unknown-migration-version",
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("auto-discovers disk db path via PRAGMA database_list when dbPath is omitted and enforces 0700/0600 permissions", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "auto-backup.db");
+    const backupDir = join(dir, "backups");
+    // Pre-create backupDir with overly permissive mode 0755 to verify migrateLedger tightens it to 0700
+    mkdirSync(backupDir, { mode: 0o755 });
+    chmodSync(backupDir, 0o755);
+
+    const db = openWriter(dbPath);
+    try {
+      // Deliberately omit dbPath!
+      const result = await migrateLedger(db, {
+        now: () => inst("2026-12-17T09:00:00.000Z"),
+      });
+      expect(result.appliedVersions).toEqual([1]);
+      expect(result.backupPath).not.toBeNull();
+      expect(result.backupPath).toBe(join(realpathSync(backupDir), "pre-migrate-v0-to-v1-2026-12-17T09-00-00-000Z.db"));
+
+      const backupPath = result.backupPath;
+      if (!backupPath) throw new Error("expected backupPath");
+      const metaPath = `${backupPath}.meta.json`;
+      expect(existsSync(backupPath)).toBe(true);
+      expect(existsSync(metaPath)).toBe(true);
+
+      // Verify strict POSIX permissions: 0700 dir, 0600 backup .db and .meta.json
+      expect(statSync(backupDir).mode & 0o777).toBe(0o700);
+      expect(statSync(backupPath).mode & 0o777).toBe(0o600);
+      expect(statSync(metaPath).mode & 0o777).toBe(0o600);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("leaves no schema_migration table behind when the very first migration fails", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "initial-fail.db");
+    const db = openWriter(dbPath);
+    try {
+      const brokenInitial: readonly Migration[] = [
+        {
+          version: 1,
+          name: "0001_broken_initial",
+          sql: "CREATE TABLE partial_init (id INTEGER PRIMARY KEY); INVALID SQL;",
+        },
+      ];
+      await expect(migrateLedger(db, { migrations: brokenInitial })).rejects.toThrow(/syntax error/i);
+
+      const tables = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as Array<{ name: string }>;
+      expect(tables).toEqual([]);
     } finally {
       db.close();
     }
@@ -240,8 +358,13 @@ describe("typed append-only ledger repository", () => {
         },
       });
       expect(cap.lineCount).toBe(1);
+      expect(cap.waiverCount).toBe(1);
 
-      const storedCap = db.prepare("SELECT missing_json FROM capture WHERE id = ?").get(cap.id) as { missing_json: string };
+      const storedCap = db.prepare("SELECT waiver_count, missing_json FROM capture WHERE id = ?").get(cap.id) as {
+        waiver_count: number;
+        missing_json: string;
+      };
+      expect(storedCap.waiver_count).toBe(1);
       expect(storedCap.missing_json).not.toContain("TOPSECRET123");
       expect(storedCap.missing_json).not.toContain("tok_super_secret");
       expect(storedCap.missing_json).not.toContain("6222021234567890");
@@ -263,7 +386,7 @@ describe("typed append-only ledger repository", () => {
             ],
           },
         }),
-      ).toThrow();
+      ).toThrow(/position_line: duplicate \(capture_id, alias_id, bucket\)/);
       const afterCount = (db.prepare("SELECT COUNT(*) AS n FROM capture").get() as { n: number }).n;
       expect(afterCount).toBe(beforeCount);
 
@@ -362,6 +485,128 @@ describe("typed append-only ledger repository", () => {
       } finally {
         reader.close();
       }
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("rejects sparse arrays in insertCapture, raw account numbers in maskedNumber, cash venues, and slot mismatches", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "validation.db");
+    const ledger = await openLedgerWriter(dbPath);
+    try {
+      const { repo } = ledger;
+
+      // Cash with non-empty venue rejected
+      expect(() =>
+        repo.insertInstrument({
+          class: "cash",
+          symbol: "USD",
+          venue: "XNAS",
+          market: "US",
+          currency: ccy("USD"),
+          name: "US Dollar",
+        }),
+      ).toThrow(LedgerValidationError);
+
+      // Raw unmasked account numbers rejected in insertAccount
+      for (const unsafeNumber of ["6222021234567890", "12345678", "1234-5678-9012", "****12345", "123", ""]) {
+        expect(() =>
+          repo.insertAccount({
+            source: { kind: "manual" },
+            label: "Unsafe Account",
+            maskedNumber: unsafeNumber,
+            createdAt: inst("2026-12-01T00:00:00.000Z"),
+          }),
+        ).toThrow(LedgerValidationError);
+      }
+
+      // Valid masked formats accepted
+      const acct = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Safe Account",
+        maskedNumber: "•••• 4321",
+        createdAt: inst("2026-12-01T00:00:00.000Z"),
+      });
+      repo.updateAccountMetadata(acct.id, { maskedNumber: "4321" });
+      repo.updateAccountMetadata(acct.id, { maskedNumber: "ACCT****4321" });
+      expect(() => repo.updateAccountMetadata(acct.id, { maskedNumber: "6222021234567890" })).toThrow(LedgerValidationError);
+
+      // Account-scoped alias referencing non-existent account rejected
+      expect(() =>
+        repo.insertAlias({
+          scope: { kind: "account", ref: "999999" },
+          rawKey: "GHOST",
+        }),
+      ).toThrow(LedgerValidationError);
+
+      const alias = repo.insertAlias({
+        scope: { kind: "account", ref: String(acct.id) },
+        rawKey: "AAPL",
+      });
+
+      // Sparse lines array rejected
+      const sparseLines: PositionLineInput[] = [];
+      sparseLines[0] = { aliasId: alias.id, bucket: "spot", qty: dec("10") };
+      sparseLines[2] = { aliasId: alias.id, bucket: "margin", qty: dec("5") };
+      expect(() =>
+        repo.insertCapture({
+          accountId: acct.id,
+          asOf: inst("2026-12-17T08:00:00.000Z"),
+          recordedAt: inst("2026-12-17T08:00:00.000Z"),
+          origin: { kind: "import", draftId: "draft-sparse-lines" },
+          outcome: { status: "ok", lines: sparseLines },
+        }),
+      ).toThrow(/sparse hole/);
+
+      // Sparse acceptedWarnings array rejected
+      const sparseWarnings: string[] = [];
+      sparseWarnings[1] = "warn-1";
+      expect(() =>
+        repo.insertCapture({
+          accountId: acct.id,
+          asOf: inst("2026-12-17T08:01:00.000Z"),
+          recordedAt: inst("2026-12-17T08:01:00.000Z"),
+          origin: { kind: "import", draftId: "draft-sparse-waivers" },
+          outcome: {
+            status: "ok",
+            lines: [{ aliasId: alias.id, bucket: "spot", qty: dec("10"), acceptedWarnings: sparseWarnings }],
+          },
+        }),
+      ).toThrow(/sparse hole/);
+
+      // Slot validation in insertRun & insertCapture
+      expect(() =>
+        repo.insertRun({
+          triggerKind: "scheduled",
+          state: "running",
+          startedAt: inst("2026-12-17T08:00:00.000Z"),
+        }),
+      ).toThrow(LedgerValidationError);
+      expect(() =>
+        repo.insertRun({
+          triggerKind: "manual",
+          slot: "2026-12-17",
+          state: "running",
+          startedAt: inst("2026-12-17T08:00:00.000Z"),
+        }),
+      ).toThrow(LedgerValidationError);
+
+      const manualRun = repo.insertRun({
+        triggerKind: "manual",
+        state: "running",
+        startedAt: inst("2026-12-17T08:00:00.000Z"),
+      });
+      expect(() =>
+        repo.insertCapture({
+          accountId: acct.id,
+          asOf: inst("2026-12-17T08:02:00.000Z"),
+          recordedAt: inst("2026-12-17T08:02:00.000Z"),
+          slot: "2026-12-17",
+          origin: { kind: "run", runId: manualRun.id },
+          outcome: { status: "ok", lines: [] },
+        }),
+      ).toThrow(LedgerValidationError);
     } finally {
       ledger.close();
     }

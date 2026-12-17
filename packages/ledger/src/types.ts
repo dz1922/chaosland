@@ -186,6 +186,7 @@ export type CaptureRecord = {
   readonly origin: CaptureOrigin;
   readonly status: "ok" | "partial" | "failed";
   readonly lineCount: number;
+  readonly waiverCount: number;
 };
 
 export type NewPricePoint = {

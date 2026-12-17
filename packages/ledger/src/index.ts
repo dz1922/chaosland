@@ -1,4 +1,7 @@
 export {
+  computeMigrationChecksum,
+  LedgerMigrationError,
+  type LedgerMigrationErrorCode,
   type MigrateOptions,
   type MigrateResult,
   type MigrationBackupMeta,

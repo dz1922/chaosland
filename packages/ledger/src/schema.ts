@@ -7,27 +7,71 @@ export type Migration = {
 const INSTANT_GLOB = "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9]Z";
 const DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]";
 
+export function instantCheck(col: string): string {
+  return [
+    `typeof(${col}) = 'text'`,
+    `${col} GLOB '${INSTANT_GLOB}'`,
+    `substr(${col}, 6, 2) BETWEEN '01' AND '12'`,
+    `substr(${col}, 9, 2) BETWEEN '01' AND '31'`,
+    `substr(${col}, 12, 2) BETWEEN '00' AND '23'`,
+    `substr(${col}, 15, 2) BETWEEN '00' AND '59'`,
+    `substr(${col}, 18, 2) BETWEEN '00' AND '59'`,
+  ].join(" AND ");
+}
+
+function dateCheck(col: string): string {
+  return [
+    `typeof(${col}) = 'text'`,
+    `${col} GLOB '${DATE_GLOB}'`,
+    `substr(${col}, 6, 2) BETWEEN '01' AND '12'`,
+    `substr(${col}, 9, 2) BETWEEN '01' AND '31'`,
+  ].join(" AND ");
+}
+
+function decimalCheck(col: string): string {
+  return [
+    `typeof(${col}) = 'text'`,
+    `length(${col}) > 0`,
+    `${col} != '-0'`,
+    `${col} != '-'`,
+    `${col} NOT GLOB '*[^0-9.-]*'`,
+    `substr(${col}, 2) NOT GLOB '*-*'`,
+    `substr(${col}, 1, 1) != '.'`,
+    `substr(${col}, -1, 1) != '.'`,
+    `${col} NOT GLOB '-.*'`,
+    `${col} NOT GLOB '*.*.*'`,
+    `${col} NOT GLOB '0[0-9]*'`,
+    `${col} NOT GLOB '-0[0-9]*'`,
+    `(instr(${col}, '.') = 0 OR substr(${col}, -1, 1) != '0')`,
+  ].join(" AND ");
+}
+
+function positiveDecimalCheck(col: string): string {
+  return `${decimalCheck(col)} AND substr(${col}, 1, 1) != '-' AND ${col} != '0'`;
+}
+
 const INITIAL_LEDGER_SQL = `
--- 1. instrument: only name is mutable; no delete; venue defaults to '' so UNIQUE works on cash instruments
+-- 1. instrument: only name is mutable; no delete; cash must have empty venue so UNIQUE works on cash instruments
 CREATE TABLE instrument (
   id INTEGER PRIMARY KEY,
   class TEXT NOT NULL CHECK (class IN ('equity', 'etf', 'fund', 'crypto', 'cash', 'other')),
-  symbol TEXT NOT NULL CHECK (length(symbol) > 0),
-  venue TEXT NOT NULL DEFAULT '',
+  symbol TEXT NOT NULL CHECK (typeof(symbol) = 'text' AND length(symbol) > 0),
+  venue TEXT NOT NULL DEFAULT '' CHECK (typeof(venue) = 'text'),
   market TEXT NOT NULL CHECK (market IN ('US', 'HK', 'CN', 'CRYPTO', 'OTHER')),
-  currency TEXT NOT NULL CHECK (length(currency) >= 2 AND length(currency) <= 10),
-  name TEXT NOT NULL CHECK (length(name) > 0),
-  UNIQUE (class, symbol, venue)
+  currency TEXT NOT NULL CHECK (typeof(currency) = 'text' AND length(currency) >= 2 AND length(currency) <= 10),
+  name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(name) > 0),
+  UNIQUE (class, symbol, venue),
+  CHECK (class != 'cash' OR venue = '')
 );
 
 CREATE TRIGGER instrument_only_name_mutable
   BEFORE UPDATE ON instrument
-  WHEN OLD.id != NEW.id
-    OR OLD.class != NEW.class
-    OR OLD.symbol != NEW.symbol
-    OR OLD.venue != NEW.venue
-    OR OLD.market != NEW.market
-    OR OLD.currency != NEW.currency
+  WHEN OLD.id IS NOT NEW.id
+    OR OLD.class IS NOT NEW.class
+    OR OLD.symbol IS NOT NEW.symbol
+    OR OLD.venue IS NOT NEW.venue
+    OR OLD.market IS NOT NEW.market
+    OR OLD.currency IS NOT NEW.currency
 BEGIN
   SELECT RAISE(ABORT, 'instrument: only name is mutable');
 END;
@@ -55,91 +99,22 @@ BEGIN
   SELECT RAISE(ABORT, 'instrument: duplicate (class, symbol, venue)');
 END;
 
--- 2. alias: 3-layer append-only
-CREATE TABLE alias (
-  id INTEGER PRIMARY KEY,
-  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('connector', 'account')),
-  scope_ref TEXT NOT NULL CHECK (length(scope_ref) > 0),
-  raw_key TEXT NOT NULL CHECK (length(raw_key) > 0),
-  raw_name TEXT,
-  UNIQUE (scope_kind, scope_ref, raw_key)
-);
-
-CREATE TRIGGER alias_no_update
-  BEFORE UPDATE ON alias
-BEGIN
-  SELECT RAISE(ABORT, 'alias: append-only, update forbidden');
-END;
-
-CREATE TRIGGER alias_no_delete
-  BEFORE DELETE ON alias
-BEGIN
-  SELECT RAISE(ABORT, 'alias: append-only, delete forbidden');
-END;
-
-CREATE TRIGGER alias_no_replace_pk
-  BEFORE INSERT ON alias
-  WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM alias WHERE id = NEW.id)
-BEGIN
-  SELECT RAISE(ABORT, 'alias: primary key already exists');
-END;
-
-CREATE TRIGGER alias_no_replace_unique
-  BEFORE INSERT ON alias
-  WHEN EXISTS (
-    SELECT 1 FROM alias
-    WHERE scope_kind = NEW.scope_kind AND scope_ref = NEW.scope_ref AND raw_key = NEW.raw_key
-  )
-BEGIN
-  SELECT RAISE(ABORT, 'alias: duplicate (scope_kind, scope_ref, raw_key)');
-END;
-
--- 3. alias_binding: 3-layer append-only; no 'ai' actor
-CREATE TABLE alias_binding (
-  alias_id INTEGER NOT NULL REFERENCES alias(id),
-  recorded_at TEXT NOT NULL CHECK (recorded_at GLOB '${INSTANT_GLOB}'),
-  instrument_id INTEGER REFERENCES instrument(id),
-  by_kind TEXT NOT NULL CHECK (by_kind IN ('user', 'connector')),
-  by_connector_id INTEGER,
-  PRIMARY KEY (alias_id, recorded_at),
-  CHECK (
-    (by_kind = 'connector' AND by_connector_id IS NOT NULL)
-    OR (by_kind = 'user' AND by_connector_id IS NULL)
-  )
-) WITHOUT ROWID;
-
-CREATE TRIGGER alias_binding_no_update
-  BEFORE UPDATE ON alias_binding
-BEGIN
-  SELECT RAISE(ABORT, 'alias_binding: append-only, update forbidden');
-END;
-
-CREATE TRIGGER alias_binding_no_delete
-  BEFORE DELETE ON alias_binding
-BEGIN
-  SELECT RAISE(ABORT, 'alias_binding: append-only, delete forbidden');
-END;
-
-CREATE TRIGGER alias_binding_no_replace_pk
-  BEFORE INSERT ON alias_binding
-  WHEN EXISTS (
-    SELECT 1 FROM alias_binding
-    WHERE alias_id = NEW.alias_id AND recorded_at = NEW.recorded_at
-  )
-BEGIN
-  SELECT RAISE(ABORT, 'alias_binding: primary key already exists');
-END;
-
--- 4. account: display metadata mutable, identity immutable, delete gated by purge_grant
+-- 2. account: display metadata mutable, identity immutable, delete gated by purge_grant
 CREATE TABLE account (
   id INTEGER PRIMARY KEY,
   source_kind TEXT NOT NULL CHECK (source_kind IN ('connector', 'manual')),
-  connector_id INTEGER,
+  connector_id INTEGER CHECK (connector_id IS NULL OR typeof(connector_id) = 'integer'),
   external_key TEXT,
-  label TEXT NOT NULL CHECK (length(label) > 0),
+  label TEXT NOT NULL CHECK (typeof(label) = 'text' AND length(label) > 0),
   institution TEXT,
-  masked_number TEXT,
-  created_at TEXT NOT NULL CHECK (created_at GLOB '${INSTANT_GLOB}'),
+  masked_number TEXT CHECK (
+    masked_number IS NULL OR (
+      typeof(masked_number) = 'text'
+      AND length(masked_number) BETWEEN 4 AND 32
+      AND masked_number NOT GLOB '*[0-9][0-9][0-9][0-9][0-9]*'
+    )
+  ),
+  created_at TEXT NOT NULL CHECK (${instantCheck("created_at")}),
   UNIQUE (connector_id, external_key),
   CHECK (
     (source_kind = 'connector' AND connector_id IS NOT NULL AND external_key IS NOT NULL AND length(external_key) > 0)
@@ -147,19 +122,19 @@ CREATE TABLE account (
   )
 );
 
--- 15. purge_grant (defined before triggers referencing it for clarity)
+-- 15. purge_grant (defined before triggers referencing it)
 CREATE TABLE purge_grant (
   account_id INTEGER PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
-  granted_at TEXT NOT NULL CHECK (granted_at GLOB '${INSTANT_GLOB}')
+  granted_at TEXT NOT NULL CHECK (${instantCheck("granted_at")})
 );
 
 CREATE TRIGGER account_identity_immutable
   BEFORE UPDATE ON account
-  WHEN OLD.id != NEW.id
-    OR OLD.source_kind != NEW.source_kind
+  WHEN OLD.id IS NOT NEW.id
+    OR OLD.source_kind IS NOT NEW.source_kind
     OR OLD.connector_id IS NOT NEW.connector_id
     OR OLD.external_key IS NOT NEW.external_key
-    OR OLD.created_at != NEW.created_at
+    OR OLD.created_at IS NOT NEW.created_at
 BEGIN
   SELECT RAISE(ABORT, 'account: identity columns are immutable');
 END;
@@ -190,11 +165,113 @@ BEGIN
   SELECT RAISE(ABORT, 'account: duplicate (connector_id, external_key)');
 END;
 
+-- 3. alias: 3-layer append-only; account-scoped aliases reference an existing account and are purgeable via purge_grant
+CREATE TABLE alias (
+  id INTEGER PRIMARY KEY,
+  scope_kind TEXT NOT NULL CHECK (scope_kind IN ('connector', 'account')),
+  scope_ref TEXT NOT NULL CHECK (typeof(scope_ref) = 'text' AND length(scope_ref) > 0),
+  raw_key TEXT NOT NULL CHECK (typeof(raw_key) = 'text' AND length(raw_key) > 0),
+  raw_name TEXT,
+  UNIQUE (scope_kind, scope_ref, raw_key)
+);
+
+CREATE TRIGGER alias_account_scope_exists
+  BEFORE INSERT ON alias
+  WHEN NEW.scope_kind = 'account'
+    AND NOT EXISTS (
+      SELECT 1 FROM account
+      WHERE id = CAST(NEW.scope_ref AS INTEGER)
+        AND CAST(id AS TEXT) = NEW.scope_ref
+    )
+BEGIN
+  SELECT RAISE(ABORT, 'alias: account scope_ref must reference an existing account');
+END;
+
+CREATE TRIGGER alias_no_update
+  BEFORE UPDATE ON alias
+BEGIN
+  SELECT RAISE(ABORT, 'alias: append-only, update forbidden');
+END;
+
+CREATE TRIGGER alias_no_delete
+  BEFORE DELETE ON alias
+  WHEN OLD.scope_kind != 'account'
+    OR NOT EXISTS (
+      SELECT 1 FROM purge_grant
+      WHERE account_id = CAST(OLD.scope_ref AS INTEGER)
+        AND CAST(account_id AS TEXT) = OLD.scope_ref
+    )
+BEGIN
+  SELECT RAISE(ABORT, 'alias: append-only, delete forbidden');
+END;
+
+CREATE TRIGGER alias_no_replace_pk
+  BEFORE INSERT ON alias
+  WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM alias WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'alias: primary key already exists');
+END;
+
+CREATE TRIGGER alias_no_replace_unique
+  BEFORE INSERT ON alias
+  WHEN EXISTS (
+    SELECT 1 FROM alias
+    WHERE scope_kind = NEW.scope_kind AND scope_ref = NEW.scope_ref AND raw_key = NEW.raw_key
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'alias: duplicate (scope_kind, scope_ref, raw_key)');
+END;
+
+-- 4. alias_binding: 3-layer append-only; no 'ai' actor; account-scoped bindings purgeable via purge_grant
+CREATE TABLE alias_binding (
+  alias_id INTEGER NOT NULL REFERENCES alias(id) CHECK (typeof(alias_id) = 'integer'),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  instrument_id INTEGER REFERENCES instrument(id) CHECK (instrument_id IS NULL OR typeof(instrument_id) = 'integer'),
+  by_kind TEXT NOT NULL CHECK (by_kind IN ('user', 'connector')),
+  by_connector_id INTEGER CHECK (by_connector_id IS NULL OR typeof(by_connector_id) = 'integer'),
+  PRIMARY KEY (alias_id, recorded_at),
+  CHECK (
+    (by_kind = 'connector' AND by_connector_id IS NOT NULL)
+    OR (by_kind = 'user' AND by_connector_id IS NULL)
+  )
+) WITHOUT ROWID;
+
+CREATE TRIGGER alias_binding_no_update
+  BEFORE UPDATE ON alias_binding
+BEGIN
+  SELECT RAISE(ABORT, 'alias_binding: append-only, update forbidden');
+END;
+
+CREATE TRIGGER alias_binding_no_delete
+  BEFORE DELETE ON alias_binding
+  WHEN NOT EXISTS (
+    SELECT 1
+    FROM alias a
+    JOIN purge_grant pg
+      ON pg.account_id = CAST(a.scope_ref AS INTEGER)
+      AND CAST(pg.account_id AS TEXT) = a.scope_ref
+    WHERE a.id = OLD.alias_id
+      AND a.scope_kind = 'account'
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'alias_binding: append-only, delete forbidden');
+END;
+
+CREATE TRIGGER alias_binding_no_replace_pk
+  BEFORE INSERT ON alias_binding
+  WHEN EXISTS (
+    SELECT 1 FROM alias_binding
+    WHERE alias_id = NEW.alias_id AND recorded_at = NEW.recorded_at
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'alias_binding: primary key already exists');
+END;
+
 -- 5. account_flag: 3-layer append-only, delete gated by purge_grant
 CREATE TABLE account_flag (
-  account_id INTEGER NOT NULL REFERENCES account(id),
-  recorded_at TEXT NOT NULL CHECK (recorded_at GLOB '${INSTANT_GLOB}'),
-  hidden INTEGER NOT NULL CHECK (hidden IN (0, 1)),
+  account_id INTEGER NOT NULL REFERENCES account(id) CHECK (typeof(account_id) = 'integer'),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  hidden INTEGER NOT NULL CHECK (typeof(hidden) = 'integer' AND hidden IN (0, 1)),
   PRIMARY KEY (account_id, recorded_at)
 ) WITHOUT ROWID;
 
@@ -221,20 +298,27 @@ BEGIN
   SELECT RAISE(ABORT, 'account_flag: primary key already exists');
 END;
 
--- 6. run: forward-only state transitions; identity immutable; no delete
+-- 6. run: forward-only state transitions; identity immutable; slot/schedule_id strictly bound to trigger_kind; no delete
 CREATE TABLE run (
   id INTEGER PRIMARY KEY,
   schedule_id TEXT,
   slot TEXT,
-  attempt INTEGER NOT NULL DEFAULT 1 CHECK (attempt >= 1),
+  attempt INTEGER NOT NULL DEFAULT 1 CHECK (typeof(attempt) = 'integer' AND attempt >= 1),
   trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('scheduled', 'catch-up', 'manual')),
   state TEXT NOT NULL CHECK (state IN ('running', 'succeeded', 'failed', 'abandoned', 'missed')),
-  started_at TEXT NOT NULL CHECK (started_at GLOB '${INSTANT_GLOB}'),
-  ended_at TEXT CHECK (ended_at IS NULL OR ended_at GLOB '${INSTANT_GLOB}'),
+  started_at TEXT NOT NULL CHECK (${instantCheck("started_at")}),
+  ended_at TEXT CHECK (ended_at IS NULL OR (${instantCheck("ended_at")})),
   boot_id TEXT,
   error_json TEXT,
   UNIQUE (schedule_id, slot, attempt),
-  CHECK (trigger_kind != 'manual' OR slot IS NULL),
+  CHECK (
+    (
+      trigger_kind IN ('scheduled', 'catch-up')
+      AND schedule_id IS NOT NULL AND length(schedule_id) > 0
+      AND slot IS NOT NULL AND length(slot) > 0
+    )
+    OR (trigger_kind = 'manual' AND schedule_id IS NULL AND slot IS NULL)
+  ),
   CHECK (
     (state = 'running' AND ended_at IS NULL AND error_json IS NULL)
     OR (state = 'succeeded' AND ended_at IS NOT NULL AND error_json IS NULL)
@@ -245,14 +329,15 @@ CREATE TABLE run (
 
 CREATE TRIGGER run_forward_only_update
   BEFORE UPDATE ON run
-  WHEN OLD.id != NEW.id
+  WHEN OLD.id IS NOT NEW.id
     OR OLD.schedule_id IS NOT NEW.schedule_id
     OR OLD.slot IS NOT NEW.slot
-    OR OLD.attempt != NEW.attempt
-    OR OLD.trigger_kind != NEW.trigger_kind
-    OR OLD.started_at != NEW.started_at
+    OR OLD.attempt IS NOT NEW.attempt
+    OR OLD.trigger_kind IS NOT NEW.trigger_kind
+    OR OLD.started_at IS NOT NEW.started_at
     OR OLD.boot_id IS NOT NEW.boot_id
-    OR OLD.state != 'running'
+    OR OLD.state IS NOT 'running'
+    OR NEW.state IS NULL
     OR NEW.state NOT IN ('succeeded', 'failed', 'abandoned')
 BEGIN
   SELECT RAISE(ABORT, 'run: only running -> succeeded|failed|abandoned allowed and identity is immutable');
@@ -283,21 +368,22 @@ BEGIN
   SELECT RAISE(ABORT, 'run: duplicate (schedule_id, slot, attempt)');
 END;
 
--- 7. capture: 3-layer append-only covering PK and all UNIQUE keys; same-account supersedes; purge_grant gated delete
+-- 7. capture: 3-layer append-only covering PK and all UNIQUE keys; same-account acyclic supersedes; slot consistency; purge_grant gated delete
 CREATE TABLE capture (
   id INTEGER PRIMARY KEY,
-  account_id INTEGER NOT NULL REFERENCES account(id),
-  as_of TEXT NOT NULL CHECK (as_of GLOB '${INSTANT_GLOB}'),
-  recorded_at TEXT NOT NULL CHECK (recorded_at GLOB '${INSTANT_GLOB}'),
+  account_id INTEGER NOT NULL REFERENCES account(id) CHECK (typeof(account_id) = 'integer'),
+  as_of TEXT NOT NULL CHECK (${instantCheck("as_of")}),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
   slot TEXT,
-  source_as_of TEXT CHECK (source_as_of IS NULL OR source_as_of GLOB '${INSTANT_GLOB}'),
+  source_as_of TEXT CHECK (source_as_of IS NULL OR (${instantCheck("source_as_of")})),
   origin_kind TEXT NOT NULL CHECK (origin_kind IN ('run', 'import', 'correction')),
-  run_id INTEGER REFERENCES run(id),
+  run_id INTEGER REFERENCES run(id) CHECK (run_id IS NULL OR typeof(run_id) = 'integer'),
   draft_id TEXT,
-  supersedes INTEGER REFERENCES capture(id),
+  supersedes INTEGER REFERENCES capture(id) CHECK (supersedes IS NULL OR typeof(supersedes) = 'integer'),
   status TEXT NOT NULL CHECK (status IN ('ok', 'partial', 'failed')),
-  line_count INTEGER NOT NULL CHECK (line_count >= 0),
-  reported_total_amount TEXT,
+  line_count INTEGER NOT NULL CHECK (typeof(line_count) = 'integer' AND line_count >= 0),
+  waiver_count INTEGER NOT NULL DEFAULT 0 CHECK (typeof(waiver_count) = 'integer' AND waiver_count >= 0),
+  reported_total_amount TEXT CHECK (reported_total_amount IS NULL OR (${decimalCheck("reported_total_amount")})),
   reported_total_ccy TEXT,
   missing_json TEXT,
   error_json TEXT,
@@ -310,25 +396,54 @@ CREATE TABLE capture (
     OR (origin_kind = 'correction' AND run_id IS NULL AND draft_id IS NULL AND supersedes IS NOT NULL)
   ),
   CHECK (
-    (status = 'failed' AND line_count = 0 AND error_json IS NOT NULL AND missing_json IS NULL AND reported_total_amount IS NULL AND reported_total_ccy IS NULL)
+    (
+      status = 'failed'
+      AND line_count = 0
+      AND waiver_count = 0
+      AND error_json IS NOT NULL
+      AND missing_json IS NULL
+      AND reported_total_amount IS NULL
+      AND reported_total_ccy IS NULL
+    )
     OR (status = 'partial' AND missing_json IS NOT NULL AND error_json IS NULL)
     OR (status = 'ok' AND error_json IS NULL AND missing_json IS NULL)
   ),
   CHECK (
     (reported_total_amount IS NULL AND reported_total_ccy IS NULL)
-    OR (reported_total_amount IS NOT NULL AND reported_total_ccy IS NOT NULL AND length(reported_total_ccy) >= 2 AND length(reported_total_ccy) <= 10)
+    OR (
+      reported_total_amount IS NOT NULL
+      AND reported_total_ccy IS NOT NULL
+      AND length(reported_total_ccy) >= 2
+      AND length(reported_total_ccy) <= 10
+    )
   )
 );
 
 CREATE TRIGGER capture_supersedes_same_account
   BEFORE INSERT ON capture
   WHEN NEW.supersedes IS NOT NULL
-    AND (
-      (NEW.id IS NOT NULL AND NEW.supersedes = NEW.id)
-      OR (SELECT account_id FROM capture WHERE id = NEW.supersedes) != NEW.account_id
+    AND NOT EXISTS (
+      SELECT 1 FROM capture
+      WHERE id = NEW.supersedes AND account_id = NEW.account_id
     )
 BEGIN
-  SELECT RAISE(ABORT, 'capture: supersedes must reference a capture of the same account');
+  SELECT RAISE(ABORT, 'capture.supersedes must reference an existing capture in the same account');
+END;
+
+CREATE TRIGGER capture_slot_consistency
+  BEFORE INSERT ON capture
+  WHEN (
+    NEW.run_id IS NOT NULL
+    AND (
+      NOT EXISTS (SELECT 1 FROM run WHERE id = NEW.run_id)
+      OR NEW.slot IS NOT (SELECT slot FROM run WHERE id = NEW.run_id)
+    )
+  ) OR (
+    NEW.run_id IS NULL
+    AND NEW.slot IS NOT NULL
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'capture.slot must match run.slot when run_id is set and be NULL otherwise');
 END;
 
 CREATE TRIGGER capture_no_update
@@ -374,19 +489,19 @@ BEGIN
   SELECT RAISE(ABORT, 'capture: duplicate draft_id');
 END;
 
--- 8. position_line (WITHOUT ROWID): sealed at capture.line_count; 3-layer append-only; purge_grant gated delete
+-- 8. position_line (WITHOUT ROWID): sealed at capture.line_count; account-alias isolated; 3-layer append-only; purge_grant gated delete
 CREATE TABLE position_line (
-  capture_id INTEGER NOT NULL REFERENCES capture(id),
-  line_no INTEGER NOT NULL CHECK (line_no >= 1),
-  alias_id INTEGER NOT NULL REFERENCES alias(id),
-  bucket TEXT NOT NULL CHECK (length(bucket) > 0),
-  qty TEXT NOT NULL,
-  available_qty TEXT,
-  cost_amount TEXT,
+  capture_id INTEGER NOT NULL REFERENCES capture(id) CHECK (typeof(capture_id) = 'integer'),
+  line_no INTEGER NOT NULL CHECK (typeof(line_no) = 'integer' AND line_no >= 1),
+  alias_id INTEGER NOT NULL REFERENCES alias(id) CHECK (typeof(alias_id) = 'integer'),
+  bucket TEXT NOT NULL CHECK (typeof(bucket) = 'text' AND length(bucket) > 0),
+  qty TEXT NOT NULL CHECK (${decimalCheck("qty")}),
+  available_qty TEXT CHECK (available_qty IS NULL OR (${decimalCheck("available_qty")})),
+  cost_amount TEXT CHECK (cost_amount IS NULL OR (${decimalCheck("cost_amount")})),
   cost_ccy TEXT,
-  rep_price_amount TEXT,
+  rep_price_amount TEXT CHECK (rep_price_amount IS NULL OR (${decimalCheck("rep_price_amount")})),
   rep_price_ccy TEXT,
-  rep_value_amount TEXT,
+  rep_value_amount TEXT CHECK (rep_value_amount IS NULL OR (${decimalCheck("rep_value_amount")})),
   rep_value_ccy TEXT,
   PRIMARY KEY (capture_id, line_no),
   UNIQUE (capture_id, alias_id, bucket),
@@ -404,11 +519,30 @@ CREATE TABLE position_line (
   )
 ) WITHOUT ROWID;
 
+CREATE TRIGGER position_line_alias_account_scope
+  BEFORE INSERT ON position_line
+  WHEN (SELECT scope_kind FROM alias WHERE id = NEW.alias_id) = 'account'
+    AND (SELECT scope_ref FROM alias WHERE id = NEW.alias_id)
+        IS NOT CAST((SELECT account_id FROM capture WHERE id = NEW.capture_id) AS TEXT)
+BEGIN
+  SELECT RAISE(ABORT, 'position_line: account-scoped alias cannot be used by another account');
+END;
+
 CREATE TRIGGER position_line_seal
   BEFORE INSERT ON position_line
-  WHEN (SELECT COUNT(*) FROM position_line WHERE capture_id = NEW.capture_id)
-       >= (SELECT line_count FROM capture WHERE id = NEW.capture_id)
+  WHEN NOT EXISTS (
+    SELECT 1 FROM position_line
+    WHERE capture_id = NEW.capture_id AND line_no = NEW.line_no
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM position_line
+    WHERE capture_id = NEW.capture_id AND alias_id = NEW.alias_id AND bucket = NEW.bucket
+  )
+  AND (
+    (SELECT COUNT(*) FROM position_line WHERE capture_id = NEW.capture_id)
+      >= (SELECT line_count FROM capture WHERE id = NEW.capture_id)
     OR NEW.line_no > (SELECT line_count FROM capture WHERE id = NEW.capture_id)
+  )
 BEGIN
   SELECT RAISE(ABORT, 'position_line: capture is sealed or failed');
 END;
@@ -450,14 +584,26 @@ BEGIN
   SELECT RAISE(ABORT, 'position_line: duplicate (capture_id, alias_id, bucket)');
 END;
 
--- 9. capture_waiver (WITHOUT ROWID): 3-layer append-only; purge_grant gated delete
+-- 9. capture_waiver (WITHOUT ROWID): sealed by capture.waiver_count; 3-layer append-only; purge_grant gated delete
 CREATE TABLE capture_waiver (
-  capture_id INTEGER NOT NULL,
-  line_no INTEGER NOT NULL,
-  check_id TEXT NOT NULL CHECK (length(check_id) > 0),
+  capture_id INTEGER NOT NULL CHECK (typeof(capture_id) = 'integer'),
+  line_no INTEGER NOT NULL CHECK (typeof(line_no) = 'integer' AND line_no >= 1),
+  check_id TEXT NOT NULL CHECK (typeof(check_id) = 'text' AND length(check_id) > 0),
   PRIMARY KEY (capture_id, line_no, check_id),
   FOREIGN KEY (capture_id, line_no) REFERENCES position_line(capture_id, line_no)
 ) WITHOUT ROWID;
+
+CREATE TRIGGER capture_waiver_seal
+  BEFORE INSERT ON capture_waiver
+  WHEN NOT EXISTS (
+    SELECT 1 FROM capture_waiver
+    WHERE capture_id = NEW.capture_id AND line_no = NEW.line_no AND check_id = NEW.check_id
+  )
+  AND (SELECT COUNT(*) FROM capture_waiver WHERE capture_id = NEW.capture_id)
+      >= (SELECT waiver_count FROM capture WHERE id = NEW.capture_id)
+BEGIN
+  SELECT RAISE(ABORT, 'capture_waiver is sealed by capture.waiver_count');
+END;
 
 CREATE TRIGGER capture_waiver_no_update
   BEFORE UPDATE ON capture_waiver
@@ -488,12 +634,12 @@ END;
 
 -- 10. price_point (WITHOUT ROWID): currency guard + 3-layer append-only
 CREATE TABLE price_point (
-  instrument_id INTEGER NOT NULL REFERENCES instrument(id),
-  as_of TEXT NOT NULL CHECK (as_of GLOB '${INSTANT_GLOB}'),
-  connector_id INTEGER NOT NULL,
-  recorded_at TEXT NOT NULL CHECK (recorded_at GLOB '${INSTANT_GLOB}'),
-  price_amount TEXT NOT NULL,
-  price_ccy TEXT NOT NULL CHECK (length(price_ccy) >= 2 AND length(price_ccy) <= 10),
+  instrument_id INTEGER NOT NULL REFERENCES instrument(id) CHECK (typeof(instrument_id) = 'integer'),
+  as_of TEXT NOT NULL CHECK (${instantCheck("as_of")}),
+  connector_id INTEGER NOT NULL CHECK (typeof(connector_id) = 'integer'),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  price_amount TEXT NOT NULL CHECK (${decimalCheck("price_amount")}),
+  price_ccy TEXT NOT NULL CHECK (typeof(price_ccy) = 'text' AND length(price_ccy) >= 2 AND length(price_ccy) <= 10),
   PRIMARY KEY (instrument_id, as_of, connector_id, recorded_at)
 ) WITHOUT ROWID;
 
@@ -538,11 +684,11 @@ END;
 -- 11. price_fetch: 3-layer append-only
 CREATE TABLE price_fetch (
   id INTEGER PRIMARY KEY,
-  run_id INTEGER REFERENCES run(id),
-  connector_id INTEGER NOT NULL,
-  at TEXT NOT NULL CHECK (at GLOB '${INSTANT_GLOB}'),
+  run_id INTEGER REFERENCES run(id) CHECK (run_id IS NULL OR typeof(run_id) = 'integer'),
+  connector_id INTEGER NOT NULL CHECK (typeof(connector_id) = 'integer'),
+  at TEXT NOT NULL CHECK (${instantCheck("at")}),
   status TEXT NOT NULL CHECK (status IN ('ok', 'failed')),
-  got INTEGER CHECK (got IS NULL OR got >= 0),
+  got INTEGER CHECK (got IS NULL OR (typeof(got) = 'integer' AND got >= 0)),
   error_json TEXT,
   wanted_json TEXT,
   CHECK (
@@ -573,13 +719,13 @@ END;
 -- 12. corporate_action (04 §8-O): 3-layer append-only covering PK and UNIQUE
 CREATE TABLE corporate_action (
   id INTEGER PRIMARY KEY,
-  instrument_id INTEGER NOT NULL REFERENCES instrument(id),
-  effective_date TEXT NOT NULL CHECK (effective_date GLOB '${DATE_GLOB}'),
-  recorded_at TEXT NOT NULL CHECK (recorded_at GLOB '${INSTANT_GLOB}'),
+  instrument_id INTEGER NOT NULL REFERENCES instrument(id) CHECK (typeof(instrument_id) = 'integer'),
+  effective_date TEXT NOT NULL CHECK (${dateCheck("effective_date")}),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
   kind TEXT NOT NULL CHECK (kind IN ('split', 'reverse-split', 'stock-dividend')),
-  ratio_num TEXT NOT NULL,
-  ratio_den TEXT NOT NULL,
-  connector_id INTEGER NOT NULL,
+  ratio_num TEXT NOT NULL CHECK (${positiveDecimalCheck("ratio_num")}),
+  ratio_den TEXT NOT NULL CHECK (${positiveDecimalCheck("ratio_den")}),
+  connector_id INTEGER NOT NULL CHECK (typeof(connector_id) = 'integer'),
   note TEXT,
   UNIQUE (instrument_id, effective_date, kind, connector_id, recorded_at)
 );
@@ -619,15 +765,15 @@ END;
 
 -- 13. fundamental_point (WITHOUT ROWID): 3-layer append-only
 CREATE TABLE fundamental_point (
-  instrument_id INTEGER NOT NULL REFERENCES instrument(id),
-  metric TEXT NOT NULL CHECK (length(metric) > 0),
-  period TEXT NOT NULL CHECK (length(period) > 0),
-  period_end TEXT NOT NULL CHECK (period_end GLOB '${INSTANT_GLOB}'),
-  as_of TEXT NOT NULL CHECK (as_of GLOB '${INSTANT_GLOB}'),
-  connector_id INTEGER NOT NULL,
-  recorded_at TEXT NOT NULL CHECK (recorded_at GLOB '${INSTANT_GLOB}'),
-  value TEXT NOT NULL,
-  unit TEXT NOT NULL CHECK (length(unit) > 0),
+  instrument_id INTEGER NOT NULL REFERENCES instrument(id) CHECK (typeof(instrument_id) = 'integer'),
+  metric TEXT NOT NULL CHECK (typeof(metric) = 'text' AND length(metric) > 0),
+  period TEXT NOT NULL CHECK (typeof(period) = 'text' AND length(period) > 0),
+  period_end TEXT NOT NULL CHECK (${instantCheck("period_end")}),
+  as_of TEXT NOT NULL CHECK (${instantCheck("as_of")}),
+  connector_id INTEGER NOT NULL CHECK (typeof(connector_id) = 'integer'),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  value TEXT NOT NULL CHECK (${decimalCheck("value")}),
+  unit TEXT NOT NULL CHECK (typeof(unit) = 'text' AND length(unit) > 0),
   PRIMARY KEY (instrument_id, metric, period, as_of, connector_id, recorded_at)
 ) WITHOUT ROWID;
 
@@ -660,14 +806,14 @@ END;
 
 -- 14. setting
 CREATE TABLE setting (
-  key TEXT PRIMARY KEY CHECK (length(key) > 0),
+  key TEXT PRIMARY KEY CHECK (typeof(key) = 'text' AND length(key) > 0),
   value TEXT NOT NULL
 ) WITHOUT ROWID;
 
 -- 16. purge_log: 3-layer append-only (no sensitive account data)
 CREATE TABLE purge_log (
   id INTEGER PRIMARY KEY,
-  purged_at TEXT NOT NULL CHECK (purged_at GLOB '${INSTANT_GLOB}'),
+  purged_at TEXT NOT NULL CHECK (${instantCheck("purged_at")}),
   note TEXT
 );
 

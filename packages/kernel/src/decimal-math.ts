@@ -1,6 +1,8 @@
 import type { Decimal } from "./decimal.js";
 import { err, ok, type Result } from "./result.js";
 
+export const MAX_DECIMAL_SCALE = 1000;
+
 export type RoundingMode = "half-up" | "half-even" | "trunc";
 
 export type DivDecimalOptions = {
@@ -19,10 +21,14 @@ type BigDecimal = {
   readonly scale: number;
 };
 
-function assertValidScale(scale: number): void {
-  if (!Number.isInteger(scale) || scale < 0) {
-    throw new RangeError(`scale must be a non-negative integer, got ${String(scale)}`);
+function validateScale(scale: number): DecimalMathError | null {
+  if (!Number.isSafeInteger(scale) || scale < 0 || scale > MAX_DECIMAL_SCALE) {
+    return {
+      code: "invalid-scale",
+      message: `scale must be a safe integer in [0, ${MAX_DECIMAL_SCALE}], got ${String(scale)}`,
+    };
   }
+  return null;
 }
 
 function pow10(exponent: number): bigint {
@@ -163,22 +169,22 @@ export function sumDecimals(values: Iterable<Decimal>): Decimal {
   return fromBigDecimal(total, maxScale);
 }
 
-export function roundDecimal(a: Decimal, scale: number, mode: RoundingMode): Decimal {
-  assertValidScale(scale);
+export function roundDecimal(a: Decimal, scale: number, mode: RoundingMode): Result<Decimal, DecimalMathError> {
+  const scaleError = validateScale(scale);
+  if (scaleError) return err(scaleError);
   const da = toBigDecimal(a);
   if (da.scale <= scale || da.unscaled === 0n) {
-    return fromBigDecimal(da.unscaled, da.scale);
+    return ok(fromBigDecimal(da.unscaled, da.scale));
   }
   const divisor = pow10(da.scale - scale);
   const { quotient } = divideAndRound(da.unscaled, divisor, mode);
-  return fromBigDecimal(quotient, scale);
+  return ok(fromBigDecimal(quotient, scale));
 }
 
 export function divDecimal(a: Decimal, b: Decimal, options: DivDecimalOptions): Result<Decimal, DecimalMathError> {
   const { scale, rounding = "half-even", trapInexact = false } = options;
-  if (!Number.isInteger(scale) || scale < 0) {
-    return err({ code: "invalid-scale", message: `scale must be a non-negative integer, got ${String(scale)}` });
-  }
+  const scaleError = validateScale(scale);
+  if (scaleError) return err(scaleError);
   const da = toBigDecimal(a);
   const db = toBigDecimal(b);
   if (db.unscaled === 0n) {
@@ -209,22 +215,28 @@ export function divDecimal(a: Decimal, b: Decimal, options: DivDecimalOptions): 
  * items are handled uniformly, exact items are never perturbed, and every item stays within
  * `< 1` ULP of its exact value.
  */
-export function allocateLargestRemainder(items: readonly Decimal[], scale: number): Decimal[] {
-  assertValidScale(scale);
-  if (items.length === 0) return [];
+export function allocateLargestRemainder(items: readonly Decimal[], scale: number): Result<Decimal[], DecimalMathError> {
+  const scaleError = validateScale(scale);
+  if (scaleError) return err(scaleError);
+  if (items.length === 0) return ok([]);
 
   const parsed = items.map(toBigDecimal);
-  let maxScale = scale;
+  let maxItemScale = 0;
   for (const bd of parsed) {
-    if (bd.scale > maxScale) maxScale = bd.scale;
+    if (bd.scale > maxItemScale) maxItemScale = bd.scale;
   }
 
-  const unitStep = pow10(maxScale - scale);
+  // Every item is already exact at `scale` decimal places; skip unnecessary pow10 scaling.
+  if (maxItemScale <= scale) {
+    return ok(parsed.map((bd) => fromBigDecimal(bd.unscaled, bd.scale)));
+  }
+
+  const unitStep = pow10(maxItemScale - scale);
   let exactTotalRaw = 0n;
   let floorSum = 0n;
 
   const entries = parsed.map((bd, index) => {
-    const raw = bd.scale === maxScale ? bd.unscaled : bd.unscaled * pow10(maxScale - bd.scale);
+    const raw = bd.scale === maxItemScale ? bd.unscaled : bd.unscaled * pow10(maxItemScale - bd.scale);
     exactTotalRaw += raw;
     let floored = raw / unitStep;
     let remainder = raw % unitStep;
@@ -255,5 +267,5 @@ export function allocateLargestRemainder(items: readonly Decimal[], scale: numbe
     }
   }
 
-  return units.map((value) => fromBigDecimal(value, scale));
+  return ok(units.map((value) => fromBigDecimal(value, scale)));
 }
