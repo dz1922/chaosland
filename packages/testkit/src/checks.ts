@@ -9,6 +9,7 @@ export type CheckDefinition = {
   readonly stub?: boolean;
   readonly stubTestName?: string;
   readonly expectedModules: readonly string[];
+  readonly requiredTests?: readonly string[];
   readonly matchModule: (relativeModuleId: string) => boolean;
   readonly matchTestName?: (fullName: string) => boolean;
 };
@@ -82,6 +83,9 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     description: "每日变化的各项之和精确等于总额变化（1000 轮随机 Decimal Inexact 性质测试与 §8-D/E/F）",
     location: "CI",
     expectedModules: ["packages/ledger/test/v2-daily-change.test.ts"],
+    requiredTests: [
+      "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds",
+    ],
     matchModule: (id) => id === "packages/ledger/test/v2-daily-change.test.ts",
   },
   {

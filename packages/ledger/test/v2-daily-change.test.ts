@@ -786,29 +786,36 @@ describe("[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexa
       const { a, b, displayFxExact } = buildRandomViews(seed);
       const diff = diffHoldings(a, b, { displayScale: 2 });
 
-      // 1. USD conservation (exact, zero drift)
+      // 1. USD conservation (exact, zero drift) & per-row USD integrity
       const expectedUsdDelta = subDecimal(b.total.usd, a.total.usd);
       const actualUsdSum = sumDecimals(diff.changes.map((c) => c.usdEffect));
       expect(actualUsdSum, `seed=${seed} USD sum mismatch`).toBe(expectedUsdDelta);
       expect(diff.total.usdDelta, `seed=${seed} total.usdDelta mismatch`).toBe(expectedUsdDelta);
 
-      // Every decomposed row satisfies quantityEffect + priceEffect + fxEffect === usdEffect
+      // Every decomposed row satisfies quantityEffect + priceEffect + fxEffect === usdEffect === afterUsd - beforeUsd
       for (const change of diff.changes) {
         if (change.reason === "price" || change.reason === "quantity" || change.reason === "mixed") {
           const decomposedSum = addDecimal(addDecimal(change.quantityEffect, change.priceEffect), change.fxEffect);
           expect(decomposedSum, `seed=${seed} decomposed sum mismatch`).toBe(change.usdEffect);
+          expect(change.usdEffect, `seed=${seed} row usdEffect != afterUsd - beforeUsd`).toBe(
+            subDecimal(change.afterUsd, change.beforeUsd),
+          );
           if (change.valuationSource === "reported") {
             expect(change.priceEffect, `seed=${seed} reported row must have priceEffect=0`).toBe(ZERO);
             expect(change.note, `seed=${seed} reported row must carry note`).toBe("无单价，无法拆分");
             reportedOnlyCount += 1;
           }
         } else if (change.reason === "valuation-source") {
+          expect(change.usdEffect).toBe(subDecimal(change.afterUsd, change.beforeUsd));
           valuationSourceCount += 1;
         } else if (change.reason === "tracking-started") {
+          expect(change.usdEffect).toBe(change.afterUsd);
           trackingStartedCount += 1;
         } else if (change.reason === "source-missing") {
+          expect(change.usdEffect).toBe(subDecimal(change.afterUsd, change.beforeUsd));
           sourceMissingCount += 1;
         } else if (change.reason === "suspected-corporate-action") {
+          expect(change.usdEffect).toBe(subDecimal(change.afterUsd, change.beforeUsd));
           suspectedSplitCount += 1;
         }
       }
@@ -863,7 +870,12 @@ describe("[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexa
           const invBTrap = divDecimal(ONE, fxB, { scale: 28, trapInexact: true });
           expect(invATrap.ok && invBTrap.ok, `seed=${seed} repeating fx should trigger inexact trap`).toBe(false);
 
-          // Verify exact BigRational conservation identity
+          // Direct conservation assertion on actual returned diff.changes displayEffect values
+          const actualDisplaySum = sumDecimals(diff.changes.map((c) => (c.displayEffect as Money).amount));
+          expect(actualDisplaySum, `seed=${seed} repeating display sum != displayDelta`).toBe(expectedDisplayDelta);
+          expect(diff.total.displayDelta?.amount, `seed=${seed} total.displayDelta mismatch`).toBe(expectedDisplayDelta);
+
+          // Also verify exact BigRational conservation identity across USD-bearing items
           const rateARat = divRat({ num: 1n, den: 1n }, decToRat(fxA));
           const rateBRat = divRat({ num: 1n, den: 1n }, decToRat(fxB));
           const totalUsdARat = decToRat(a.total.usd);
@@ -1791,7 +1803,12 @@ describe("[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexa
 
         // BUYM (>10% value change) must NOT be flagged as suspected-corporate-action
         const buymItem = diff.changes.find(
-          (c) => c.reason !== "display-fx" && c.reason !== "source-missing" && c.holding.symbol === "BUYM",
+          (c) =>
+            c.reason !== "display-fx" &&
+            c.reason !== "source-missing" &&
+            c.reason !== "visibility-changed" &&
+            c.reason !== "rounding-adjustment" &&
+            c.holding.symbol === "BUYM",
         );
         expect(buymItem?.reason).toBe("mixed");
 
@@ -1874,7 +1891,1044 @@ describe("[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexa
     expectLedgerErr(() => roundChangesForDisplay([dec("1.23")], -2), "INVALID_DISPLAY_SCALE");
     expectLedgerErr(() => roundChangesForDisplay(["not-a-decimal" as Decimal], 2), "INVALID_DECIMAL");
 
+    // Malformed nested structures & null-prototype/Symbol inputs must throw LedgerValidationError, never native TypeError
+    const nullProto = Object.create(null) as unknown;
+    expectLedgerErr(() => diffHoldings(a, b, { displayScale: nullProto as number }), "INVALID_DISPLAY_SCALE");
+    expectLedgerErr(() => diffHoldings(a, b, { displayScale: Symbol("x") as unknown as number }), "INVALID_DISPLAY_SCALE");
+    expectLedgerErr(() => diffHoldings(a, b, { allowDifferentKnownAt: nullProto as boolean }), "INVALID_OPTIONS");
+    expectLedgerErr(() => diffHoldings({ ...a, gaps: [null as unknown as Gap] }, b), "INVALID_HOLDINGS_VIEW");
+    expectLedgerErr(() => diffHoldings({ ...a, holdings: undefined as unknown as [] }, b), "INVALID_HOLDINGS_VIEW");
+    expectLedgerErr(() => diffHoldings({ ...a, holdings: [null as unknown as never] }, b), "INVALID_HOLDINGS_VIEW");
+    expectLedgerErr(
+      () => diffHoldings({ ...a, key: { ...a.key, policy: { ...a.key.policy, hidden: undefined as unknown as number[] } } }, b),
+      "INVALID_HOLDINGS_VIEW",
+    );
+    expectLedgerErr(
+      () => diffHoldings({ ...a, key: { ...a.key, policy: { ...a.key.policy, hidden: [-1] } } }, b),
+      "INVALID_INTEGER",
+    );
+    expectLedgerErr(() => diffHoldings({ ...a, knownCorporateActions: [null as unknown as never] }, b), "INVALID_HOLDINGS_VIEW");
+    if (a.positions.length > 0) {
+      const firstPos = a.positions[0] as PositionValuation;
+      expectLedgerErr(
+        () =>
+          diffHoldings(
+            {
+              ...a,
+              positions: [{ ...firstPos, corporateActionAdjustments: [null as unknown as never] }, ...a.positions.slice(1)],
+            },
+            b,
+          ),
+        "INVALID_HOLDINGS_VIEW",
+      );
+    }
+
     // Verify negateDecimal / sanity helper usage
     expect(negateDecimal(dec("5.5"))).toBe("-5.5");
+  });
+
+  it("emits honest rounding-adjustment for 28dp repeating-rational USD residuals (1:3 reverse split 4e-29->1e-28 and 4e-29->1) without mutating holding rows", async () => {
+    const { dbPath, writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const stock = repo.insertInstrument({
+        class: "equity",
+        symbol: "RSPD",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Repeating Split Co",
+      });
+      const acct = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Manual Split",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const alias = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "RSPD" });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2026-03-01T01:00:00.000Z"),
+        instrumentId: stock.id,
+        by: { kind: "user" },
+      });
+
+      // Two 1-share lines in different buckets before a 1:3 reverse split
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-05T15:00:00.000Z"),
+        recordedAt: inst("2026-03-05T15:01:00.000Z"),
+        sourceAsOf: inst("2026-03-05T14:55:00.000Z"),
+        origin: { kind: "import", draftId: "rspd-cap" },
+        outcome: {
+          status: "ok",
+          reportedTotal: null,
+          lines: [
+            { lineNo: 1, aliasId: alias.id, bucket: "b1", qty: dec("1") },
+            { lineNo: 2, aliasId: alias.id, bucket: "b2", qty: dec("1") },
+          ],
+        },
+      });
+      repo.insertCorporateAction({
+        instrumentId: stock.id,
+        effectiveDate: "2026-03-09",
+        recordedAt: inst("2026-03-09T08:00:00.000Z"),
+        kind: "reverse-split",
+        ratioNum: dec("1"),
+        ratioDen: dec("3"),
+        connectorId: 2,
+      });
+
+      // Day 1 price: 4e-29 (per-row 1/3 * 4e-29 rounds to 0; total 2/3 * 4e-29 rounds to 0)
+      repo.insertPricePoint({
+        instrumentId: stock.id,
+        asOf: inst("2026-03-10T20:00:00.000Z"),
+        recordedAt: inst("2026-03-10T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("0.00000000000000000000000000004"), currency: ccy("USD") },
+      });
+      // Day 2 price: 1e-28 (per-row 1/3 * 1e-28 still rounds to 0; total 2/3 * 1e-28 rounds to 1e-28!)
+      repo.insertPricePoint({
+        instrumentId: stock.id,
+        asOf: inst("2026-03-11T20:00:00.000Z"),
+        recordedAt: inst("2026-03-11T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("0.0000000000000000000000000001"), currency: ccy("USD") },
+      });
+      // Day 3 price: 1 (per-row 1/3 rounds to 0.3333...3333; total 2/3 rounds to 0.6666...6667!)
+      repo.insertPricePoint({
+        instrumentId: stock.id,
+        asOf: inst("2026-03-12T20:00:00.000Z"),
+        recordedAt: inst("2026-03-12T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("1"), currency: ccy("USD") },
+      });
+
+      const reader = openLedgerReader(dbPath);
+      try {
+        const knownAt = inst("2026-03-13T00:00:00.000Z");
+        const policy = defaultPolicy({ dayTz: "America/New_York" });
+        const viewD1 = holdingsAt(reader, { cutoff: inst("2026-03-10T23:00:00.000Z"), knownAt, slot: "2026-03-10", policy });
+        const viewD2 = holdingsAt(reader, { cutoff: inst("2026-03-11T23:00:00.000Z"), knownAt, slot: "2026-03-11", policy });
+        const viewD3 = holdingsAt(reader, { cutoff: inst("2026-03-12T23:00:00.000Z"), knownAt, slot: "2026-03-12", policy });
+
+        // Case 1a: 4e-29 -> 1e-28 (raw holding rows are both 0->0, residual emitted as rounding-adjustment)
+        const diffSmall = diffHoldings(viewD1, viewD2);
+        expect(diffSmall.total.usdDelta).toBe("0.0000000000000000000000000001");
+        expect(diffSmall.changes).toHaveLength(1);
+        expect(diffSmall.changes[0]?.reason).toBe("rounding-adjustment");
+        expect(diffSmall.changes[0]?.usdEffect).toBe("0.0000000000000000000000000001");
+        expect(sumDecimals(diffSmall.changes.map((c) => c.usdEffect))).toBe(diffSmall.total.usdDelta);
+
+        // Case 1b: 4e-29 -> 1 (each holding row keeps exact afterUsd - beforeUsd, residual isolated in rounding-adjustment)
+        const diffLarge = diffHoldings(viewD1, viewD3);
+        expect(diffLarge.total.usdDelta).toBe("0.6666666666666666666666666667");
+        const holdingRows = diffLarge.changes.filter((c) => c.reason !== "rounding-adjustment");
+        expect(holdingRows).toHaveLength(2);
+        for (const row of holdingRows) {
+          expect(row.reason).toBe("price");
+          if (row.reason === "price") {
+            expect(row.usdEffect).toBe(subDecimal(row.afterUsd, row.beforeUsd));
+            expect(row.usdEffect).toBe("0.3333333333333333333333333333");
+          }
+        }
+        const adj = diffLarge.changes.find((c) => c.reason === "rounding-adjustment");
+        expect(adj).toBeDefined();
+        expect(adj?.usdEffect).toBe("0.0000000000000000000000000001");
+        expect(sumDecimals(diffLarge.changes.map((c) => c.usdEffect))).toBe(diffLarge.total.usdDelta);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("conserves §8-E display totals and §8-F rounding for HKD 1:3 split (fx=0.125), repeating fx=0.14, tiny fx=1e-9, and 0.005 half-even boundary", async () => {
+    // Subcase A: Real SQLite HKD 1:3 reverse split price 1->2, fx=0.125, display=HKD
+    {
+      const { dbPath, writer } = await createTestLedger();
+      try {
+        const { repo } = writer;
+        const hkdCash = repo.insertInstrument({
+          class: "cash",
+          symbol: "HKD",
+          venue: "",
+          market: "OTHER",
+          currency: ccy("HKD"),
+          name: "HKD",
+        });
+        const hkStock = repo.insertInstrument({
+          class: "equity",
+          symbol: "09999",
+          venue: "XHKG",
+          market: "HK",
+          currency: ccy("HKD"),
+          name: "HK Split Co",
+        });
+        const acct = repo.insertAccount({
+          source: { kind: "manual" },
+          label: "Manual HK",
+          createdAt: inst("2026-03-01T00:00:00.000Z"),
+        });
+        const alias = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "09999" });
+        repo.insertAliasBinding({
+          aliasId: alias.id,
+          recordedAt: inst("2026-03-01T01:00:00.000Z"),
+          instrumentId: hkStock.id,
+          by: { kind: "user" },
+        });
+        repo.insertCapture({
+          accountId: acct.id,
+          asOf: inst("2026-03-05T08:00:00.000Z"),
+          recordedAt: inst("2026-03-05T08:01:00.000Z"),
+          sourceAsOf: inst("2026-03-05T07:55:00.000Z"),
+          origin: { kind: "import", draftId: "hk-1-3" },
+          outcome: {
+            status: "ok",
+            reportedTotal: null,
+            lines: [{ lineNo: 1, aliasId: alias.id, bucket: "main", qty: dec("1") }],
+          },
+        });
+        repo.insertCorporateAction({
+          instrumentId: hkStock.id,
+          effectiveDate: "2026-03-09",
+          recordedAt: inst("2026-03-09T01:00:00.000Z"),
+          kind: "reverse-split",
+          ratioNum: dec("1"),
+          ratioDen: dec("3"),
+          connectorId: 2,
+        });
+        repo.insertPricePoint({
+          instrumentId: hkdCash.id,
+          asOf: inst("2026-03-09T08:00:00.000Z"),
+          recordedAt: inst("2026-03-09T08:01:00.000Z"),
+          connectorId: 2,
+          price: { amount: dec("0.125"), currency: ccy("USD") },
+        });
+        repo.insertPricePoint({
+          instrumentId: hkStock.id,
+          asOf: inst("2026-03-10T08:00:00.000Z"),
+          recordedAt: inst("2026-03-10T08:01:00.000Z"),
+          connectorId: 2,
+          price: { amount: dec("1"), currency: ccy("HKD") },
+        });
+        repo.insertPricePoint({
+          instrumentId: hkStock.id,
+          asOf: inst("2026-03-11T08:00:00.000Z"),
+          recordedAt: inst("2026-03-11T08:01:00.000Z"),
+          connectorId: 2,
+          price: { amount: dec("2"), currency: ccy("HKD") },
+        });
+
+        const reader = openLedgerReader(dbPath);
+        try {
+          const knownAt = inst("2026-03-12T00:00:00.000Z");
+          const policy = defaultPolicy({ display: ccy("HKD") });
+          const view1 = holdingsAt(reader, { cutoff: inst("2026-03-10T15:00:00.000Z"), knownAt, slot: "2026-03-10", policy });
+          const view2 = holdingsAt(reader, { cutoff: inst("2026-03-11T15:00:00.000Z"), knownAt, slot: "2026-03-11", policy });
+          const diff = diffHoldings(view1, view2);
+
+          expect(diff.total.displayDelta).not.toBeNull();
+          const dispSum = sumDecimals(diff.changes.map((c) => (c.displayEffect as Money).amount));
+          expect(dispSum).toBe((diff.total.displayDelta as Money).amount);
+          expect(sumDecimals(diff.changes.map((c) => c.usdEffect))).toBe(diff.total.usdDelta);
+        } finally {
+          reader.close();
+        }
+      } finally {
+        writer.close();
+      }
+    }
+
+    // Helper for synthetic USD-holding / non-USD-display views
+    const makeSimpleView = (
+      cutoffStr: string,
+      slot: string,
+      usdAmount: Decimal,
+      displayCcy: Currency,
+      fxRate: Decimal,
+    ): HoldingsView => {
+      const cutoff = inst(cutoffStr);
+      const knownAt = inst("2026-03-15T00:00:00.000Z");
+      const dispAmt = ratToDec28(divRat(decToRat(usdAmount), decToRat(fxRate)));
+      const fxRec = makePricePoint(950, fxRate, ccy("USD"), cutoff);
+      const pos: PositionValuation = {
+        accountId: 1,
+        captureId: slot === "2026-03-10" ? 1 : 2,
+        lineNo: 1,
+        aliasId: 1,
+        bucket: "main",
+        instrumentId: 1,
+        instrumentClass: "cash",
+        symbol: "USD",
+        market: "OTHER",
+        currency: ccy("USD"),
+        rawQty: usdAmount,
+        qty: usdAmount,
+        corporateActionAdjustments: [],
+        priceRebasedForCorporateAction: false,
+        catchUp: false,
+        captureAsOf: cutoff,
+        captureRecordedAt: cutoff,
+        sourceAsOf: cutoff,
+        carriedForwardFromCaptureId: null,
+        valuationSource: "market",
+        valuation: {
+          kind: "quoted",
+          valuationSource: "market",
+          price: "cash-par",
+          localValue: { amount: usdAmount, currency: ccy("USD") },
+          fx: "base",
+          usd: asUsd(usdAmount),
+          display: { amount: dispAmt, currency: displayCcy },
+          stale: false,
+          priceRebasedForCorporateAction: false,
+        },
+        usd: asUsd(usdAmount),
+        display: { amount: dispAmt, currency: displayCcy },
+      };
+      return {
+        key: {
+          cutoff,
+          knownAt,
+          mode: "day",
+          slot,
+          viewLocalDate: slot,
+          policy: {
+            staleRule: "market-calendar",
+            manualMaxAgeDays: 30,
+            captureMaxAgeHours: 36,
+            hidden: [],
+            display: displayCcy,
+            dayTz: "Asia/Shanghai",
+            connectorCapabilityRank: {},
+          },
+        },
+        accounts: [
+          {
+            accountId: 1,
+            label: "Cash",
+            source: { kind: "connector", connectorId: 1, externalKey: "cash" },
+            status: "ok",
+            captureId: pos.captureId,
+            latestAttemptCaptureId: pos.captureId,
+            captureAsOf: cutoff,
+            captureRecordedAt: cutoff,
+            sourceAsOf: cutoff,
+            slot,
+            catchUp: false,
+            positionCount: 1,
+            usd: asUsd(usdAmount),
+            display: { amount: dispAmt, currency: displayCcy },
+            incomplete: false,
+          },
+        ],
+        positions: [pos],
+        holdings: [],
+        gaps: [],
+        incomplete: false,
+        total: {
+          usd: asUsd(usdAmount),
+          display: { amount: dispAmt, currency: displayCcy },
+          displayFx: fxRec,
+          incomplete: false,
+          hasGaps: false,
+        },
+      };
+    };
+
+    // Subcase B: Repeating fx = 0.14, USD 1 -> 2
+    {
+      const viewA = makeSimpleView("2026-03-10T23:00:00.000Z", "2026-03-10", dec("1"), ccy("CNY"), dec("0.14"));
+      const viewB = makeSimpleView("2026-03-11T23:00:00.000Z", "2026-03-11", dec("2"), ccy("CNY"), dec("0.14"));
+      const diff = diffHoldings(viewA, viewB);
+      expect(diff.total.displayDelta).not.toBeNull();
+      const dispSum = sumDecimals(diff.changes.map((c) => (c.displayEffect as Money).amount));
+      expect(dispSum).toBe((diff.total.displayDelta as Money).amount);
+      const adj = diff.changes.find((c) => c.reason === "rounding-adjustment");
+      expect(adj).toBeDefined();
+      expect(adj?.usdEffect).toBe("0");
+    }
+
+    // Subcase C: Tiny positive FX = 0.000000001 (1e-9) with 28dp rounded USD total must NOT throw INCONSISTENT_DISPLAY_TOTAL
+    {
+      const tinyFx = dec("0.000000001");
+      const viewA = makeSimpleView(
+        "2026-03-10T23:00:00.000Z",
+        "2026-03-10",
+        dec("0.3333333333333333333333333333"),
+        ccy("VND"),
+        tinyFx,
+      );
+      // Simulate holdingsAt where total.display came from exact 1/3 / 1e-9 while total.usd was rounded at 28dp
+      const exactDispA = ratToDec28(divRat({ num: 1n, den: 3n }, decToRat(tinyFx)));
+      const viewAPreRounded: HoldingsView = {
+        ...viewA,
+        total: { ...viewA.total, display: { amount: exactDispA, currency: ccy("VND") } },
+      };
+      const viewB = makeSimpleView(
+        "2026-03-11T23:00:00.000Z",
+        "2026-03-11",
+        dec("0.6666666666666666666666666667"),
+        ccy("VND"),
+        tinyFx,
+      );
+      const exactDispB = ratToDec28(divRat({ num: 2n, den: 3n }, decToRat(tinyFx)));
+      const viewBPreRounded: HoldingsView = {
+        ...viewB,
+        total: { ...viewB.total, display: { amount: exactDispB, currency: ccy("VND") } },
+      };
+
+      const diff = diffHoldings(viewAPreRounded, viewBPreRounded);
+      expect(sumDecimals(diff.changes.map((c) => c.usdEffect))).toBe(diff.total.usdDelta);
+      expect(sumDecimals(diff.changes.map((c) => (c.displayEffect as Money).amount))).toBe(
+        (diff.total.displayDelta as Money).amount,
+      );
+    }
+
+    // Subcase D: §8-F boundary fx = 0.14, USD 1 -> 1.0007000000000000000000000000001 (displayDelta = 0.005 -> half-even rounds to 0)
+    {
+      const viewA = makeSimpleView("2026-03-10T23:00:00.000Z", "2026-03-10", dec("1"), ccy("CNY"), dec("0.14"));
+      const viewB = makeSimpleView(
+        "2026-03-11T23:00:00.000Z",
+        "2026-03-11",
+        dec("1.0007000000000000000000000000001"),
+        ccy("CNY"),
+        dec("0.14"),
+      );
+      const diff = diffHoldings(viewA, viewB, { displayScale: 2 });
+      expect(diff.total.displayDelta?.amount).toBe("0.005");
+      const expectedRounded = roundDecimal((diff.total.displayDelta as Money).amount, 2, "half-even");
+      expect(expectedRounded.ok).toBe(true);
+      expect(expectedRounded.ok ? expectedRounded.value : null).toBe("0");
+      expect(diff.rounded.display?.totalDelta.amount).toBe("0");
+      expect(sumDecimals((diff.rounded.display?.rows ?? []).map((r) => r.amount))).toBe("0");
+    }
+  });
+
+  it("emits visibility-changed for policy.hidden toggles instead of source-missing or tracking-started/opened", async () => {
+    const { dbPath, writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const usdCash = repo.insertInstrument({
+        class: "cash",
+        symbol: "USD",
+        venue: "",
+        market: "OTHER",
+        currency: ccy("USD"),
+        name: "USD",
+      });
+      const acctVisible = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "vis-1" },
+        label: "Visible Acct",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const acctToggle = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "tog-2" },
+        label: "Toggle Acct",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const acctAlwaysHidden = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "hid-3" },
+        label: "Always Hidden",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const aliasUsd = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "USD" });
+      repo.insertAliasBinding({
+        aliasId: aliasUsd.id,
+        recordedAt: inst("2026-03-01T01:00:00.000Z"),
+        instrumentId: usdCash.id,
+        by: { kind: "user" },
+      });
+
+      const run = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-10",
+        triggerKind: "scheduled",
+        state: "succeeded",
+        startedAt: inst("2026-03-10T22:00:00.000Z"),
+        endedAt: inst("2026-03-10T22:00:05.000Z"),
+      });
+      for (const [acctId, qty] of [
+        [acctVisible.id, "100"],
+        [acctToggle.id, "500"],
+        [acctAlwaysHidden.id, "900"],
+      ] as const) {
+        repo.insertCapture({
+          accountId: acctId,
+          asOf: inst("2026-03-10T22:00:02.000Z"),
+          recordedAt: inst("2026-03-10T22:00:03.000Z"),
+          slot: "2026-03-10",
+          sourceAsOf: inst("2026-03-10T21:55:00.000Z"),
+          origin: { kind: "run", runId: run.id },
+          outcome: {
+            status: "ok",
+            reportedTotal: null,
+            lines: [{ lineNo: 1, aliasId: aliasUsd.id, bucket: "main", qty: dec(qty) }],
+          },
+        });
+      }
+
+      const reader = openLedgerReader(dbPath);
+      try {
+        const knownAt = inst("2026-03-11T00:00:00.000Z");
+        const cutoff = inst("2026-03-10T23:00:00.000Z");
+        const viewVisible = holdingsAt(reader, {
+          cutoff,
+          knownAt,
+          slot: "2026-03-10",
+          policy: defaultPolicy({ hidden: [acctAlwaysHidden.id] }),
+        });
+        const viewHidden = holdingsAt(reader, {
+          cutoff,
+          knownAt,
+          slot: "2026-03-10",
+          policy: defaultPolicy({ hidden: [acctAlwaysHidden.id, acctToggle.id] }),
+        });
+
+        // Visible -> hidden: must emit visibility-changed(hidden), NEVER source-missing
+        const hideDiff = diffHoldings(viewVisible, viewHidden);
+        expect(hideDiff.changes.some((c) => c.reason === "source-missing")).toBe(false);
+        expect(hideDiff.changes).toHaveLength(1);
+        expect(hideDiff.changes[0]?.reason).toBe("visibility-changed");
+        if (hideDiff.changes[0]?.reason === "visibility-changed") {
+          expect(hideDiff.changes[0].direction).toBe("hidden");
+          expect(hideDiff.changes[0].accountId).toBe(acctToggle.id);
+          expect(hideDiff.changes[0].beforeUsd).toBe("500");
+          expect(hideDiff.changes[0].afterUsd).toBe("0");
+          expect(hideDiff.changes[0].usdEffect).toBe("-500");
+        }
+        expect(sumDecimals(hideDiff.changes.map((c) => c.usdEffect))).toBe(hideDiff.total.usdDelta);
+
+        // Hidden -> visible: must emit visibility-changed(unhidden), NEVER tracking-started or opened
+        const unhideDiff = diffHoldings(viewHidden, viewVisible);
+        expect(unhideDiff.changes.some((c) => c.reason === "tracking-started" || c.reason === "opened")).toBe(false);
+        expect(unhideDiff.changes).toHaveLength(1);
+        expect(unhideDiff.changes[0]?.reason).toBe("visibility-changed");
+        if (unhideDiff.changes[0]?.reason === "visibility-changed") {
+          expect(unhideDiff.changes[0].direction).toBe("unhidden");
+          expect(unhideDiff.changes[0].accountId).toBe(acctToggle.id);
+          expect(unhideDiff.changes[0].beforeUsd).toBe("0");
+          expect(unhideDiff.changes[0].afterUsd).toBe("500");
+          expect(unhideDiff.changes[0].usdEffect).toBe("500");
+        }
+        expect(sumDecimals(unhideDiff.changes.map((c) => c.usdEffect))).toBe(unhideDiff.total.usdDelta);
+
+        // Hidden on both sides (acctAlwaysHidden) produces zero changes
+        const sameHiddenDiff = diffHoldings(viewHidden, viewHidden);
+        expect(sameHiddenDiff.changes).toHaveLength(0);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("prioritizes instrument-changed over unpriced/priced across knownAt and always rejects re-binding under identical knownAt", async () => {
+    const { dbPath, writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const pricedInst = repo.insertInstrument({
+        class: "equity",
+        symbol: "OLDX",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Old Priced",
+      });
+      const unpricedInst = repo.insertInstrument({
+        class: "equity",
+        symbol: "NEWU",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "New Unpriced",
+      });
+      const acct = repo.insertAccount({
+        source: { kind: "manual" },
+        label: "Rebind Acct",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const alias = repo.insertAlias({ scope: { kind: "account", ref: String(acct.id) }, rawKey: "REBIND" });
+
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2026-03-05T01:00:00.000Z"),
+        instrumentId: pricedInst.id,
+        by: { kind: "user" },
+      });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2026-03-11T01:00:00.000Z"),
+        instrumentId: unpricedInst.id,
+        by: { kind: "user" },
+      });
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-05T08:00:00.000Z"),
+        recordedAt: inst("2026-03-05T08:01:00.000Z"),
+        sourceAsOf: inst("2026-03-05T07:55:00.000Z"),
+        origin: { kind: "import", draftId: "rebind-cap" },
+        outcome: {
+          status: "ok",
+          reportedTotal: null,
+          lines: [{ lineNo: 1, aliasId: alias.id, bucket: "main", qty: dec("10") }],
+        },
+      });
+      // Only OLDX has a price; NEWU has NO price
+      repo.insertPricePoint({
+        instrumentId: pricedInst.id,
+        asOf: inst("2026-03-10T20:00:00.000Z"),
+        recordedAt: inst("2026-03-10T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("25"), currency: ccy("USD") },
+      });
+
+      const reader = openLedgerReader(dbPath);
+      try {
+        const policy = defaultPolicy();
+        const viewT1 = holdingsAt(reader, {
+          cutoff: inst("2026-03-10T23:00:00.000Z"),
+          knownAt: inst("2026-03-10T23:00:00.000Z"),
+          slot: "2026-03-10",
+          policy,
+        });
+        const viewT2 = holdingsAt(reader, {
+          cutoff: inst("2026-03-10T23:00:00.000Z"),
+          knownAt: inst("2026-03-11T12:00:00.000Z"),
+          slot: "2026-03-10",
+          policy,
+        });
+
+        // Priced -> unpriced re-binding across knownAt must emit instrument-changed, NOT unpriced
+        const diffForward = diffHoldings(viewT1, viewT2, { allowDifferentKnownAt: true });
+        expect(diffForward.changes).toHaveLength(1);
+        expect(diffForward.changes[0]?.reason).toBe("instrument-changed");
+        if (diffForward.changes[0]?.reason === "instrument-changed") {
+          expect(diffForward.changes[0].beforeInstrumentId).toBe(pricedInst.id);
+          expect(diffForward.changes[0].afterInstrumentId).toBe(unpricedInst.id);
+          expect(diffForward.changes[0].beforeUsd).toBe("250");
+          expect(diffForward.changes[0].afterUsd).toBe("0");
+          expect(diffForward.changes[0].usdEffect).toBe("-250");
+        }
+
+        // Unpriced -> priced re-binding across knownAt must emit instrument-changed, NOT priced
+        const diffReverse = diffHoldings(viewT2, viewT1, { allowDifferentKnownAt: true });
+        expect(diffReverse.changes).toHaveLength(1);
+        expect(diffReverse.changes[0]?.reason).toBe("instrument-changed");
+        if (diffReverse.changes[0]?.reason === "instrument-changed") {
+          expect(diffReverse.changes[0].beforeUsd).toBe("0");
+          expect(diffReverse.changes[0].afterUsd).toBe("250");
+          expect(diffReverse.changes[0].usdEffect).toBe("250");
+        }
+
+        // Synthetic re-binding under IDENTICAL knownAt MUST throw INCONSISTENT_INSTRUMENT_BINDING even with allowDifferentKnownAt: true
+        const viewSameKnownAtTampered: HoldingsView = {
+          ...viewT2,
+          key: { ...viewT2.key, knownAt: viewT1.key.knownAt },
+        };
+        try {
+          diffHoldings(viewT1, viewSameKnownAtTampered, { allowDifferentKnownAt: true });
+          throw new Error("Expected INCONSISTENT_INSTRUMENT_BINDING");
+        } catch (err) {
+          expect(err).toBeInstanceOf(LedgerValidationError);
+          expect((err as LedgerValidationError).code).toBe("INCONSISTENT_INSTRUMENT_BINDING");
+        }
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("classifies explicit zero-quantity transitions (0->1 as opened/tracking-started, 1->0 as closed)", async () => {
+    const { dbPath, writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const aapl = repo.insertInstrument({
+        class: "equity",
+        symbol: "AAPL",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Apple",
+      });
+      const acct = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "zero-qty" },
+        label: "Zero Qty Broker",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const alias = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "AAPL" });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: inst("2026-03-01T01:00:00.000Z"),
+        instrumentId: aapl.id,
+        by: { kind: "user" },
+      });
+
+      const insertSlotCapture = (slot: string, asOfStr: string, qty: string) => {
+        const run = repo.insertRun({
+          scheduleId: "daily",
+          slot,
+          triggerKind: "scheduled",
+          state: "succeeded",
+          startedAt: inst(asOfStr),
+          endedAt: inst(asOfStr),
+        });
+        repo.insertCapture({
+          accountId: acct.id,
+          asOf: inst(asOfStr),
+          recordedAt: inst(asOfStr),
+          slot,
+          sourceAsOf: inst(asOfStr),
+          origin: { kind: "run", runId: run.id },
+          outcome: {
+            status: "ok",
+            reportedTotal: null,
+            lines: [{ lineNo: 1, aliasId: alias.id, bucket: "main", qty: dec(qty) }],
+          },
+        });
+      };
+
+      insertSlotCapture("2026-03-10", "2026-03-10T22:00:00.000Z", "0");
+      insertSlotCapture("2026-03-11", "2026-03-11T22:00:00.000Z", "1");
+      insertSlotCapture("2026-03-12", "2026-03-12T22:00:00.000Z", "0");
+
+      repo.insertPricePoint({
+        instrumentId: aapl.id,
+        asOf: inst("2026-03-10T20:00:00.000Z"),
+        recordedAt: inst("2026-03-10T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("200"), currency: ccy("USD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: aapl.id,
+        asOf: inst("2026-03-11T20:00:00.000Z"),
+        recordedAt: inst("2026-03-11T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("210"), currency: ccy("USD") },
+      });
+      repo.insertPricePoint({
+        instrumentId: aapl.id,
+        asOf: inst("2026-03-12T20:00:00.000Z"),
+        recordedAt: inst("2026-03-12T20:01:00.000Z"),
+        connectorId: 2,
+        price: { amount: dec("215"), currency: ccy("USD") },
+      });
+
+      const reader = openLedgerReader(dbPath);
+      try {
+        const knownAt = inst("2026-03-13T00:00:00.000Z");
+        const policy = defaultPolicy({ dayTz: "America/New_York" });
+        const view0 = holdingsAt(reader, { cutoff: inst("2026-03-10T23:00:00.000Z"), knownAt, slot: "2026-03-10", policy });
+        const view1 = holdingsAt(reader, { cutoff: inst("2026-03-11T23:00:00.000Z"), knownAt, slot: "2026-03-11", policy });
+        const view2 = holdingsAt(reader, { cutoff: inst("2026-03-12T23:00:00.000Z"), knownAt, slot: "2026-03-12", policy });
+
+        const openDiff = diffHoldings(view0, view1);
+        expect(openDiff.changes).toHaveLength(1);
+        expect(openDiff.changes[0]?.reason).toBe("opened");
+        if (openDiff.changes[0]?.reason === "opened") {
+          expect(openDiff.changes[0].afterQty).toBe("1");
+          expect(openDiff.changes[0].usdEffect).toBe("210");
+        }
+
+        const closeDiff = diffHoldings(view1, view2);
+        expect(closeDiff.changes).toHaveLength(1);
+        expect(closeDiff.changes[0]?.reason).toBe("closed");
+        if (closeDiff.changes[0]?.reason === "closed") {
+          expect(closeDiff.changes[0].beforeQty).toBe("1");
+          expect(closeDiff.changes[0].usdEffect).toBe("-210");
+        }
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("does not misflag connector-recorded 2:1 splits (via knownCorporateActions) or same-direction custom 21:20 qty/price moves", async () => {
+    const { dbPath, writer } = await createTestLedger();
+    try {
+      const { repo } = writer;
+      const connSplit = repo.insertInstrument({
+        class: "equity",
+        symbol: "CSPL",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Connector Split Co",
+      });
+      const buyDip = repo.insertInstrument({
+        class: "equity",
+        symbol: "BUMP",
+        venue: "XNAS",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Same Direction Co",
+      });
+      const acct = repo.insertAccount({
+        source: { kind: "connector", connectorId: 1, externalKey: "conn-ca-2" },
+        label: "Connector Broker",
+        createdAt: inst("2026-03-01T00:00:00.000Z"),
+      });
+      const aliasCspl = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "CSPL" });
+      const aliasBump = repo.insertAlias({ scope: { kind: "connector", ref: "1" }, rawKey: "BUMP" });
+      repo.insertAliasBinding({
+        aliasId: aliasCspl.id,
+        recordedAt: inst("2026-03-01T01:00:00.000Z"),
+        instrumentId: connSplit.id,
+        by: { kind: "user" },
+      });
+      repo.insertAliasBinding({
+        aliasId: aliasBump.id,
+        recordedAt: inst("2026-03-01T01:00:00.000Z"),
+        instrumentId: buyDip.id,
+        by: { kind: "user" },
+      });
+
+      const run1 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-10",
+        triggerKind: "scheduled",
+        state: "succeeded",
+        startedAt: inst("2026-03-10T22:00:00.000Z"),
+        endedAt: inst("2026-03-10T22:00:05.000Z"),
+      });
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-10T22:00:02.000Z"),
+        recordedAt: inst("2026-03-10T22:00:03.000Z"),
+        slot: "2026-03-10",
+        sourceAsOf: inst("2026-03-10T21:55:00.000Z"),
+        origin: { kind: "run", runId: run1.id },
+        outcome: {
+          status: "ok",
+          reportedTotal: null,
+          lines: [
+            { lineNo: 1, aliasId: aliasCspl.id, bucket: "main", qty: dec("100") },
+            { lineNo: 2, aliasId: aliasBump.id, bucket: "main", qty: dec("100") },
+          ],
+        },
+      });
+      const run2 = repo.insertRun({
+        scheduleId: "daily",
+        slot: "2026-03-11",
+        triggerKind: "scheduled",
+        state: "succeeded",
+        startedAt: inst("2026-03-11T22:00:00.000Z"),
+        endedAt: inst("2026-03-11T22:00:05.000Z"),
+      });
+      repo.insertCapture({
+        accountId: acct.id,
+        asOf: inst("2026-03-11T22:00:02.000Z"),
+        recordedAt: inst("2026-03-11T22:00:03.000Z"),
+        slot: "2026-03-11",
+        sourceAsOf: inst("2026-03-11T21:55:00.000Z"),
+        origin: { kind: "run", runId: run2.id },
+        outcome: {
+          status: "ok",
+          reportedTotal: null,
+          lines: [
+            // CSPL: connector already reflects 2:1 split (100 -> 200) and corporate_action IS recorded
+            { lineNo: 1, aliasId: aliasCspl.id, bucket: "main", qty: dec("200") },
+            // BUMP: qty 100 -> 105 (matches custom 21:20) AND price rises 100 -> 102 (same direction, +7.1% value <= 10%)
+            { lineNo: 2, aliasId: aliasBump.id, bucket: "main", qty: dec("105") },
+          ],
+        },
+      });
+
+      repo.insertCorporateAction({
+        instrumentId: connSplit.id,
+        effectiveDate: "2026-03-11",
+        recordedAt: inst("2026-03-11T08:00:00.000Z"),
+        kind: "split",
+        ratioNum: dec("2"),
+        ratioDen: dec("1"),
+        connectorId: 2,
+      });
+
+      for (const [instrumentId, asOfStr, amt] of [
+        [connSplit.id, "2026-03-10T20:00:00.000Z", "100"],
+        [connSplit.id, "2026-03-11T20:00:00.000Z", "51"],
+        [buyDip.id, "2026-03-10T20:00:00.000Z", "100"],
+        [buyDip.id, "2026-03-11T20:00:00.000Z", "102"],
+      ] as const) {
+        repo.insertPricePoint({
+          instrumentId,
+          asOf: inst(asOfStr),
+          recordedAt: inst(asOfStr),
+          connectorId: 2,
+          price: { amount: dec(amt), currency: ccy("USD") },
+        });
+      }
+
+      const reader = openLedgerReader(dbPath);
+      try {
+        const knownAt = inst("2026-03-12T00:00:00.000Z");
+        const policy = defaultPolicy({ dayTz: "America/New_York" });
+        const view1 = holdingsAt(reader, { cutoff: inst("2026-03-10T23:00:00.000Z"), knownAt, slot: "2026-03-10", policy });
+        const view2 = holdingsAt(reader, { cutoff: inst("2026-03-11T23:00:00.000Z"), knownAt, slot: "2026-03-11", policy });
+
+        expect(view1.knownCorporateActions).toEqual([]);
+        expect(view2.knownCorporateActions?.some((ca) => ca.instrumentId === connSplit.id)).toBe(true);
+
+        const diff = diffHoldings(view1, view2, {
+          corporateActionRatios: [
+            [2, 1],
+            [21, 20],
+          ],
+        });
+        expect(diff.changes.some((c) => c.reason === "suspected-corporate-action")).toBe(false);
+        expect(sumDecimals(diff.changes.map((c) => c.usdEffect))).toBe(diff.total.usdDelta);
+      } finally {
+        reader.close();
+      }
+    } finally {
+      writer.close();
+    }
+  });
+
+  it("pairs duplicate (accountId, bucket, aliasId) rows semantically so line reordering emits zero false §8-D valuation-source changes", () => {
+    const cutoffA = inst("2026-03-10T23:00:00.000Z");
+    const cutoffB = inst("2026-03-11T23:00:00.000Z");
+    const knownAt = inst("2026-03-12T00:00:00.000Z");
+
+    const makeReportedRow = (captureId: number, lineNo: number, asOf: Instant): PositionValuation => ({
+      accountId: 1,
+      captureId,
+      lineNo,
+      aliasId: 7,
+      bucket: "main",
+      instrumentId: 7,
+      instrumentClass: "equity",
+      symbol: "DUPX",
+      market: "US",
+      currency: ccy("USD"),
+      rawQty: dec("1"),
+      qty: dec("1"),
+      corporateActionAdjustments: [],
+      priceRebasedForCorporateAction: false,
+      catchUp: false,
+      captureAsOf: asOf,
+      captureRecordedAt: asOf,
+      sourceAsOf: asOf,
+      carriedForwardFromCaptureId: null,
+      valuationSource: "reported",
+      valuation: {
+        kind: "reported",
+        valuationSource: "reported",
+        localValue: { amount: dec("10"), currency: ccy("USD") },
+        asOf,
+        sourceAsOf: asOf,
+        fx: "base",
+        usd: asUsd(dec("10")),
+        display: { amount: dec("10"), currency: ccy("USD") },
+        stale: false,
+      },
+      usd: asUsd(dec("10")),
+      display: { amount: dec("10"), currency: ccy("USD") },
+    });
+
+    const makeMarketRow = (captureId: number, lineNo: number, asOf: Instant): PositionValuation => ({
+      accountId: 1,
+      captureId,
+      lineNo,
+      aliasId: 7,
+      bucket: "main",
+      instrumentId: 7,
+      instrumentClass: "equity",
+      symbol: "DUPX",
+      market: "US",
+      currency: ccy("USD"),
+      rawQty: dec("2"),
+      qty: dec("2"),
+      corporateActionAdjustments: [],
+      priceRebasedForCorporateAction: false,
+      catchUp: false,
+      captureAsOf: asOf,
+      captureRecordedAt: asOf,
+      sourceAsOf: asOf,
+      carriedForwardFromCaptureId: null,
+      valuationSource: "market",
+      valuation: {
+        kind: "quoted",
+        valuationSource: "market",
+        price: makePricePoint(7, dec("10"), ccy("USD"), asOf),
+        localValue: { amount: dec("20"), currency: ccy("USD") },
+        fx: "base",
+        usd: asUsd(dec("20")),
+        display: { amount: dec("20"), currency: ccy("USD") },
+        stale: false,
+        priceRebasedForCorporateAction: false,
+      },
+      usd: asUsd(dec("20")),
+      display: { amount: dec("20"), currency: ccy("USD") },
+    });
+
+    const makeView = (
+      cutoff: Instant,
+      slot: string,
+      captureId: number,
+      positions: readonly PositionValuation[],
+    ): HoldingsView => ({
+      key: {
+        cutoff,
+        knownAt,
+        mode: "day",
+        slot,
+        viewLocalDate: slot,
+        policy: {
+          staleRule: "market-calendar",
+          manualMaxAgeDays: 30,
+          captureMaxAgeHours: 36,
+          hidden: [],
+          display: ccy("USD"),
+          dayTz: "Asia/Shanghai",
+          connectorCapabilityRank: {},
+        },
+      },
+      accounts: [
+        {
+          accountId: 1,
+          label: "Dup Acct",
+          source: { kind: "connector", connectorId: 1, externalKey: "dup" },
+          status: "ok",
+          captureId,
+          latestAttemptCaptureId: captureId,
+          captureAsOf: cutoff,
+          captureRecordedAt: cutoff,
+          sourceAsOf: cutoff,
+          slot,
+          catchUp: false,
+          positionCount: positions.length,
+          usd: asUsd(dec("30")),
+          display: { amount: dec("30"), currency: ccy("USD") },
+          incomplete: false,
+        },
+      ],
+      positions,
+      holdings: [],
+      gaps: [],
+      incomplete: false,
+      total: {
+        usd: asUsd(dec("30")),
+        display: { amount: dec("30"), currency: ccy("USD") },
+        displayFx: "base",
+        incomplete: false,
+        hasGaps: false,
+      },
+    });
+
+    // [reported $10, market $20] -> [market $20, reported $10]
+    const viewA = makeView(cutoffA, "2026-03-10", 1, [makeReportedRow(1, 1, cutoffA), makeMarketRow(1, 2, cutoffA)]);
+    const viewB = makeView(cutoffB, "2026-03-11", 2, [makeMarketRow(2, 1, cutoffB), makeReportedRow(2, 2, cutoffB)]);
+
+    const diff = diffHoldings(viewA, viewB);
+    expect(diff.changes.some((c) => c.reason === "valuation-source")).toBe(false);
+    expect(diff.changes).toHaveLength(0);
+    expect(diff.total.usdDelta).toBe("0");
   });
 });

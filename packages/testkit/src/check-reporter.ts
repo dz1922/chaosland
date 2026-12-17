@@ -32,6 +32,8 @@ export function evaluateChecks(
     const failed = matchedTests.filter((test) => test.state === "failed").length;
     const skippedOrPending = matchedTests.filter((test) => test.state === "skipped" || test.state === "pending").length;
     const moduleFailed = matchedModules.some((mod) => !mod.ok);
+    const passedNames = new Set(matchedTests.filter((test) => test.state === "passed").map((test) => test.fullName));
+    const missingRequiredTest = (def.requiredTests ?? []).some((requiredName) => !passedNames.has(requiredName));
 
     if (def.stub) {
       const exactStubTests = def.stubTestName
@@ -43,7 +45,10 @@ export function evaluateChecks(
       continue;
     }
 
-    const status = missingExpected || failed > 0 || skippedOrPending > 0 || moduleFailed || passed === 0 ? "FAIL" : "PASS";
+    const status =
+      missingExpected || missingRequiredTest || failed > 0 || skippedOrPending > 0 || moduleFailed || passed === 0
+        ? "FAIL"
+        : "PASS";
     rows.push({ id: def.id, description: def.description, status, location: def.location });
   }
 

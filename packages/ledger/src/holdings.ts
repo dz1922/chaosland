@@ -106,6 +106,15 @@ export type CorporateActionAdjustment = {
   readonly label: "按拆股调整";
 };
 
+export type KnownCorporateAction = {
+  readonly corporateActionId: CorporateActionId;
+  readonly instrumentId: InstrumentId;
+  readonly effectiveDate: string;
+  readonly kind: CorporateActionKind;
+  readonly ratioNum: Decimal;
+  readonly ratioDen: Decimal;
+};
+
 export type ValuationSource = "reported" | "market";
 
 export type PositionValuationDetail =
@@ -304,6 +313,7 @@ export type HoldingsView = {
   readonly gaps: readonly Gap[];
   readonly incomplete: boolean;
   readonly total: HoldingsTotal;
+  readonly knownCorporateActions?: readonly KnownCorporateAction[];
 };
 
 type AccountRow = {
@@ -2923,6 +2933,32 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     viewIncomplete = true;
   }
 
+  const knownCorporateActions: KnownCorporateAction[] = [];
+  for (const instId of Array.from(heldInstrumentIds).sort((a, b) => a - b)) {
+    const inst = instrumentById.get(instId);
+    if (!inst) continue;
+    const viewMarketDate = instantToLocalDate(cutoff, getMarketTimeZone(inst.market));
+    const actions = corporateActionsByInstrument.get(instId) ?? [];
+    for (const ca of actions) {
+      if (ca.effective_date <= viewMarketDate) {
+        knownCorporateActions.push({
+          corporateActionId: ca.id,
+          instrumentId: ca.instrument_id,
+          effectiveDate: ca.effective_date,
+          kind: ca.kind,
+          ratioNum: ca.ratio_num,
+          ratioDen: ca.ratio_den,
+        });
+      }
+    }
+  }
+  knownCorporateActions.sort((a, b) => {
+    if (a.instrumentId !== b.instrumentId) return a.instrumentId - b.instrumentId;
+    const dateDiff = compareStrings(a.effectiveDate, b.effectiveDate);
+    if (dateDiff !== 0) return dateDiff;
+    return a.corporateActionId - b.corporateActionId;
+  });
+
   return {
     key,
     accounts: accountSummaries,
@@ -2937,6 +2973,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       incomplete: viewIncomplete,
       hasGaps: gaps.length > 0,
     },
+    knownCorporateActions,
   };
 }
 

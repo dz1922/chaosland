@@ -42,6 +42,7 @@ export {
   type OpenedHoldingChange,
   type PricedHoldingChange,
   type RoundedChangesResult,
+  type RoundingAdjustmentChange,
   roundChangesForDisplay,
   type SourceMissingChange,
   type SuspectedCorporateActionChange,
@@ -49,6 +50,7 @@ export {
   type TrackingStartedChange,
   type UnpricedHoldingChange,
   type ValuationSourceChange,
+  type VisibilityChange,
 } from "./diff.js";
 export {
   type AccountHoldingsStatus,
@@ -59,6 +61,7 @@ export {
   type HoldingsTotal,
   type HoldingsView,
   holdingsAt,
+  type KnownCorporateAction,
   type PositionValuation,
   type PositionValuationDetail,
   type ResolvedViewKey,

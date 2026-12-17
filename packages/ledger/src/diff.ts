@@ -245,19 +245,38 @@ export type DisplayFxChange = {
   readonly exact: boolean;
 };
 
+export type VisibilityChange = {
+  readonly reason: "visibility-changed";
+  readonly direction: "hidden" | "unhidden";
+  readonly accountId: AccountId;
+  readonly beforeUsd: Usd;
+  readonly afterUsd: Usd;
+  readonly usdEffect: Usd;
+  readonly displayEffect: Money | null;
+};
+
+export type RoundingAdjustmentChange = {
+  readonly reason: "rounding-adjustment";
+  readonly usdEffect: Usd;
+  readonly displayEffect: Money | null;
+  readonly note: string;
+};
+
 export type HoldingChange =
   | DecomposedHoldingChange
   | OpenedHoldingChange
   | ClosedHoldingChange
   | TrackingStartedChange
   | SourceMissingChange
+  | VisibilityChange
   | PricedHoldingChange
   | UnpricedHoldingChange
   | InstrumentChangedChange
   | ValuationSourceChange
   | CurrencyChangedChange
   | SuspectedCorporateActionChange
-  | DisplayFxChange;
+  | DisplayFxChange
+  | RoundingAdjustmentChange;
 
 export type RoundedChangesResult = {
   readonly scale: number;
@@ -357,6 +376,12 @@ function decimalToRational(value: Decimal): BigRational {
   return normalizeRational(negative ? -digits : digits, den);
 }
 
+function addRational(a: BigRational, b: BigRational): BigRational {
+  if (a.num === 0n) return b;
+  if (b.num === 0n) return a;
+  return normalizeRational(a.num * b.den + b.num * a.den, a.den * b.den);
+}
+
 function subRational(a: BigRational, b: BigRational): BigRational {
   if (b.num === 0n) return a;
   if (a.num === 0n) return { num: -b.num, den: b.den };
@@ -408,58 +433,8 @@ function roundRationalHalfEvenToUnits(value: BigRational, scale: number): bigint
   return negative && q !== 0n ? -q : q;
 }
 
-/**
- * Exact largest-remainder allocation directly over `BigRational` values at `scale` decimal places.
- * Guarantees `sum(rows) === roundHalfEven(sum(items), scale)`, never perturbs items exact at `scale`,
- * and keeps every item strictly within `< 1` ULP of its true rational value.
- */
-function allocateRationalsLargestRemainder(items: readonly BigRational[], scale: number): Decimal[] {
-  if (items.length === 0) return [];
-  const factor = 10n ** BigInt(scale);
-
-  let totalRat = ZERO_RATIONAL;
-  let floorSum = 0n;
-  const entries = items.map((item, index) => {
-    const r = normalizeRational(item.num, item.den);
-    totalRat =
-      totalRat.num === 0n
-        ? r
-        : r.num === 0n
-          ? totalRat
-          : normalizeRational(totalRat.num * r.den + r.num * totalRat.den, totalRat.den * r.den);
-    const scaledNum = r.num * factor;
-    let floored = scaledNum / r.den;
-    let remNum = scaledNum % r.den;
-    if (remNum < 0n) {
-      floored -= 1n;
-      remNum += r.den;
-    }
-    floorSum += floored;
-    return { index, floored, remNum, remDen: r.den };
-  });
-
-  const targetUnits = roundRationalHalfEvenToUnits(totalRat, scale);
-  let remainingUnits = targetUnits - floorSum;
-
-  const ranked = entries
-    .filter((e) => e.remNum > 0n)
-    .sort((left, right) => {
-      const lhs = left.remNum * right.remDen;
-      const rhs = right.remNum * left.remDen;
-      if (lhs > rhs) return -1;
-      if (lhs < rhs) return 1;
-      return left.index - right.index;
-    });
-
-  const units = entries.map((e) => e.floored);
-  for (let i = 0; remainingUnits > 0n && i < ranked.length; i += 1, remainingUnits -= 1n) {
-    const chosen = ranked[i];
-    if (chosen) {
-      units[chosen.index] = (units[chosen.index] ?? 0n) + 1n;
-    }
-  }
-
-  return units.map((u) => formatScaledBigInt(u, scale));
+function rationalToDecimal28(value: BigRational): Decimal {
+  return formatScaledBigInt(roundRationalHalfEvenToUnits(value, REPEATING_DECIMAL_SCALE), REPEATING_DECIMAL_SCALE);
 }
 
 /**
@@ -492,6 +467,21 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function safeDescribe(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  const t = typeof value;
+  if (t === "string") return value as string;
+  if (t === "number" || t === "boolean" || t === "bigint") return String(value);
+  if (t === "symbol") return Symbol.prototype.toString.call(value);
+  if (t === "function") return "[Function]";
+  try {
+    return Object.prototype.toString.call(value);
+  } catch {
+    return "[Object]";
+  }
+}
+
 function compareStrings(a: string, b: string): number {
   if (a < b) return -1;
   if (a > b) return 1;
@@ -501,7 +491,7 @@ function compareStrings(a: string, b: string): number {
 function assertValidDecimalField(value: unknown, field: string): Decimal {
   if (typeof value !== "string" || !isDecimal(value)) {
     throw new LedgerValidationError(
-      `${field} must be a canonical Decimal string, got '${String(value)}'`,
+      `${field} must be a canonical Decimal string, got '${safeDescribe(value)}'`,
       "INVALID_DECIMAL",
       field,
     );
@@ -512,7 +502,7 @@ function assertValidDecimalField(value: unknown, field: string): Decimal {
 function assertValidCurrencyField(value: unknown, field: string): Currency {
   if (typeof value !== "string") {
     throw new LedgerValidationError(
-      `${field} must be a valid Currency string, got '${String(value)}'`,
+      `${field} must be a valid Currency string, got '${safeDescribe(value)}'`,
       "INVALID_CURRENCY",
       field,
     );
@@ -526,7 +516,11 @@ function assertValidCurrencyField(value: unknown, field: string): Currency {
 
 function assertValidInstantField(value: unknown, field: string): Instant {
   if (typeof value !== "string") {
-    throw new LedgerValidationError(`${field} must be a valid Instant string, got '${String(value)}'`, "INVALID_INSTANT", field);
+    throw new LedgerValidationError(
+      `${field} must be a valid Instant string, got '${safeDescribe(value)}'`,
+      "INVALID_INSTANT",
+      field,
+    );
   }
   const parsed = parseInstant(value);
   if (!parsed.ok) {
@@ -537,7 +531,11 @@ function assertValidInstantField(value: unknown, field: string): Instant {
 
 function assertPositiveSafeInt(value: unknown, field: string): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-    throw new LedgerValidationError(`${field} must be a positive safe integer, got '${String(value)}'`, "INVALID_INTEGER", field);
+    throw new LedgerValidationError(
+      `${field} must be a positive safe integer, got '${safeDescribe(value)}'`,
+      "INVALID_INTEGER",
+      field,
+    );
   }
   return value;
 }
@@ -591,6 +589,16 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
     );
   }
   const displayCurrency = assertValidCurrencyField(view.key.policy.display, `${label}.key.policy.display`);
+  if (!Array.isArray(view.key.policy.hidden)) {
+    throw new LedgerValidationError(
+      `${label}.key.policy.hidden must be an array of positive safe integer AccountIds`,
+      "INVALID_HOLDINGS_VIEW",
+      `${label}.key.policy.hidden`,
+    );
+  }
+  for (let i = 0; i < view.key.policy.hidden.length; i += 1) {
+    assertPositiveSafeInt(view.key.policy.hidden[i], `${label}.key.policy.hidden[${i}]`);
+  }
 
   if (!Array.isArray(view.accounts)) {
     throw new LedgerValidationError(`${label}.accounts must be an array`, "INVALID_HOLDINGS_VIEW", `${label}.accounts`);
@@ -607,12 +615,25 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
     assertPositiveSafeInt(acct.accountId, `${label}.accounts[${i}].accountId`);
     if (typeof acct.status !== "string" || !VALID_ACCOUNT_STATUSES.has(acct.status as AccountHoldingsStatus)) {
       throw new LedgerValidationError(
-        `${label}.accounts[${i}].status is invalid: '${String(acct.status)}'`,
+        `${label}.accounts[${i}].status is invalid: '${safeDescribe(acct.status)}'`,
         "INVALID_HOLDINGS_VIEW",
         `${label}.accounts[${i}].status`,
       );
     }
     assertValidDecimalField(acct.usd, `${label}.accounts[${i}].usd`);
+  }
+
+  if (!Array.isArray(view.holdings)) {
+    throw new LedgerValidationError(`${label}.holdings must be an array`, "INVALID_HOLDINGS_VIEW", `${label}.holdings`);
+  }
+  for (let i = 0; i < view.holdings.length; i += 1) {
+    if (!isPlainRecord(view.holdings[i])) {
+      throw new LedgerValidationError(
+        `${label}.holdings[${i}] must be an object`,
+        "INVALID_HOLDINGS_VIEW",
+        `${label}.holdings[${i}]`,
+      );
+    }
   }
 
   if (!Array.isArray(view.positions)) {
@@ -629,7 +650,12 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
       );
     }
     assertPositiveSafeInt(pos.accountId, `${label}.positions[${i}].accountId`);
+    assertPositiveSafeInt(pos.captureId, `${label}.positions[${i}].captureId`);
+    assertPositiveSafeInt(pos.lineNo, `${label}.positions[${i}].lineNo`);
     assertPositiveSafeInt(pos.aliasId, `${label}.positions[${i}].aliasId`);
+    if (pos.instrumentId !== null) {
+      assertPositiveSafeInt(pos.instrumentId, `${label}.positions[${i}].instrumentId`);
+    }
     if (typeof pos.bucket !== "string") {
       throw new LedgerValidationError(
         `${label}.positions[${i}].bucket must be a string`,
@@ -644,6 +670,17 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
         "INVALID_HOLDINGS_VIEW",
         `${label}.positions[${i}].corporateActionAdjustments`,
       );
+    }
+    for (let j = 0; j < pos.corporateActionAdjustments.length; j += 1) {
+      const adj = pos.corporateActionAdjustments[j];
+      if (!isPlainRecord(adj)) {
+        throw new LedgerValidationError(
+          `${label}.positions[${i}].corporateActionAdjustments[${j}] must be an object`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.positions[${i}].corporateActionAdjustments[${j}]`,
+        );
+      }
+      assertPositiveSafeInt(adj.corporateActionId, `${label}.positions[${i}].corporateActionAdjustments[${j}].corporateActionId`);
     }
     if (pos.valuationSource !== null && pos.valuationSource !== "reported" && pos.valuationSource !== "market") {
       throw new LedgerValidationError(
@@ -689,9 +726,16 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
           `${label}.positions[${i}].usd`,
         );
       }
+      if (val.why !== "no-price" && val.why !== "no-fx" && val.why !== "unbound-alias") {
+        throw new LedgerValidationError(
+          `${label}.positions[${i}].valuation.why is invalid: '${safeDescribe(val.why)}'`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.positions[${i}].valuation.why`,
+        );
+      }
     } else {
       throw new LedgerValidationError(
-        `${label}.positions[${i}].valuation.kind is invalid: '${String(val.kind)}'`,
+        `${label}.positions[${i}].valuation.kind is invalid: '${safeDescribe(val.kind)}'`,
         "INVALID_HOLDINGS_VIEW",
         `${label}.positions[${i}].valuation.kind`,
       );
@@ -743,11 +787,14 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
         );
       }
       const fxRec = assertValidFxRecord(view.total.displayFx, `${label}.total.displayFx`) as PricePointRecord;
-      const expectedDispRat = divRational(decimalToRational(totalUsd), decimalToRational(fxRec.price.amount));
+      // Compare in USD space so tiny positive FX rates (e.g. 1e-9) do not amplify 28dp rounding tolerance:
+      // |actualDisp * fx - totalUsd| <= MAX_TOTAL_USD_ROUNDING_TOLERANCE * (1 + fx)
+      const fxRat = decimalToRational(fxRec.price.amount);
+      const totalUsdRat = decimalToRational(totalUsd);
       const actualDispRat = decimalToRational(dispMoney.amount);
-      const dispErrRat = subRational(actualDispRat, expectedDispRat);
-      const maxErrRat = decimalToRational(MAX_TOTAL_USD_ROUNDING_TOLERANCE);
-      if (absBigInt(dispErrRat.num) * maxErrRat.den > maxErrRat.num * dispErrRat.den) {
+      const usdErrRat = subRational(mulRational(actualDispRat, fxRat), totalUsdRat);
+      const maxErrRat = mulRational(decimalToRational(MAX_TOTAL_USD_ROUNDING_TOLERANCE), addRational(ONE_RATIONAL, fxRat));
+      if (absBigInt(usdErrRat.num) * maxErrRat.den > maxErrRat.num * usdErrRat.den) {
         throw new LedgerValidationError(
           `${label}.total.display.amount (${dispMoney.amount}) is inconsistent with ${label}.total.usd (${totalUsd}) / displayFx (${fxRec.price.amount})`,
           "INCONSISTENT_DISPLAY_TOTAL",
@@ -759,6 +806,71 @@ function validateHoldingsView(view: unknown, label: "a" | "b"): HoldingsView {
 
   if (!Array.isArray(view.gaps)) {
     throw new LedgerValidationError(`${label}.gaps must be an array`, "INVALID_HOLDINGS_VIEW", `${label}.gaps`);
+  }
+  for (let i = 0; i < view.gaps.length; i += 1) {
+    const gap = view.gaps[i];
+    if (!isPlainRecord(gap) || typeof gap.kind !== "string" || gap.kind.length === 0) {
+      throw new LedgerValidationError(
+        `${label}.gaps[${i}] must be a valid Gap object with a non-empty kind`,
+        "INVALID_HOLDINGS_VIEW",
+        `${label}.gaps[${i}]`,
+      );
+    }
+    if (gap.kind === "source-partial") {
+      assertPositiveSafeInt(gap.accountId, `${label}.gaps[${i}].accountId`);
+      assertPositiveSafeInt(gap.captureId, `${label}.gaps[${i}].captureId`);
+      if (typeof gap.bucket !== "string") {
+        throw new LedgerValidationError(
+          `${label}.gaps[${i}].bucket must be a string`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.gaps[${i}].bucket`,
+        );
+      }
+      if (gap.carriedForwardCaptureId !== null) {
+        assertPositiveSafeInt(gap.carriedForwardCaptureId, `${label}.gaps[${i}].carriedForwardCaptureId`);
+      }
+    } else if (gap.kind === "source-failed") {
+      assertPositiveSafeInt(gap.accountId, `${label}.gaps[${i}].accountId`);
+      assertPositiveSafeInt(gap.captureId, `${label}.gaps[${i}].captureId`);
+    }
+  }
+
+  if (view.knownCorporateActions !== undefined) {
+    if (!Array.isArray(view.knownCorporateActions)) {
+      throw new LedgerValidationError(
+        `${label}.knownCorporateActions must be an array when provided`,
+        "INVALID_HOLDINGS_VIEW",
+        `${label}.knownCorporateActions`,
+      );
+    }
+    for (let i = 0; i < view.knownCorporateActions.length; i += 1) {
+      const ca = view.knownCorporateActions[i];
+      if (!isPlainRecord(ca)) {
+        throw new LedgerValidationError(
+          `${label}.knownCorporateActions[${i}] must be an object`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.knownCorporateActions[${i}]`,
+        );
+      }
+      assertPositiveSafeInt(ca.corporateActionId, `${label}.knownCorporateActions[${i}].corporateActionId`);
+      assertPositiveSafeInt(ca.instrumentId, `${label}.knownCorporateActions[${i}].instrumentId`);
+      if (typeof ca.effectiveDate !== "string" || ca.effectiveDate.length === 0) {
+        throw new LedgerValidationError(
+          `${label}.knownCorporateActions[${i}].effectiveDate must be a non-empty string`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.knownCorporateActions[${i}].effectiveDate`,
+        );
+      }
+      if (typeof ca.kind !== "string" || ca.kind.length === 0) {
+        throw new LedgerValidationError(
+          `${label}.knownCorporateActions[${i}].kind must be a non-empty string`,
+          "INVALID_HOLDINGS_VIEW",
+          `${label}.knownCorporateActions[${i}].kind`,
+        );
+      }
+      assertValidDecimalField(ca.ratioNum, `${label}.knownCorporateActions[${i}].ratioNum`);
+      assertValidDecimalField(ca.ratioDen, `${label}.knownCorporateActions[${i}].ratioDen`);
+    }
   }
 
   return view as HoldingsView;
@@ -775,7 +887,7 @@ type ValidatedDiffOptions = {
 function validateDisplayScale(scale: unknown, field = "options.displayScale"): number {
   if (typeof scale !== "number" || !Number.isSafeInteger(scale) || scale < 0 || scale > MAX_DECIMAL_SCALE) {
     throw new LedgerValidationError(
-      `${field} must be a safe integer in [0, ${MAX_DECIMAL_SCALE}], got '${String(scale)}'`,
+      `${field} must be a safe integer in [0, ${MAX_DECIMAL_SCALE}], got '${safeDescribe(scale)}'`,
       "INVALID_DISPLAY_SCALE",
       field,
     );
@@ -798,7 +910,7 @@ function validateDiffOptions(options: DiffOptions | undefined): ValidatedDiffOpt
   }
   if (options.allowDifferentKnownAt !== undefined && typeof options.allowDifferentKnownAt !== "boolean") {
     throw new LedgerValidationError(
-      `options.allowDifferentKnownAt must be a boolean, got '${String(options.allowDifferentKnownAt)}'`,
+      `options.allowDifferentKnownAt must be a boolean, got '${safeDescribe(options.allowDifferentKnownAt)}'`,
       "INVALID_OPTIONS",
       "options.allowDifferentKnownAt",
     );
@@ -916,24 +1028,48 @@ function getFxRate(fx: PricePointRecord | "base"): Decimal {
   return fx === "base" ? ONE_DECIMAL : fx.price.amount;
 }
 
+function setsEqual<T>(a: ReadonlySet<T> | undefined, b: ReadonlySet<T> | undefined): boolean {
+  const sizeA = a?.size ?? 0;
+  const sizeB = b?.size ?? 0;
+  if (sizeA !== sizeB) return false;
+  if (!a || !b) return true;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
 function detectSuspectedQuantitySplit(
   posA: PositionValuation,
   posB: PositionValuation,
   localValA: Decimal,
   localValB: Decimal,
+  knownCaIdsA: ReadonlySet<number> | undefined,
+  knownCaIdsB: ReadonlySet<number> | undefined,
   opts: ValidatedDiffOptions,
 ): { readonly ratio: readonly [number, number]; readonly direction: "split" | "reverse-split" } | null {
   if (posA.instrumentClass === "cash" || posB.instrumentClass === "cash") return null;
   if (compareDecimal(posA.qty, ZERO_DECIMAL) <= 0 || compareDecimal(posB.qty, ZERO_DECIMAL) <= 0) return null;
-  if (compareDecimal(posA.qty, posB.qty) === 0) return null;
+  const qtyCmp = compareDecimal(posB.qty, posA.qty);
+  if (qtyCmp === 0) return null;
   if (compareDecimal(localValA, ZERO_DECIMAL) <= 0) return null;
 
-  // Skip if corporate_action facts already cover a change between a and b
-  const aIds = new Set(posA.corporateActionAdjustments.map((ca) => ca.corporateActionId));
-  const bIds = new Set(posB.corporateActionAdjustments.map((ca) => ca.corporateActionId));
-  if (aIds.size !== bIds.size) return null;
-  for (const id of aIds) {
-    if (!bIds.has(id)) return null;
+  // Skip if corporate_action facts (on position adjustments or view-level knownCorporateActions) differ between a and b
+  const aAdjIds = new Set(posA.corporateActionAdjustments.map((ca) => ca.corporateActionId));
+  const bAdjIds = new Set(posB.corporateActionAdjustments.map((ca) => ca.corporateActionId));
+  if (!setsEqual(aAdjIds, bAdjIds)) return null;
+  if (!setsEqual(knownCaIdsA, knownCaIdsB)) return null;
+
+  // Price-quantity inverse direction check when both sides have positive quoted unit prices:
+  // a split (qtyB > qtyA) must see pB < pA, and a reverse-split (qtyB < qtyA) must see pB > pA.
+  if (posA.valuation.kind === "quoted" && posB.valuation.kind === "quoted") {
+    const pA = getQuotedUnitPrice(posA, posA.valuation);
+    const pB = getQuotedUnitPrice(posB, posB.valuation);
+    if (compareDecimal(pA, ZERO_DECIMAL) > 0 && compareDecimal(pB, ZERO_DECIMAL) > 0) {
+      const priceCmp = compareDecimal(pB, pA);
+      if (qtyCmp > 0 && priceCmp >= 0) return null;
+      if (qtyCmp < 0 && priceCmp <= 0) return null;
+    }
   }
 
   // Value stability check: |valB - valA| <= |valA| * caValueTolerance (default ±10%)
@@ -983,6 +1119,109 @@ function comparePositionRows(a: PositionValuation, b: PositionValuation): number
   return a.lineNo - b.lineNo;
 }
 
+function positionSemanticSource(pos: PositionValuation): string {
+  if (pos.valuationSource !== null) return pos.valuationSource;
+  if (pos.valuation.kind === "reported") return "reported";
+  if (pos.valuation.kind === "quoted") return "market";
+  return "unpriced";
+}
+
+function positionSemanticCurrency(pos: PositionValuation): string {
+  if (pos.valuation.kind === "quoted" || pos.valuation.kind === "reported") {
+    return pos.valuation.localValue.currency;
+  }
+  return pos.currency ?? "";
+}
+
+type PairedPositionRow = {
+  readonly posA: PositionValuation | null;
+  readonly posB: PositionValuation | null;
+};
+
+/**
+ * Deterministically pairs duplicate `(accountId, bucket, aliasId)` rows by semantic key first
+ * (`valuationSource + currency + instrumentId`, then `valuationSource + instrumentId`), before
+ * falling back to deterministic `(captureId, lineNo)` order for remaining unpaired rows.
+ * Prevents row reordering across captures from fabricating false §8-D valuation-source switches.
+ */
+function pairGroupRows(aRows: readonly PositionValuation[], bRows: readonly PositionValuation[]): PairedPositionRow[] {
+  const sortedA = [...aRows].sort(comparePositionRows);
+  const sortedB = [...bRows].sort(comparePositionRows);
+
+  if (sortedA.length <= 1 && sortedB.length <= 1) {
+    if (sortedA.length === 0 && sortedB.length === 0) return [];
+    return [{ posA: sortedA[0] ?? null, posB: sortedB[0] ?? null }];
+  }
+
+  const usedA = new Array<boolean>(sortedA.length).fill(false);
+  const usedB = new Array<boolean>(sortedB.length).fill(false);
+  const pairs: PairedPositionRow[] = [];
+
+  const matchByKey = (keyFn: (pos: PositionValuation) => string) => {
+    const bBuckets = new Map<string, number[]>();
+    for (let j = 0; j < sortedB.length; j += 1) {
+      if (usedB[j]) continue;
+      const k = keyFn(sortedB[j] as PositionValuation);
+      const list = bBuckets.get(k);
+      if (list) list.push(j);
+      else bBuckets.set(k, [j]);
+    }
+    const bCursor = new Map<string, number>();
+    for (let i = 0; i < sortedA.length; i += 1) {
+      if (usedA[i]) continue;
+      const posA = sortedA[i] as PositionValuation;
+      const k = keyFn(posA);
+      const candidates = bBuckets.get(k);
+      if (!candidates) continue;
+      const cursor = bCursor.get(k) ?? 0;
+      if (cursor < candidates.length) {
+        const j = candidates[cursor] as number;
+        bCursor.set(k, cursor + 1);
+        usedA[i] = true;
+        usedB[j] = true;
+        pairs.push({ posA, posB: sortedB[j] as PositionValuation });
+      }
+    }
+  };
+
+  // Pass 1: exact (valuationSource, currency, instrumentId)
+  matchByKey((p) => `${positionSemanticSource(p)}\u0000${positionSemanticCurrency(p)}\u0000${String(p.instrumentId)}`);
+  // Pass 2: (valuationSource, instrumentId)
+  matchByKey((p) => `${positionSemanticSource(p)}\u0000${String(p.instrumentId)}`);
+
+  // Pass 3: pair remaining unmatched rows in deterministic sorted order
+  const remA: PositionValuation[] = [];
+  const remB: PositionValuation[] = [];
+  for (let i = 0; i < sortedA.length; i += 1) {
+    if (!usedA[i]) remA.push(sortedA[i] as PositionValuation);
+  }
+  for (let j = 0; j < sortedB.length; j += 1) {
+    if (!usedB[j]) remB.push(sortedB[j] as PositionValuation);
+  }
+  const remLen = Math.max(remA.length, remB.length);
+  for (let k = 0; k < remLen; k += 1) {
+    pairs.push({ posA: remA[k] ?? null, posB: remB[k] ?? null });
+  }
+
+  // Deterministic final ordering of pairs
+  pairs.sort((left, right) => {
+    const laCap = left.posA?.captureId ?? Number.POSITIVE_INFINITY;
+    const raCap = right.posA?.captureId ?? Number.POSITIVE_INFINITY;
+    if (laCap !== raCap) return laCap - raCap;
+    const laLine = left.posA?.lineNo ?? Number.POSITIVE_INFINITY;
+    const raLine = right.posA?.lineNo ?? Number.POSITIVE_INFINITY;
+    if (laLine !== raLine) return laLine - raLine;
+    const lbCap = left.posB?.captureId ?? Number.POSITIVE_INFINITY;
+    const rbCap = right.posB?.captureId ?? Number.POSITIVE_INFINITY;
+    if (lbCap !== rbCap) return lbCap - rbCap;
+    const lbLine = left.posB?.lineNo ?? Number.POSITIVE_INFINITY;
+    const rbLine = right.posB?.lineNo ?? Number.POSITIVE_INFINITY;
+    return lbLine - rbLine;
+  });
+
+  return pairs;
+}
+
 type PositionKeyGroup = {
   readonly accountId: AccountId;
   readonly bucket: string;
@@ -996,8 +1235,15 @@ function positionGroupKey(accountId: AccountId, bucket: string, aliasId: AliasId
 }
 
 function changeSortKey(change: HoldingChange): string {
+  if (change.reason === "rounding-adjustment") {
+    return "99|rounding-adjustment";
+  }
   if (change.reason === "display-fx") {
-    return "99|display-fx";
+    return "98|display-fx";
+  }
+  if (change.reason === "visibility-changed") {
+    const acct = String(change.accountId).padStart(10, "0");
+    return `01|${acct}||-2|000000|visibility-changed|${change.direction}`;
   }
   if (change.reason === "source-missing") {
     const acct = String(change.accountId).padStart(10, "0");
@@ -1013,7 +1259,10 @@ function changeSortKey(change: HoldingChange): string {
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
-type RawChangeWithoutDisplay = DistributiveOmit<Exclude<HoldingChange, DisplayFxChange>, "displayEffect">;
+type RawChangeWithoutDisplay = DistributiveOmit<
+  Exclude<HoldingChange, DisplayFxChange | RoundingAdjustmentChange>,
+  "displayEffect"
+>;
 
 /**
  * §8-F display-layer rounding using largest-remainder allocation (`@chaosland/kernel`).
@@ -1060,7 +1309,7 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
   // Enforce matching knownAt by default (04 §2)
   if (!opts.allowDifferentKnownAt && viewA.key.knownAt !== viewB.key.knownAt) {
     throw new LedgerValidationError(
-      `diffHoldings requires identical knownAt on both views (a.knownAt=${String(viewA.key.knownAt)}, b.knownAt=${String(viewB.key.knownAt)}); pass { allowDifferentKnownAt: true } to explicitly compare across knownAt`,
+      `diffHoldings requires identical knownAt on both views (a.knownAt=${safeDescribe(viewA.key.knownAt)}, b.knownAt=${safeDescribe(viewB.key.knownAt)}); pass { allowDifferentKnownAt: true } to explicitly compare across knownAt`,
       "MISMATCHED_KNOWN_AT",
       "b.key.knownAt",
     );
@@ -1078,6 +1327,28 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
   const displayCurrency = viewA.key.policy.display;
   const accountAById = new Map<AccountId, AccountHoldingsSummary>(viewA.accounts.map((acct) => [acct.accountId, acct]));
   const accountBById = new Map<AccountId, AccountHoldingsSummary>(viewB.accounts.map((acct) => [acct.accountId, acct]));
+  const hiddenA = new Set<AccountId>(viewA.key.policy.hidden);
+  const hiddenB = new Set<AccountId>(viewB.key.policy.hidden);
+
+  // Build per-instrument sets of known corporate_action IDs for both views
+  const knownCaIdsAByInst = new Map<InstrumentId, Set<number>>();
+  for (const ca of viewA.knownCorporateActions ?? []) {
+    let set = knownCaIdsAByInst.get(ca.instrumentId);
+    if (!set) {
+      set = new Set<number>();
+      knownCaIdsAByInst.set(ca.instrumentId, set);
+    }
+    set.add(ca.corporateActionId);
+  }
+  const knownCaIdsBByInst = new Map<InstrumentId, Set<number>>();
+  for (const ca of viewB.knownCorporateActions ?? []) {
+    let set = knownCaIdsBByInst.get(ca.instrumentId);
+    if (!set) {
+      set = new Set<number>();
+      knownCaIdsBByInst.set(ca.instrumentId, set);
+    }
+    set.add(ca.corporateActionId);
+  }
 
   // Map partial missing buckets with no carry-forward donor on view B
   const lostPartialBuckets = new Map<string, CaptureId>();
@@ -1090,21 +1361,62 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
     }
   }
 
-  // Identify accounts that had valid data in A but lost source completely in B
-  const sourceMissingAccountIds = new Set<AccountId>();
+  // Identify policy.hidden visibility transitions BEFORE source-missing / tracking-started classification
   const allAccountIds = new Set<AccountId>([...accountAById.keys(), ...accountBById.keys()]);
   for (const pos of viewA.positions) allAccountIds.add(pos.accountId);
   for (const pos of viewB.positions) allAccountIds.add(pos.accountId);
 
-  for (const accountId of allAccountIds) {
+  const visibilityChangedAccountIds = new Set<AccountId>();
+  const sourceMissingAccountIds = new Set<AccountId>();
+  const rawChanges: RawChangeWithoutDisplay[] = [];
+
+  for (const accountId of Array.from(allAccountIds).sort((x, y) => x - y)) {
+    const inHiddenA = hiddenA.has(accountId);
+    const inHiddenB = hiddenB.has(accountId);
     const acctA = accountAById.get(accountId);
     const acctB = accountBById.get(accountId);
+    const aAcctPositions = viewA.positions.filter((p) => p.accountId === accountId);
+    const bAcctPositions = viewB.positions.filter((p) => p.accountId === accountId);
+
+    if (inHiddenA && inHiddenB) {
+      // Hidden on both sides: no visibility change (if synthetic positions exist, let regular diff keep USD conserved)
+      continue;
+    }
+
+    if (!inHiddenA && inHiddenB && (acctA !== undefined || aAcctPositions.length > 0)) {
+      visibilityChangedAccountIds.add(accountId);
+      const beforeUsd = asUsd(sumDecimals(aAcctPositions.filter((p) => p.usd !== null).map((p) => p.usd as Decimal)));
+      const afterUsd = asUsd(sumDecimals(bAcctPositions.filter((p) => p.usd !== null).map((p) => p.usd as Decimal)));
+      rawChanges.push({
+        reason: "visibility-changed",
+        direction: "hidden",
+        accountId,
+        beforeUsd,
+        afterUsd,
+        usdEffect: asUsd(subDecimal(afterUsd, beforeUsd)),
+      });
+      continue;
+    }
+
+    if (inHiddenA && !inHiddenB && (acctB !== undefined || bAcctPositions.length > 0)) {
+      visibilityChangedAccountIds.add(accountId);
+      const beforeUsd = asUsd(sumDecimals(aAcctPositions.filter((p) => p.usd !== null).map((p) => p.usd as Decimal)));
+      const afterUsd = asUsd(sumDecimals(bAcctPositions.filter((p) => p.usd !== null).map((p) => p.usd as Decimal)));
+      rawChanges.push({
+        reason: "visibility-changed",
+        direction: "unhidden",
+        accountId,
+        beforeUsd,
+        afterUsd,
+        usdEffect: asUsd(subDecimal(afterUsd, beforeUsd)),
+      });
+      continue;
+    }
+
     if (hasValidCapture(acctA) && isUntrackedAccount(acctB)) {
       sourceMissingAccountIds.add(accountId);
     }
   }
-
-  const rawChanges: RawChangeWithoutDisplay[] = [];
 
   // 1. Account-level source-missing changes
   for (const accountId of Array.from(sourceMissingAccountIds).sort((x, y) => x - y)) {
@@ -1140,11 +1452,11 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
   };
 
   for (const pos of viewA.positions) {
-    if (sourceMissingAccountIds.has(pos.accountId)) continue;
+    if (sourceMissingAccountIds.has(pos.accountId) || visibilityChangedAccountIds.has(pos.accountId)) continue;
     getOrCreateGroup(pos.accountId, pos.bucket, pos.aliasId).aRows.push(pos);
   }
   for (const pos of viewB.positions) {
-    if (sourceMissingAccountIds.has(pos.accountId)) continue;
+    if (sourceMissingAccountIds.has(pos.accountId) || visibilityChangedAccountIds.has(pos.accountId)) continue;
     getOrCreateGroup(pos.accountId, pos.bucket, pos.aliasId).bRows.push(pos);
   }
 
@@ -1159,18 +1471,17 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
 
   // 3. Process each (accountId, bucket, aliasId) group deterministically
   for (const grp of groups.values()) {
-    grp.aRows.sort(comparePositionRows);
-    grp.bRows.sort(comparePositionRows);
+    const pairs = pairGroupRows(grp.aRows, grp.bRows);
 
     const acctA = accountAById.get(grp.accountId);
     const acctB = accountBById.get(grp.accountId);
     const isNewlyTrackedAccount = isUntrackedAccount(acctA) && hasValidCapture(acctB);
     const lostBucketCaptureId = lostPartialBuckets.get(`${grp.accountId}\u0000${grp.bucket}`) ?? null;
 
-    const maxLen = Math.max(grp.aRows.length, grp.bRows.length);
-    for (let idx = 0; idx < maxLen; idx += 1) {
-      const posA = grp.aRows[idx] ?? null;
-      const posB = grp.bRows[idx] ?? null;
+    for (let idx = 0; idx < pairs.length; idx += 1) {
+      const pair = pairs[idx] as PairedPositionRow;
+      const posA = pair.posA;
+      const posB = pair.posB;
 
       // Only on B side
       if (posA === null && posB !== null) {
@@ -1229,6 +1540,31 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
       if (posA === null || posB === null) continue;
       const holding = makeHoldingRef(posA, posB, idx);
 
+      // Priority 0: Instrument binding changed (MUST run BEFORE unpriced/priced checks)
+      if (posA.instrumentId !== posB.instrumentId) {
+        if (viewA.key.knownAt === viewB.key.knownAt || !opts.allowDifferentKnownAt) {
+          throw new LedgerValidationError(
+            `Alias ${posA.aliasId} in account ${posA.accountId} resolved to different instruments (${safeDescribe(posA.instrumentId)} vs ${safeDescribe(posB.instrumentId)}) under identical knownAt`,
+            "INCONSISTENT_INSTRUMENT_BINDING",
+            "positions",
+          );
+        }
+        const beforeUsd = posA.usd ?? ZERO_USD;
+        const afterUsd = posB.usd ?? ZERO_USD;
+        rawChanges.push({
+          reason: "instrument-changed",
+          holding,
+          beforeInstrumentId: posA.instrumentId,
+          afterInstrumentId: posB.instrumentId,
+          beforeSymbol: posA.symbol,
+          afterSymbol: posB.symbol,
+          beforeUsd,
+          afterUsd,
+          usdEffect: asUsd(subDecimal(afterUsd, beforeUsd)),
+        });
+        continue;
+      }
+
       // Both unpriced -> 0 USD effect
       if (posA.usd === null && posB.usd === null) {
         continue;
@@ -1262,33 +1598,10 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         continue;
       }
 
-      // Both priced
+      // Both priced (same instrumentId)
       const usdA = posA.usd as Usd;
       const usdB = posB.usd as Usd;
       const usdDelta = asUsd(subDecimal(usdB, usdA));
-
-      // Priority 1: Instrument binding changed
-      if (posA.instrumentId !== posB.instrumentId) {
-        if (!opts.allowDifferentKnownAt) {
-          throw new LedgerValidationError(
-            `Alias ${posA.aliasId} in account ${posA.accountId} resolved to different instruments (${String(posA.instrumentId)} vs ${String(posB.instrumentId)}) under identical knownAt`,
-            "INCONSISTENT_INSTRUMENT_BINDING",
-            "positions",
-          );
-        }
-        rawChanges.push({
-          reason: "instrument-changed",
-          holding,
-          beforeInstrumentId: posA.instrumentId,
-          afterInstrumentId: posB.instrumentId,
-          beforeSymbol: posA.symbol,
-          afterSymbol: posB.symbol,
-          beforeUsd: usdA,
-          afterUsd: usdB,
-          usdEffect: usdDelta,
-        });
-        continue;
-      }
 
       const valA = posA.valuation;
       const valB = posB.valuation;
@@ -1317,6 +1630,38 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         continue;
       }
 
+      // Explicit zero-position open/close transitions under same instrument and valuation source
+      if (isZeroDecimal(posA.qty) && isZeroDecimal(usdA) && !isZeroDecimal(posB.qty)) {
+        if (isNewlyTrackedAccount) {
+          rawChanges.push({
+            reason: "tracking-started",
+            holding,
+            afterQty: posB.qty,
+            afterUsd: usdB,
+            usdEffect: usdB,
+          });
+        } else {
+          rawChanges.push({
+            reason: "opened",
+            holding,
+            afterQty: posB.qty,
+            afterUsd: usdB,
+            usdEffect: usdB,
+          });
+        }
+        continue;
+      }
+      if (!isZeroDecimal(posA.qty) && isZeroDecimal(posB.qty) && isZeroDecimal(usdB)) {
+        rawChanges.push({
+          reason: "closed",
+          holding,
+          beforeQty: posA.qty,
+          beforeUsd: usdA,
+          usdEffect: asUsd(negateDecimal(usdA)),
+        });
+        continue;
+      }
+
       // Priority 3: Local valuation currency switch
       if (valA.localValue.currency !== valB.localValue.currency) {
         rawChanges.push({
@@ -1333,8 +1678,18 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         continue;
       }
 
-      // Priority 4: Suspected corporate action (simple split ratio + local value within ±10%)
-      const suspectedSplit = detectSuspectedQuantitySplit(posA, posB, valA.localValue.amount, valB.localValue.amount, opts);
+      // Priority 4: Suspected corporate action (simple split ratio + inverse price move + local value within ±10%)
+      const knownCaIdsA = posA.instrumentId !== null ? knownCaIdsAByInst.get(posA.instrumentId) : undefined;
+      const knownCaIdsB = posB.instrumentId !== null ? knownCaIdsBByInst.get(posB.instrumentId) : undefined;
+      const suspectedSplit = detectSuspectedQuantitySplit(
+        posA,
+        posB,
+        valA.localValue.amount,
+        valB.localValue.amount,
+        knownCaIdsA,
+        knownCaIdsB,
+        opts,
+      );
       if (suspectedSplit !== null) {
         const [rNum, rDen] = suspectedSplit.ratio;
         rawChanges.push({
@@ -1429,13 +1784,14 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
           priceEffect = mulDecimal(mulDecimal(qB, subDecimal(pB, pA)), fxA);
           fxEffect = mulDecimal(mulDecimal(qB, pB), subDecimal(fxB, fxA));
         } else {
-          // Handle priceRebasedForCorporateAction (where valuationQty != display qty) or 28dp repeating splits
+          // Handle priceRebasedForCorporateAction (where valuationQty != display qty)
+          const hasPriceRebase = posA.priceRebasedForCorporateAction || posB.priceRebasedForCorporateAction;
           const effQtyARes =
-            compareDecimal(pA, ZERO_DECIMAL) > 0
+            hasPriceRebase && compareDecimal(pA, ZERO_DECIMAL) > 0
               ? divDecimal(localA, pA, { scale: REPEATING_DECIMAL_SCALE, trapInexact: true })
               : null;
           const effQtyBRes =
-            compareDecimal(pB, ZERO_DECIMAL) > 0
+            hasPriceRebase && compareDecimal(pB, ZERO_DECIMAL) > 0
               ? divDecimal(localB, pB, { scale: REPEATING_DECIMAL_SCALE, trapInexact: true })
               : null;
 
@@ -1518,33 +1874,11 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
   // Sort non-display-fx changes deterministically
   rawChanges.sort((left, right) => compareStrings(changeSortKey(left as HoldingChange), changeSortKey(right as HoldingChange)));
 
-  // Verify USD conservation across all changes (handle any 28dp repeating-split residual if present)
+  // Compute exact USD residual without mutating any individual holding row (preserves per-row afterUsd - beforeUsd)
   const usdDelta = asUsd(subDecimal(viewB.total.usd, viewA.total.usd));
   const rawUsdSum = sumDecimals(rawChanges.map((c) => c.usdEffect));
-  const usdResidual = subDecimal(usdDelta, rawUsdSum);
-  if (!isZeroDecimal(usdResidual)) {
-    // Only possible when `holdingsAt` summed multiple 28dp repeating-rational positions (e.g. 1:3 splits).
-    // Apply the <= 1e-20 residual to the first decomposed change or preserve exactness.
-    const firstDecomposedIdx = rawChanges.findIndex(
-      (c) => c.reason === "price" || c.reason === "quantity" || c.reason === "mixed",
-    );
-    if (firstDecomposedIdx >= 0) {
-      const target = rawChanges[firstDecomposedIdx] as Omit<DecomposedHoldingChange, "displayEffect">;
-      const patchedQty = asUsd(addDecimal(target.quantityEffect, usdResidual));
-      const patchedUsd = asUsd(addDecimal(target.usdEffect, usdResidual));
-      rawChanges[firstDecomposedIdx] = {
-        ...target,
-        quantityEffect: patchedQty,
-        usdEffect: patchedUsd,
-      };
-    } else if (rawChanges.length > 0) {
-      const first = rawChanges[0] as RawChangeWithoutDisplay;
-      rawChanges[0] = {
-        ...first,
-        usdEffect: asUsd(addDecimal(first.usdEffect, usdResidual)),
-      };
-    }
-  }
+  const usdResidual = asUsd(subDecimal(usdDelta, rawUsdSum));
+  const hasUsdResidual = !isZeroDecimal(usdResidual);
 
   // Aggregate decomposed effects for summary
   let totalQuantityEffect = ZERO_DECIMAL;
@@ -1558,13 +1892,12 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
     }
   }
 
-  // 4. §8-E Display currency conversion & display-fx item
+  // 4. §8-E Display currency conversion, display-fx item & honest rounding-adjustment
   const changes: HoldingChange[] = [];
   let displayFxChange: DisplayFxChange | null = null;
   let displayDelta: Money | null = null;
   let displayExact = false;
   let displayIncomplete = false;
-  let displayRationalsForRounding: BigRational[] | null = null;
 
   if (displayCurrency === USD_CURRENCY) {
     displayExact = true;
@@ -1575,6 +1908,14 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         ...c,
         displayEffect: { amount: c.usdEffect, currency: USD_CURRENCY },
       } as HoldingChange);
+    }
+    if (hasUsdResidual) {
+      changes.push({
+        reason: "rounding-adjustment",
+        usdEffect: usdResidual,
+        displayEffect: { amount: usdResidual, currency: USD_CURRENCY },
+        note: "高精度有理数汇总 28 位舍入尾差调整",
+      });
     }
   } else if (
     viewA.total.display === null ||
@@ -1593,6 +1934,14 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         displayEffect: null,
       } as HoldingChange);
     }
+    if (hasUsdResidual) {
+      changes.push({
+        reason: "rounding-adjustment",
+        usdEffect: usdResidual,
+        displayEffect: null,
+        note: "高精度有理数汇总 28 位舍入尾差调整",
+      });
+    }
   } else {
     displayIncomplete = false;
     const fxA = viewA.total.displayFx.price.amount;
@@ -1605,7 +1954,7 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
     const exactRateA = tryExactReciprocalDecimal(fxA);
     const exactRateB = tryExactReciprocalDecimal(fxB);
 
-    if (exactRateA !== null && exactRateB !== null) {
+    if (!hasUsdResidual && exactRateA !== null && exactRateB !== null) {
       // Exact finite Decimal conversion via divDecimal(..., { trapInexact: true })
       const exactDisplayFxEffect = mulDecimal(viewA.total.usd, subDecimal(exactRateB, exactRateA));
       const itemDisplays = rawChanges.map((c) => mulDecimal(c.usdEffect, exactRateB));
@@ -1637,7 +1986,7 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
     }
 
     if (displayFxChange === null) {
-      // Repeating 1/fx (or synthetic view with 28dp rounded display totals): exact BigRational path
+      // Repeating 1/fx or 28dp pre-rounding drift: compute 28dp rational values & absorb exact residual in rounding-adjustment
       displayExact = false;
       const fxARat = decimalToRational(fxA);
       const fxBRat = decimalToRational(fxB);
@@ -1645,22 +1994,18 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
       const rateBRat = divRational(ONE_RATIONAL, fxBRat);
       const totalUsdARat = decimalToRational(viewA.total.usd);
 
-      const itemRats = rawChanges.map((c) => mulRational(decimalToRational(c.usdEffect), rateBRat));
-      const displayFxRat = mulRational(totalUsdARat, subRational(rateBRat, rateARat));
-      const allRats = [...itemRats, displayFxRat];
-      displayRationalsForRounding = allRats;
-
-      // Serialize at 28dp via exact-rational largest-remainder so serialized 28dp rows also sum cleanly
-      const serialized28 = allocateRationalsLargestRemainder(allRats, REPEATING_DECIMAL_SCALE);
-      for (let i = 0; i < rawChanges.length; i += 1) {
-        const c = rawChanges[i] as RawChangeWithoutDisplay;
-        const amount = serialized28[i] as Decimal;
+      const allDisplayEffectsSoFar: Decimal[] = [];
+      for (const c of rawChanges) {
+        const amount = rationalToDecimal28(mulRational(decimalToRational(c.usdEffect), rateBRat));
+        allDisplayEffectsSoFar.push(amount);
         changes.push({
           ...c,
           displayEffect: { amount, currency: displayCurrency },
         } as HoldingChange);
       }
-      const displayFxAmount = serialized28[rawChanges.length] as Decimal;
+
+      const displayFxAmount = rationalToDecimal28(mulRational(totalUsdARat, subRational(rateBRat, rateARat)));
+      allDisplayEffectsSoFar.push(displayFxAmount);
       displayFxChange = {
         reason: "display-fx",
         displayCurrency,
@@ -1672,10 +2017,20 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
         exact: false,
       };
       changes.push(displayFxChange);
+
+      const displayResidual = subDecimal(displayDelta.amount, sumDecimals(allDisplayEffectsSoFar));
+      if (hasUsdResidual || !isZeroDecimal(displayResidual)) {
+        changes.push({
+          reason: "rounding-adjustment",
+          usdEffect: usdResidual,
+          displayEffect: { amount: displayResidual, currency: displayCurrency },
+          note: hasUsdResidual ? "高精度有理数汇总及显示币种 28 位舍入尾差调整" : "显示币种 28 位有理数折算舍入尾差调整",
+        });
+      }
     }
   }
 
-  // 5. §8-F Display-layer largest-remainder rounding
+  // 5. §8-F Display-layer largest-remainder rounding (always rounds the exact changes[] series so sum === round(totalDelta))
   const usdRounded = roundChangesForDisplay(
     changes.map((c) => c.usdEffect),
     opts.displayScale,
@@ -1691,38 +2046,22 @@ export function diffHoldings(a: HoldingsView, b: HoldingsView, options?: DiffOpt
 
   let roundedDisplay: HoldingsDiffRounded["display"] = null;
   if (!displayIncomplete && displayDelta !== null) {
-    if (displayRationalsForRounding !== null) {
-      const alloc = allocateRationalsLargestRemainder(displayRationalsForRounding, opts.displayScale);
-      const totalRounded =
-        alloc.length === 0
-          ? (() => {
-              const r = roundDecimal(displayDelta.amount, opts.displayScale, "half-even");
-              return r.ok ? r.value : ZERO_DECIMAL;
-            })()
-          : sumDecimals(alloc);
-      roundedDisplay = {
-        currency: displayCurrency,
-        rows: alloc.map((amount) => ({ amount, currency: displayCurrency })),
-        totalDelta: { amount: totalRounded, currency: displayCurrency },
-      };
-    } else {
-      const dispRounded = roundChangesForDisplay(
-        changes.map((c) => (c.displayEffect as Money).amount),
-        opts.displayScale,
-      );
-      const totalRounded =
-        changes.length === 0
-          ? (() => {
-              const r = roundDecimal(displayDelta.amount, opts.displayScale, "half-even");
-              return r.ok ? r.value : ZERO_DECIMAL;
-            })()
-          : dispRounded.totalDelta;
-      roundedDisplay = {
-        currency: displayCurrency,
-        rows: dispRounded.rows.map((amount) => ({ amount, currency: displayCurrency })),
-        totalDelta: { amount: totalRounded, currency: displayCurrency },
-      };
-    }
+    const dispRounded = roundChangesForDisplay(
+      changes.map((c) => (c.displayEffect as Money).amount),
+      opts.displayScale,
+    );
+    const totalRounded =
+      changes.length === 0
+        ? (() => {
+            const r = roundDecimal(displayDelta.amount, opts.displayScale, "half-even");
+            return r.ok ? r.value : ZERO_DECIMAL;
+          })()
+        : dispRounded.totalDelta;
+    roundedDisplay = {
+      currency: displayCurrency,
+      rows: dispRounded.rows.map((amount) => ({ amount, currency: displayCurrency })),
+      totalDelta: { amount: totalRounded, currency: displayCurrency },
+    };
   }
 
   return {

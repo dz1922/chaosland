@@ -12,6 +12,9 @@ import {
   SAMPLE_FIXTURES,
 } from "../src/index.js";
 
+const V2_REQUIRED_PROPERTY_TEST =
+  "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds";
+
 function createAllPassingModules(): CollectedTestSummary[] {
   return [
     {
@@ -72,7 +75,7 @@ function createAllPassingModules(): CollectedTestSummary[] {
     {
       relativeModuleId: "packages/ledger/test/v2-daily-change.test.ts",
       ok: true,
-      tests: [{ fullName: "v2DailyChange", state: "passed" }],
+      tests: [{ fullName: V2_REQUIRED_PROPERTY_TEST, state: "passed" }],
     },
     {
       relativeModuleId: "packages/ledger/test/calendar.test.ts",
@@ -189,6 +192,20 @@ describe("check reporter evaluation and formatting", () => {
     const withUnhandledError = evaluateChecks(createAllPassingModules(), 1);
     expect(withUnhandledError.hasFailure).toBe(true);
     expect(withUnhandledError.rows.find((row) => row.id === "UNHANDLED")?.status).toBe("FAIL");
+
+    const v2MissingRequiredCoreTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/ledger/test/v2-daily-change.test.ts"
+          ? {
+              ...mod,
+              tests: [{ fullName: "unrelated passing V2 test", state: "passed" as const }],
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v2MissingRequiredCoreTest.hasFailure).toBe(true);
+    expect(v2MissingRequiredCoreTest.rows.find((row) => row.id === "V2")?.status).toBe("FAIL");
   });
 
   it("sets a non-zero process.exitCode in CheckReporter when any expected check fails", () => {
