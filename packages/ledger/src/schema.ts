@@ -10,21 +10,27 @@ const DATE_GLOB = "[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]";
 export function instantCheck(col: string): string {
   return [
     `typeof(${col}) = 'text'`,
+    `length(${col}) = 24`,
+    `instr(${col}, char(0)) = 0`,
     `${col} GLOB '${INSTANT_GLOB}'`,
     `substr(${col}, 6, 2) BETWEEN '01' AND '12'`,
     `substr(${col}, 9, 2) BETWEEN '01' AND '31'`,
     `substr(${col}, 12, 2) BETWEEN '00' AND '23'`,
     `substr(${col}, 15, 2) BETWEEN '00' AND '59'`,
     `substr(${col}, 18, 2) BETWEEN '00' AND '59'`,
+    `datetime(substr(${col}, 1, 19)) = replace(substr(${col}, 1, 19), 'T', ' ')`,
   ].join(" AND ");
 }
 
 function dateCheck(col: string): string {
   return [
     `typeof(${col}) = 'text'`,
+    `length(${col}) = 10`,
+    `instr(${col}, char(0)) = 0`,
     `${col} GLOB '${DATE_GLOB}'`,
     `substr(${col}, 6, 2) BETWEEN '01' AND '12'`,
     `substr(${col}, 9, 2) BETWEEN '01' AND '31'`,
+    `date(${col}) = ${col}`,
   ].join(" AND ");
 }
 
@@ -32,6 +38,7 @@ function decimalCheck(col: string): string {
   return [
     `typeof(${col}) = 'text'`,
     `length(${col}) > 0`,
+    `instr(${col}, char(0)) = 0`,
     `${col} != '-0'`,
     `${col} != '-'`,
     `${col} NOT GLOB '*[^0-9.-]*'`,
@@ -43,6 +50,29 @@ function decimalCheck(col: string): string {
     `${col} NOT GLOB '0[0-9]*'`,
     `${col} NOT GLOB '-0[0-9]*'`,
     `(instr(${col}, '.') = 0 OR substr(${col}, -1, 1) != '0')`,
+  ].join(" AND ");
+}
+
+function maskedNumberCheck(col: string): string {
+  const prefix = `substr(${col}, 1, length(${col}) - 4)`;
+  return [
+    `typeof(${col}) = 'text'`,
+    `instr(${col}, char(0)) = 0`,
+    `${col} = trim(${col})`,
+    `length(${col}) BETWEEN 4 AND 32`,
+    `substr(${col}, -4) GLOB '[0-9][0-9][0-9][0-9]'`,
+    `(length(${col}) = 4 OR (${[
+      `${prefix} NOT GLOB '*[0-9]*'`,
+      `${prefix} NOT GLOB '*[^A-Za-z*•· -]*'`,
+      `${prefix} GLOB '*[*•·][*•·]*'`,
+      `${prefix} NOT GLOB '[A-Za-z][A-Za-z][A-Za-z][A-Za-z][A-Za-z]*'`,
+      `${prefix} NOT GLOB '*[*•· -]*[A-Za-z]*'`,
+      `${prefix} NOT GLOB '[ -]*'`,
+      `${prefix} NOT GLOB '*[ -][ -]*'`,
+      `${prefix} NOT GLOB '*[A-Za-z][ -]*'`,
+      `${prefix} NOT GLOB '*[ -][*•·][ -]*'`,
+      `${prefix} NOT GLOB '*[ -][*•·]'`,
+    ].join(" AND ")}))`,
   ].join(" AND ");
 }
 
@@ -108,11 +138,7 @@ CREATE TABLE account (
   label TEXT NOT NULL CHECK (typeof(label) = 'text' AND length(label) > 0),
   institution TEXT,
   masked_number TEXT CHECK (
-    masked_number IS NULL OR (
-      typeof(masked_number) = 'text'
-      AND length(masked_number) BETWEEN 4 AND 32
-      AND masked_number NOT GLOB '*[0-9][0-9][0-9][0-9][0-9]*'
-    )
+    masked_number IS NULL OR (${maskedNumberCheck("masked_number")})
   ),
   created_at TEXT NOT NULL CHECK (${instantCheck("created_at")}),
   UNIQUE (connector_id, external_key),
@@ -137,6 +163,16 @@ CREATE TRIGGER account_identity_immutable
     OR OLD.created_at IS NOT NEW.created_at
 BEGIN
   SELECT RAISE(ABORT, 'account: identity columns are immutable');
+END;
+
+CREATE TRIGGER account_no_delete_with_aliases
+  BEFORE DELETE ON account
+  WHEN EXISTS (
+    SELECT 1 FROM alias
+    WHERE scope_kind = 'account' AND scope_ref = CAST(OLD.id AS TEXT)
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'account cannot be deleted while account-scoped aliases exist');
 END;
 
 CREATE TRIGGER account_no_delete
@@ -381,6 +417,7 @@ CREATE TABLE capture (
   draft_id TEXT,
   supersedes INTEGER REFERENCES capture(id) CHECK (supersedes IS NULL OR typeof(supersedes) = 'integer'),
   status TEXT NOT NULL CHECK (status IN ('ok', 'partial', 'failed')),
+  -- SQLite 触发器限制上限并封口，父子表同事务填满由仓储事务保证
   line_count INTEGER NOT NULL CHECK (typeof(line_count) = 'integer' AND line_count >= 0),
   waiver_count INTEGER NOT NULL DEFAULT 0 CHECK (typeof(waiver_count) = 'integer' AND waiver_count >= 0),
   reported_total_amount TEXT CHECK (reported_total_amount IS NULL OR (${decimalCheck("reported_total_amount")})),
@@ -521,9 +558,14 @@ CREATE TABLE position_line (
 
 CREATE TRIGGER position_line_alias_account_scope
   BEFORE INSERT ON position_line
-  WHEN (SELECT scope_kind FROM alias WHERE id = NEW.alias_id) = 'account'
-    AND (SELECT scope_ref FROM alias WHERE id = NEW.alias_id)
-        IS NOT CAST((SELECT account_id FROM capture WHERE id = NEW.capture_id) AS TEXT)
+  WHEN NOT EXISTS (
+    SELECT 1 FROM alias
+    WHERE id = NEW.alias_id
+      AND (
+        scope_kind != 'account'
+        OR scope_ref = CAST((SELECT account_id FROM capture WHERE id = NEW.capture_id) AS TEXT)
+      )
+  )
 BEGIN
   SELECT RAISE(ABORT, 'position_line: account-scoped alias cannot be used by another account');
 END;
@@ -541,7 +583,10 @@ CREATE TRIGGER position_line_seal
   AND (
     (SELECT COUNT(*) FROM position_line WHERE capture_id = NEW.capture_id)
       >= (SELECT line_count FROM capture WHERE id = NEW.capture_id)
-    OR NEW.line_no > (SELECT line_count FROM capture WHERE id = NEW.capture_id)
+    OR (
+      typeof(NEW.line_no) = 'integer'
+      AND NEW.line_no > (SELECT line_count FROM capture WHERE id = NEW.capture_id)
+    )
   )
 BEGIN
   SELECT RAISE(ABORT, 'position_line: capture is sealed or failed');

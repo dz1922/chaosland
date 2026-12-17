@@ -866,7 +866,7 @@ describe("[V1] append-only ledger invariants", () => {
         db.exec(
           `INSERT INTO position_line (capture_id, line_no, alias_id, bucket, qty) VALUES (${ids.unsealedCapId}, 'two', ${ids.alias2Id}, 'margin', '1')`,
         ),
-      ).toThrow(/CHECK|position_line: capture is sealed or failed/);
+      ).toThrow(/CHECK/);
 
       // run.attempt float and text
       expect(() =>
@@ -1344,15 +1344,32 @@ describe("[V1] append-only ledger invariants", () => {
         /alias: append-only, delete forbidden/,
       );
 
-      // Deleting ALL rows belonging to granted acct1Id (including account-scoped alias_binding & alias) SUCCEEDS
+      // Even with an active purge_grant on acct1, INSERT OR REPLACE on acct1 rows MUST remain forbidden!
+      expect(() =>
+        db.exec(
+          `INSERT OR REPLACE INTO capture (id, account_id, as_of, recorded_at, origin_kind, draft_id, status, line_count, waiver_count) VALUES (${ids.cap1Id}, ${ids.acct1Id}, '2026-12-16T07:05:00.000Z', '2026-12-16T07:05:00.000Z', 'import', 'draft-purge-replace', 'ok', 0, 0)`,
+        ),
+      ).toThrow(/capture: primary key already exists/);
+      expect(() =>
+        db.exec(
+          `INSERT OR REPLACE INTO position_line (capture_id, line_no, alias_id, bucket, qty) VALUES (${ids.cap1Id}, 1, ${ids.alias1Id}, 'default', '999')`,
+        ),
+      ).toThrow(/position_line: primary key already exists/);
+
+      // Deleting ALL non-alias rows for acct1 succeeds, but deleting account BEFORE deleting its account-scoped aliases MUST FAIL!
       db.prepare("DELETE FROM capture_waiver WHERE capture_id IN (SELECT id FROM capture WHERE account_id = ?)").run(ids.acct1Id);
       db.prepare("DELETE FROM position_line WHERE capture_id IN (SELECT id FROM capture WHERE account_id = ?)").run(ids.acct1Id);
       db.prepare("DELETE FROM capture WHERE account_id = ?").run(ids.acct1Id);
+      db.prepare("DELETE FROM account_flag WHERE account_id = ?").run(ids.acct1Id);
+      expect(() => db.prepare("DELETE FROM account WHERE id = ?").run(ids.acct1Id)).toThrow(
+        /account cannot be deleted while account-scoped aliases exist/,
+      );
+
+      // Only after clearing account-scoped alias_binding & alias does deleting account succeed
       db.prepare(
         "DELETE FROM alias_binding WHERE alias_id IN (SELECT id FROM alias WHERE scope_kind = 'account' AND scope_ref = ?)",
       ).run(String(ids.acct1Id));
       db.prepare("DELETE FROM alias WHERE scope_kind = 'account' AND scope_ref = ?").run(String(ids.acct1Id));
-      db.prepare("DELETE FROM account_flag WHERE account_id = ?").run(ids.acct1Id);
       db.prepare("DELETE FROM account WHERE id = ?").run(ids.acct1Id);
       db.prepare("INSERT INTO purge_log (purged_at, note) VALUES (?, ?)").run("2026-12-17T12:00:01.000Z", "account purged");
       db.exec("COMMIT;");
@@ -1369,6 +1386,62 @@ describe("[V1] append-only ledger invariants", () => {
       expect(db.prepare("SELECT COUNT(*) AS n FROM capture WHERE account_id = ?").get(ids.acct2Id)).toEqual({ n: 2 });
       expect(db.prepare("SELECT COUNT(*) AS n FROM position_line WHERE capture_id = ?").get(ids.capImportId)).toEqual({ n: 1 });
       expect(db.prepare("SELECT COUNT(*) AS n FROM capture_waiver WHERE capture_id = ?").get(ids.capImportId)).toEqual({ n: 1 });
+
+      // Reusing the purged account ID must not inherit any old account-scoped aliases
+      db.prepare(
+        "INSERT INTO account (id, source_kind, label, created_at) VALUES (?, 'manual', 'Reused ID Account', '2026-12-17T12:05:00.000Z')",
+      ).run(ids.acct1Id);
+      expect(
+        db.prepare("SELECT COUNT(*) AS n FROM alias WHERE scope_kind = 'account' AND scope_ref = ?").get(String(ids.acct1Id)),
+      ).toEqual({ n: 0 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("blocks defer_foreign_keys forward alias insert and enforces native SQLite calendar, NUL-byte, and masked_number CHECKs", async () => {
+    const { db, ids } = await createSeededLedger();
+    try {
+      // Even under PRAGMA defer_foreign_keys = ON, inserting a position_line referencing a not-yet-inserted alias MUST fail immediately
+      db.exec("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;");
+      expect(() =>
+        db.exec(
+          `INSERT INTO position_line (capture_id, line_no, alias_id, bucket, qty) VALUES (${ids.unsealedCapId}, 2, 99999, 'margin', '5')`,
+        ),
+      ).toThrow(/position_line: account-scoped alias cannot be used by another account/);
+      db.exec("ROLLBACK;");
+
+      // Invalid non-leap-year calendar date 2026-02-29 is rejected natively by SQLite; valid leap day 2024-02-29 is accepted
+      expect(() =>
+        db.exec("INSERT INTO account (source_kind, label, created_at) VALUES ('manual', 'Bad Leap', '2026-02-29T00:00:00.000Z')"),
+      ).toThrow(/CHECK/);
+      db.exec("INSERT INTO account (source_kind, label, created_at) VALUES ('manual', 'Good Leap', '2024-02-29T00:00:00.000Z')");
+
+      // Embedded NUL bytes in Instant, Decimal, and masked_number are rejected natively by SQLite
+      expect(() =>
+        db
+          .prepare("INSERT INTO account (source_kind, label, created_at) VALUES ('manual', 'NUL Instant', ?)")
+          .run("2026-12-18T00:00:00.000Z\u0000extra"),
+      ).toThrow(/CHECK/);
+      expect(() =>
+        db
+          .prepare("INSERT INTO position_line (capture_id, line_no, alias_id, bucket, qty) VALUES (?, 2, ?, 'nul', ?)")
+          .run(ids.unsealedCapId, ids.alias2Id, "10\u0000extra"),
+      ).toThrow(/CHECK/);
+      expect(() =>
+        db
+          .prepare(
+            "INSERT INTO account (source_kind, label, masked_number, created_at) VALUES ('manual', 'NUL Mask', ?, '2026-12-18T00:00:00.000Z')",
+          )
+          .run("****1234\u00009999"),
+      ).toThrow(/CHECK/);
+
+      // Full separated account number is rejected natively by SQLite masked_number CHECK
+      expect(() =>
+        db.exec(
+          "INSERT INTO account (source_kind, label, masked_number, created_at) VALUES ('manual', 'Full Acct', '1234-5678-9012', '2026-12-18T00:00:00.000Z')",
+        ),
+      ).toThrow(/CHECK/);
     } finally {
       db.close();
     }

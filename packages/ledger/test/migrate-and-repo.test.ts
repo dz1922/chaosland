@@ -368,7 +368,7 @@ describe("typed append-only ledger repository", () => {
       expect(storedCap.missing_json).not.toContain("TOPSECRET123");
       expect(storedCap.missing_json).not.toContain("tok_super_secret");
       expect(storedCap.missing_json).not.toContain("6222021234567890");
-      expect(storedCap.missing_json).toContain("****7890");
+      expect(storedCap.missing_json).toContain("account [redacted]");
 
       // Atomic rollback on capture with duplicate (aliasId, bucket) leaves zero orphaned capture rows
       const beforeCount = (db.prepare("SELECT COUNT(*) AS n FROM capture").get() as { n: number }).n;

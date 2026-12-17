@@ -64,26 +64,32 @@ const MAX_MESSAGE_LENGTH = 500;
 const MAX_CAUSE_DEPTH = 4;
 const REDACTED_MARKER = "[redacted]";
 
-const URL_USERINFO = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@"'<>]+)@/g;
-const URL_QUERY = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s?"'<>]+)\?[^\s"'<>)]*/g;
-const URL_FRAGMENT = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s#"'<>]+)#[^\s"'<>)]*/g;
-const RELATIVE_ROOT_URL_QUERY = /(^|[\s"'([{=:])(\/(?!\/)[^\s?"'<>]*)\?[^\s"'<>)]+/g;
-const RELATIVE_PATH_URL_QUERY = /(^|[\s"'([{=])([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]*)+)\?[^\s"'<>)]+/g;
-const RELATIVE_ROOT_URL_FRAGMENT = /(^|[\s"'([{=:])(\/(?!\/)[^\s#"'<>]*)#[^\s"'<>)]+/g;
-const AUTH_SCHEME = /\b(Bearer|Basic|Token)\s+(?!\[redacted\])[^\s,;'"`]+/gi;
+const URL_USERINFO = /(^|[\s"'([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/)(?!\[redacted\]@)([^/\s@"'<>]+)@/g;
+const URL_QUERY = /(^|[\s"'([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s?#"'<>]+)\?(?!\[redacted\](?=$|[\s#"'<>)]))[^\s#"'<>)]+/g;
+const URL_FRAGMENT = /(^|[\s"'([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s#"'<>]+)#(?!\[redacted\](?=$|[\s"'<>)]))[^\s"'<>)]+/g;
+const RELATIVE_ROOT_URL_QUERY = /(^|[\s"'([{=:])(\/(?!\/)[^\s?#"'<>]*)\?(?!\[redacted\](?=$|[\s#"'<>)]))[^\s#"'<>)]+/g;
+const RELATIVE_PATH_URL_QUERY =
+  /(^|[\s"'([{=:])([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]*)*)\?(?!\[redacted\](?=$|[\s#"'<>)]))[^\s#"'<>)]+/g;
+const RELATIVE_ROOT_URL_FRAGMENT = /(^|[\s"'([{=:])(\/(?!\/)[^\s#"'<>]*)#(?!\[redacted\](?=$|[\s"'<>)]))[^\s"'<>)]+/g;
+const RELATIVE_PATH_URL_FRAGMENT =
+  /(^|[\s"'([{=:])([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]*)*(?:\?\[redacted\])?)#(?!\[redacted\](?=$|[\s"'<>)]))[^\s"'<>)]+/g;
+const AUTH_SCHEME = /\b(Bearer|Basic|Token)\s+(?!\[redacted\](?=$|[\s,;'"`]))[^\s,;'"`]+/gi;
 const KNOWN_SECRET_TOKENS =
   /\b(?:sk[-_][A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})\b/g;
 
 const CREDENTIAL_KEY_NAMES =
   "api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|secret(?:[_-]?key)?|client[_-]?secret|consumer[_-]?secret|private[_-]?key|pass(?:word|wd|phrase)?|pwd|token|signature|sig|authorization|cookie|session(?:[_-]?id)?|x-api-key|x-mbx-apikey|ok-access-(?:key|passphrase|sign)";
-const CREDENTIAL_QUOTED = new RegExp(`(["']?)(${CREDENTIAL_KEY_NAMES})\\1\\s*([:=])\\s*(["'])(?!\\[redacted\\])[^"']*\\4`, "gi");
+const CREDENTIAL_QUOTED = new RegExp(
+  `(["']?)(${CREDENTIAL_KEY_NAMES})\\1\\s*([:=])\\s*(["'])(?!\\[redacted\\]\\4)[^"']*\\4`,
+  "gi",
+);
 const CREDENTIAL_UNQUOTED = new RegExp(
-  `\\b(${CREDENTIAL_KEY_NAMES})\\s*([:=])\\s*(?!(?:(?:Bearer|Basic|Token)\\s+)?\\[redacted\\])[^\\s,;&"')\\]}]+`,
+  `\\b(${CREDENTIAL_KEY_NAMES})\\s*([:=])\\s*(?!(?:(?:Bearer|Basic|Token)\\s+)?\\[redacted\\](?=$|[\\s,;&"')\\]}]))[^\\s,;&"')\\]}]+`,
   "gi",
 );
 const ISO_DATE_ONLY = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
-const SEPARATED_ACCOUNT_NUMBER = /(?<![\dA-Za-z-])(\d{2,6}(?:([ -])\d{2,6})(?:\2\d{2,6})*)(?![\dA-Za-z-])/g;
-const LONG_ACCOUNT_NUMBER = /(?<!\d)\d{4,}(\d{4})(?!\d)/g;
+const SEPARATED_ACCOUNT_NUMBER = /(?<![\dA-Za-z_-])\d+(?:[ _-]\d+)+(?![\dA-Za-z_-])/g;
+const LONG_ACCOUNT_NUMBER = /(?<!\d)\d{8,}(?!\d)/g;
 
 function stripControlChars(input: string): string {
   let out = "";
@@ -107,12 +113,13 @@ function sanitizeCode(rawCode: unknown): SafeErrorCode {
 
 function redactMessageBody(input: string): string {
   let message = stripControlChars(input).replace(/\s+/g, " ").trim();
-  message = message.replace(URL_USERINFO, "$1[redacted]@");
-  message = message.replace(URL_QUERY, "$1?[redacted]");
-  message = message.replace(URL_FRAGMENT, "$1#[redacted]");
+  message = message.replace(URL_USERINFO, "$1$2[redacted]@");
+  message = message.replace(URL_QUERY, "$1$2?[redacted]");
   message = message.replace(RELATIVE_ROOT_URL_QUERY, "$1$2?[redacted]");
   message = message.replace(RELATIVE_PATH_URL_QUERY, "$1$2?[redacted]");
+  message = message.replace(URL_FRAGMENT, "$1$2#[redacted]");
   message = message.replace(RELATIVE_ROOT_URL_FRAGMENT, "$1$2#[redacted]");
+  message = message.replace(RELATIVE_PATH_URL_FRAGMENT, "$1$2#[redacted]");
   message = message.replace(AUTH_SCHEME, "$1 [redacted]");
   message = message.replace(KNOWN_SECRET_TOKENS, "[redacted]");
   message = message.replace(CREDENTIAL_QUOTED, "$1$2$1$3$4[redacted]$4");
@@ -121,9 +128,9 @@ function redactMessageBody(input: string): string {
     if (ISO_DATE_ONLY.test(match)) return match;
     const digits = match.replace(/[^0-9]/g, "");
     if (digits.length < 8) return match;
-    return `****${digits.slice(-4)}`;
+    return REDACTED_MARKER;
   });
-  message = message.replace(LONG_ACCOUNT_NUMBER, "****$1");
+  message = message.replace(LONG_ACCOUNT_NUMBER, REDACTED_MARKER);
   return message;
 }
 

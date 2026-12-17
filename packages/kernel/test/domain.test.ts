@@ -67,19 +67,27 @@ describe("domain primitives (Usd, Untrusted, SafeError)", () => {
     expect(err1.message).toContain("https://[redacted]@api.broker.example/v1/holdings?[redacted]");
     expect(err1.message).toContain("Bearer [redacted]");
 
-    // Relative URLs with query strings and fragments
+    // Relative, single-segment, and protocol-relative URLs with query strings and fragments
     const relErr = sanitizeError(
       "http-403",
-      "GET /api/v1/holdings?token=secret&key=123 and api/v2/positions?sig=abcdef and /callback#access_token=xyz",
+      "GET /api/v1/holdings?token=secret&key=123 and api/v2/positions?sig=abcdef and positions?ref=demo-only and foo/bar#secret and //host/path?token=1 and https://host/path?a=1#frag and /callback#access_token=xyz",
     );
     expect(relErr.message).not.toContain("secret");
     expect(relErr.message).not.toContain("key=123");
     expect(relErr.message).not.toContain("abcdef");
+    expect(relErr.message).not.toContain("demo-only");
+    expect(relErr.message).not.toContain("token=1");
+    expect(relErr.message).not.toContain("a=1");
+    expect(relErr.message).not.toContain("frag");
     expect(relErr.message).not.toContain("access_token=xyz");
     expect(relErr.message).toContain("/api/v1/holdings?[redacted]");
     expect(relErr.message).toContain("api/v2/positions?[redacted]");
+    expect(relErr.message).toContain("positions?[redacted]");
+    expect(relErr.message).toContain("foo/bar#[redacted]");
+    expect(relErr.message).toContain("//host/path?[redacted]");
+    expect(relErr.message).toContain("https://host/path?[redacted]#[redacted]");
     expect(relErr.message).toContain("/callback#[redacted]");
-    expect(sanitizeError(relErr)).toEqual(relErr);
+    expect(JSON.stringify(sanitizeError(relErr))).toBe(JSON.stringify(relErr));
 
     const err2 = sanitizeError(
       "auth-error",
@@ -92,23 +100,44 @@ describe("domain primitives (Usd, Untrusted, SafeError)", () => {
     expect(err2.message).not.toContain("pw123");
     expect(err2.message).not.toContain("tok_xyz");
 
-    // Raw and separator-delimited account/card numbers while preserving ISO dates and timestamps
+    // Raw, uniform-separator, and mixed-separator account/card numbers while preserving ISO dates and timestamps
     const err3 = sanitizeError(
       "account-mismatch",
-      "Account 6222021234567890, 1234-5678-9012, 1234 5678 9012, 6222 0212 3456 7890, and 12345678 failed on 2026-12-17 at 2026-12-17T07:00:00.000Z (ref 1234567)",
+      "Account 6222021234567890, 1234-5678-9012, 1234 5678 9012, 1234-5678 9012, 1234 5678-9012, 1234_5678-9012, 6222 0212 3456 7890, and 12345678 failed on 2026-12-17 at 2026-12-17T07:00:00.000Z (ref 1234567)",
     );
     expect(err3.message).not.toContain("6222021234567890");
     expect(err3.message).not.toContain("1234-5678-9012");
     expect(err3.message).not.toContain("1234 5678 9012");
+    expect(err3.message).not.toContain("1234-5678 9012");
+    expect(err3.message).not.toContain("1234 5678-9012");
+    expect(err3.message).not.toContain("1234_5678-9012");
     expect(err3.message).not.toContain("6222 0212 3456 7890");
     expect(err3.message).not.toContain("12345678");
-    expect(err3.message).toContain("****7890");
-    expect(err3.message).toContain("****9012");
-    expect(err3.message).toContain("****5678");
-    expect(err3.message).toContain("2026-12-17");
-    expect(err3.message).toContain("2026-12-17T07:00:00.000Z");
-    expect(err3.message).toContain("1234567");
-    expect(sanitizeError(err3)).toEqual(err3);
+    expect(err3.message).not.toContain("9012");
+    expect(err3.message).not.toContain("7890");
+    expect(err3.message).toBe(
+      "Account [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], [redacted], and [redacted] failed on 2026-12-17 at 2026-12-17T07:00:00.000Z (ref 1234567)",
+    );
+    expect(JSON.stringify(sanitizeError(err3))).toBe(JSON.stringify(err3));
+    expect(JSON.stringify(sanitizeError(err3.code, err3.message, err3.cause))).toBe(JSON.stringify(err3));
+
+    // Individual focused checks for byte-exact idempotence on edge-case URLs and mixed-separator accounts
+    for (const edgeInput of [
+      "positions?ref=demo-only",
+      "foo/bar#secret",
+      "//host/path?token=1",
+      "https://host/path?a=1#frag",
+      "1234-5678 9012",
+      "1234 5678-9012",
+      "1234_5678-9012",
+      "foo12345678 9012",
+    ]) {
+      const once = sanitizeError("http-error", edgeInput);
+      const twice = sanitizeError(once);
+      const twiceArgs = sanitizeError(once.code, once.message, once.cause);
+      expect(JSON.stringify(twice)).toBe(JSON.stringify(once));
+      expect(JSON.stringify(twiceArgs)).toBe(JSON.stringify(once));
+    }
   });
 
   it("sanitizes nested cause chains and handles cyclic causes safely", () => {
@@ -122,7 +151,7 @@ describe("domain primitives (Usd, Untrusted, SafeError)", () => {
     expect(sanitized.message).toBe("upstream failed with Bearer [redacted]");
     expect(sanitized.cause).toEqual({
       code: "internal-error",
-      message: "GET /api/v1/holdings?[redacted] account ****9012",
+      message: "GET /api/v1/holdings?[redacted] account [redacted]",
     });
     expect(sanitizeError(sanitized)).toEqual(sanitized);
 
