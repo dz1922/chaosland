@@ -130,6 +130,9 @@ describe("domain primitives (Usd, Untrusted, SafeError)", () => {
       "1234-5678 9012",
       "1234 5678-9012",
       "1234_5678-9012",
+      "acct-1234-5678 9012",
+      "`positions?ref=demo-only`",
+      "v1/report%20final#demo-only",
       "foo12345678 9012",
     ]) {
       const once = sanitizeError("http-error", edgeInput);
@@ -138,6 +141,10 @@ describe("domain primitives (Usd, Untrusted, SafeError)", () => {
       expect(JSON.stringify(twice)).toBe(JSON.stringify(once));
       expect(JSON.stringify(twiceArgs)).toBe(JSON.stringify(once));
     }
+
+    expect(sanitizeError("http-error", "failed on `positions?ref=demo-only`").message).toBe("failed on `positions?[redacted]`");
+    expect(sanitizeError("http-error", "GET v1/report%20final#demo-only").message).toBe("GET v1/report%20final#[redacted]");
+    expect(sanitizeError("http-error", "owner acct-1234-5678 9012 rejected").message).toBe("owner acct-[redacted] rejected");
   });
 
   it("sanitizes nested cause chains and handles cyclic causes safely", () => {

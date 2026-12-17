@@ -1411,6 +1411,14 @@ describe("[V1] append-only ledger invariants", () => {
       ).toThrow(/position_line: account-scoped alias cannot be used by another account/);
       db.exec("ROLLBACK;");
 
+      // Even with BOTH purge_grant AND PRAGMA defer_foreign_keys = ON, deleting an alias still referenced by position_line MUST fail immediately
+      db.exec("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys = ON;");
+      db.prepare("INSERT INTO purge_grant (account_id, granted_at) VALUES (?, ?)").run(ids.acct2Id, "2026-12-18T00:00:00.000Z");
+      expect(() => db.prepare("DELETE FROM alias WHERE id = ?").run(ids.alias2Id)).toThrow(
+        /alias cannot be deleted while referenced by position_line or alias_binding/,
+      );
+      db.exec("ROLLBACK;");
+
       // Invalid non-leap-year calendar date 2026-02-29 is rejected natively by SQLite; valid leap day 2024-02-29 is accepted
       expect(() =>
         db.exec("INSERT INTO account (source_kind, label, created_at) VALUES ('manual', 'Bad Leap', '2026-02-29T00:00:00.000Z')"),

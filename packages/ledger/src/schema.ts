@@ -229,6 +229,14 @@ BEGIN
   SELECT RAISE(ABORT, 'alias: append-only, update forbidden');
 END;
 
+CREATE TRIGGER alias_no_delete_while_referenced
+  BEFORE DELETE ON alias
+  WHEN EXISTS (SELECT 1 FROM position_line WHERE alias_id = OLD.id)
+    OR EXISTS (SELECT 1 FROM alias_binding WHERE alias_id = OLD.id)
+BEGIN
+  SELECT RAISE(ABORT, 'alias cannot be deleted while referenced by position_line or alias_binding');
+END;
+
 CREATE TRIGGER alias_no_delete
   BEFORE DELETE ON alias
   WHEN OLD.scope_kind != 'account'

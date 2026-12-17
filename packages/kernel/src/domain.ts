@@ -64,15 +64,17 @@ const MAX_MESSAGE_LENGTH = 500;
 const MAX_CAUSE_DEPTH = 4;
 const REDACTED_MARKER = "[redacted]";
 
-const URL_USERINFO = /(^|[\s"'([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/)(?!\[redacted\]@)([^/\s@"'<>]+)@/g;
-const URL_QUERY = /(^|[\s"'([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s?#"'<>]+)\?(?!\[redacted\](?=$|[\s#"'<>)]))[^\s#"'<>)]+/g;
-const URL_FRAGMENT = /(^|[\s"'([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s#"'<>]+)#(?!\[redacted\](?=$|[\s"'<>)]))[^\s"'<>)]+/g;
-const RELATIVE_ROOT_URL_QUERY = /(^|[\s"'([{=:])(\/(?!\/)[^\s?#"'<>]*)\?(?!\[redacted\](?=$|[\s#"'<>)]))[^\s#"'<>)]+/g;
+const URL_USERINFO = /(^|[\s"'`([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/)(?!\[redacted\]@)([^/\s@"'`<>]+)@/g;
+const URL_QUERY =
+  /(^|[\s"'`([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s?#"'`<>]+)\?(?!\[redacted\](?=$|[\s#"'`<>)]))[^\s#"'`<>)]+/g;
+const URL_FRAGMENT =
+  /(^|[\s"'`([{=:])((?:[a-zA-Z][a-zA-Z0-9+.-]*:)?\/\/[^\s#"'`<>]+)#(?!\[redacted\](?=$|[\s"'`<>)]))[^\s"'`<>)]+/g;
+const RELATIVE_ROOT_URL_QUERY = /(^|[\s"'`([{=:])(\/(?!\/)[^\s?#"'`<>]*)\?(?!\[redacted\](?=$|[\s#"'`<>)]))[^\s#"'`<>)]+/g;
 const RELATIVE_PATH_URL_QUERY =
-  /(^|[\s"'([{=:])([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]*)*)\?(?!\[redacted\](?=$|[\s#"'<>)]))[^\s#"'<>)]+/g;
-const RELATIVE_ROOT_URL_FRAGMENT = /(^|[\s"'([{=:])(\/(?!\/)[^\s#"'<>]*)#(?!\[redacted\](?=$|[\s"'<>)]))[^\s"'<>)]+/g;
+  /(^|[\s"'`([{=:])([A-Za-z0-9._%-]+(?:\/[A-Za-z0-9._%~:@!$&'()*+,;=-]*)*)\?(?!\[redacted\](?=$|[\s#"'`<>)]))[^\s#"'`<>)]+/g;
+const RELATIVE_ROOT_URL_FRAGMENT = /(^|[\s"'`([{=:])(\/(?!\/)[^\s#"'`<>]*)#(?!\[redacted\](?=$|[\s"'`<>)]))[^\s"'`<>)]+/g;
 const RELATIVE_PATH_URL_FRAGMENT =
-  /(^|[\s"'([{=:])([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:@!$&'()*+,;=-]*)*(?:\?\[redacted\])?)#(?!\[redacted\](?=$|[\s"'<>)]))[^\s"'<>)]+/g;
+  /(^|[\s"'`([{=:])([A-Za-z0-9._%-]+(?:\/[A-Za-z0-9._%~:@!$&'()*+,;=-]*)*(?:\?\[redacted\])?)#(?!\[redacted\](?=$|[\s"'`<>)]))[^\s"'`<>)]+/g;
 const AUTH_SCHEME = /\b(Bearer|Basic|Token)\s+(?!\[redacted\](?=$|[\s,;'"`]))[^\s,;'"`]+/gi;
 const KNOWN_SECRET_TOKENS =
   /\b(?:sk[-_][A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,})\b/g;
@@ -88,7 +90,7 @@ const CREDENTIAL_UNQUOTED = new RegExp(
   "gi",
 );
 const ISO_DATE_ONLY = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])$/;
-const SEPARATED_ACCOUNT_NUMBER = /(?<![\dA-Za-z_-])\d+(?:[ _-]\d+)+(?![\dA-Za-z_-])/g;
+const SEPARATED_ACCOUNT_NUMBER = /(?<![\dA-Za-z])\d+(?:[ _-]\d+)+(?![\dA-Za-z])/g;
 const LONG_ACCOUNT_NUMBER = /(?<!\d)\d{8,}(?!\d)/g;
 
 function stripControlChars(input: string): string {
