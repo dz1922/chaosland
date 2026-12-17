@@ -10,7 +10,6 @@ export {
   type CheckStatus,
   formatCheckTable,
   REGISTERED_CHECKS,
-  V2_STUB_TEST_NAME,
 } from "./checks.js";
 export {
   SAMPLE_FIXTURES,

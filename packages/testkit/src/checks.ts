@@ -9,12 +9,10 @@ export type CheckDefinition = {
   readonly stub?: boolean;
   readonly stubTestName?: string;
   readonly expectedModules: readonly string[];
+  readonly requiredTests?: readonly string[];
   readonly matchModule: (relativeModuleId: string) => boolean;
   readonly matchTestName?: (fullName: string) => boolean;
 };
-
-export const V2_STUB_TEST_NAME =
-  "P0 verification stubs > [V2] daily change components sum exactly to total change across 1000 randomized Decimal cases";
 
 export type CheckRow = {
   readonly id: string;
@@ -82,13 +80,13 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   },
   {
     id: "V2",
-    description: "每日变化的各项之和精确等于总额变化（P0 空壳，待 P1-c 账本变化计算实现）",
+    description: "每日变化的各项之和精确等于总额变化（1000 轮随机 Decimal Inexact 性质测试与 §8-D/E/F）",
     location: "CI",
-    stub: true,
-    stubTestName: V2_STUB_TEST_NAME,
-    expectedModules: ["packages/testkit/test/v1-v2.stub.test.ts"],
-    matchModule: (id) => id === "packages/testkit/test/v1-v2.stub.test.ts",
-    matchTestName: (name) => name === V2_STUB_TEST_NAME,
+    expectedModules: ["packages/ledger/test/v2-daily-change.test.ts"],
+    requiredTests: [
+      "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds",
+    ],
+    matchModule: (id) => id === "packages/ledger/test/v2-daily-change.test.ts",
   },
   {
     id: "V3",
