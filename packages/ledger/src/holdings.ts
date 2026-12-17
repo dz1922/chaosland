@@ -413,6 +413,203 @@ type PricePointRow = {
   readonly price_ccy: Currency;
 };
 
+type SuspectedJumpCandidate = {
+  readonly prev: PricePointRow;
+  readonly next: PricePointRow;
+  readonly ratio: readonly [number, number];
+  readonly direction: "split" | "reverse-split";
+};
+
+type CachedInstrumentPriceSeries = {
+  readonly raw: readonly PricePointRow[];
+  readonly collapsed: readonly PricePointRow[];
+  readonly jumpCandidates: readonly SuspectedJumpCandidate[];
+};
+
+type PriceSeriesBucket = {
+  readonly byInstrument: Map<InstrumentId, CachedInstrumentPriceSeries>;
+};
+
+type LedgerSnapshotCache = {
+  readonly dataVersion: number;
+  readonly schemaVersion: number;
+  readonly totalChanges: number;
+  hasAnySupersedes: boolean | null;
+  readonly priceBuckets: Map<string, PriceSeriesBucket>;
+};
+
+const MAX_PRICE_BUCKETS_PER_DB = 8;
+const snapshotCacheByDb = new WeakMap<DatabaseSync, LedgerSnapshotCache>();
+
+function readDbVersionStamp(db: DatabaseSync): {
+  readonly dataVersion: number;
+  readonly schemaVersion: number;
+  readonly totalChanges: number;
+} {
+  const dvRow = db.prepare("PRAGMA data_version").get() as Record<string, unknown> | undefined;
+  const svRow = db.prepare("PRAGMA schema_version").get() as Record<string, unknown> | undefined;
+  const tcRow = db.prepare("SELECT total_changes() AS tc").get() as { tc?: number } | undefined;
+  const dv = dvRow ? Number(Object.values(dvRow)[0]) : 0;
+  const sv = svRow ? Number(Object.values(svRow)[0]) : 0;
+  const tc = typeof tcRow?.tc === "number" ? tcRow.tc : 0;
+  return { dataVersion: dv, schemaVersion: sv, totalChanges: tc };
+}
+
+function getLedgerSnapshotCache(db: DatabaseSync): LedgerSnapshotCache {
+  const stamp = readDbVersionStamp(db);
+  const existing = snapshotCacheByDb.get(db);
+  if (
+    existing &&
+    existing.dataVersion === stamp.dataVersion &&
+    existing.schemaVersion === stamp.schemaVersion &&
+    existing.totalChanges === stamp.totalChanges
+  ) {
+    return existing;
+  }
+  const fresh: LedgerSnapshotCache = {
+    dataVersion: stamp.dataVersion,
+    schemaVersion: stamp.schemaVersion,
+    totalChanges: stamp.totalChanges,
+    hasAnySupersedes: null,
+    priceBuckets: new Map(),
+  };
+  snapshotCacheByDb.set(db, fresh);
+  return fresh;
+}
+
+function getOrCreatePriceBucket(cache: LedgerSnapshotCache, bucketKey: string): PriceSeriesBucket {
+  const existing = cache.priceBuckets.get(bucketKey);
+  if (existing) {
+    // Refresh LRU order
+    cache.priceBuckets.delete(bucketKey);
+    cache.priceBuckets.set(bucketKey, existing);
+    return existing;
+  }
+  if (cache.priceBuckets.size >= MAX_PRICE_BUCKETS_PER_DB) {
+    const oldestKey = cache.priceBuckets.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.priceBuckets.delete(oldestKey);
+    }
+  }
+  const fresh: PriceSeriesBucket = { byInstrument: new Map() };
+  cache.priceBuckets.set(bucketKey, fresh);
+  return fresh;
+}
+
+function toPricePointRecord(row: PricePointRow): PricePointRecord {
+  return {
+    instrumentId: row.instrument_id,
+    asOf: row.as_of,
+    connectorId: row.connector_id,
+    recordedAt: row.recorded_at,
+    price: { amount: row.price_amount, currency: row.price_ccy },
+  };
+}
+
+/**
+ * Collapses PK-ordered (`as_of ASC, connector_id ASC, recorded_at ASC`) `price_point` rows
+ * for one instrument in a single linear pass with zero Map/sort/wrapper allocations.
+ * 1) For identical `(as_of, connector_id)`, takes the last row (highest `recorded_at <= knownAt`).
+ * 2) For identical `as_of` across connectors, picks lowest `connectorCapabilityRank`, breaking ties by `connector_id ASC`.
+ */
+function collapseInstrumentPriceRowsAsc(
+  raw: readonly PricePointRow[],
+  rankConfig: Readonly<Record<string, number>>,
+): PricePointRow[] {
+  if (raw.length === 0) return [];
+
+  const collapsed: PricePointRow[] = [];
+  let curAsOf: Instant | null = null;
+  let curConnId = -1;
+  let curConnLatest: PricePointRow | null = null;
+  let bestForAsOf: PricePointRow | null = null;
+  let bestRank = Number.POSITIVE_INFINITY;
+
+  const flushConnector = (): void => {
+    if (curConnLatest === null) return;
+    const rank = getConnectorRank(curConnLatest.connector_id, rankConfig);
+    if (bestForAsOf === null || rank < bestRank || (rank === bestRank && curConnLatest.connector_id < bestForAsOf.connector_id)) {
+      bestForAsOf = curConnLatest;
+      bestRank = rank;
+    }
+    curConnLatest = null;
+  };
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const row = raw[i];
+    if (!row) continue;
+
+    if (row.as_of !== curAsOf) {
+      flushConnector();
+      if (bestForAsOf !== null) {
+        collapsed.push(bestForAsOf);
+      }
+      curAsOf = row.as_of;
+      curConnId = row.connector_id;
+      curConnLatest = row;
+      bestForAsOf = null;
+      bestRank = Number.POSITIVE_INFINITY;
+      continue;
+    }
+
+    if (row.connector_id !== curConnId) {
+      flushConnector();
+      curConnId = row.connector_id;
+      curConnLatest = row;
+      continue;
+    }
+
+    // Same (as_of, connector_id): rows are ordered recorded_at ASC, so overwrite with newer recorded_at.
+    curConnLatest = row;
+  }
+
+  flushConnector();
+  if (bestForAsOf !== null) {
+    collapsed.push(bestForAsOf);
+  }
+  return collapsed;
+}
+
+/**
+ * Binary-searches `collapsed` (sorted by `as_of ASC`) for the last row with `as_of <= cutoff`.
+ */
+function findLatestPriceRowAtOrBefore(collapsed: readonly PricePointRow[], cutoff: Instant): PricePointRow | null {
+  let lo = 0;
+  let hi = collapsed.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const row = collapsed[mid];
+    if (row && row.as_of <= cutoff) {
+      ans = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return ans >= 0 ? (collapsed[ans] ?? null) : null;
+}
+
+function precomputeJumpCandidates(collapsed: readonly PricePointRow[]): SuspectedJumpCandidate[] {
+  if (collapsed.length < 2) return [];
+  const candidates: SuspectedJumpCandidate[] = [];
+  for (let i = 1; i < collapsed.length; i += 1) {
+    const prev = collapsed[i - 1];
+    const next = collapsed[i];
+    if (!prev || !next) continue;
+    const jump = detectSimpleFractionPriceJump(prev.price_amount, next.price_amount);
+    if (jump) {
+      candidates.push({
+        prev,
+        next,
+        ratio: jump.ratio,
+        direction: jump.direction,
+      });
+    }
+  }
+  return candidates;
+}
+
 type PriceFetchRow = {
   readonly id: number;
   readonly connector_id: number;
@@ -960,6 +1157,42 @@ function foldAccountCaptures(
   targetSlot: string | null,
   cutoff: Instant,
 ): FoldedCapture[] {
+  let hasSupersedes = false;
+  for (const cap of rawCaptures) {
+    if (cap.supersedes !== null) {
+      hasSupersedes = true;
+      break;
+    }
+  }
+
+  // Fast path: no correction/supersedes chains exist for this account (the common case).
+  if (!hasSupersedes) {
+    const folded: FoldedCapture[] = [];
+    for (const cap of rawCaptures) {
+      const effSlot = cap.slot;
+      let isEligible = false;
+      if (mode === "now") {
+        isEligible = cap.as_of <= cutoff;
+      } else if (targetSlot !== null) {
+        isEligible = effSlot === targetSlot || (cap.as_of <= cutoff && (effSlot === null || effSlot < targetSlot));
+      }
+      if (!isEligible) continue;
+      folded.push({
+        id: cap.id,
+        accountId: cap.account_id,
+        asOf: cap.as_of,
+        recordedAt: cap.recorded_at,
+        effectiveSlot: effSlot,
+        effectiveRunId: cap.run_id,
+        sourceAsOf: cap.source_as_of,
+        status: cap.status,
+        missing: cap.status === "partial" ? parseMissingJson(cap.missing_json) : [],
+        error: cap.status === "failed" ? parseSafeErrorJson(cap.error_json) : null,
+      });
+    }
+    return folded.sort(compareCapturesDesc);
+  }
+
   const byId = new Map<number, CaptureRow>();
   for (const cap of rawCaptures) {
     byId.set(cap.id, cap);
@@ -968,6 +1201,13 @@ function foldAccountCaptures(
   // First derive inherited root slot & runId for every knownAt-visible capture
   const rootMeta = new Map<number, { readonly effectiveSlot: string | null; readonly effectiveRunId: RunId | null }>();
   for (const cap of rawCaptures) {
+    if (cap.supersedes === null) {
+      rootMeta.set(cap.id, {
+        effectiveSlot: cap.slot,
+        effectiveRunId: cap.run_id,
+      });
+      continue;
+    }
     let root = cap;
     const visited = new Set<number>([root.id]);
     while (root.supersedes !== null) {
@@ -1004,6 +1244,7 @@ function foldAccountCaptures(
   const supersededIds = new Set<number>();
   for (const cap of eligible.values()) {
     let cur = cap.supersedes;
+    if (cur === null) continue;
     const visited = new Set<number>([cap.id]);
     while (cur !== null && !visited.has(cur)) {
       visited.add(cur);
@@ -1080,6 +1321,39 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
   const hiddenSet = new Set<AccountId>(policy.hidden);
   const cutoffMs = Date.parse(cutoff);
   const rankConfig = policy.connectorCapabilityRank;
+  const snapshotCache = getLedgerSnapshotCache(db);
+
+  // Per-call memoization for timezone formatting & staleness checks (avoids repeated Intl/Date work on shared timestamps)
+  const localDateCache = new Map<string, string>();
+  const cachedInstantToLocalDate = (instant: Instant, tz: string): string => {
+    const cacheKey = `${tz}|${instant}`;
+    const hit = localDateCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const computed = instantToLocalDate(instant, tz);
+    localDateCache.set(cacheKey, computed);
+    return computed;
+  };
+
+  const priceStaleCache = new Map<string, boolean>();
+  const cachedIsPriceStale = (market: Market, priceAsOf: Instant): boolean => {
+    const cacheKey = `${market}|${priceAsOf}`;
+    const hit = priceStaleCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const computed = isPriceStale(market, priceAsOf, cutoff);
+    priceStaleCache.set(cacheKey, computed);
+    return computed;
+  };
+
+  const sourceAsOfStaleCache = new Map<string, boolean>();
+  const cachedIsSourceAsOfStale = (market: Market, sourceAsOf: Instant | null, captureAsOf: Instant): boolean => {
+    if (sourceAsOf === null) return true;
+    const cacheKey = `${market}|${sourceAsOf}|${captureAsOf}`;
+    const hit = sourceAsOfStaleCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const computed = isSourceAsOfStale(market, sourceAsOf, captureAsOf);
+    sourceAsOfStaleCache.set(cacheKey, computed);
+    return computed;
+  };
 
   // 1. Visible accounts: created_at <= cutoff AND (when knownAt !== null) created_at <= knownAt, excluding policy.hidden
   const rawAccounts = (
@@ -1210,26 +1484,100 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
   }
 
   // 3. Visible captures for visible accounts
+  // Fast path: when no capture in the ledger has `supersedes IS NOT NULL`, check the single latest capture per account
+  // for `slot = targetSlot` (in 'day' mode) or `as_of <= cutoff` (in 'now' mode). If it is 'ok', we avoid scanning
+  // hundreds of historical captures for that account. Any account without a direct 'ok' hit falls back to full loading.
   const capturesByAccount = new Map<AccountId, CaptureRow[]>();
   if (visibleAccounts.length > 0) {
-    const acctIds = visibleAccounts.map((a) => a.id);
-    const placeholders = makePlaceholders(acctIds.length);
-    const sql =
-      knownAt !== null
-        ? `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
-           FROM capture
-           WHERE account_id IN (${placeholders}) AND recorded_at <= ?
-           ORDER BY id ASC`
-        : `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
-           FROM capture
-           WHERE account_id IN (${placeholders})
-           ORDER BY id ASC`;
-    const rows = (knownAt !== null ? db.prepare(sql).all(...acctIds, knownAt) : db.prepare(sql).all(...acctIds)) as CaptureRow[];
+    if (snapshotCache.hasAnySupersedes === null) {
+      snapshotCache.hasAnySupersedes =
+        db.prepare("SELECT 1 FROM capture WHERE supersedes IS NOT NULL LIMIT 1").get() !== undefined;
+    }
 
-    for (const row of rows) {
-      const list = capturesByAccount.get(row.account_id);
-      if (list) list.push(row);
-      else capturesByAccount.set(row.account_id, [row]);
+    const fallbackAcctIds: AccountId[] = [];
+    if (!snapshotCache.hasAnySupersedes) {
+      if (mode === "day" && targetSlot !== null) {
+        const fastStmt =
+          knownAt !== null
+            ? db.prepare(
+                `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
+                 FROM capture
+                 WHERE account_id = ? AND slot = ? AND recorded_at <= ?
+                 ORDER BY as_of DESC, recorded_at DESC, id DESC
+                 LIMIT 1`,
+              )
+            : db.prepare(
+                `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
+                 FROM capture
+                 WHERE account_id = ? AND slot = ?
+                 ORDER BY as_of DESC, recorded_at DESC, id DESC
+                 LIMIT 1`,
+              );
+        for (const acct of visibleAccounts) {
+          const row = (knownAt !== null ? fastStmt.get(acct.id, targetSlot, knownAt) : fastStmt.get(acct.id, targetSlot)) as
+            | CaptureRow
+            | undefined;
+          if (row && row.status === "ok") {
+            capturesByAccount.set(acct.id, [row]);
+          } else {
+            fallbackAcctIds.push(acct.id);
+          }
+        }
+      } else {
+        const fastStmt =
+          knownAt !== null
+            ? db.prepare(
+                `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
+                 FROM capture
+                 WHERE account_id = ? AND as_of <= ? AND recorded_at <= ?
+                 ORDER BY as_of DESC, recorded_at DESC, id DESC
+                 LIMIT 1`,
+              )
+            : db.prepare(
+                `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
+                 FROM capture
+                 WHERE account_id = ? AND as_of <= ?
+                 ORDER BY as_of DESC, recorded_at DESC, id DESC
+                 LIMIT 1`,
+              );
+        for (const acct of visibleAccounts) {
+          const row = (knownAt !== null ? fastStmt.get(acct.id, cutoff, knownAt) : fastStmt.get(acct.id, cutoff)) as
+            | CaptureRow
+            | undefined;
+          if (row && row.status === "ok") {
+            capturesByAccount.set(acct.id, [row]);
+          } else {
+            fallbackAcctIds.push(acct.id);
+          }
+        }
+      }
+    } else {
+      for (const acct of visibleAccounts) {
+        fallbackAcctIds.push(acct.id);
+      }
+    }
+
+    if (fallbackAcctIds.length > 0) {
+      const placeholders = makePlaceholders(fallbackAcctIds.length);
+      const sql =
+        knownAt !== null
+          ? `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
+             FROM capture
+             WHERE account_id IN (${placeholders}) AND recorded_at <= ?
+             ORDER BY id ASC`
+          : `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, supersedes, status, missing_json, error_json
+             FROM capture
+             WHERE account_id IN (${placeholders})
+             ORDER BY id ASC`;
+      const rows = (
+        knownAt !== null ? db.prepare(sql).all(...fallbackAcctIds, knownAt) : db.prepare(sql).all(...fallbackAcctIds)
+      ) as CaptureRow[];
+
+      for (const row of rows) {
+        const list = capturesByAccount.get(row.account_id);
+        if (list) list.push(row);
+        else capturesByAccount.set(row.account_id, [row]);
+      }
     }
   }
 
@@ -1750,7 +2098,9 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     }
   }
 
-  // 8. Batch-load price_point for all relevant instruments (held + ALL cash instruments)
+  // 8. Batch-load price_point for all relevant instruments (held + ALL cash instruments),
+  // using PK-aligned ordering (`ORDER BY instrument_id ASC, as_of ASC, connector_id ASC, recorded_at ASC`)
+  // and connection-scoped `data_version`-guarded series + jump index so date switches run in O(log N).
   const priceInstrumentIds = new Set<InstrumentId>(heldInstrumentIds);
   for (const cashList of cashInstrumentsByCurrency.values()) {
     for (const cashInst of cashList) {
@@ -1758,79 +2108,66 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     }
   }
 
-  const rawPricesByInstrument = new Map<InstrumentId, PricePointRow[]>();
+  const rankSignature = Object.entries(rankConfig)
+    .map(([k, v]) => `${k}=${v}`)
+    .join(",");
+  const priceBucketKey = `${knownAt ?? "*"}|${rankSignature}`;
+  const priceBucket = getOrCreatePriceBucket(snapshotCache, priceBucketKey);
+
   if (priceInstrumentIds.size > 0) {
-    const ids = Array.from(priceInstrumentIds).sort((a, b) => a - b);
-    const placeholders = makePlaceholders(ids.length);
-    const sql =
-      knownAt !== null
-        ? `SELECT instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy
-           FROM price_point
-           WHERE instrument_id IN (${placeholders}) AND as_of <= ? AND recorded_at <= ?
-           ORDER BY instrument_id ASC, as_of ASC, connector_id ASC, recorded_at DESC`
-        : `SELECT instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy
-           FROM price_point
-           WHERE instrument_id IN (${placeholders}) AND as_of <= ?
-           ORDER BY instrument_id ASC, as_of ASC, connector_id ASC, recorded_at DESC`;
-    const rows = (
-      knownAt !== null ? db.prepare(sql).all(...ids, cutoff, knownAt) : db.prepare(sql).all(...ids, cutoff)
-    ) as PricePointRow[];
-    for (const row of rows) {
-      const list = rawPricesByInstrument.get(row.instrument_id);
-      if (list) list.push(row);
-      else rawPricesByInstrument.set(row.instrument_id, [row]);
+    const missingIds: InstrumentId[] = [];
+    for (const id of priceInstrumentIds) {
+      if (!priceBucket.byInstrument.has(id)) {
+        missingIds.push(id);
+      }
+    }
+    if (missingIds.length > 0) {
+      missingIds.sort((a, b) => a - b);
+      const placeholders = makePlaceholders(missingIds.length);
+      const sql =
+        knownAt !== null
+          ? `SELECT instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy
+             FROM price_point
+             WHERE instrument_id IN (${placeholders}) AND recorded_at <= ?
+             ORDER BY instrument_id ASC, as_of ASC, connector_id ASC, recorded_at ASC`
+          : `SELECT instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy
+             FROM price_point
+             WHERE instrument_id IN (${placeholders})
+             ORDER BY instrument_id ASC, as_of ASC, connector_id ASC, recorded_at ASC`;
+      const rows = (
+        knownAt !== null ? db.prepare(sql).all(...missingIds, knownAt) : db.prepare(sql).all(...missingIds)
+      ) as PricePointRow[];
+
+      const groupedRaw = new Map<InstrumentId, PricePointRow[]>();
+      for (const row of rows) {
+        const list = groupedRaw.get(row.instrument_id);
+        if (list) list.push(row);
+        else groupedRaw.set(row.instrument_id, [row]);
+      }
+
+      for (const instId of missingIds) {
+        const raw = groupedRaw.get(instId) ?? [];
+        const collapsed = collapseInstrumentPriceRowsAsc(raw, rankConfig);
+        const inst = instrumentById.get(instId);
+        const jumpCandidates = inst && inst.class !== "cash" ? precomputeJumpCandidates(collapsed) : [];
+        priceBucket.byInstrument.set(instId, { raw, collapsed, jumpCandidates });
+      }
     }
   }
 
-  // Collapse price_point series per instrument:
-  // 1) For identical (as_of, connector_id), take latest recorded_at <= knownAt.
-  // 2) For identical as_of across connectors, pick lowest connectorCapabilityRank, breaking ties by connector_id ASC.
-  const collapsedSeriesCache = new Map<InstrumentId, PricePointRecord[]>();
-
-  function getCollapsedPriceSeries(instrumentId: InstrumentId): PricePointRecord[] {
-    const cached = collapsedSeriesCache.get(instrumentId);
-    if (cached) return cached;
-
-    const raw = rawPricesByInstrument.get(instrumentId) ?? [];
-    const byAsOfConnector = new Map<string, PricePointRow>();
-    for (const row of raw) {
-      const keyStr = `${row.as_of}|${row.connector_id}`;
-      const prev = byAsOfConnector.get(keyStr);
-      if (!prev || row.recorded_at > prev.recorded_at) {
-        byAsOfConnector.set(keyStr, row);
-      }
-    }
-
-    const bestByAsOf = new Map<Instant, PricePointRow>();
-    for (const row of byAsOfConnector.values()) {
-      const prev = bestByAsOf.get(row.as_of);
-      if (!prev) {
-        bestByAsOf.set(row.as_of, row);
-        continue;
-      }
-      const rowRank = getConnectorRank(row.connector_id, rankConfig);
-      const prevRank = getConnectorRank(prev.connector_id, rankConfig);
-      if (rowRank < prevRank || (rowRank === prevRank && row.connector_id < prev.connector_id)) {
-        bestByAsOf.set(row.as_of, row);
-      }
-    }
-
-    const series: PricePointRecord[] = Array.from(bestByAsOf.values())
-      .sort((a, b) => compareStrings(a.as_of, b.as_of))
-      .map((row) => ({
-        instrumentId: row.instrument_id,
-        asOf: row.as_of,
-        connectorId: row.connector_id,
-        recordedAt: row.recorded_at,
-        price: { amount: row.price_amount, currency: row.price_ccy },
-      }));
-    collapsedSeriesCache.set(instrumentId, series);
-    return series;
-  }
-
+  const latestPriceCache = new Map<InstrumentId, PricePointRecord | null>();
   function selectLatestMarketPrice(instrumentId: InstrumentId): PricePointRecord | null {
-    const series = getCollapsedPriceSeries(instrumentId);
-    return series.length > 0 ? (series[series.length - 1] ?? null) : null;
+    const cached = latestPriceCache.get(instrumentId);
+    if (cached !== undefined) return cached;
+    const entry = priceBucket.byInstrument.get(instrumentId);
+    if (!entry || entry.collapsed.length === 0) {
+      latestPriceCache.set(instrumentId, null);
+      return null;
+    }
+    const latestRow = findLatestPriceRowAtOrBefore(entry.collapsed, cutoff);
+    const record = latestRow ? toPricePointRecord(latestRow) : null;
+    latestPriceCache.set(instrumentId, record);
+    return record;
   }
 
   // 9. Batch-load bitemporal price_fetch rows: recorded_at <= knownAt AND at <= cutoff
@@ -1892,7 +2229,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     const latestFailed = failures[0];
     if (!latestFailed) return false;
 
-    const rawPoints = rawPricesByInstrument.get(instrumentId) ?? [];
+    const allRawPoints = priceBucket.byInstrument.get(instrumentId)?.raw ?? [];
+    const rawPoints = allRawPoints.filter((pp) => pp.as_of <= cutoff);
     const latestMarketPrice = selectLatestMarketPrice(instrumentId);
 
     // 1) Recovered if ANY visible price_point (regardless of connector rank) was recorded AFTER failedFetch.at
@@ -2050,7 +2388,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     }
 
     const fetchFailed = checkPriceFetchFailure(best.inst.id);
-    const stale = isPriceStale(best.inst.market, best.price.asOf, cutoff);
+    const stale = cachedIsPriceStale(best.inst.market, best.price.asOf);
     if (stale) {
       recordStalePrice(best.inst, best.price.asOf);
     }
@@ -2064,11 +2402,24 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     };
   }
 
+  const fxResolutionCache = new Map<string, ResolvedFx>();
+  function resolveFxToUsdCached(currency: Currency, reason: "position-to-usd" | "cash-to-usd" | "usd-to-display"): ResolvedFx {
+    if (currency === USD_CURRENCY) {
+      return { ok: true, rate: ONE_DECIMAL, fx: "base", instrumentId: null, stale: false, fetchFailed: false };
+    }
+    const cacheKey = `${currency}|${reason}`;
+    const hit = fxResolutionCache.get(cacheKey);
+    if (hit !== undefined) return hit;
+    const resolved = resolveFxToUsd(currency, reason);
+    fxResolutionCache.set(cacheKey, resolved);
+    return resolved;
+  }
+
   // Resolve display currency FX up front using the shared selector
   const displayFxResolved =
     policy.display === USD_CURRENCY
       ? ({ ok: true, rate: ONE_DECIMAL, fx: "base", instrumentId: null, stale: false, fetchFailed: false } as const)
-      : resolveFxToUsd(policy.display, "usd-to-display");
+      : resolveFxToUsdCached(policy.display, "usd-to-display");
   const displayFxRate: Decimal | null = displayFxResolved.ok ? displayFxResolved.rate : null;
   const displayFxRecord: PricePointRecord | "base" | null = displayFxResolved.ok ? displayFxResolved.fx : null;
 
@@ -2167,22 +2518,21 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     const inst = instrumentById.get(instId);
     if (!inst || inst.class === "cash") continue;
 
-    const series = getCollapsedPriceSeries(instId);
-    if (series.length < 2) continue;
+    const candidates = priceBucket.byInstrument.get(instId)?.jumpCandidates;
+    if (!candidates || candidates.length === 0) continue;
 
     const actions = corporateActionsByInstrument.get(instId) ?? [];
     const marketTz = getMarketTimeZone(inst.market);
 
-    for (let i = 1; i < series.length; i += 1) {
-      const prev = series[i - 1];
-      const next = series[i];
-      if (!prev || !next) continue;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const cand = candidates[i];
+      if (!cand || cand.next.as_of > cutoff) break;
 
-      const jump = detectSimpleFractionPriceJump(prev.price.amount, next.price.amount);
-      if (!jump) continue;
+      const prev = cand.prev;
+      const next = cand.next;
 
-      const prevDate = instantToLocalDate(prev.asOf, marketTz);
-      const nextDate = instantToLocalDate(next.asOf, marketTz);
+      const prevDate = cachedInstantToLocalDate(prev.as_of, marketTz);
+      const nextDate = cachedInstantToLocalDate(next.as_of, marketTz);
 
       const intervalActions = actions.filter((ca) =>
         prevDate === nextDate ? ca.effective_date === nextDate : ca.effective_date > prevDate && ca.effective_date <= nextDate,
@@ -2195,13 +2545,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           cumFactor = mulRational(cumFactor, divRational(decimalToRational(ca.ratio_num), decimalToRational(ca.ratio_den)));
         }
         const directionMatches =
-          (jump.direction === "split" && cumFactor.num > cumFactor.den) ||
-          (jump.direction === "reverse-split" && cumFactor.num < cumFactor.den);
+          (cand.direction === "split" && cumFactor.num > cumFactor.den) ||
+          (cand.direction === "reverse-split" && cumFactor.num < cumFactor.den);
         if (directionMatches) {
           // Unadjusted price drops by factor cumFactor = N/D: expected next ~= prev * D / N
           // Tolerance check: |prev / cumFactor - next| / next <= 0.05  <=>  |prev*D - next*N| * 20 <= next * N
-          const prevRat = decimalToRational(prev.price.amount);
-          const nextRat = decimalToRational(next.price.amount);
+          const prevRat = decimalToRational(prev.price_amount);
+          const nextRat = decimalToRational(next.price_amount);
           const lhs = mulRational(prevRat, { num: cumFactor.den, den: 1n });
           const rhs = mulRational(nextRat, { num: cumFactor.num, den: 1n });
           const diffNum = absBigInt(lhs.num * rhs.den - rhs.num * lhs.den);
@@ -2214,18 +2564,18 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
 
       if (explained) continue;
 
-      const dedupKey = `${instId}|${prev.asOf}|${next.asOf}`;
+      const dedupKey = `${instId}|${prev.as_of}|${next.as_of}`;
       if (emittedSuspectedCa.has(dedupKey)) continue;
       emittedSuspectedCa.add(dedupKey);
 
       gaps.push({
         kind: "suspected-corporate-action",
         instrumentId: instId,
-        previousAsOf: prev.asOf,
-        nextAsOf: next.asOf,
-        previousPrice: prev.price,
-        nextPrice: next.price,
-        suspectedRatio: jump.ratio,
+        previousAsOf: prev.as_of,
+        nextAsOf: next.as_of,
+        previousPrice: { amount: prev.price_amount, currency: prev.price_ccy },
+        nextPrice: { amount: next.price_amount, currency: next.price_ccy },
+        suspectedRatio: cand.ratio,
       });
     }
   }
@@ -2272,7 +2622,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       const { line, lineCapture, carriedForwardFromCaptureId, catchUp } = item;
       const instrumentId = resolvedAliasToInstrument.get(line.alias_id) ?? null;
       const instrument = instrumentId !== null ? (instrumentById.get(instrumentId) ?? null) : null;
-      const captureLocalDate = instantToLocalDate(lineCapture.asOf, policy.dayTz);
+      const captureLocalDate = cachedInstantToLocalDate(lineCapture.asOf, policy.dayTz);
       const isSameDay = captureLocalDate === viewLocalDate;
 
       const rawQty = line.qty;
@@ -2286,7 +2636,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       const sourceMarket: Market = instrument?.market ?? "OTHER";
       const connectorSourceStale =
         item.accountSourceKind === "connector" &&
-        (lineCapture.sourceAsOf === null || isSourceAsOfStale(sourceMarket, lineCapture.sourceAsOf, lineCapture.asOf));
+        (lineCapture.sourceAsOf === null || cachedIsSourceAsOfStale(sourceMarket, lineCapture.sourceAsOf, lineCapture.asOf));
       if (connectorSourceStale) {
         gaps.push({
           kind: "source-old",
@@ -2306,7 +2656,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       const reportedSourceFresh =
         item.accountSourceKind === "connector"
           ? !connectorSourceStale
-          : lineCapture.sourceAsOf !== null && !isSourceAsOfStale(sourceMarket, lineCapture.sourceAsOf, lineCapture.asOf);
+          : lineCapture.sourceAsOf !== null && !cachedIsSourceAsOfStale(sourceMarket, lineCapture.sourceAsOf, lineCapture.asOf);
 
       // Unbound alias
       if (instrument === null) {
@@ -2356,7 +2706,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               line.rep_value_amount !== null && line.rep_value_ccy !== null ? line.rep_value_ccy : line.rep_price_ccy
             ) as Currency;
             const localValue: Money = { amount: rationalToDecimal(localValRat), currency: localCurrency };
-            const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
+            const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
             if (!fx.ok) {
               valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
             } else {
@@ -2431,8 +2781,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
 
       // Market-timezone corporate action dates (decoupled from policy.dayTz)
       const marketTz = getMarketTimeZone(instrument.market);
-      const captureMarketDate = instantToLocalDate(lineCapture.asOf, marketTz);
-      const viewMarketDate = instantToLocalDate(cutoff, marketTz);
+      const captureMarketDate = cachedInstantToLocalDate(lineCapture.asOf, marketTz);
+      const viewMarketDate = cachedInstantToLocalDate(cutoff, marketTz);
       const instActions = corporateActionsByInstrument.get(instrument.id) ?? [];
 
       // Apply corporate actions for manual/screenshot accounts using exact BigInt rational accumulation
@@ -2473,7 +2823,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             amount: line.rep_value_amount as Decimal,
             currency: line.rep_value_ccy as Currency,
           };
-          const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
+          const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
           if (!fx.ok) {
             valuationSource = "reported";
             valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
@@ -2539,7 +2889,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           accountUsdRats.push(posUsdRat);
         } else {
           // Non-USD cash falls back to shared anti-shadowing FX selector
-          const fx = resolveFxToUsd(instrument.currency, "cash-to-usd");
+          const fx = resolveFxToUsdCached(instrument.currency, "cash-to-usd");
           if (!fx.ok || fx.fx === "base") {
             valuationSource = "market";
             valuation = { kind: "unpriced", valuationSource: "market", why: "no-fx" };
@@ -2615,7 +2965,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             line.rep_value_amount !== null && line.rep_value_ccy !== null ? line.rep_value_ccy : line.rep_price_ccy
           ) as Currency;
           const localValue: Money = { amount: rationalToDecimal(localValRat), currency: localCurrency };
-          const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
+          const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
           if (!fx.ok) {
             valuationSource = "reported";
             valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
@@ -2668,14 +3018,14 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
-            const priceStale = isPriceStale(instrument.market, pricePoint.asOf, cutoff);
+            const priceStale = cachedIsPriceStale(instrument.market, pricePoint.asOf);
             if (priceStale) {
               recordStalePrice(instrument, pricePoint.asOf);
               accountIncomplete = true;
               viewIncomplete = true;
             }
 
-            const priceMarketDate = instantToLocalDate(pricePoint.asOf, marketTz);
+            const priceMarketDate = cachedInstantToLocalDate(pricePoint.asOf, marketTz);
             let valuationQtyRat = rawQtyRat;
             if (instActions.length > 0) {
               if (priceMarketDate > captureMarketDate) {
@@ -2707,7 +3057,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
               amount: rationalToDecimal(localValRat),
               currency: pricePoint.price.currency,
             };
-            const fx = resolveFxToUsd(localValue.currency, "position-to-usd");
+            const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
             if (!fx.ok) {
               valuationSource = "market";
               valuation = { kind: "unpriced", valuationSource: "market", why: "no-fx" };

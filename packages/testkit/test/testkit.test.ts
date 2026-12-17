@@ -15,6 +15,15 @@ import {
 const V2_REQUIRED_PROPERTY_TEST =
   "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds";
 
+const V14_REQUIRED_TESTS = [
+  "[V14] online backup, restore, migration rollback & §8-G account purge > backs up online, deletes DB and WAL/SHM, restores atomically, and preserves every table, trigger, index, and query result",
+  "[V14] online backup, restore, migration rollback & §8-G account purge > automatically rolls back database file from pre-migration backup on migration failure with 100% table parity",
+  "[V14] online backup, restore, migration rollback & §8-G account purge > purges an account completely per §8-G and leaves zero raw-byte canary remnants across DB, WAL, backups, and screenshots",
+] as const;
+
+const V15_REQUIRED_TEST =
+  "[V15] hot-read performance & reader warmup > meets hot-read p95 < 100ms across 60+ date switches on a 10-account x 64-instrument x 365-day read-only ledger";
+
 function createAllPassingModules(): CollectedTestSummary[] {
   return [
     {
@@ -92,6 +101,16 @@ function createAllPassingModules(): CollectedTestSummary[] {
       ok: true,
       tests: [{ fullName: "v4Bitemporal", state: "passed" }],
     },
+    {
+      relativeModuleId: "packages/ledger/test/v14-backup-restore-purge.test.ts",
+      ok: true,
+      tests: V14_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/ledger/test/v15-hot-read-perf.test.ts",
+      ok: true,
+      tests: [{ fullName: V15_REQUIRED_TEST, state: "passed" }],
+    },
   ];
 }
 
@@ -120,7 +139,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 10 checks including V1, V2, V3, and V4 with zero stubs", () => {
+  it("reports PASS for all 12 checks including V1, V2, V3, V4, V14, and V15 with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -135,6 +154,8 @@ describe("check reporter evaluation and formatting", () => {
       ["V2", "PASS", "CI"],
       ["V3", "PASS", "CI"],
       ["V4", "PASS", "CI"],
+      ["V14", "PASS", "CI"],
+      ["V15", "PASS", "CI"],
     ]);
 
     const table = formatCheckTable(clean.rows);
@@ -144,7 +165,9 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V2");
     expect(table).toContain("V3");
     expect(table).toContain("V4");
-    expect(table).toContain("汇总：PASS 10 | FAIL 0 | STUB 0");
+    expect(table).toContain("V14");
+    expect(table).toContain("V15");
+    expect(table).toContain("汇总：PASS 12 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -206,6 +229,34 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(v2MissingRequiredCoreTest.hasFailure).toBe(true);
     expect(v2MissingRequiredCoreTest.rows.find((row) => row.id === "V2")?.status).toBe("FAIL");
+
+    const v14MissingRequiredPurgeTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/ledger/test/v14-backup-restore-purge.test.ts"
+          ? {
+              ...mod,
+              tests: V14_REQUIRED_TESTS.slice(0, 2).map((fullName) => ({ fullName, state: "passed" as const })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v14MissingRequiredPurgeTest.hasFailure).toBe(true);
+    expect(v14MissingRequiredPurgeTest.rows.find((row) => row.id === "V14")?.status).toBe("FAIL");
+
+    const v15MissingRequiredBenchTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/ledger/test/v15-hot-read-perf.test.ts"
+          ? {
+              ...mod,
+              tests: [{ fullName: "unrelated passing V15 test", state: "passed" as const }],
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v15MissingRequiredBenchTest.hasFailure).toBe(true);
+    expect(v15MissingRequiredBenchTest.rows.find((row) => row.id === "V15")?.status).toBe("FAIL");
   });
 
   it("sets a non-zero process.exitCode in CheckReporter when any expected check fails", () => {

@@ -73,6 +73,28 @@ export {
   type ViewPolicy,
 } from "./holdings.js";
 export {
+  type BackupLedgerOptions,
+  type BackupLedgerResult,
+  backupLedger,
+  type LedgerBackupMeta,
+  LedgerMigrationRollbackError,
+  type MigrateWithRollbackOptions,
+  type MigrateWithRollbackResult,
+  migrateLedgerWithRollback,
+  type PurgeAccountOptions,
+  type PurgeAccountResult,
+  type PurgeDeletedCounts,
+  purgeAccount,
+  type RestoreLedgerOptions,
+  type RestoreLedgerResult,
+  restoreLedger,
+  type SensitiveNeedleEncoding,
+  type SensitiveNeedleMatch,
+  type SensitiveScanResult,
+  scanFilesForSensitiveNeedles,
+  TIME_MACHINE_PURGE_NOTICE,
+} from "./maintenance.js";
+export {
   computeMigrationChecksum,
   LedgerMigrationError,
   type LedgerMigrationErrorCode,
@@ -81,6 +103,15 @@ export {
   type MigrationBackupMeta,
   migrateLedger,
 } from "./migrate.js";
+export {
+  benchmarkHotRead,
+  type HotReadBenchmarkOptions,
+  type HotReadBenchmarkResult,
+  type HotReadQuery,
+  type HotReadSampleResult,
+  type WarmupLedgerResult,
+  warmupLedgerReader,
+} from "./perf.js";
 export {
   createLedgerRepository,
   type LedgerRepository,

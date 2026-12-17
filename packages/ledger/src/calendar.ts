@@ -967,40 +967,72 @@ export function detectSimpleFractionPriceJump(
   if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
     throw new CalendarValidationError("invalid-options", "options must be an object when provided", "options");
   }
+  const isDefaultTolerance = options?.tolerance === undefined;
   const tolerance = options?.tolerance ?? DEFAULT_SPLIT_TOLERANCE;
-  if (typeof tolerance !== "string" || !isDecimal(tolerance) || compareDecimal(tolerance, ZERO_DECIMAL) < 0) {
-    throw new CalendarValidationError(
-      "invalid-decimal",
-      `tolerance must be a non-negative Decimal, got '${String(tolerance)}'`,
-      "options.tolerance",
-    );
+  if (!isDefaultTolerance) {
+    if (typeof tolerance !== "string" || !isDecimal(tolerance) || compareDecimal(tolerance, ZERO_DECIMAL) < 0) {
+      throw new CalendarValidationError(
+        "invalid-decimal",
+        `tolerance must be a non-negative Decimal, got '${String(tolerance)}'`,
+        "options.tolerance",
+      );
+    }
   }
-  if (options?.ratios !== undefined && !Array.isArray(options.ratios)) {
+  const isDefaultRatios = options?.ratios === undefined;
+  if (!isDefaultRatios && !Array.isArray(options.ratios)) {
     throw new CalendarValidationError("invalid-options", "options.ratios must be an array", "options.ratios");
   }
   const ratios = options?.ratios ?? DEFAULT_SIMPLE_SPLIT_RATIOS;
-  for (let i = 0; i < ratios.length; i += 1) {
-    const entry = ratios[i];
-    if (!Array.isArray(entry) || entry.length !== 2) {
-      throw new CalendarValidationError(
-        "invalid-options",
-        `options.ratios[${i}] must be a [num, den] tuple`,
-        `options.ratios[${i}]`,
-      );
-    }
-    const [num, den] = entry;
-    if (typeof num !== "number" || typeof den !== "number" || !Number.isSafeInteger(num) || !Number.isSafeInteger(den)) {
-      throw new CalendarValidationError(
-        "invalid-options",
-        `options.ratios[${i}] entries must be safe integers`,
-        `options.ratios[${i}]`,
-      );
+  if (!isDefaultRatios) {
+    for (let i = 0; i < ratios.length; i += 1) {
+      const entry = ratios[i];
+      if (!Array.isArray(entry) || entry.length !== 2) {
+        throw new CalendarValidationError(
+          "invalid-options",
+          `options.ratios[${i}] must be a [num, den] tuple`,
+          `options.ratios[${i}]`,
+        );
+      }
+      const [num, den] = entry;
+      if (typeof num !== "number" || typeof den !== "number" || !Number.isSafeInteger(num) || !Number.isSafeInteger(den)) {
+        throw new CalendarValidationError(
+          "invalid-options",
+          `options.ratios[${i}] entries must be safe integers`,
+          `options.ratios[${i}]`,
+        );
+      }
     }
   }
 
-  if (compareDecimal(previousPrice, ZERO_DECIMAL) <= 0 || compareDecimal(nextPrice, ZERO_DECIMAL) <= 0) {
-    return null;
+  // Fast reject non-positive prices without BigInt parsing when safe; exact check for edge cases.
+  const prevNum = Number(previousPrice);
+  const nextNum = Number(nextPrice);
+  const floatSafe =
+    Number.isFinite(prevNum) &&
+    Number.isFinite(nextNum) &&
+    prevNum > 1e-12 &&
+    prevNum < 1e12 &&
+    nextNum > 1e-12 &&
+    nextNum < 1e12;
+
+  if (!floatSafe) {
+    if (compareDecimal(previousPrice, ZERO_DECIMAL) <= 0 || compareDecimal(nextPrice, ZERO_DECIMAL) <= 0) {
+      return null;
+    }
   }
+
+  // Mathematical exactness fast-path for default ratios (min >1 ratio is 5/4=1.25, max <1 ratio is 4/5=0.80,
+  // outer bounds 1/20=0.05 .. 20/1=20) with default tolerance 0.05:
+  // Any ratio inside (0.845, 1.18) or outside [0.047, 21.1] cannot match within 0.05 even with IEEE-754 rounding.
+  const observedRatio = floatSafe ? prevNum / nextNum : Number.NaN;
+  if (floatSafe && isDefaultRatios && isDefaultTolerance) {
+    if ((observedRatio > 0.845 && observedRatio < 1.18) || observedRatio > 21.1 || observedRatio < 0.047) {
+      return null;
+    }
+  }
+
+  const tolNum = floatSafe ? (isDefaultTolerance ? 0.05 : Number(tolerance)) : Number.NaN;
+  const canPreFilterRatio = floatSafe && Number.isFinite(tolNum) && tolNum >= 0 && tolNum < 1e6;
 
   let bestMatch: SimpleFractionJumpMatch | null = null;
   // Track best relative error as `errNum / errDen` compared via cross-multiplication:
@@ -1012,6 +1044,14 @@ export function detectSimpleFractionPriceJump(
     if (num <= 0 || den <= 0 || num === den) {
       continue;
     }
+    if (canPreFilterRatio) {
+      const target = num / den;
+      const approxRelErr = Math.abs(observedRatio - target) / target;
+      if (approxRelErr > tolNum + 1e-6) {
+        continue;
+      }
+    }
+
     const numDec = String(num) as Decimal;
     const denDec = String(den) as Decimal;
 
