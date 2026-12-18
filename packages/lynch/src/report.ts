@@ -718,14 +718,20 @@ export function verifyLynchReport(
     }
   }
 
-  // ---- 5. structure (computed first: note placement depends on sections) ----
+  // ---- 5. structure (strip HTML comments across the whole document BEFORE slicing sections) ----
+  const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+  const visibleText = text.replace(HTML_COMMENT_RE, "");
+  if (/<!--/.test(visibleText)) {
+    structureErrors.push({ ref: "html-comment", reason: "报告里不能包含未闭合的隐藏注释" });
+  }
   const spans = sectionSpans(text);
-  const sectionTitles = spans.map((s) => s.title);
+  const visibleSpans = sectionSpans(visibleText);
+  const sectionTitles = visibleSpans.map((s) => s.title);
   const expected = LYNCH_REPORT_SECTIONS.map((s) => s.title);
   if (!(sectionTitles.length === expected.length && sectionTitles.every((t, i) => t === expected[i]))) {
     structureErrors.push({ ref: sectionTitles.join(" / "), reason: "必须恰好按顺序包含六个固定段落" });
   }
-  const headerPart = text.slice(0, spans[0]?.start ?? text.length);
+  const headerPart = visibleText.slice(0, visibleSpans[0]?.start ?? visibleText.length);
   const headerTrimmed = headerPart.trimStart();
   const titleLine = headerTrimmed.split("\n", 1)[0]?.trim() ?? "";
   if (!headerTrimmed.startsWith("# Lynch 建议：") || /^#{1,6}\s/m.test(headerTrimmed.slice(1))) {
@@ -744,11 +750,9 @@ export function verifyLynchReport(
       bindingErrors.push({ ref: titleLine, reason: "报告标题里的标的和绑定标的不一致" });
     }
   }
-  const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
-  for (const span of spans) {
-    const bodyStart = text.indexOf("\n", span.start);
-    const body = bodyStart === -1 || bodyStart >= span.end ? "" : text.slice(bodyStart + 1, span.end);
-    const visibleBody = body.replace(HTML_COMMENT_RE, "");
+  for (const span of visibleSpans) {
+    const bodyStart = visibleText.indexOf("\n", span.start);
+    const visibleBody = bodyStart === -1 || bodyStart >= span.end ? "" : visibleText.slice(bodyStart + 1, span.end);
     if (/^\s*#/m.test(visibleBody)) structureErrors.push({ ref: span.title, reason: "段落正文里不能再出现标题" });
     const substantive = visibleBody.replace(FACT_CITE_RE, "").replace(METHOD_CITE_RE, "").replace(NOTE_REF_RE, "");
     const cjk = substantive.match(/[一-鿿]/g)?.length ?? 0;
@@ -849,15 +853,15 @@ export function verifyLynchReport(
         methodContextErrors.push({ ref: line, reason: "含方法常量的规则行与本次确定性生成的内容不一致" });
       }
     } else {
-      // Fallback directional check for risk comparisons when caller omitted `methodLines`.
+      // Fallback directional check ONLY on risk-assertion lines (never on scoring-rule explanation lines in 证据).
       const factMatch = /\[fact:(?:\/\/)?([A-Za-z0-9_./-]+)\]/.exec(line);
       const factRec = factMatch?.[1] ? registry.getForSession(options.sessionId, factMatch[1]) : undefined;
-      if (factRec && line.includes("[method:lynch/a1_nd_ebitda_no_above]")) {
+      if (factRec && line.startsWith("- 杠杆偏高：") && line.includes("[method:lynch/a1_nd_ebitda_no_above]")) {
         if (exCmp(exact(factRec.value), exact(manifest.constants.a1_nd_ebitda_no_above.literal as Decimal)) <= 0) {
           methodContextErrors.push({ ref: line, reason: "引用的杠杆数值并未高于风险阈值" });
         }
       }
-      if (factRec && line.includes("[method:lynch/c_band_mid_score]")) {
+      if (factRec && line.includes("低于估值标准中位") && line.includes("[method:lynch/c_band_mid_score]")) {
         if (exCmp(exact(factRec.value), exact(manifest.constants.c_band_mid_score.literal as Decimal)) >= 0) {
           methodContextErrors.push({ ref: line, reason: "引用的估值分并未低于风险阈值" });
         }

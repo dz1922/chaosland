@@ -1558,6 +1558,34 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
         }).structureErrors.length,
       ).toBeGreaterThanOrEqual(6);
 
+      // A single HTML comment wrapping all six sections must also fail structure verification.
+      const crossSectionCommentReport = [
+        `# Lynch 建议：边界测试（${report.binding.instrument}）`,
+        "",
+        `数据截至 ${KNOWN_AT}。`,
+        "<!--",
+        ...LYNCH_REPORT_SECTIONS.map((s) => `## ${s.title}\n\n这里全是跨段注释里不可见的正文内容`),
+        "-->",
+      ].join("\n\n");
+      expect(
+        verifyLynchReport(crossSectionCommentReport, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: report.binding,
+        }).valid,
+      ).toBe(false);
+
+      // Omitting `methodLines` must still accept a valid low-leverage report (A1 evidence rule line)
+      // while rejecting a forged risk-assertion line claiming 0.10 > 2.5.
+      const { methodLines: _omitted, ...bindingWithoutMethodLines } = report.binding;
+      expect(
+        verifyLynchReport(report.text, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: bindingWithoutMethodLines,
+        }).valid,
+      ).toBe(true);
+
       const wrongTitle = report.text.replace(`（${report.binding.instrument}）`, "（AAPL）");
       expect(
         verifyLynchReport(wrongTitle, registry, {
@@ -1583,6 +1611,13 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
           sessionId: "v9-exact",
           knownAt: KNOWN_AT,
           binding: { ...report.binding, factIds: [...report.binding.factIds, lowLeverageFact.factId] },
+        }).methodContextErrors.length,
+      ).toBeGreaterThan(0);
+      expect(
+        verifyLynchReport(tamperedMethod, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: { ...bindingWithoutMethodLines, factIds: [...report.binding.factIds, lowLeverageFact.factId] },
         }).methodContextErrors.length,
       ).toBeGreaterThan(0);
 
