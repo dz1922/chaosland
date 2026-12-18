@@ -2024,7 +2024,7 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       };
       expect(att1RunRow.state).toBe("failed");
       expect(att1RunRow.error_json).toContain("failedSourceIds=khx");
-      expect(att1RunRow.error_json).toMatch(/failedAccountHashes=khx:[a-p]{4}\.[a-p]{4}/);
+      expect(att1RunRow.error_json).toMatch(/failedAccountHashes=khx:(?:[a-p]{4}\.){7}[a-p]{4}/);
       // Verify §8-G purge discipline: no account-level PII (externalKey / label) in run.error_json
       expect(att1RunRow.error_json).not.toContain("ia-broker-B");
       expect(att1RunRow.error_json).not.toContain("首发账户 B");
@@ -3069,6 +3069,297 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       expect(runningCount).toBe(0);
     } finally {
       chmodSync(dir, 0o700);
+      ledger.close();
+    }
+  });
+
+  it("fails closed on retry instead of sealing succeeded when setting write fails on 120+ unpersisted failed accounts", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-round7-setting-write-fail-overflow.db"));
+    try {
+      const redactor = new SecretRedactor();
+      const clock = createFakeClock("2026-03-27T02:00:00.000Z");
+
+      ledger.db.exec(`
+        CREATE TRIGGER block_120_b_inserts_r7
+        BEFORE INSERT ON account
+        WHEN NEW.external_key LIKE 'acct-B%'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated 120 account insert failure');
+        END;
+        CREATE TRIGGER block_setting_retry_meta_r7
+        BEFORE INSERT ON setting
+        WHEN NEW.key LIKE 'sync.retry.unpersisted.run.%'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated setting write failure');
+        END;
+      `);
+
+      const makeAcc = (externalKey: string, label: string) => ({
+        externalKey,
+        label,
+        asOf: clock.now(),
+        sourceAsOf: clock.now(),
+        status: "ok" as const,
+        lines: [],
+      });
+
+      const accA = makeAcc("acct-A", "账户 A");
+      const accX = makeAcc("acct-X", "无关新账户 X");
+      const accBs = Array.from({ length: 120 }, (_, i) => makeAcc(`acct-B${String(i + 1).padStart(3, "0")}`, `账户 B${i + 1}`));
+
+      let fetchCalls = 0;
+      const connector: ReadOnlyConnector = {
+        id: 217,
+        kind: "snaptrade",
+        name: "SettingFailSource",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 217,
+          kind: "snaptrade",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => {
+          fetchCalls += 1;
+          if (fetchCalls === 1) return { accounts: [accA, ...accBs] };
+          return { accounts: [accA, ...accBs.slice(0, 119), accX] };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector }],
+        redactor,
+        clock,
+      });
+
+      const att1 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att1.state).toBe("partial");
+      const att1Row = ledger.db.prepare("SELECT error_json FROM run WHERE id = ?").get(att1.runId) as {
+        readonly error_json: string;
+      };
+      expect(att1Row.error_json).toContain("failedAccountOverflow=");
+      expect(att1Row.error_json).not.toContain("[redacted]");
+
+      ledger.db.exec("DROP TRIGGER block_120_b_inserts_r7; DROP TRIGGER block_setting_retry_meta_r7;");
+
+      // Retry omitting 1 of the 120 accounts + substituting unrelated accX MUST NOT seal succeeded!
+      const att2 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att2.state).toBe("partial");
+      expect(att2.skipped).toBe(false);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("enforces unpersisted fingerprints stored in latest abandoned Run's own setting after finishRun() failure", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-round7-abandoned-own-setting.db"));
+    try {
+      const redactor = new SecretRedactor();
+      const clock = createFakeClock("2026-03-27T02:00:00.000Z");
+
+      ledger.db.exec(`
+        CREATE TRIGGER block_120_b_inserts_abandoned
+        BEFORE INSERT ON account
+        WHEN NEW.external_key LIKE 'acct-B%'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated 120 account insert failure');
+        END;
+        CREATE TRIGGER block_finish_run_failed_r7
+        BEFORE UPDATE OF state ON run
+        WHEN NEW.state = 'failed'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated finishRun failure');
+        END;
+      `);
+
+      const makeAcc = (externalKey: string, label: string) => ({
+        externalKey,
+        label,
+        asOf: clock.now(),
+        sourceAsOf: clock.now(),
+        status: "ok" as const,
+        lines: [],
+      });
+
+      const accA = makeAcc("acct-A", "账户 A");
+      const accX = makeAcc("acct-X", "无关新账户 X");
+      const accBs = Array.from({ length: 120 }, (_, i) => makeAcc(`acct-B${String(i + 1).padStart(3, "0")}`, `账户 B${i + 1}`));
+
+      let fetchCalls = 0;
+      const connector: ReadOnlyConnector = {
+        id: 218,
+        kind: "snaptrade",
+        name: "AbandonedSettingSource",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 218,
+          kind: "snaptrade",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => {
+          fetchCalls += 1;
+          if (fetchCalls === 1) return { accounts: [accA, ...accBs] };
+          if (fetchCalls === 2) return { accounts: [accA, ...accBs.slice(0, 119), accX] };
+          return { accounts: [accA, ...accBs, accX] };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector }],
+        redactor,
+        clock,
+      });
+
+      // Attempt 1: setting written with all 120 128-bit fingerprints, then finishRun() fails -> row stays `running`
+      const att1 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att1.runPersisted).toBe(false);
+      expect(ledger.repo.getSetting(`sync.retry.unpersisted.run.${att1.runId}`)).not.toBeNull();
+
+      ledger.db.exec("DROP TRIGGER block_120_b_inserts_abandoned; DROP TRIGGER block_finish_run_failed_r7;");
+
+      // Recover Attempt 1 -> transitions to `abandoned`
+      expect(engine.recoverInterruptedRuns()).toEqual([att1.runId]);
+
+      // Attempt 2 omits the 120th account and substitutes unrelated accX -> MUST read abandoned Attempt 1's own setting and stay partial!
+      const att2 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att2.state).toBe("partial");
+      expect(att2.skipped).toBe(false);
+
+      // Attempt 3 recovers the omitted 120th account -> seals succeeded!
+      const att3 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att3.state).toBe("succeeded");
+      expect(fetchCalls).toBe(3);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("cleans up .lock and .lock-journal files when recovering a Run left behind by a SIGKILLed child process", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v10-round7-cross-pid-sigkill.db");
+    const ledger = await openLedgerWriter(dbPath);
+    const { spawn } = await import("node:child_process");
+    const { readdirSync: fsReaddirSync } = await import("node:fs");
+    const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+    try {
+      const childScript = `
+        import { existsSync } from "node:fs";
+        import { registerHooks } from "node:module";
+        import { fileURLToPath, pathToFileURL } from "node:url";
+        const repoRoot = process.env.REPO_ROOT;
+        const dbPath = process.env.DB_PATH;
+        const pkgMap = {
+          "@chaosland/kernel": pathToFileURL(repoRoot + "packages/kernel/src/index.ts").href,
+          "@chaosland/ledger": pathToFileURL(repoRoot + "packages/ledger/src/index.ts").href,
+          "@chaosland/connectors": pathToFileURL(repoRoot + "packages/connectors/src/index.ts").href,
+          "@chaosland/host/db": pathToFileURL(repoRoot + "packages/host/src/db.ts").href,
+        };
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (Object.hasOwn(pkgMap, specifier)) return { url: pkgMap[specifier], shortCircuit: true };
+            if ((specifier.startsWith("./") || specifier.startsWith("../")) && specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {
+              const tsCandidate = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
+              if (existsSync(fileURLToPath(tsCandidate))) return { url: tsCandidate.href, shortCircuit: true };
+            }
+            return nextResolve(specifier, context);
+          },
+        });
+        const { openLedgerWriter } = await import("@chaosland/ledger");
+        const { SyncEngine } = await import("@chaosland/connectors");
+        const cLedger = await openLedgerWriter(dbPath);
+        const conn = {
+          id: 219, kind: "okx", name: "SigkillChild", readOnly: true, transportMode: "replay",
+          allowedOrigins: ["https://www.okx.com"], capabilities: ["holdings"],
+          probe: async () => ({ ok: true, connectorId: 219, kind: "okx", capabilities: ["holdings"], permissionAudit: { status: "verified_readonly", safe: true, grantedPermissions: ["read_only"], dangerousPermissions: [], warnings: [] }, checkedAt: "2026-03-27T02:00:00.000Z" }),
+          fetchHoldings: async () => {
+            const row = cLedger.db.prepare("SELECT id FROM run WHERE state = 'running' ORDER BY id DESC LIMIT 1").get();
+            process.stdout.write(JSON.stringify({ runId: row.id, pid: process.pid }) + "\\n");
+            await new Promise((r) => setTimeout(r, 60_000));
+            return { accounts: [] };
+          },
+        };
+        const eng = new SyncEngine({ db: cLedger.db, repo: cLedger.repo, sources: [{ connector: conn }], bootId: "sigkill-child" });
+        await eng.runManualSync().completion;
+      `;
+
+      const child = spawn(process.execPath, ["--input-type=module", "-e", childScript], {
+        env: { ...process.env, REPO_ROOT: repoRoot, DB_PATH: dbPath },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      const started = await new Promise<{ readonly runId: number; readonly pid: number }>((resolve, reject) => {
+        let buf = "";
+        child.stdout.on("data", (chunk: Buffer) => {
+          buf += chunk.toString("utf8");
+          const nl = buf.indexOf("\n");
+          if (nl !== -1) {
+            try {
+              resolve(JSON.parse(buf.slice(0, nl)) as { runId: number; pid: number });
+            } catch (e) {
+              reject(e);
+            }
+          }
+        });
+        child.once("error", reject);
+        child.once("exit", (code) => {
+          reject(new Error(`child exited prematurely with ${code}`));
+        });
+      });
+
+      // Abruptly SIGKILL the child process so its process exit handler cannot run and `.lock` / `.lock-journal` stay on disk.
+      child.kill("SIGKILL");
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+      });
+
+      // Confirm lock artifacts exist before recovery, then vanish completely after recoverInterruptedRuns().
+      const beforeLocks = fsReaddirSync(dir).filter((f) => f.includes(".sync-lock-"));
+      expect(beforeLocks.length).toBeGreaterThan(0);
+
+      const mainEngine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [],
+        bootId: "sigkill-parent",
+      });
+      expect(mainEngine.recoverInterruptedRuns()).toEqual([started.runId]);
+
+      const afterLocks = fsReaddirSync(dir).filter((f) => f.includes(".sync-lock-"));
+      expect(afterLocks).toEqual([]);
+    } finally {
       ledger.close();
     }
   });

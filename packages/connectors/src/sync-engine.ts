@@ -371,17 +371,20 @@ function parseRunOwner(raw: string | null): {
 
 const MAX_RETRY_CAUSE_MESSAGE_CHARS = 420;
 
+const HASH_FINGERPRINT_PATTERN = /^[a-p]{4}(?:\.[a-p]{4}){1,7}$/;
+
 function hashExternalAccountKey(connectorId: number, externalKey: string): string {
-  // Encode 32 bits of SHA-256 as dot-grouped lowercase letters [a-p] (9 chars, zero digits, zero long token runs)
-  // so generic account-number / secret-token sanitizers never corrupt the non-PII retry fingerprint.
+  // Encode 128 bits (16 bytes) of SHA-256 as 8 dot-grouped 4-char lowercase letter chunks [a-p]
+  // (39 chars, zero digits, zero long token runs) for cryptographically exact non-PII account distinction
+  // that generic account-number / secret-token sanitizers never corrupt.
   const digest = createHash("sha256").update(`${connectorId}\0${externalKey}`).digest();
-  let chars = "";
-  for (let i = 0; i < 4; i += 1) {
-    const byte = digest[i] ?? 0;
-    chars += String.fromCharCode(97 + ((byte >> 4) & 0x0f));
-    chars += String.fromCharCode(97 + (byte & 0x0f));
+  const chunks: string[] = [];
+  for (let i = 0; i < 16; i += 2) {
+    const b0 = digest[i] ?? 0;
+    const b1 = digest[i + 1] ?? 0;
+    chunks.push(String.fromCharCode(97 + ((b0 >> 4) & 0x0f), 97 + (b0 & 0x0f), 97 + ((b1 >> 4) & 0x0f), 97 + (b1 & 0x0f)));
   }
-  return `${chars.slice(0, 4)}.${chars.slice(4, 8)}`;
+  return chunks.join(".");
 }
 
 interface UnpersistedSourceRetryRecord {
@@ -500,7 +503,7 @@ function parseUnpersistedRetryRecords(
       }
       const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
       for (const h of hashes) {
-        if (typeof h === "string" && /^[a-p]{4}\.[a-p]{4}(?:\.[a-p]{4}\.[a-p]{4})?$/.test(h)) {
+        if (typeof h === "string" && HASH_FINGERPRINT_PATTERN.test(h)) {
           set.add(h);
         }
       }
@@ -523,7 +526,9 @@ function parseUnpersistedRetryRecords(
 function encodeRetryFailureCause(
   failedSourceIds: ReadonlySet<number>,
   unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>,
-): SafeError {
+  explicitOverflowSources?: ReadonlySet<number>,
+  includeOverflowMarker = false,
+): { readonly cause: SafeError; readonly overflowSourceIds: ReadonlySet<number> } {
   const headerPart =
     failedSourceIds.size > 0
       ? `failedSourceIds=${[...failedSourceIds]
@@ -536,8 +541,20 @@ function encodeRetryFailureCause(
     .filter(([, rec]) => rec.totalCount > 0 || rec.hashes.size > 0)
     .sort((a, b) => a[0] - b[0]);
 
+  const initialOverflow = new Set<number>(explicitOverflowSources ?? []);
+  const overflowPart =
+    includeOverflowMarker && initialOverflow.size > 0
+      ? `;failedAccountOverflow=${[...initialOverflow]
+          .sort((a, b) => a - b)
+          .map((id) => encodeSourceTag(id))
+          .join(",")}`
+      : "";
+
   if (activeSources.length === 0) {
-    return { code: "connector-error", message: headerPart };
+    return {
+      cause: { code: "connector-error", message: `${headerPart}${overflowPart}` },
+      overflowSourceIds: initialOverflow,
+    };
   }
 
   // Always preserve exact totalCount per source first (`failedAccountCounts=<sourceTag>:n<letterCount>,...`),
@@ -555,7 +572,7 @@ function encodeRetryFailureCause(
 
   // Pack hash chunks across up to 3 cause messages (root retryCause + 2 nested causes, total depth <= 3 < MAX_CAUSE_DEPTH=4).
   const chunks: string[] = [];
-  const firstFramePrefix = `${headerPart};${countPart}`;
+  const firstFramePrefix = `${headerPart};${countPart}${overflowPart}`;
   let currentFramePrefix = firstFramePrefix;
   let tokenIdx = 0;
 
@@ -599,6 +616,12 @@ function encodeRetryFailureCause(
     currentFramePrefix = "";
   }
 
+  const overflowSourceIds = new Set<number>(initialOverflow);
+  for (let i = tokenIdx; i < hashTokens.length; i += 1) {
+    const item = hashTokens[i];
+    if (item) overflowSourceIds.add(item.sourceId);
+  }
+
   let causeChain: SafeError | undefined;
   for (let i = chunks.length - 1; i >= 0; i -= 1) {
     const msg = chunks[i] ?? "";
@@ -606,7 +629,10 @@ function encodeRetryFailureCause(
       ? { code: "connector-error", message: msg, cause: causeChain }
       : { code: "connector-error", message: msg };
   }
-  return causeChain ?? { code: "connector-error", message: firstFramePrefix };
+  return {
+    cause: causeChain ?? { code: "connector-error", message: firstFramePrefix },
+    overflowSourceIds,
+  };
 }
 
 function parseRetryFailureText(
@@ -614,6 +640,7 @@ function parseRetryFailureText(
   failedSourceIds: Set<number>,
   unpersistedHashes: Map<number, Set<string>>,
   unpersistedCounts: Map<number, number>,
+  unpersistedOverflowSources: Set<number>,
 ): { readonly foundMarker: boolean; readonly redactedMarker: boolean } {
   let foundMarker = false;
   let redactedMarker = false;
@@ -629,6 +656,23 @@ function parseRetryFailureText(
         const sourceId = parseSourceTag(token);
         if (sourceId !== null) {
           failedSourceIds.add(sourceId);
+        }
+      }
+    }
+  }
+
+  const overflowMatch = /failedAccountOverflow=([^;\s]+)/.exec(text);
+  if (overflowMatch?.[1]) {
+    foundMarker = true;
+    const rawList = overflowMatch[1];
+    if (rawList.includes("[redacted]")) {
+      redactedMarker = true;
+    } else {
+      for (const token of rawList.split(",")) {
+        const sourceId = parseSourceTag(token);
+        if (sourceId !== null) {
+          failedSourceIds.add(sourceId);
+          unpersistedOverflowSources.add(sourceId);
         }
       }
     }
@@ -673,7 +717,7 @@ function parseRetryFailureText(
           if (sourceId !== null && rawHashes.length > 0) {
             const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
             for (const h of rawHashes.split("|")) {
-              if (/^[a-p]{4}\.[a-p]{4}(?:\.[a-p]{4}\.[a-p]{4})?$/.test(h)) {
+              if (HASH_FINGERPRINT_PATTERN.test(h)) {
                 set.add(h);
               }
             }
@@ -913,7 +957,32 @@ export class SyncEngine {
     return false;
   }
 
-  #tryAbandonRun(runId: RunId, endedAt: Instant, message: string): boolean {
+  #cleanupRunLockForDeadOwner(rawBootId: string | null, runId: RunId): void {
+    if (this.#dbFilePath === null) return;
+    const parsed = parseRunOwner(rawBootId);
+    if (parsed.pid === null) return;
+    if (parsed.bootId !== null && parsed.threadId !== null) {
+      const runKey = makeRunRegistryKey(this.#dbKey, parsed.pid, parsed.threadId, parsed.bootId, runId);
+      removeLockFiles(lockPathForRun(this.#dbFilePath, runKey, parsed.pid, parsed.threadId));
+    }
+    if (parsed.pid !== process.pid && !this.#isProcessAlive(parsed.pid)) {
+      const dbDir = dirname(this.#dbFilePath);
+      const dbPrefix = `${basename(this.#dbFilePath)}.sync-lock-p${parsed.pid}-`;
+      try {
+        if (existsSync(dbDir)) {
+          for (const entry of readdirSync(dbDir)) {
+            if (entry.startsWith(dbPrefix) && entry.endsWith(".lock")) {
+              removeLockFiles(join(dbDir, entry));
+            }
+          }
+        }
+      } catch {
+        // Ignore directory cleanup errors.
+      }
+    }
+  }
+
+  #tryAbandonRun(runId: RunId, endedAt: Instant, message: string, rawBootId: string | null = null): boolean {
     try {
       this.#withWriteTransaction(() => {
         this.#repo.finishRun({
@@ -923,6 +992,7 @@ export class SyncEngine {
           error: redactAndSanitizeError("internal-error", message, this.#redactor),
         });
       });
+      this.#cleanupRunLockForDeadOwner(rawBootId, runId);
       return true;
     } catch {
       // Isolate per-row recovery persistence errors so one bad historical run never wedges recovery or future syncs.
@@ -967,7 +1037,7 @@ export class SyncEngine {
     const now = this.#clock.now();
     for (const row of rows) {
       if (this.#isOwnerAlive(row.boot_id, row.id)) continue;
-      if (this.#tryAbandonRun(row.id, now, "上次同步进程异常中断，已自动标记为中止")) {
+      if (this.#tryAbandonRun(row.id, now, "上次同步进程异常中断，已自动标记为中止", row.boot_id)) {
         recovered.push(row.id);
       }
     }
@@ -995,7 +1065,7 @@ export class SyncEngine {
     const preScanNow = this.#clock.now();
     for (const row of preScanRows) {
       if (!this.#isOwnerAlive(row.boot_id, row.id)) {
-        this.#tryAbandonRun(row.id, preScanNow, "前序手动同步进程已退出，已自动标记为中止");
+        this.#tryAbandonRun(row.id, preScanNow, "前序手动同步进程已退出，已自动标记为中止", row.boot_id);
       }
     }
 
@@ -1017,7 +1087,7 @@ export class SyncEngine {
           if (this.#isOwnerAlive(row.boot_id, row.id)) {
             return { kind: "running", runId: row.id };
           }
-          this.#tryAbandonRun(row.id, now, "前序手动同步进程已退出，已自动标记为中止");
+          this.#tryAbandonRun(row.id, now, "前序手动同步进程已退出，已自动标记为中止", row.boot_id);
         }
 
         const runRecord = this.#repo.insertRun({
@@ -1119,7 +1189,7 @@ export class SyncEngine {
     const preSlotNow = this.#clock.now();
     for (const row of preSlotRunningRows) {
       if (!this.#isOwnerAlive(row.boot_id, row.id)) {
-        this.#tryAbandonRun(row.id, preSlotNow, "前序定时同步进程已退出，已自动标记为中止");
+        this.#tryAbandonRun(row.id, preSlotNow, "前序定时同步进程已退出，已自动标记为中止", row.boot_id);
       }
     }
 
@@ -1162,7 +1232,7 @@ export class SyncEngine {
               backfill: row.trigger_kind === "catch-up",
             };
           }
-          this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止");
+          this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止", row.boot_id);
         }
 
         const missed = existingRows.find((r) => r.state === "missed");
@@ -1431,7 +1501,7 @@ export class SyncEngine {
           }
           for (const row of existing) {
             if (row.state === "running") {
-              this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止");
+              this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止", row.boot_id);
             }
           }
           const nextAttempt = existing.length > 0 ? Math.max(...existing.map((r) => r.attempt)) + 1 : 1;
@@ -1676,6 +1746,7 @@ export class SyncEngine {
     readonly failedSourceIds: ReadonlySet<number>;
     readonly unpersistedFailedAccountHashes: ReadonlyMap<number, ReadonlySet<string>>;
     readonly unpersistedFailedAccountCounts: ReadonlyMap<number, number>;
+    readonly unpersistedOverflowSources: ReadonlySet<number>;
   } {
     const rows = this.#db
       .prepare(
@@ -1691,12 +1762,14 @@ export class SyncEngine {
     const failedSourceIds = new Set<number>();
     const unpersistedFailedAccountHashes = new Map<number, Set<string>>();
     const unpersistedFailedAccountCounts = new Map<number, number>();
+    const unpersistedOverflowSources = new Set<number>();
     if (rows.length === 0) {
       return {
         forceRerunAllSources: false,
         failedSourceIds,
         unpersistedFailedAccountHashes,
         unpersistedFailedAccountCounts,
+        unpersistedOverflowSources,
       };
     }
 
@@ -1727,6 +1800,7 @@ export class SyncEngine {
               failedSourceIds,
               unpersistedFailedAccountHashes,
               unpersistedFailedAccountCounts,
+              unpersistedOverflowSources,
             );
             found = found || r.foundMarker;
             redacted = redacted || r.redactedMarker;
@@ -1747,13 +1821,20 @@ export class SyncEngine {
       if (latestParsed.redacted || (!latestParsed.found && !loadedSetting)) {
         forceRerunAllSources = true;
       }
-    } else {
-      // Latest prior attempt was abandoned (crashed mid-flight); also check the most recent prior `failed`
-      // attempt so any previously recorded unpersisted account hashes/counts remain enforced on retry.
-      const prevFailed = rows.find((r) => r.state === "failed");
-      if (prevFailed) {
-        loadUnpersistedSetting(prevFailed.id);
-        extractFromErrorJson(prevFailed.error_json);
+    } else if (latest) {
+      // Latest prior attempt was abandoned (e.g. crashed mid-flight OR `setting` persisted but `finishRun()` failed).
+      // ALWAYS load `latest`'s own `setting` first so fingerprints written before `finishRun()` failed are enforced;
+      // if `latest` had no `setting`, fall back to the most recent prior `failed` or `abandoned` run that did.
+      const loadedLatestSetting = loadUnpersistedSetting(latest.id);
+      if (!loadedLatestSetting) {
+        for (const prev of rows.slice(1)) {
+          const loadedPrevSetting = loadUnpersistedSetting(prev.id);
+          const parsedPrevError =
+            prev.state === "failed" ? extractFromErrorJson(prev.error_json) : { found: false, redacted: false };
+          if (loadedPrevSetting || parsedPrevError.found) {
+            break;
+          }
+        }
       }
     }
 
@@ -1762,6 +1843,7 @@ export class SyncEngine {
       failedSourceIds,
       unpersistedFailedAccountHashes,
       unpersistedFailedAccountCounts,
+      unpersistedOverflowSources,
     };
   }
 
@@ -1978,7 +2060,9 @@ export class SyncEngine {
               failedSourceIds: new Set<number>() as ReadonlySet<number>,
               unpersistedFailedAccountHashes: new Map<number, ReadonlySet<string>>() as ReadonlyMap<number, ReadonlySet<string>>,
               unpersistedFailedAccountCounts: new Map<number, number>() as ReadonlyMap<number, number>,
+              unpersistedOverflowSources: new Set<number>() as ReadonlySet<number>,
             };
+      const propagatedOverflowSources = new Set<number>();
 
       // 1. Fetch holdings from every holdings-capable connector independently (per-source + per-account isolation)
       for (const src of holdingsSources) {
@@ -1994,8 +2078,12 @@ export class SyncEngine {
           priorRetryMeta.unpersistedFailedAccountCounts.get(connector.id) ?? 0,
           priorUnpersistedHashes?.size ?? 0,
         );
+        const priorUnpersistedOverflow = priorRetryMeta.unpersistedOverflowSources.has(connector.id);
         const mustRetrySource =
-          priorRetryMeta.forceRerunAllSources || priorRetryMeta.failedSourceIds.has(connector.id) || priorUnpersistedTotal > 0;
+          priorRetryMeta.forceRerunAllSources ||
+          priorRetryMeta.failedSourceIds.has(connector.id) ||
+          priorUnpersistedTotal > 0 ||
+          priorUnpersistedOverflow;
 
         if (
           !mustRetrySource &&
@@ -2224,15 +2312,20 @@ export class SyncEngine {
             remainingPriorUnpersistedHashes.size,
             countShortfall,
           );
-          if (remainingPriorUnpersistedHashes.size > 0 || countShortfall > 0) {
+          if (remainingPriorUnpersistedHashes.size > 0 || countShortfall > 0 || priorUnpersistedOverflow) {
             for (const missingHash of remainingPriorUnpersistedHashes) {
               sourceUnpersistedFailedHashes.add(missingHash);
+            }
+            if (priorUnpersistedOverflow) {
+              propagatedOverflowSources.add(connector.id);
             }
             if (!sourceHasFailed) {
               sourceHasFailed = true;
               const omittedUnpersistedErr = redactAndSanitizeError(
                 "missing-retry-account",
-                `${connector.name} 重试响应仍缺少前序未入账账户`,
+                priorUnpersistedOverflow
+                  ? `${connector.name} 前序未入账账户指纹持久化受限，无法确认遗漏账户已全部补齐`
+                  : `${connector.name} 重试响应仍缺少前序未入账账户`,
                 this.#redactor,
               );
               firstError ??= omittedUnpersistedErr;
@@ -2314,6 +2407,9 @@ export class SyncEngine {
         } catch (error) {
           failedSources += 1;
           failedHoldingsSourceIds.add(connector.id);
+          if (priorUnpersistedOverflow) {
+            propagatedOverflowSources.add(connector.id);
+          }
           if (priorUnpersistedTotal > 0 || (priorUnpersistedHashes && priorUnpersistedHashes.size > 0)) {
             unpersistedBySource.set(connector.id, {
               totalCount: priorUnpersistedTotal,
@@ -2518,7 +2614,40 @@ export class SyncEngine {
       // A `partial` run persists `state = 'failed'` with sanitized failure details & retry metadata in `error_json` so the slot remains retryable (§7).
       const persistedRunState: TerminalRunState = logicalState === "succeeded" ? "succeeded" : "failed";
       const detailText = failedSourceDetails.length > 0 ? `（异常项：${[...new Set(failedSourceDetails)].join(", ")}）` : "";
-      const retryCause = encodeRetryFailureCause(failedHoldingsSourceIds, unpersistedBySource);
+
+      // Persist unbounded exact 128-bit non-PII fingerprints of any unpersisted failed accounts in `setting`
+      // (keyed by runId) BEFORE finalizing the run so large-scale retries (e.g. 120+ failed accounts) never lose
+      // a single hash. If `setting` persistence fails AND `error_json` cannot fit all hashes, mark the affected
+      // sources with `failedAccountOverflow` in `error_json` so subsequent retries fail closed instead of sealing.
+      let settingPersisted = true;
+      if (logicalState !== "succeeded" && unpersistedBySource.size > 0) {
+        const serializedUnpersisted = serializeUnpersistedRetryRecords(unpersistedBySource);
+        if (serializedUnpersisted !== null) {
+          try {
+            this.#repo.setSetting(retryUnpersistedSettingKey(ctx.runId), serializedUnpersisted);
+          } catch {
+            settingPersisted = false;
+          }
+        }
+      }
+
+      const initialEncoded = encodeRetryFailureCause(
+        failedHoldingsSourceIds,
+        unpersistedBySource,
+        propagatedOverflowSources,
+        false,
+      );
+      const effectiveOverflowSources = new Set<number>(propagatedOverflowSources);
+      if (!settingPersisted) {
+        for (const srcId of initialEncoded.overflowSourceIds) {
+          effectiveOverflowSources.add(srcId);
+        }
+      }
+      const retryCause =
+        effectiveOverflowSources.size > 0
+          ? encodeRetryFailureCause(failedHoldingsSourceIds, unpersistedBySource, effectiveOverflowSources, true).cause
+          : initialEncoded.cause;
+
       const persistedError =
         logicalState === "succeeded"
           ? null
@@ -2530,20 +2659,6 @@ export class SyncEngine {
               this.#redactor,
               retryCause,
             );
-
-      // Persist unbounded exact non-PII fingerprints of any unpersisted failed accounts in `setting`
-      // (keyed by runId) so large-scale retries (e.g. 120+ failed accounts) never lose a single hash
-      // to `sanitizeError`'s 500-char / 3-frame cap, while storing zero raw external keys or PII.
-      if (logicalState !== "succeeded" && unpersistedBySource.size > 0) {
-        const serializedUnpersisted = serializeUnpersistedRetryRecords(unpersistedBySource);
-        if (serializedUnpersisted !== null) {
-          try {
-            this.#repo.setSetting(retryUnpersistedSettingKey(ctx.runId), serializedUnpersisted);
-          } catch {
-            // Fall back to error_json frames if setting write fails.
-          }
-        }
-      }
 
       finishAttempted = true;
       const finishOutcome = this.#tryFinishRunWithRetry({
