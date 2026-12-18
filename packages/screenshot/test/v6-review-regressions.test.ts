@@ -482,6 +482,20 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
     v.rowStatus.forEach((_val, _k, m) => {
       expect(() => (m as Map<number, string>).set(1, "confirmed")).toThrow(TypeError);
     });
+    // Even custom methods added to Map.prototype cannot reach the private backing Map.
+    const protoKey = "__testMutateFrozenMap__" as const;
+    Object.defineProperty(Map.prototype, protoKey, {
+      configurable: true,
+      value(this: Map<number, string>) {
+        this.set(1, "confirmed");
+      },
+    });
+    try {
+      expect((v.rowStatus as unknown as Record<string, unknown>)[protoKey]).toBeUndefined();
+      expect(() => (Map.prototype as unknown as Record<string, () => void>)[protoKey]?.call(v.rowStatus)).toThrow(TypeError);
+    } finally {
+      delete (Map.prototype as unknown as Record<string, unknown>)[protoKey];
+    }
     expect(v.rowStatus.get(1)).toBe("pending");
 
     const list = d.ws.listDrafts();

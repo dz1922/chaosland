@@ -508,34 +508,33 @@ type Version = { readonly recordedAt: Instant; readonly state: DraftState; reado
 function freezeMap<K, V>(source: Map<K, V>): ReadonlyMap<K, V> {
   const inner = new Map<K, V>();
   for (const [k, v] of source.entries()) inner.set(deepFreeze(k), deepFreeze(v));
-  const blocked = () => {
+  const blocked = (): never => {
     throw new TypeError("Cannot mutate a frozen snapshot Map");
   };
-  const proxy: ReadonlyMap<K, V> = Object.freeze(
-    new Proxy(inner, {
-      get(target, prop, receiver) {
-        if (prop === "set" || prop === "delete" || prop === "clear") return blocked;
-        if (prop === "valueOf") return () => receiver;
-        if (prop === "forEach") {
-          return (cb: (v: V, k: K, m: ReadonlyMap<K, V>) => void, thisArg?: unknown) => {
-            for (const [k, v] of target.entries()) cb.call(thisArg, v, k, receiver);
-          };
-        }
-        const val = Reflect.get(target, prop, target);
-        return typeof val === "function" ? val.bind(target) : val;
+  // Null-prototype frozen facade over a closure-private Map: inner is unreachable via prototype extensions,
+  // valueOf(), forEach(), or Map.prototype.*.call().
+  const facade = Object.create(null) as Record<PropertyKey, unknown>;
+  Object.defineProperties(facade, {
+    size: { get: () => inner.size, enumerable: true },
+    get: { value: (k: K) => inner.get(k) },
+    has: { value: (k: K) => inner.has(k) },
+    entries: { value: () => inner.entries() },
+    keys: { value: () => inner.keys() },
+    values: { value: () => inner.values() },
+    [Symbol.iterator]: { value: () => inner[Symbol.iterator]() },
+    forEach: {
+      value: (cb: (v: V, k: K, m: ReadonlyMap<K, V>) => void, thisArg?: unknown) => {
+        for (const [k, v] of inner.entries()) cb.call(thisArg, v, k, view);
       },
-      set() {
-        throw new TypeError("Cannot mutate a frozen snapshot Map");
-      },
-      defineProperty() {
-        throw new TypeError("Cannot mutate a frozen snapshot Map");
-      },
-      deleteProperty() {
-        throw new TypeError("Cannot mutate a frozen snapshot Map");
-      },
-    }),
-  );
-  return proxy;
+    },
+    valueOf: { value: () => view },
+    set: { value: blocked },
+    delete: { value: blocked },
+    clear: { value: blocked },
+    [Symbol.toStringTag]: { value: "ReadonlyMap" },
+  });
+  const view = Object.freeze(facade) as unknown as ReadonlyMap<K, V>;
+  return view;
 }
 
 /** Recursively freezes a freshly cloned value (never a caller's object), wrapping Maps as immutable proxies. */
