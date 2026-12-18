@@ -9,6 +9,8 @@ export type CognitionErrorCode =
   | "NOTE_NOT_FOUND"
   | "REVISION_NOT_FOUND"
   | "PROPOSAL_NOT_FOUND"
+  | "PROPOSAL_EXPIRED"
+  | "NAME_CONFLICT"
   | "STALE_BASE_REVISION";
 
 /**

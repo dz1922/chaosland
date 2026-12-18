@@ -109,6 +109,8 @@ export {
 export {
   assertNotePath,
   isCanonicalNotePath,
+  isNoteTombstone,
+  NOTE_REVISION_EVENT_KINDS,
   NOTE_REVISION_SOURCES,
   readLatestNoteRevision,
   readNoteRevision,
@@ -173,6 +175,7 @@ export type {
   NewPricePoint,
   NewPurgeLog,
   NewRun,
+  NoteRevisionEventKind,
   NoteRevisionId,
   NoteRevisionMeta,
   NoteRevisionRecord,

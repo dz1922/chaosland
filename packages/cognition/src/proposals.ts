@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { type Instant, instantFromDate } from "@chaosland/kernel";
-import { readLatestNoteRevision, sha256Hex } from "@chaosland/ledger";
+import { type Instant, instantFromDate, parseInstant } from "@chaosland/kernel";
+import { isNoteTombstone, readLatestNoteRevision, readNoteRevisionAt, sha256Hex } from "@chaosland/ledger";
 import { type DiffLine, diffLines, type LineDiffSummary, summarizeDiff } from "./diff.js";
 import { CognitionError } from "./errors.js";
 import { instrumentFromPath, normalizeNotePath, noteKind } from "./paths.js";
@@ -47,7 +47,10 @@ export type NoteProposal = {
   readonly proposalId: string;
   readonly notePath: string;
   readonly instrument: string | null;
-  /** Latest revision the suggestion is based on (0 = the note does not exist yet). */
+  /**
+   * Revision the suggestion is based on (0 = the note does not exist yet): the latest one known at `knownAt`
+   * when the suggestion was made within a conversation turn, otherwise the latest one.
+   */
   readonly baseRevision: number;
   readonly baseSha256: string | null;
   readonly patch: NotePatch;
@@ -58,9 +61,16 @@ export type NoteProposal = {
   /** Plain-language one-liner shown to the user. */
   readonly description: string;
   readonly createdAt: Instant;
+  /** After this instant the suggestion can no longer be confirmed. */
+  readonly expiresAt: Instant;
+  /** The turn's cut-off the suggestion was computed against (null = latest). */
+  readonly knownAt: Instant | null;
   /** Always false: a suggestion is never saved until the user confirms it. */
   readonly persisted: false;
 };
+
+/** Default lifetime of a suggestion: 30 minutes. */
+export const DEFAULT_PROPOSAL_TTL_MS = 30 * 60 * 1000;
 
 /** Holds pending suggestions in memory only (nothing is written to disk or the ledger). */
 export class ProposalStore {
@@ -196,7 +206,8 @@ function joinLines(lines: readonly string[]): string {
 /** Applies a patch to the current text, keeping every untouched line exactly as the user wrote it. */
 export function applyNotePatch(before: string | null, patch: NotePatch, instrument: string): string {
   if (patch.kind === "create") {
-    if (before !== null) throw bad("这只证券已经有持仓逻辑了，请改为修改现有内容");
+    // An emptied file (still there, no content) may be filled again from scratch.
+    if (before !== null && before.length > 0) throw bad("这只证券已经有持仓逻辑了，请改为修改现有内容");
     const fm: ThesisFrontmatter = {
       instrument,
       status: patch.frontmatter.status,
@@ -206,7 +217,7 @@ export function applyNotePatch(before: string | null, patch: NotePatch, instrume
     };
     return serializeThesis(fm, patch.body);
   }
-  if (before === null) throw new CognitionError("NOTE_NOT_FOUND", "还没有这只证券的持仓逻辑");
+  if (before === null || before.length === 0) throw new CognitionError("NOTE_NOT_FOUND", "还没有这只证券的持仓逻辑内容");
   const parsed = parseThesis(before);
   if (!parsed.ok) throw bad(`现有持仓逻辑第 ${parsed.error.line} 行格式有误，请先手动修正`);
   const lines = [...splitLines(before)];
@@ -279,12 +290,39 @@ export type CreateProposalInput = {
   readonly proposals: ProposalStore;
   readonly notePath: unknown;
   readonly patch: unknown;
+  /**
+   * The conversation turn's cut-off. When set, the suggestion is computed only from what was saved at or before it
+   * (`before`, `baseRevision`, the comparison): nothing saved later can leak into it.
+   */
+  readonly knownAt?: Instant | null;
   readonly now?: () => Instant;
+  /** Lifetime of the suggestion in milliseconds. Default 30 minutes. */
+  readonly ttlMs?: number;
 };
+
+function checkTtl(ttlMs: unknown): number {
+  if (ttlMs === undefined) return DEFAULT_PROPOSAL_TTL_MS;
+  if (typeof ttlMs !== "number" || !Number.isSafeInteger(ttlMs) || ttlMs < 1) {
+    throw new CognitionError("INVALID_PATCH", "修改建议的有效期不正确");
+  }
+  return ttlMs;
+}
+
+function parseNow(now: (() => Instant) | undefined): Instant {
+  const raw = (now ?? (() => instantFromDate(new Date())))();
+  const parsed = parseInstant(raw);
+  if (!parsed.ok) throw new CognitionError("INVALID_DATE", "时间不正确");
+  return parsed.value;
+}
+
+function addMs(at: Instant, ms: number): Instant {
+  return new Date(Date.parse(at) + ms).toISOString() as Instant;
+}
 
 /**
  * `note_propose` core (04b §2): computes a before/after comparison for one thesis. It never writes the note
- * file and never writes the ledger; the result lives only in memory until the user confirms or rejects it.
+ * file and never writes the ledger; the result lives only in memory until the user confirms or rejects it,
+ * and expires after `ttlMs`.
  */
 export function createNoteProposal(input: CreateProposalInput): NoteProposal {
   const notePath = normalizeNotePath(input.notePath);
@@ -293,27 +331,37 @@ export function createNoteProposal(input: CreateProposalInput): NoteProposal {
   }
   const instrument = instrumentFromPath(notePath);
   if (instrument === null) throw new CognitionError("INVALID_NOTE_PATH", "持仓逻辑的位置不正确");
+  const ttlMs = checkTtl(input.ttlMs);
+  let knownAt: Instant | null = null;
+  if (input.knownAt !== undefined && input.knownAt !== null) {
+    const parsed = parseInstant(input.knownAt);
+    if (!parsed.ok) throw new CognitionError("INVALID_DATE", "时间不正确");
+    knownAt = parsed.value;
+  }
   const patch = parseNotePatch(input.patch);
-  const latest = readLatestNoteRevision(input.db, notePath);
-  const before = latest && latest.content.length > 0 ? latest.content : null;
+  const base = knownAt === null ? readLatestNoteRevision(input.db, notePath) : readNoteRevisionAt(input.db, notePath, knownAt);
+  const before = base && !isNoteTombstone(base) ? base.content : null;
   const after = applyNotePatch(before, patch, instrument);
   if (before !== null && after === before) throw bad("这条建议没有带来任何改动");
   const check = parseThesis(after);
   if (!check.ok) throw bad("修改后的持仓逻辑格式有误");
   const lines = diffLines(before ?? "", after);
+  const createdAt = parseNow(input.now);
   const proposal: NoteProposal = {
     proposalId: randomUUID(),
     notePath,
     instrument,
-    baseRevision: latest?.revision ?? 0,
-    baseSha256: latest ? latest.contentSha256 : null,
+    baseRevision: base?.revision ?? 0,
+    baseSha256: base ? base.contentSha256 : null,
     patch,
     before,
     after,
     diffLines: lines,
     diffSummary: summarizeDiff(lines),
     description: describePatch(patch, instrument),
-    createdAt: (input.now ?? (() => instantFromDate(new Date())))(),
+    createdAt,
+    expiresAt: addMs(createdAt, ttlMs),
+    knownAt,
     persisted: false,
   };
   input.proposals.add(proposal);
@@ -335,8 +383,10 @@ export type ProposalApprovals = {
 export function createProposalApprovals(options: {
   readonly store: NoteStore;
   readonly proposals: ProposalStore;
+  readonly now?: () => Instant;
 }): ProposalApprovals {
   const { store, proposals } = options;
+  const isExpired = (proposal: NoteProposal, at: Instant) => at > proposal.expiresAt;
   return {
     rejectProposal(proposalId) {
       const found = proposals.take(String(proposalId));
@@ -346,25 +396,38 @@ export function createProposalApprovals(options: {
     confirmProposal(proposalId) {
       const found = proposals.take(String(proposalId));
       if (!found) throw new CognitionError("PROPOSAL_NOT_FOUND", "这条修改建议已经不存在了");
+      if (isExpired(found, parseNow(options.now))) {
+        throw new CognitionError("PROPOSAL_EXPIRED", "这条修改建议已经过期，请重新生成并查看后再确认");
+      }
+      if (found.before !== null && sha256Hex(found.before) !== found.baseSha256) throw staleProposal();
+      // Anything changed on disk since (an edit in another program, an emptied or removed file) is kept as its own
+      // version first; then the suggestion no longer matches and has to be looked at again.
+      if (store.recordOutsideChanges(found.notePath) !== null) throw staleProposal();
       const latest = store.latest(found.notePath);
-      const latestRevision = latest?.revision ?? 0;
-      if (latestRevision !== found.baseRevision || (latest?.contentSha256 ?? null) !== found.baseSha256) {
-        throw new CognitionError("STALE_BASE_REVISION", "这份持仓逻辑在此期间已被修改，请重新查看后再确认");
+      if ((latest?.revision ?? 0) !== found.baseRevision || (latest?.contentSha256 ?? null) !== found.baseSha256) {
+        throw staleProposal();
       }
-      if (found.before !== null && sha256Hex(found.before) !== found.baseSha256) {
-        throw new CognitionError("STALE_BASE_REVISION", "这份持仓逻辑在此期间已被修改，请重新查看后再确认");
-      }
+      // `save` re-checks the file right before replacing it, so an edit landing in this very moment is kept too.
       const result = store.save({
         notePath: found.notePath,
         content: found.after,
         source: "proposal_accepted",
         summary: found.description,
         expectedBaseRevision: found.baseRevision,
+        expectedBaseSha256: found.baseSha256,
       });
       return { ...result, proposalId: found.proposalId };
     },
     pending() {
+      const at = parseNow(options.now);
+      for (const proposal of proposals.list()) {
+        if (isExpired(proposal, at)) proposals.take(proposal.proposalId);
+      }
       return proposals.list();
     },
   };
+}
+
+function staleProposal(): CognitionError {
+  return new CognitionError("STALE_BASE_REVISION", "这份持仓逻辑在此期间已被修改，请重新查看后再确认");
 }

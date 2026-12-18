@@ -15,11 +15,14 @@ import {
 import { afterEach, describe, expect, it } from "vitest";
 import {
   computeMigrationChecksum,
+  isCanonicalNotePath,
+  isNoteTombstone,
   LEDGER_MIGRATIONS,
   LedgerMigrationError,
   LedgerValidationError,
   type Migration,
   migrateLedger,
+  type NoteRevisionRecord,
   openLedgerReader,
   openLedgerWriter,
   type PositionLineInput,
@@ -818,6 +821,128 @@ describe("note_revision (v3, 04 §8-Q) migration and append-only repository", ()
         LedgerValidationError,
       );
       expect(repo.listNoteRevisions("theses/NVDA.md")).toHaveLength(3);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("separates tombstones (event_kind deleted/archived) from empty files, and accepts same-millisecond revisions without moving recorded_at into the future", async () => {
+    const dir = createTempDir();
+    const ledger = await openLedgerWriter(join(dir, "events.db"));
+    try {
+      const { repo, db } = ledger;
+      const at = inst("2026-12-10T00:00:00.000Z");
+      const r1 = repo.insertNoteRevision({ notePath: "theses/NVDA.md", content: "第一版\n", source: "user", recordedAt: at });
+      // An emptied file is an upsert with empty content, not a removal.
+      const empty = repo.insertNoteRevision({ notePath: "theses/NVDA.md", content: "", source: "external_edit", recordedAt: at });
+      const gone = repo.insertNoteRevision({
+        notePath: "theses/NVDA.md",
+        content: "",
+        source: "external_edit",
+        eventKind: "deleted",
+        recordedAt: at,
+      });
+      expect([r1.eventKind, empty.eventKind, gone.eventKind]).toEqual(["upsert", "upsert", "deleted"]);
+      expect([r1.recordedAt, empty.recordedAt, gone.recordedAt]).toEqual([at, at, at]);
+      // Same millisecond: the newest revision wins immediately at knownAt = that instant.
+      expect(repo.getNoteRevisionAt("theses/NVDA.md", at)).toMatchObject({ revision: 3, eventKind: "deleted" });
+      expect(isNoteTombstone(repo.getNoteRevision("theses/NVDA.md", 2) as NoteRevisionRecord)).toBe(false);
+      expect(isNoteTombstone(gone)).toBe(true);
+      expect(repo.listNoteRevisions("theses/NVDA.md").map((r) => r.eventKind)).toEqual(["upsert", "upsert", "deleted"]);
+
+      // Default recordedAt is the real "now" even when the previous revision has the same millisecond.
+      const before = new Date().toISOString();
+      const a = repo.insertNoteRevision({ notePath: "theses/AAPL.md", content: "a\n", source: "user" });
+      const b = repo.insertNoteRevision({ notePath: "theses/AAPL.md", content: "b\n", source: "user" });
+      const after = new Date().toISOString();
+      for (const r of [a, b]) {
+        expect(r.recordedAt >= before && r.recordedAt <= after).toBe(true);
+      }
+      expect(repo.getNoteRevisionAt("theses/AAPL.md", b.recordedAt)?.revision).toBe(2);
+
+      // Tombstones must have empty content; unknown kinds are refused (typed error and SQL CHECK).
+      expect(() =>
+        repo.insertNoteRevision({ notePath: "theses/AAPL.md", content: "x", source: "user", eventKind: "archived" }),
+      ).toThrow(LedgerValidationError);
+      expect(() =>
+        repo.insertNoteRevision({
+          notePath: "theses/AAPL.md",
+          content: "",
+          source: "user",
+          eventKind: "moved" as unknown as "deleted",
+        }),
+      ).toThrow(LedgerValidationError);
+      const sha = "d".repeat(64);
+      expect(() =>
+        db.exec(
+          `INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, event_kind) VALUES ('theses/AAPL.md', 3, '2027-01-01T00:00:00.000Z', 'user', '${sha}', 'not empty', 'archived')`,
+        ),
+      ).toThrow(/CHECK constraint failed/);
+      expect(() =>
+        db.exec(
+          `INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, event_kind) VALUES ('theses/AAPL.md', 3, '2027-01-01T00:00:00.000Z', 'user', '${sha}', '', 'moved')`,
+        ),
+      ).toThrow(/CHECK constraint failed/);
+      // Going backwards is still refused.
+      expect(() =>
+        repo.insertNoteRevision({
+          notePath: "theses/NVDA.md",
+          content: "x\n",
+          source: "user",
+          recordedAt: inst("2026-12-09T23:59:59.999Z"),
+        }),
+      ).toThrow(/recorded_at must not go backwards/);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("uses one note path rule in SQL and in code: safe characters only, no space before .md, upper-case thesis names", async () => {
+    const dir = createTempDir();
+    const ledger = await openLedgerWriter(join(dir, "paths.db"));
+    try {
+      const { db } = ledger;
+      const cases: Array<[string, boolean]> = [
+        ["theses/NVDA.md", true],
+        ["theses/2318.HK.md", true],
+        ["theses/BRK-B.md", true],
+        ["archive/theses/XOM.md", true],
+        ["principles.md", true],
+        ["journal/2026-12-01.md", true],
+        ["theses/nvda.md", false],
+        ["theses/NVDa.md", false],
+        ["archive/theses/xom.md", false],
+        ["theses/NVDA .md", false],
+        ["theses/NVDA-.md", false],
+        ["theses/NVDA\t.md", false],
+        ["theses/A B.md", false],
+        ["theses/\u4e2d\u6587.md", false],
+        ["theses/NVDA\u200b.md", false],
+        ["theses/sub/NVDA.md", false],
+        ["theses/-A.md", false],
+        ["/theses/NVDA.md", false],
+        ["theses/../x.md", false],
+        ["theses//x.md", false],
+        ["theses\\x.md", false],
+        ["theses/.h.md", false],
+        ["theses/NVDA.MD", false],
+        ["theses/NV\u0000DA.md", false],
+        ["theses/A.md/", false],
+        [".md", false],
+      ];
+      const insert = db.prepare(
+        "INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content) VALUES (?, 1, '2026-12-10T00:00:00.000Z', 'user', ?, 'x')",
+      );
+      for (const [path, ok] of cases) {
+        expect(isCanonicalNotePath(path), path).toBe(ok);
+        let sqlOk = true;
+        try {
+          insert.run(path, "e".repeat(64));
+        } catch {
+          sqlOk = false;
+        }
+        expect(sqlOk, `SQL CHECK for ${JSON.stringify(path)}`).toBe(ok);
+      }
     } finally {
       ledger.close();
     }

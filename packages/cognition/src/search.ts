@@ -1,16 +1,16 @@
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type Instant, parseInstant } from "@chaosland/kernel";
-import { readNoteRevisionAt, readNoteRevisionPaths } from "@chaosland/ledger";
+import { isNoteTombstone, readNoteRevisionAt, readNoteRevisionPaths } from "@chaosland/ledger";
 import { CognitionError } from "./errors.js";
-import { INDEX_DIR_NAME, instrumentFromPath, isArchivedPath, normalizeNotePath } from "./paths.js";
-import { collectLiveNotes } from "./scan.js";
+import { INDEX_DIR_NAME, instrumentFromPath, isArchivedPath, normalizeNotePath, resolveNoteFile } from "./paths.js";
+import { collectLiveNotes, type LiveNote } from "./scan.js";
 import { splitLines } from "./thesis.js";
 import { noteUri } from "./uri.js";
 
 export const SEARCH_INDEX_FILE_NAME = "notes-search.sqlite";
-const INDEX_SCHEMA_VERSION = "1";
+const INDEX_SCHEMA_VERSION = "2";
 const MIN_TRIGRAM_CHARS = 3;
 const MAX_QUERY_CHARS = 200;
 const DEFAULT_LIMIT = 50;
@@ -37,10 +37,14 @@ export type NoteSearchOptions = {
   readonly limit?: number;
 };
 
+/** Why a search did not use the full-text index (it then scans line by line; results are the same). */
+export type NoteSearchFallback = "short_query" | "history" | "index_missing" | "index_stale" | "index_unavailable";
+
 export type NoteSearchResult = {
   readonly query: string;
-  /** `index`: full-text index (>= 3 characters); `scan`: line-by-line scan (short queries or a past known-at). */
+  /** `index`: full-text index (>= 3 characters, fresh index); `scan`: line-by-line scan. */
   readonly mode: "index" | "scan";
+  readonly fallback: NoteSearchFallback | null;
   readonly includeArchived: boolean;
   readonly knownAt: Instant | null;
   readonly hits: readonly NoteSearchHit[];
@@ -51,8 +55,6 @@ export type NotesSearchIndexOptions = {
   readonly notesDir: string;
   /** Ledger connection used to read `note_revision` (a read-only reader is enough). */
   readonly ledgerDb: DatabaseSync;
-  /** Defaults to `<notesDir>/.index/notes-search.sqlite`. */
-  readonly indexPath?: string;
 };
 
 const INDEX_SCHEMA_SQL = `
@@ -60,7 +62,9 @@ CREATE TABLE IF NOT EXISTS index_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS indexed_note (
   note_path TEXT PRIMARY KEY,
   revision INTEGER NOT NULL,
-  content_sha256 TEXT NOT NULL
+  content_sha256 TEXT NOT NULL,
+  file_mtime_ms REAL NOT NULL,
+  file_size INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS note_line USING fts5(
   note_path UNINDEXED,
@@ -128,124 +132,163 @@ function scanContent(
   return false;
 }
 
+type FileStamp = { readonly mtimeMs: number; readonly size: number };
+
+function stampOf(notesDir: string, notePath: string): FileStamp | null {
+  try {
+    const st = statSync(resolveNoteFile(notesDir, notePath));
+    return st.isFile() ? { mtimeMs: st.mtimeMs, size: st.size } : null;
+  } catch {
+    return null;
+  }
+}
+
+function isInsideDir(root: string, candidate: string): boolean {
+  return candidate === root || candidate.startsWith(`${root}/`);
+}
+
+function defaultIndexPath(notesDir: string): string {
+  return join(resolve(notesDir), INDEX_DIR_NAME, SEARCH_INDEX_FILE_NAME);
+}
+
 /**
- * Rebuildable full-text index over the user's notes (04b §4): SQLite FTS5 with the trigram tokenizer (works for
- * Chinese and English substrings) in its own file, never in the ledger. Queries shorter than 3 characters fall back
- * to an exact line-by-line scan. The index can be deleted at any time and is rebuilt from the notes.
+ * Proves the index folder and file are real (no symlinks) and resolve inside `<notesDir>/.index/`.
+ * Returns false if the folder or file does not exist yet. Throws PATH_ESCAPE if anything points elsewhere.
+ */
+function checkIndexLocation(notesDir: string, indexPath: string): boolean {
+  const indexDir = dirname(indexPath);
+  let dirStat: ReturnType<typeof lstatSync>;
+  try {
+    dirStat = lstatSync(indexDir);
+  } catch {
+    return false;
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new CognitionError("PATH_ESCAPE", "搜索索引的位置不正确");
+  }
+  const realIndexDir = realpathSync(indexDir);
+  if (realIndexDir !== join(realpathSync(resolve(notesDir)), INDEX_DIR_NAME)) {
+    throw new CognitionError("PATH_ESCAPE", "搜索索引的位置不正确");
+  }
+  let fileStat: ReturnType<typeof lstatSync>;
+  try {
+    fileStat = lstatSync(indexPath);
+  } catch {
+    return false;
+  }
+  if (fileStat.isSymbolicLink() || !fileStat.isFile() || !isInsideDir(realIndexDir, realpathSync(indexPath))) {
+    throw new CognitionError("PATH_ESCAPE", "搜索索引的位置不正确");
+  }
+  return true;
+}
+
+type IndexedRow = {
+  note_path: string;
+  revision: number;
+  content_sha256: string;
+  file_mtime_ms: number;
+  file_size: number;
+};
+
+/**
+ * Read side of the rebuildable full-text index over the user's notes (04b §4), used by the AI tool `notes_search`.
+ *
+ * It never writes: no folder or file is created, nothing is refreshed. It opens an existing index read-only, checks
+ * that it is fresh (same notes, revisions, content hashes and file stamps as right now) and only then uses it.
+ * If the index is missing, outdated, damaged, locked by a writer, or the folder is read-only, it falls back to an
+ * exact line-by-line scan of the saved revisions, which gives the same results. Keeping the index up to date is the
+ * host's job (`NotesSearchIndexWriter`, called by `NoteStore` after saves and at startup).
  */
 export class NotesSearchIndex {
   readonly notesDir: string;
   readonly indexPath: string;
   private readonly ledgerDb: DatabaseSync;
-  private db: DatabaseSync | null = null;
 
   constructor(options: NotesSearchIndexOptions) {
     this.notesDir = options.notesDir;
     this.ledgerDb = options.ledgerDb;
-    this.indexPath = options.indexPath ?? join(options.notesDir, INDEX_DIR_NAME, SEARCH_INDEX_FILE_NAME);
+    this.indexPath = defaultIndexPath(options.notesDir);
   }
 
-  private removeIndexFiles(): void {
-    for (const suffix of ["", "-wal", "-shm", "-journal"]) rmSync(`${this.indexPath}${suffix}`, { force: true });
+  private liveNotes(): LiveNote[] {
+    return collectLiveNotes(this.ledgerDb, this.notesDir);
   }
 
-  private openFresh(): DatabaseSync {
-    mkdirSync(dirname(this.indexPath), { recursive: true, mode: 0o700 });
-    const db = new DatabaseSync(this.indexPath);
-    chmodSync(this.indexPath, 0o600);
-    db.exec(INDEX_SCHEMA_SQL);
-    db.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', ?)").run(INDEX_SCHEMA_VERSION);
-    return db;
-  }
-
-  /** Opens (or recreates) the index file. A damaged or outdated index is thrown away and rebuilt. */
-  private ensureOpen(): DatabaseSync {
-    if (this.db) return this.db;
+  /** Runs the indexed query if the index is usable and fresh; otherwise returns the reason it is not. */
+  private tryIndexed(
+    q: string,
+    live: readonly LiveNote[],
+    includeArchived: boolean,
+    limit: number,
+  ): { readonly hits: NoteSearchHit[]; readonly truncated: boolean } | NoteSearchFallback {
+    let exists: boolean;
+    try {
+      exists = checkIndexLocation(this.notesDir, this.indexPath);
+    } catch {
+      return "index_unavailable";
+    }
+    if (!exists) return "index_missing";
     let db: DatabaseSync | null = null;
     try {
-      mkdirSync(dirname(this.indexPath), { recursive: true, mode: 0o700 });
-      db = new DatabaseSync(this.indexPath);
-      const check = db.prepare("PRAGMA quick_check").get() as Record<string, unknown> | undefined;
-      if (!check || Object.values(check)[0] !== "ok") throw new Error("index damaged");
-      db.exec(INDEX_SCHEMA_SQL);
+      db = new DatabaseSync(this.indexPath, { readOnly: true });
+      db.exec("PRAGMA query_only = ON;");
       const version = db.prepare("SELECT value FROM index_meta WHERE key = 'schema_version'").get() as
         | { value: string }
         | undefined;
-      if (version && version.value !== INDEX_SCHEMA_VERSION) throw new Error("index outdated");
-      if (!version) {
-        db.prepare("INSERT INTO index_meta (key, value) VALUES ('schema_version', ?)").run(INDEX_SCHEMA_VERSION);
+      if (!version || version.value !== INDEX_SCHEMA_VERSION) return "index_stale";
+      const indexed = db
+        .prepare("SELECT note_path, revision, content_sha256, file_mtime_ms, file_size FROM indexed_note")
+        .all() as unknown as IndexedRow[];
+      if (indexed.length !== live.length) return "index_stale";
+      const byPath = new Map(indexed.map((row) => [row.note_path, row]));
+      for (const note of live) {
+        const row = byPath.get(note.notePath);
+        const stamp = stampOf(this.notesDir, note.notePath);
+        if (
+          !row ||
+          !stamp ||
+          Number(row.revision) !== note.revision.revision ||
+          row.content_sha256 !== note.revision.contentSha256 ||
+          Number(row.file_mtime_ms) !== stamp.mtimeMs ||
+          Number(row.file_size) !== stamp.size
+        ) {
+          return "index_stale";
+        }
       }
+      const phrase = `"${q.replaceAll('"', '""')}"`;
+      const rows = db
+        .prepare(
+          `SELECT note_path, revision, line_no, text FROM note_line
+           WHERE note_line MATCH ? AND (? = 1 OR note_path NOT LIKE 'archive/%')
+           ORDER BY note_path ASC, line_no ASC
+           LIMIT ?`,
+        )
+        .all(phrase, includeArchived ? 1 : 0, limit + 1) as Array<{
+        note_path: string;
+        revision: number;
+        line_no: number;
+        text: string;
+      }>;
+      const hits: NoteSearchHit[] = [];
+      let truncated = false;
+      for (const row of rows) {
+        if (hits.length >= limit) {
+          truncated = true;
+          break;
+        }
+        hits.push(makeHit(row.note_path, Number(row.revision), Number(row.line_no), row.text, q));
+      }
+      return { hits, truncated };
     } catch {
+      // Damaged file, a writer holding the lock, a leftover journal we may not roll back, ...: scan instead.
+      return "index_unavailable";
+    } finally {
       try {
         db?.close();
       } catch {
         // ignore
       }
-      this.removeIndexFiles();
-      db = this.openFresh();
     }
-    this.db = db;
-    return db;
-  }
-
-  /** Deletes the index file and rebuilds it from the notes on disk. Returns the number of indexed notes. */
-  rebuild(): number {
-    this.close();
-    this.removeIndexFiles();
-    this.db = this.openFresh();
-    return this.refresh().indexedNotes;
-  }
-
-  /** Brings the index in line with the notes on disk (only changed notes are re-indexed). */
-  refresh(): { readonly indexedNotes: number; readonly reindexed: number; readonly removed: number } {
-    const db = this.ensureOpen();
-    const live = collectLiveNotes(this.ledgerDb, this.notesDir);
-    const wanted = new Map(live.map((n) => [n.notePath, n.revision]));
-    const existing = db.prepare("SELECT note_path, revision, content_sha256 FROM indexed_note").all() as Array<{
-      note_path: string;
-      revision: number;
-      content_sha256: string;
-    }>;
-    let reindexed = 0;
-    let removed = 0;
-    db.exec("BEGIN IMMEDIATE;");
-    try {
-      const delLines = db.prepare("DELETE FROM note_line WHERE note_path = ?");
-      const delNote = db.prepare("DELETE FROM indexed_note WHERE note_path = ?");
-      const insLine = db.prepare("INSERT INTO note_line (note_path, revision, line_no, text) VALUES (?, ?, ?, ?)");
-      const insNote = db.prepare("INSERT INTO indexed_note (note_path, revision, content_sha256) VALUES (?, ?, ?)");
-      const seen = new Set<string>();
-      for (const row of existing) {
-        seen.add(row.note_path);
-        const want = wanted.get(row.note_path);
-        if (!want || want.revision !== row.revision || want.contentSha256 !== row.content_sha256) {
-          delLines.run(row.note_path);
-          delNote.run(row.note_path);
-          if (!want) removed += 1;
-          else seen.delete(row.note_path);
-        }
-      }
-      for (const [notePath, rev] of wanted) {
-        if (seen.has(notePath)) continue;
-        const lines = splitLines(rev.content);
-        for (let i = 0; i < lines.length; i += 1) {
-          const text = lines[i] ?? "";
-          if (text.trim().length === 0) continue;
-          insLine.run(notePath, rev.revision, i + 1, text);
-        }
-        insNote.run(notePath, rev.revision, rev.contentSha256);
-        reindexed += 1;
-      }
-      db.exec("COMMIT;");
-    } catch (error) {
-      try {
-        db.exec("ROLLBACK;");
-      } catch {
-        // ignore
-      }
-      throw error;
-    }
-    return { indexedNotes: wanted.size, reindexed, removed };
   }
 
   search(query: string, options: NoteSearchOptions = {}): NoteSearchResult {
@@ -272,60 +315,187 @@ export class NotesSearchIndex {
         }
         if (!includeArchived && isArchivedPath(notePath)) continue;
         const rev = readNoteRevisionAt(this.ledgerDb, notePath, knownAt);
-        if (!rev || rev.content.length === 0) continue;
+        if (!rev || isNoteTombstone(rev)) continue;
         if (scanContent(notePath, rev.revision, rev.content, q, hits, limit)) {
           truncated = true;
           break;
         }
       }
-      return { query: q, mode: "scan", includeArchived, knownAt, hits, truncated };
+      return { query: q, mode: "scan", fallback: "history", includeArchived, knownAt, hits, truncated };
     }
 
-    if ([...q].length < MIN_TRIGRAM_CHARS) {
-      for (const note of collectLiveNotes(this.ledgerDb, this.notesDir)) {
-        if (!includeArchived && isArchivedPath(note.notePath)) continue;
-        if (scanContent(note.notePath, note.revision.revision, note.revision.content, q, hits, limit)) {
-          truncated = true;
-          break;
-        }
+    const live = this.liveNotes();
+    let fallback: NoteSearchFallback = "short_query";
+    if ([...q].length >= MIN_TRIGRAM_CHARS) {
+      const indexed = this.tryIndexed(q, live, includeArchived, limit);
+      if (typeof indexed !== "string") {
+        return { query: q, mode: "index", fallback: null, includeArchived, knownAt, ...indexed };
       }
-      return { query: q, mode: "scan", includeArchived, knownAt, hits, truncated };
+      fallback = indexed;
     }
-
-    this.refresh();
-    const db = this.ensureOpen();
-    const phrase = `"${q.replaceAll('"', '""')}"`;
-    const rows = db
-      .prepare(
-        `SELECT note_path, revision, line_no, text FROM note_line
-         WHERE note_line MATCH ? AND (? = 1 OR note_path NOT LIKE 'archive/%')
-         ORDER BY note_path ASC, line_no ASC
-         LIMIT ?`,
-      )
-      .all(phrase, includeArchived ? 1 : 0, limit + 1) as Array<{
-      note_path: string;
-      revision: number;
-      line_no: number;
-      text: string;
-    }>;
-    for (const row of rows) {
-      if (hits.length >= limit) {
+    for (const note of live) {
+      if (!includeArchived && isArchivedPath(note.notePath)) continue;
+      if (scanContent(note.notePath, note.revision.revision, note.revision.content, q, hits, limit)) {
         truncated = true;
         break;
       }
-      hits.push(makeHit(row.note_path, Number(row.revision), Number(row.line_no), row.text, q));
     }
-    return { query: q, mode: "index", includeArchived, knownAt, hits, truncated };
+    return { query: q, mode: "scan", fallback, includeArchived, knownAt, hits, truncated };
   }
 
-  close(): void {
-    if (this.db) {
+  /** Kept for callers that manage lifetimes; the read side holds no open handle between searches. */
+  close(): void {}
+}
+
+/**
+ * Host-side maintenance of the search index (the only code that writes `<notesDir>/.index/`). It refuses to follow
+ * symlinks for the folder or the file, so the index can never be written outside `notes/.index/`.
+ */
+export class NotesSearchIndexWriter {
+  readonly notesDir: string;
+  readonly indexPath: string;
+  private readonly ledgerDb: DatabaseSync;
+
+  constructor(options: NotesSearchIndexOptions) {
+    this.notesDir = options.notesDir;
+    this.ledgerDb = options.ledgerDb;
+    this.indexPath = defaultIndexPath(options.notesDir);
+  }
+
+  private removeIndexFiles(): void {
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      const file = `${this.indexPath}${suffix}`;
       try {
-        this.db.close();
+        // unlink never follows a symlink: a planted link is removed, its target is untouched.
+        if (lstatSync(file)) unlinkSync(file);
+      } catch {
+        // missing
+      }
+    }
+  }
+
+  private prepareLocation(): void {
+    const indexDir = dirname(this.indexPath);
+    try {
+      const st = lstatSync(indexDir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        // Never write through a planted link or a stray file: drop it (not its target) and recreate a real folder.
+        unlinkSync(indexDir);
+      }
+    } catch {
+      // missing
+    }
+    mkdirSync(indexDir, { recursive: true, mode: 0o700 });
+    try {
+      const st = lstatSync(this.indexPath);
+      if (st.isSymbolicLink() || !st.isFile()) this.removeIndexFiles();
+    } catch {
+      // missing
+    }
+    checkIndexLocation(this.notesDir, this.indexPath);
+  }
+
+  private openFresh(): DatabaseSync {
+    this.removeIndexFiles();
+    const db = new DatabaseSync(this.indexPath);
+    chmodSync(this.indexPath, 0o600);
+    db.exec("PRAGMA journal_mode = DELETE;");
+    db.exec(INDEX_SCHEMA_SQL);
+    db.prepare("INSERT OR REPLACE INTO index_meta (key, value) VALUES ('schema_version', ?)").run(INDEX_SCHEMA_VERSION);
+    return db;
+  }
+
+  /** Opens the index for writing; a damaged or outdated index is thrown away and rebuilt. */
+  private open(): DatabaseSync {
+    this.prepareLocation();
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(this.indexPath);
+      const check = db.prepare("PRAGMA quick_check").get() as Record<string, unknown> | undefined;
+      if (!check || Object.values(check)[0] !== "ok") throw new Error("index damaged");
+      const hasMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'index_meta'").get();
+      const version = hasMeta
+        ? (db.prepare("SELECT value FROM index_meta WHERE key = 'schema_version'").get() as { value: string } | undefined)
+        : undefined;
+      if (!version || version.value !== INDEX_SCHEMA_VERSION) throw new Error("index outdated");
+      db.exec("PRAGMA journal_mode = DELETE;");
+      return db;
+    } catch {
+      try {
+        db?.close();
       } catch {
         // ignore
       }
-      this.db = null;
+      return this.openFresh();
+    }
+  }
+
+  /** Deletes the index and rebuilds it from the notes. Returns the number of indexed notes. */
+  rebuild(): number {
+    this.prepareLocation();
+    this.openFresh().close();
+    return this.refresh().indexedNotes;
+  }
+
+  /** Brings the index in line with the notes on disk (only changed notes are re-indexed). */
+  refresh(): { readonly indexedNotes: number; readonly reindexed: number; readonly removed: number } {
+    const db = this.open();
+    try {
+      const live = collectLiveNotes(this.ledgerDb, this.notesDir);
+      const wanted = new Map(live.map((n) => [n.notePath, { rev: n.revision, stamp: stampOf(this.notesDir, n.notePath) }]));
+      const existing = db
+        .prepare("SELECT note_path, revision, content_sha256, file_mtime_ms, file_size FROM indexed_note")
+        .all() as unknown as IndexedRow[];
+      let reindexed = 0;
+      let removed = 0;
+      db.exec("BEGIN IMMEDIATE;");
+      try {
+        const delLines = db.prepare("DELETE FROM note_line WHERE note_path = ?");
+        const delNote = db.prepare("DELETE FROM indexed_note WHERE note_path = ?");
+        const insLine = db.prepare("INSERT INTO note_line (note_path, revision, line_no, text) VALUES (?, ?, ?, ?)");
+        const insNote = db.prepare(
+          "INSERT INTO indexed_note (note_path, revision, content_sha256, file_mtime_ms, file_size) VALUES (?, ?, ?, ?, ?)",
+        );
+        const kept = new Set<string>();
+        for (const row of existing) {
+          const want = wanted.get(row.note_path);
+          const same =
+            want?.stamp &&
+            Number(row.revision) === want.rev.revision &&
+            row.content_sha256 === want.rev.contentSha256 &&
+            Number(row.file_mtime_ms) === want.stamp.mtimeMs &&
+            Number(row.file_size) === want.stamp.size;
+          if (same) {
+            kept.add(row.note_path);
+            continue;
+          }
+          delLines.run(row.note_path);
+          delNote.run(row.note_path);
+          if (!want) removed += 1;
+        }
+        for (const [notePath, { rev, stamp }] of wanted) {
+          if (kept.has(notePath) || !stamp) continue;
+          const lines = splitLines(rev.content);
+          for (let i = 0; i < lines.length; i += 1) {
+            const text = lines[i] ?? "";
+            if (text.trim().length === 0) continue;
+            insLine.run(notePath, rev.revision, i + 1, text);
+          }
+          insNote.run(notePath, rev.revision, rev.contentSha256, stamp.mtimeMs, stamp.size);
+          reindexed += 1;
+        }
+        db.exec("COMMIT;");
+      } catch (error) {
+        try {
+          db.exec("ROLLBACK;");
+        } catch {
+          // ignore
+        }
+        throw error;
+      }
+      return { indexedNotes: wanted.size, reindexed, removed };
+    } finally {
+      db.close();
     }
   }
 }

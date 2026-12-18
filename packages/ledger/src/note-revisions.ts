@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { type Instant, parseInstant } from "@chaosland/kernel";
 import { LedgerValidationError } from "./errors.js";
-import type { NoteRevisionMeta, NoteRevisionRecord, NoteRevisionSource } from "./types.js";
+import type { NoteRevisionEventKind, NoteRevisionMeta, NoteRevisionRecord, NoteRevisionSource } from "./types.js";
 
 /**
  * Read helpers for the append-only `note_revision` table (migration v3, 04 §8-Q).
@@ -11,27 +11,38 @@ import type { NoteRevisionMeta, NoteRevisionRecord, NoteRevisionSource } from ".
 
 export const NOTE_REVISION_SOURCES: readonly NoteRevisionSource[] = ["user", "proposal_accepted", "external_edit", "migration"];
 
-// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are exactly what we reject
-const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+export const NOTE_REVISION_EVENT_KINDS: readonly NoteRevisionEventKind[] = ["upsert", "deleted", "archived"];
 
-/** Mirrors the SQL `notePathCheck` so callers get a typed error before touching SQLite. */
+const NOTE_PATH_CHARS = /^[A-Za-z0-9._/-]+$/;
+const SEGMENT_START = /^[A-Za-z0-9]/;
+const LOWER_CASE = /[a-z]/;
+
+/**
+ * Mirrors the SQL `notePathCheck` (schema.ts) exactly, so callers get a typed error before touching SQLite and the
+ * file layer (`@chaosland/cognition` paths) and the ledger agree on what a note path is.
+ */
 export function isCanonicalNotePath(value: unknown): value is string {
   if (typeof value !== "string") return false;
   if (value.length < 4 || value.length > 512) return false;
-  if (CONTROL_CHARS.test(value) || value.includes("\\")) return false;
-  if (value.startsWith("/") || value.endsWith("/") || value.includes("//")) return false;
+  if (!NOTE_PATH_CHARS.test(value)) return false;
   const segments = value.split("/");
   for (const segment of segments) {
-    if (segment.length === 0 || segment.startsWith(".")) return false;
+    if (!SEGMENT_START.test(segment)) return false;
   }
-  const last = segments[segments.length - 1] ?? "";
-  return last.length > 3 && last.endsWith(".md");
+  if (!/[A-Za-z0-9]\.md$/.test(value)) return false;
+  const thesisName = (prefix: string): string | null => (value.startsWith(prefix) ? value.slice(prefix.length, -3) : null);
+  for (const prefix of ["theses/", "archive/theses/"]) {
+    const name = thesisName(prefix);
+    if (name === null) continue;
+    if (name.includes("/") || LOWER_CASE.test(name)) return false;
+  }
+  return true;
 }
 
 export function assertNotePath(value: unknown, field = "note_revision.notePath"): string {
   if (!isCanonicalNotePath(value)) {
     throw new LedgerValidationError(
-      `${field} must be a canonical relative note path ending in .md (no leading '/', no '.'/'..' segments, no backslash/NUL)`,
+      `${field} must be a canonical relative note path ending in .md (ASCII letters/digits/'._-' segments starting with a letter or digit, no leading '/', upper-case thesis names)`,
       "INVALID_STRING",
       field,
     );
@@ -52,6 +63,7 @@ type NoteRevisionRow = {
   readonly content_sha256: string;
   readonly content?: string;
   readonly summary: string | null;
+  readonly event_kind: NoteRevisionEventKind;
 };
 
 function toMeta(row: NoteRevisionRow): NoteRevisionMeta {
@@ -63,6 +75,7 @@ function toMeta(row: NoteRevisionRow): NoteRevisionMeta {
     source: row.source,
     contentSha256: row.content_sha256,
     summary: row.summary,
+    eventKind: row.event_kind,
   };
 }
 
@@ -70,8 +83,8 @@ function toRecord(row: NoteRevisionRow): NoteRevisionRecord {
   return { ...toMeta(row), content: row.content ?? "" };
 }
 
-const FULL_COLUMNS = "id, note_path, revision, recorded_at, source, content_sha256, content, summary";
-const META_COLUMNS = "id, note_path, revision, recorded_at, source, content_sha256, summary";
+const FULL_COLUMNS = "id, note_path, revision, recorded_at, source, content_sha256, content, summary, event_kind";
+const META_COLUMNS = "id, note_path, revision, recorded_at, source, content_sha256, summary, event_kind";
 
 function assertKnownAt(value: unknown): Instant {
   if (typeof value !== "string") {
@@ -108,7 +121,10 @@ export function readNoteRevision(db: DatabaseSync, notePath: string, revision: n
   return row ? toRecord(row) : null;
 }
 
-/** Bitemporal read: the newest revision whose `recorded_at <= knownAt` (inclusive). */
+/**
+ * Bitemporal read: the newest revision whose `recorded_at <= knownAt` (inclusive). Several revisions may share one
+ * millisecond; the highest revision number among them wins, so a save is visible as soon as it is committed.
+ */
 export function readNoteRevisionAt(db: DatabaseSync, notePath: string, knownAt: Instant): NoteRevisionRecord | null {
   const path = assertNotePath(notePath);
   const at = assertKnownAt(knownAt);
@@ -133,4 +149,9 @@ export function readNoteRevisionPaths(db: DatabaseSync): string[] {
     note_path: string;
   }>;
   return rows.map((row) => row.note_path);
+}
+
+/** True when the revision says the file no longer exists at its path (deleted or moved to the archive). */
+export function isNoteTombstone(rev: { readonly eventKind: NoteRevisionEventKind }): boolean {
+  return rev.eventKind !== "upsert";
 }

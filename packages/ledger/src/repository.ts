@@ -18,6 +18,7 @@ import { migrateLedgerWithRollback, registerActiveLedgerConnection } from "./mai
 import { type MigrateOptions, type MigrateResult, type MigrationBackupMeta, migrateLedger } from "./migrate.js";
 import {
   assertNotePath,
+  NOTE_REVISION_EVENT_KINDS,
   NOTE_REVISION_SOURCES,
   readLatestNoteRevision,
   readNoteRevision,
@@ -188,6 +189,16 @@ function nextMonotonicInstant(latestExisting: string | null): Instant {
   return new Date(nowMs).toISOString() as Instant;
 }
 
+/**
+ * "Now", but never earlier than the latest existing instant. Unlike `nextMonotonicInstant` it never adds a millisecond:
+ * equal instants are allowed where the table orders same-millisecond rows by another key (note_revision.revision).
+ */
+function nowNotBefore(latestExisting: string | null): Instant {
+  const now = new Date(Date.now()).toISOString() as Instant;
+  if (latestExisting !== null && latestExisting > now) return latestExisting as Instant;
+  return now;
+}
+
 function withSavepoint<T>(db: DatabaseSync, name: string, fn: () => T): T {
   db.exec(`SAVEPOINT ${name};`);
   try {
@@ -345,7 +356,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
     "SELECT COALESCE(MAX(revision), 0) AS max_rev, MAX(recorded_at) AS max_rec FROM note_revision WHERE note_path = ?",
   );
   const stmtInsertNoteRevision = db.prepare(
-    "INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, summary, event_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
   );
 
   return {
@@ -959,6 +970,21 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
           "note_revision.summary",
         );
       }
+      const eventKind = input.eventKind ?? "upsert";
+      if (!NOTE_REVISION_EVENT_KINDS.includes(eventKind)) {
+        throw new LedgerValidationError(
+          `note_revision.eventKind must be one of ${NOTE_REVISION_EVENT_KINDS.join(", ")}`,
+          "INVALID_STRING",
+          "note_revision.eventKind",
+        );
+      }
+      if (eventKind !== "upsert" && input.content !== "") {
+        throw new LedgerValidationError(
+          "note_revision.content must be empty for a deleted/archived tombstone",
+          "INVALID_STRING",
+          "note_revision.content",
+        );
+      }
       const content = input.content;
       const contentSha256 = sha256Hex(content);
       return withSavepoint(db, "note_revision_insert", () => {
@@ -967,8 +993,17 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
         const recordedAt =
           input.recordedAt !== undefined
             ? assertInstant(input.recordedAt, "note_revision.recordedAt")
-            : nextMonotonicInstant(head.max_rec);
-        const res = stmtInsertNoteRevision.run(notePath, revision, recordedAt, input.source, contentSha256, content, summary);
+            : nowNotBefore(head.max_rec);
+        const res = stmtInsertNoteRevision.run(
+          notePath,
+          revision,
+          recordedAt,
+          input.source,
+          contentSha256,
+          content,
+          summary,
+          eventKind,
+        );
         return {
           id: toRowId(res.lastInsertRowid),
           notePath,
@@ -978,6 +1013,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
           contentSha256,
           content,
           summary,
+          eventKind,
         };
       });
     },

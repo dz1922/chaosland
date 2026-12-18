@@ -77,22 +77,26 @@ function maskedNumberCheck(col: string): string {
 }
 
 /**
- * Canonical relative note path under `notes/` (04b §1): no leading '/', no '.'/'..'/empty segments,
- * no NUL, no backslash, no control characters, and must end with '.md'.
+ * Canonical relative note path under `notes/` (04b §1). Mirrors `isCanonicalNotePath` in `note-revisions.ts` exactly:
+ * - 4..512 characters, only ASCII letters, digits, '.', '_', '-' and '/' (so no NUL, backslash, control characters,
+ *   spaces or other look-alike characters);
+ * - no leading or trailing '/', no empty segment, every segment starts with a letter or digit (no '.'/'..'/hidden);
+ * - ends with '.md', and the character right before '.md' is a letter or digit (rejects `x .md`, `x-.md`, `.md`);
+ * - thesis names (`theses/<KEY>.md`, `archive/theses/<KEY>.md`) are exactly one level deep and upper-case only, so the
+ *   same thesis can never be stored under two spellings that a case-insensitive disk treats as one file.
  */
 export function notePathCheck(col: string): string {
   return [
     `typeof(${col}) = 'text'`,
     `length(${col}) BETWEEN 4 AND 512`,
     `instr(${col}, char(0)) = 0`,
-    `instr(${col}, char(92)) = 0`,
-    `${col} NOT GLOB '*[' || char(1) || '-' || char(31) || char(127) || ']*'`,
-    `substr(${col}, 1, 1) != '/'`,
-    `substr(${col}, -1, 1) != '/'`,
-    `instr(${col}, '//') = 0`,
-    `${col} NOT GLOB '.*'`,
-    `${col} NOT GLOB '*/.*'`,
-    `${col} GLOB '*?.md'`,
+    `${col} NOT GLOB '*[^-A-Za-z0-9._/]*'`,
+    `${col} NOT GLOB '[^A-Za-z0-9]*'`,
+    `${col} NOT GLOB '*/[^A-Za-z0-9]*'`,
+    `${col} NOT GLOB '*/'`,
+    `${col} GLOB '*[A-Za-z0-9].md'`,
+    `(${col} NOT GLOB 'theses/*' OR (${col} NOT GLOB 'theses/*/*' AND substr(${col}, 8, length(${col}) - 10) NOT GLOB '*[a-z]*'))`,
+    `(${col} NOT GLOB 'archive/theses/*' OR (${col} NOT GLOB 'archive/theses/*/*' AND substr(${col}, 16, length(${col}) - 18) NOT GLOB '*[a-z]*'))`,
   ].join(" AND ");
 }
 
@@ -1028,7 +1032,8 @@ CREATE INDEX idx_price_fetch_at ON price_fetch (at DESC);
 
 const MIGRATION_V3_NOTE_REVISIONS_SQL = `
 -- v3: note_revision (04b §3 / 04 §8-Q): history of the user's own notes ("持仓逻辑" 的历史版本), 3-layer append-only.
--- An empty content revision is a tombstone: the note file no longer exists at that path (archived or removed).
+-- event_kind says what happened at that path: 'upsert' = the file exists with exactly this content (an empty file is an
+-- 'upsert' with content ''), 'deleted' / 'archived' = the file no longer exists there (tombstone, content must be '').
 CREATE TABLE note_revision (
   id INTEGER PRIMARY KEY,
   note_path TEXT NOT NULL CHECK (${notePathCheck("note_path")}),
@@ -1040,7 +1045,9 @@ CREATE TABLE note_revision (
   ),
   content TEXT NOT NULL CHECK (typeof(content) = 'text'),
   summary TEXT CHECK (summary IS NULL OR (typeof(summary) = 'text' AND instr(summary, char(0)) = 0)),
-  UNIQUE (note_path, revision)
+  event_kind TEXT NOT NULL DEFAULT 'upsert' CHECK (event_kind IN ('upsert', 'deleted', 'archived')),
+  UNIQUE (note_path, revision),
+  CHECK (event_kind = 'upsert' OR content = '')
 );
 
 CREATE TRIGGER note_revision_no_update
@@ -1083,10 +1090,11 @@ BEGIN
   SELECT RAISE(ABORT, 'note_revision: revision must be exactly previous max + 1 for this note_path');
 END;
 
+-- Same-millisecond revisions are allowed (equal recorded_at); their order is fixed by revision = previous + 1.
 CREATE TRIGGER note_revision_monotonic_recorded_at
   BEFORE INSERT ON note_revision
-  WHEN EXISTS (
-    SELECT 1 FROM note_revision WHERE note_path = NEW.note_path AND recorded_at > NEW.recorded_at
+  WHEN NEW.recorded_at < (
+    SELECT recorded_at FROM note_revision WHERE note_path = NEW.note_path ORDER BY revision DESC LIMIT 1
   )
 BEGIN
   SELECT RAISE(ABORT, 'note_revision: recorded_at must not go backwards for this note_path');

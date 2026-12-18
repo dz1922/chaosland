@@ -188,7 +188,7 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   {
     id: "V13",
     description:
-      "AI 不能直接改持仓逻辑（只读工具 + note_propose 只出建议、拒绝零变化/确认恰好 1 个版本、真实 SIGKILL 强杀历史零丢失、外部编辑自检、双时态还原与全文搜索）",
+      "AI 不能直接改持仓逻辑（只读工具 + note_propose 只出建议且守本轮 knownAt、拒绝零变化/确认恰好 1 个版本、建议过期与外部编辑不被覆盖、保存与归档真实 SIGKILL 强杀历史零丢失、外部编辑/清空/大小写改名自检、同毫秒双时态还原、只读零写盘全文搜索）",
     location: "CI",
     expectedModules: ["packages/cognition/test/v13-cognition-notes.test.ts"],
     requiredTests: [
@@ -198,6 +198,14 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
       "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > searches Chinese and English with FTS5 trigram, falls back to a line scan for 1–2 character queries, and rebuilds the index after deletion",
       "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > reminds about due review_by dates for holding theses only, in plain language, and keeps exited/archived theses out",
       "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > rejects path traversal, absolute/hidden paths and symlink escapes at every entry point",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > archives as one recoverable move: real SIGKILLs at every archive step converge to exactly one archived file and complete history",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > expires suggestions after their lifetime and never silently overwrites an outside edit made before or during confirmation",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > note_propose only sees what was saved up to the turn's knownAt, and such a suggestion is refused once newer content exists",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > notes_search never writes: read-only folders, a missing, stale, damaged or redirected index and a writer holding the index lock all fall back to a line scan",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > matches note files by their exact name on case-insensitive disks: a case-only outside rename is put back and recorded the same way for reading, the startup check and search",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > records an emptied (0-byte) file as an empty version, never as a deletion, and only a missing file as a removal",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > keeps two saves within the same millisecond at the real time and makes the second one visible immediately",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > parses inline lists with '#' inside quotes, explains format problems in plain language, and refuses to write an unreadable header",
     ],
     matchModule: (id) => id === "packages/cognition/test/v13-cognition-notes.test.ts",
   },

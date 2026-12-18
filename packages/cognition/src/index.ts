@@ -2,6 +2,7 @@ export { type DiffLine, diffLines, type LineDiffSummary, summarizeDiff } from ".
 export { CognitionError, type CognitionErrorCode } from "./errors.js";
 export {
   archivedThesisPath,
+  canonicalCaseOf,
   canonicalInstrument,
   INDEX_DIR_NAME,
   instrumentFromPath,
@@ -10,6 +11,8 @@ export {
   type NoteKind,
   normalizeNotePath,
   noteKind,
+  type PhysicalLookup,
+  physicalLookup,
   resolveNoteFile,
   STATE_DIR_NAME,
   thesisPath,
@@ -19,6 +22,7 @@ export {
   type CreateProposalInput,
   createNoteProposal,
   createProposalApprovals,
+  DEFAULT_PROPOSAL_TTL_MS,
   type FrontmatterPatchSet,
   type NotePatch,
   type NoteProposal,
@@ -27,16 +31,20 @@ export {
   parseNotePatch,
 } from "./proposals.js";
 export { type ListDueReviewsInput, listDueReviews, type ReviewReminder, type ReviewReminderState } from "./review.js";
-export { collectLiveNotes, type LiveNote, listNoteFilesOnDisk } from "./scan.js";
+export { type CaseVariant, collectLiveNotes, type LiveNote, listCaseVariantsOnDisk, listNoteFilesOnDisk } from "./scan.js";
 export {
+  type NoteSearchFallback,
   type NoteSearchHit,
   type NoteSearchOptions,
   type NoteSearchResult,
   NotesSearchIndex,
   type NotesSearchIndexOptions,
+  NotesSearchIndexWriter,
   SEARCH_INDEX_FILE_NAME,
 } from "./search.js";
 export {
+  type ArchiveStep,
+  type CaseFix,
   type NoteDiff,
   type NoteRevisionLookup,
   NoteStore,

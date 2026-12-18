@@ -67,6 +67,14 @@ const V13_REQUIRED_TESTS = [
   "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > searches Chinese and English with FTS5 trigram, falls back to a line scan for 1–2 character queries, and rebuilds the index after deletion",
   "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > reminds about due review_by dates for holding theses only, in plain language, and keeps exited/archived theses out",
   "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > rejects path traversal, absolute/hidden paths and symlink escapes at every entry point",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > archives as one recoverable move: real SIGKILLs at every archive step converge to exactly one archived file and complete history",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > expires suggestions after their lifetime and never silently overwrites an outside edit made before or during confirmation",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > note_propose only sees what was saved up to the turn's knownAt, and such a suggestion is refused once newer content exists",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > notes_search never writes: read-only folders, a missing, stale, damaged or redirected index and a writer holding the index lock all fall back to a line scan",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > matches note files by their exact name on case-insensitive disks: a case-only outside rename is put back and recorded the same way for reading, the startup check and search",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > records an emptied (0-byte) file as an empty version, never as a deletion, and only a missing file as a removal",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > keeps two saves within the same millisecond at the real time and makes the second one visible immediately",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > parses inline lists with '#' inside quotes, explains format problems in plain language, and refuses to write an unreadable header",
 ] as const;
 
 const V14_REQUIRED_TESTS = [

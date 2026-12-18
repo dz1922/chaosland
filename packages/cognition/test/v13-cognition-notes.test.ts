@@ -1,11 +1,14 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import {
+  chmodSync,
   type Dirent,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -13,18 +16,21 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { type Instant, parseInstant } from "@chaosland/kernel";
 import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter, sha256Hex } from "@chaosland/ledger";
 import type { McpToolCallContext, McpToolCallResult, McpToolDefinition } from "@chaosland/mcp";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  type ArchiveStep,
   COGNITION_TOOL_NAMES,
   CognitionError,
   createCognitionMcpTools,
   createProposalApprovals,
+  listCaseVariantsOnDisk,
   listDueReviews,
+  listNoteFilesOnDisk,
   NoteStore,
   NotesSearchIndex,
   normalizeNotePath,
@@ -32,8 +38,12 @@ import {
   ProposalStore,
   parseNoteUri,
   parseThesis,
+  physicalLookup,
   resolveNoteFile,
   type SaveStep,
+  serializeField,
+  serializeThesis,
+  type ThesisFrontmatter,
   thesisPath,
 } from "../src/index.js";
 
@@ -266,7 +276,7 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
   it("exposes only read-only tools; note_propose writes nothing, rejection changes nothing, confirmation appends exactly one revision, and stale baseRevision is refused", async () => {
     const env = await setup();
     const { store, tools, reader, notesDir } = env;
-    const approvals = createProposalApprovals({ store, proposals: env.proposals });
+    const approvals = createProposalApprovals({ store, proposals: env.proposals, now: env.now });
 
     // 1. Tool list: exactly three tools, none of them a write tool, all flagged read-only / non-destructive.
     expect(tools.map((t) => t.name)).toEqual([...COGNITION_TOOL_NAMES]);
@@ -566,7 +576,7 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
       ["theses/NVDA.md", 3, "external_edit"],
       ["theses/TSLA.md", 2, "external_edit"],
     ]);
-    expect(restarted.latest("theses/TSLA.md")?.content).toBe(""); // removal recorded, earlier text kept in history
+    expect(restarted.latest("theses/TSLA.md")).toMatchObject({ content: "", eventKind: "deleted" }); // removal recorded, earlier text kept in history
     expect(restarted.revisionAt("theses/TSLA.md", { revision: 1 })?.content).toContain("instrument: TSLA");
     expect(report.ignoredFiles).toEqual(["theses/readme.txt"]);
     // Running the check again is a no-op.
@@ -696,14 +706,21 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
       "archive/theses/XOM.md",
     ]);
 
-    // Delete the index file → rebuilt transparently from the notes; corrupt it → also rebuilt.
-    search.close();
+    // The AI-side search never writes: a deleted index is not recreated by searching (line scan, same results);
+    // the host rebuilds it. A damaged index is left as it is by searching and replaced by the host.
     rmSync(join(notesDir, ".index"), { recursive: true, force: true });
-    expect(search.search("数据中心营收").hits.map((h) => h.noteUri)).toEqual(["note://theses/NVDA.md@1#L7"]);
-    search.close();
+    const noIndex = search.search("数据中心营收");
+    expect([noIndex.mode, noIndex.fallback]).toEqual(["scan", "index_missing"]);
+    expect(noIndex.hits.map((h) => h.noteUri)).toEqual(["note://theses/NVDA.md@1#L7"]);
+    expect(existsSync(join(notesDir, ".index"))).toBe(false);
+    expect(store.refreshSearchIndex().indexedNotes).toBe(3);
+    expect(search.search("数据中心营收").mode).toBe("index");
     writeFileSync(join(notesDir, ".index", "notes-search.sqlite"), "garbage, not a database");
-    expect(search.search("revenue").hits).toHaveLength(2);
-    expect(search.rebuild()).toBe(3);
+    const damaged = search.search("revenue");
+    expect([damaged.mode, damaged.fallback, damaged.hits.length]).toEqual(["scan", "index_unavailable", 2]);
+    expect(readFileSync(join(notesDir, ".index", "notes-search.sqlite"), "utf8")).toBe("garbage, not a database");
+    expect(store.refreshSearchIndex({ rebuild: true }).indexedNotes).toBe(3);
+    expect(search.search("revenue").mode).toBe("index");
 
     // Index follows new revisions; knownAt searches the history and cites the old revision.
     store.save({
@@ -765,7 +782,8 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     const parsed = parseThesis(archived);
     expect(parsed.ok && parsed.value.frontmatter.status).toBe("exited");
     expect(existsSync(join(notesDir, "theses", "HHH.md"))).toBe(false);
-    expect(store.history("theses/HHH.md").map((h) => h.contentSha256 === sha256Hex(""))).toEqual([false, true]);
+    expect(store.history("theses/HHH.md").map((h) => h.eventKind)).toEqual(["upsert", "archived"]);
+    expect(store.history("archive/theses/HHH.md").map((h) => h.eventKind)).toEqual(["upsert"]);
     const got = await call(tools, "thesis_get", { instrument: "HHH" });
     expect(got.body).toMatchObject({ found: true, archived: true, status: "exited", notePath: "archive/theses/HHH.md" });
     expect(String(got.body.notice)).not.toMatch(TECH_WORDS);
@@ -820,5 +838,536 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     expect(store.startupCheck().recorded).toEqual([]);
     expect(noteRows(ledger.db)).toEqual([]);
     expect(readFileSync(join(outside, "secret.md"), "utf8")).toBe("outside secret");
+  });
+
+  it("archives as one recoverable move: real SIGKILLs at every archive step converge to exactly one archived file and complete history", async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, "ledger.db");
+    const notesDir = join(dir, "notes");
+    const plan: Array<[ArchiveStep, string]> = [
+      ["archive-after-intent", "XOM"],
+      // archived copy written, original not yet removed
+      ["archive-after-write", "CVX"],
+      // original removed, history not yet written
+      ["archive-after-unlink", "BP"],
+      ["archive-after-revision", "SHEL"],
+    ];
+    for (const [step, instrument] of plan) {
+      const res = await runChild({ mode: "archive", dbPath, notesDir, instrument, crashArchiveStep: step });
+      expect(res.signal, `${step}: child must die by SIGKILL (${res.stderr})`).toBe("SIGKILL");
+      expect(res.stdout, step).toContain("SAVED");
+      expect(res.stdout, step).not.toContain("ARCHIVED");
+      const fromFile = join(notesDir, "theses", `${instrument}.md`);
+      const toFile = join(notesDir, "archive", "theses", `${instrument}.md`);
+      // The kill really happened in the middle of the move.
+      if (step === "archive-after-intent") expect([existsSync(fromFile), existsSync(toFile)], step).toEqual([true, false]);
+      if (step === "archive-after-write") expect([existsSync(fromFile), existsSync(toFile)], step).toEqual([true, true]);
+      if (step === "archive-after-unlink") expect([existsSync(fromFile), existsSync(toFile)], step).toEqual([false, true]);
+      expect(
+        readdirSync(join(notesDir, ".state", "pending")).filter((n) => n.endsWith(".json")),
+        `${step}: durable move marker`,
+      ).toHaveLength(1);
+
+      const ledger = await openLedgerWriter(dbPath);
+      try {
+        expect(integrityOk(ledger.db), `${step}: integrity_check`).toBe(true);
+        const store = new NoteStore({ notesDir, ledger });
+        const report = store.startupCheck();
+        expect(report.recoveredArchives, step).toEqual([
+          { fromPath: `theses/${instrument}.md`, toPath: `archive/theses/${instrument}.md` },
+        ]);
+        // Never both, never neither.
+        expect([existsSync(fromFile), existsSync(toFile)], step).toEqual([false, true]);
+        const archivedText = readFileSync(toFile, "utf8");
+        const parsed = parseThesis(archivedText);
+        expect(parsed.ok && parsed.value.frontmatter.status, step).toBe("exited");
+        const fromHistory = store.history(`theses/${instrument}.md`);
+        const toHistory = store.history(`archive/theses/${instrument}.md`);
+        expect(
+          fromHistory.map((h) => [h.revision, h.eventKind, h.source]),
+          step,
+        ).toEqual([
+          [1, "upsert", "user"],
+          [2, "archived", "user"],
+        ]);
+        expect(
+          toHistory.map((h) => [h.revision, h.eventKind, h.source]),
+          step,
+        ).toEqual([[1, "upsert", "user"]]);
+        expect(toHistory[0]?.contentSha256).toBe(sha256Hex(archivedText));
+        // Both records of the move share one instant: any known-at read sees all of it or none of it.
+        expect(fromHistory[1]?.recordedAt).toBe(toHistory[0]?.recordedAt);
+        expect(findTempFiles(notesDir), step).toEqual([]);
+        expect(readdirSync(join(notesDir, ".state", "pending")), step).toEqual([]);
+        // Converged: running the check again changes nothing.
+        const again = store.startupCheck();
+        expect([again.recorded, again.recoveredArchives], step).toEqual([[], []]);
+      } finally {
+        ledger.close();
+      }
+    }
+  }, 120_000);
+
+  it("expires suggestions after their lifetime and never silently overwrites an outside edit made before or during confirmation", async () => {
+    const env = await setup();
+    const { notesDir } = env;
+    let clockMs = Date.parse("2026-12-01T00:00:00.000Z");
+    const clock = () => new Date(clockMs).toISOString() as Instant;
+    const tools = createCognitionMcpTools({
+      db: env.reader,
+      search: env.search,
+      proposals: env.proposals,
+      now: clock,
+      proposalTtlMs: 10 * 60_000,
+    });
+    const approvals = createProposalApprovals({ store: env.store, proposals: env.proposals, now: clock });
+    const nvda = thesisPath("NVDA");
+    const file = join(notesDir, "theses", "NVDA.md");
+    env.store.save({ notePath: nvda, content: thesisText({ instrument: "NVDA" }), source: "user" });
+    const propose = async (set: Record<string, unknown>) => {
+      const res = await call(tools, "note_propose", { path: nvda, patch: { kind: "frontmatter", set } });
+      expect(res.isError, JSON.stringify(res.body)).toBe(false);
+      return String(res.body.proposalId);
+    };
+
+    // 1. Lifetime: refused after it, nothing written; expired ones leave the pending list.
+    const p1 = await call(tools, "note_propose", { path: nvda, patch: { kind: "frontmatter", set: { status: "watching" } } });
+    expect(p1.body).toMatchObject({ expiresAt: "2026-12-01T00:10:00.000Z", persisted: false });
+    clockMs += 10 * 60_000 + 1;
+    const rows = noteRows(env.ledger.db);
+    const fileBefore = readFileSync(file, "utf8");
+    expect(() => approvals.confirmProposal(String(p1.body.proposalId))).toThrow(
+      expect.objectContaining({ code: "PROPOSAL_EXPIRED" }),
+    );
+    expect(noteRows(env.ledger.db)).toEqual(rows);
+    expect(readFileSync(file, "utf8")).toBe(fileBefore);
+    await propose({ status: "watching" });
+    clockMs += 11 * 60_000;
+    expect(approvals.pending()).toEqual([]);
+    const p3 = await propose({ status: "watching" });
+    clockMs += 9 * 60_000;
+    expect(approvals.confirmProposal(p3).revision).toMatchObject({ revision: 2, source: "proposal_accepted" });
+
+    // 2. Outside edit after the suggestion, before confirmation: kept as its own version, suggestion refused.
+    const p4 = await propose({ review_by: null });
+    const outside1 = `${readFileSync(file, "utf8")}在别的编辑器里加了一行。\n`;
+    writeFileSync(file, outside1);
+    expect(() => approvals.confirmProposal(p4)).toThrow(expect.objectContaining({ code: "STALE_BASE_REVISION" }));
+    expect(readFileSync(file, "utf8")).toBe(outside1);
+    expect(env.store.latest(nvda)).toMatchObject({ revision: 3, source: "external_edit", content: outside1 });
+
+    // 3. Outside edit landing inside the confirmation window, right before the file would be replaced.
+    const outside2 = `${outside1}确认的一瞬间又改了一行。\n`;
+    let armed = false;
+    const raceStore = new NoteStore({
+      notesDir,
+      ledger: env.ledger,
+      now: clock,
+      onSaveStep: (step) => {
+        if (step === "after-intent" && armed) {
+          armed = false;
+          writeFileSync(file, outside2);
+        }
+      },
+    });
+    const raceApprovals = createProposalApprovals({ store: raceStore, proposals: env.proposals, now: clock });
+    const p5 = await propose({ since: "2026-04-01" });
+    armed = true;
+    expect(() => raceApprovals.confirmProposal(p5)).toThrow(expect.objectContaining({ code: "STALE_BASE_REVISION" }));
+    expect(armed).toBe(false);
+    expect(readFileSync(file, "utf8")).toBe(outside2);
+    expect(env.store.latest(nvda)).toMatchObject({ revision: 4, source: "external_edit", content: outside2 });
+    expect(findTempFiles(notesDir)).toEqual([]);
+    expect(readdirSync(join(notesDir, ".state", "pending"))).toEqual([]);
+
+    // A fresh suggestion based on the kept text goes through and keeps the outside lines.
+    const p6 = await propose({ since: "2026-04-01" });
+    expect(raceApprovals.confirmProposal(p6).revision).toMatchObject({ revision: 5, source: "proposal_accepted" });
+    expect(readFileSync(file, "utf8")).toContain("确认的一瞬间又改了一行。");
+  });
+
+  it("note_propose only sees what was saved up to the turn's knownAt, and such a suggestion is refused once newer content exists", async () => {
+    const env = await setup();
+    const { store, tools, notesDir } = env;
+    const nvda = thesisPath("NVDA");
+    const file = join(notesDir, "theses", "NVDA.md");
+    const approvals = createProposalApprovals({ store, proposals: env.proposals, now: env.now });
+    env.setClock("2026-12-01T00:00:00.000Z");
+    const v1 = thesisText({ instrument: "NVDA", why: "第一版的理由。" });
+    store.save({ notePath: nvda, content: v1, source: "user" });
+    env.setClock("2026-12-05T00:00:00.000Z");
+    const v2 = thesisText({ instrument: "NVDA", why: "第二版：之后才写下的新理由。" });
+    store.save({ notePath: nvda, content: v2, source: "user" });
+    env.setClock("2026-12-05T00:00:00.000Z");
+    store.save({ notePath: thesisPath("AAPL"), content: thesisText({ instrument: "AAPL" }), source: "user" });
+
+    const patch = { kind: "section", heading: "什么情况下卖", content: "跌破关键假设就卖。" };
+    const past = await call(tools, "note_propose", { path: nvda, patch }, ctx("2026-12-02T00:00:00.000Z"));
+    expect(past.isError).toBe(false);
+    expect(past.body).toMatchObject({ baseRevision: 1, knownAt: "2026-12-02T00:00:00.000Z", before: v1 });
+    expect(JSON.stringify(past.body)).not.toContain("之后才写下的新理由");
+    expect(String(past.body.after)).toContain("第一版的理由。");
+    // A thesis created after the cut-off does not exist for that turn.
+    const createPast = await call(
+      tools,
+      "note_propose",
+      {
+        path: thesisPath("AAPL"),
+        patch: { kind: "create", frontmatter: { status: "watching", since: "2026-12-01" }, body: "## 为什么关注\n还没想好。\n" },
+      },
+      ctx("2026-12-02T00:00:00.000Z"),
+    );
+    expect(createPast.body).toMatchObject({ baseRevision: 0, before: null });
+
+    const rows = noteRows(env.ledger.db);
+    for (const id of [past.body.proposalId, createPast.body.proposalId]) {
+      expect(() => approvals.confirmProposal(String(id))).toThrow(expect.objectContaining({ code: "STALE_BASE_REVISION" }));
+    }
+    expect(noteRows(env.ledger.db)).toEqual(rows);
+    expect(readFileSync(file, "utf8")).toBe(v2);
+
+    // With a cut-off after the latest save the suggestion uses it and can be confirmed.
+    const now = await call(tools, "note_propose", { path: nvda, patch }, ctx("2026-12-06T00:00:00.000Z"));
+    expect(now.body).toMatchObject({ baseRevision: 2, before: v2 });
+    expect(approvals.confirmProposal(String(now.body.proposalId)).revision.revision).toBe(3);
+  });
+
+  it("notes_search never writes: read-only folders, a missing, stale, damaged or redirected index and a writer holding the index lock all fall back to a line scan", async () => {
+    const env = await setup();
+    const { store, tools, notesDir } = env;
+    const indexDir = join(notesDir, ".index");
+    const indexFile = join(indexDir, "notes-search.sqlite");
+    store.save({ notePath: thesisPath("NVDA"), content: thesisText({ instrument: "NVDA" }), source: "user" });
+    store.save({
+      notePath: thesisPath("AAPL"),
+      content: thesisText({ instrument: "AAPL", falsifiers: ["服务业务增速低于 5%"] }),
+      source: "user",
+    });
+    const search = async (query: string) => {
+      const res = await call(tools, "notes_search", { query });
+      expect(res.isError, JSON.stringify(res.body)).toBe(false);
+      const hits = res.body.hits as unknown as Array<{ noteUri: string }>;
+      return { mode: res.body.mode, fallback: res.body.fallback, uris: hits.map((h) => h.noteUri) };
+    };
+    const zeroWrites = async (label: string, query: string, expected: { mode: string; fallback: unknown; uris: string[] }) => {
+      const before = treeSnapshot(notesDir);
+      expect(await search(query), label).toEqual(expected);
+      expect(treeSnapshot(notesDir), `${label}: nothing written`).toEqual(before);
+    };
+    const nvdaHit = ["note://theses/NVDA.md@1#L7"];
+    await zeroWrites("fresh index", "数据中心营收", { mode: "index", fallback: null, uris: nvdaHit });
+    await zeroWrites("short query", "营收", { mode: "scan", fallback: "short_query", uris: nvdaHit });
+
+    // A writer holds an exclusive lock on the index.
+    const locker = new DatabaseSync(indexFile);
+    locker.exec("BEGIN EXCLUSIVE;");
+    try {
+      await zeroWrites("locked index", "数据中心营收", { mode: "scan", fallback: "index_unavailable", uris: nvdaHit });
+    } finally {
+      locker.exec("ROLLBACK;");
+      locker.close();
+    }
+
+    // The index is behind: a host that does not maintain it saved a newer version.
+    const quiet = new NoteStore({ notesDir, ledger: env.ledger, now: env.now, maintainSearchIndex: false });
+    quiet.save({
+      notePath: thesisPath("NVDA"),
+      content: thesisText({ instrument: "NVDA", falsifiers: ["数据中心营收连续三季同比下滑"] }),
+      source: "user",
+    });
+    await zeroWrites("stale index", "数据中心营收", {
+      mode: "scan",
+      fallback: "index_stale",
+      uris: ["note://theses/NVDA.md@2#L7"],
+    });
+
+    // Damaged index file: left exactly as it is.
+    store.refreshSearchIndex();
+    writeFileSync(indexFile, "garbage, not a database");
+    await zeroWrites("damaged index", "数据中心营收", {
+      mode: "scan",
+      fallback: "index_unavailable",
+      uris: ["note://theses/NVDA.md@2#L7"],
+    });
+
+    // The index folder points outside notes/: never followed by the search, replaced by a real folder by the host.
+    rmSync(indexDir, { recursive: true, force: true });
+    const outside = join(env.dir, "outside-index");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "notes-search.sqlite"), "outside");
+    symlinkSync(outside, indexDir);
+    await zeroWrites("redirected index", "数据中心营收", {
+      mode: "scan",
+      fallback: "index_unavailable",
+      uris: ["note://theses/NVDA.md@2#L7"],
+    });
+    store.refreshSearchIndex();
+    expect([lstatSync(indexDir).isSymbolicLink(), lstatSync(indexDir).isDirectory()]).toEqual([false, true]);
+    expect(readdirSync(outside)).toEqual(["notes-search.sqlite"]);
+    expect(readFileSync(join(outside, "notes-search.sqlite"), "utf8")).toBe("outside");
+
+    // Read-only folders, no index at all: still works, creates nothing.
+    rmSync(indexDir, { recursive: true, force: true });
+    cleanups.push(() => {
+      chmodSync(notesDir, 0o700);
+      chmodSync(join(notesDir, "theses"), 0o700);
+      if (existsSync(indexDir)) chmodSync(indexDir, 0o700);
+    });
+    chmodSync(join(notesDir, "theses"), 0o500);
+    chmodSync(notesDir, 0o500);
+    await zeroWrites("read-only folders", "数据中心营收", {
+      mode: "scan",
+      fallback: "index_missing",
+      uris: ["note://theses/NVDA.md@2#L7"],
+    });
+    expect(existsSync(indexDir)).toBe(false);
+
+    // Read-only folders with a fresh index: used read-only.
+    chmodSync(notesDir, 0o700);
+    store.refreshSearchIndex();
+    chmodSync(indexFile, 0o400);
+    chmodSync(indexDir, 0o500);
+    chmodSync(notesDir, 0o500);
+    await zeroWrites("read-only index", "数据中心营收", {
+      mode: "index",
+      fallback: null,
+      uris: ["note://theses/NVDA.md@2#L7"],
+    });
+  });
+
+  it("matches note files by their exact name on case-insensitive disks: a case-only outside rename is put back and recorded the same way for reading, the startup check and search", async () => {
+    const env = await setup();
+    const { notesDir, tools } = env;
+    const caseInsensitive = existsSync(join(env.dir, "NOTES"));
+    const nvda = thesisPath("NVDA");
+    const thesesDir = join(notesDir, "theses");
+    const c1 = thesisText({ instrument: "NVDA" });
+    env.store.save({ notePath: nvda, content: c1, source: "user" });
+
+    // Renamed outside the app, only the case differs: never read as the managed note.
+    renameSync(join(thesesDir, "NVDA.md"), join(thesesDir, "nvda.md"));
+    expect(readdirSync(thesesDir)).toEqual(["nvda.md"]);
+    expect(listNoteFilesOnDisk(notesDir)).toEqual([]);
+    expect(listCaseVariantsOnDisk(notesDir)).toEqual([{ found: "theses/nvda.md", expected: nvda }]);
+    expect(physicalLookup(notesDir, nvda)).toEqual({ status: "variant", index: 1, variants: ["nvda.md"] });
+    expect(env.store.exists(nvda)).toBe(false);
+
+    // Startup check: put back under the managed name; the content change is an outside edit, not a removal.
+    const c2 = thesisText({ instrument: "NVDA", why: "改名的同时也改了内容。" });
+    writeFileSync(join(thesesDir, "nvda.md"), c2);
+    const store = new NoteStore({ notesDir, ledger: env.ledger, now: env.now });
+    const report = store.startupCheck();
+    expect(report.caseFixes).toEqual([{ from: "theses/nvda.md", to: nvda }]);
+    expect(report.caseConflicts).toEqual([]);
+    expect(readdirSync(thesesDir)).toEqual(["NVDA.md"]);
+    expect(report.recorded.map((r) => [r.notePath, r.revision, r.source, r.eventKind])).toEqual([
+      [nvda, 2, "external_edit", "upsert"],
+    ]);
+
+    // Single read: renamed again, the read puts it back and answers exactly like the startup check and search.
+    renameSync(join(thesesDir, "NVDA.md"), join(thesesDir, "Nvda.md"));
+    const current = store.readCurrent(nvda);
+    expect(current).toMatchObject({ content: c2, revision: { revision: 2 } });
+    expect(readdirSync(thesesDir)).toEqual(["NVDA.md"]);
+    expect(store.history(nvda).map((h) => h.eventKind)).toEqual(["upsert", "upsert"]);
+    const found = await call(tools, "notes_search", { query: "改名的同时" });
+    expect((found.body.hits as unknown as Array<{ noteUri: string }>).map((h) => h.noteUri)).toEqual([
+      "note://theses/NVDA.md@2#L11",
+    ]);
+
+    // A case-only rename that cannot be put back (read-only folder): reported, never read as the note, never
+    // mistaken for a removal, and a single read refuses instead of answering from the wrong file.
+    renameSync(join(thesesDir, "NVDA.md"), join(thesesDir, "nvda.md"));
+    cleanups.push(() => chmodSync(thesesDir, 0o700));
+    chmodSync(thesesDir, 0o500);
+    const stuck = store.startupCheck();
+    expect(stuck.caseFixes).toEqual([]);
+    expect(stuck.caseConflicts).toEqual([{ found: "theses/nvda.md", expected: nvda }]);
+    expect(stuck.recorded).toEqual([]);
+    expect(() => store.readCurrent(nvda)).toThrow(expect.objectContaining({ code: "NAME_CONFLICT" }));
+    expect(() => store.save({ notePath: nvda, content: c1, source: "user" })).toThrow(
+      expect.objectContaining({ code: "NAME_CONFLICT" }),
+    );
+    expect(store.history(nvda)).toHaveLength(2);
+    chmodSync(thesesDir, 0o700);
+    expect(store.startupCheck().caseFixes).toEqual([{ from: "theses/nvda.md", to: nvda }]);
+
+    // A folder renamed only by case is put back too.
+    renameSync(thesesDir, join(notesDir, "Theses"));
+    const folderReport = store.startupCheck();
+    expect(folderReport.caseFixes).toEqual([{ from: "Theses", to: "theses" }]);
+    expect(folderReport.recorded).toEqual([]);
+    expect(readdirSync(notesDir).filter((n) => !n.startsWith("."))).toEqual(["theses"]);
+
+    if (!caseInsensitive) {
+      // Both spellings side by side (only possible on a case-sensitive disk): reported, nothing renamed or overwritten.
+      writeFileSync(join(thesesDir, "nvda.md"), "另一份文件");
+      const conflict = store.startupCheck();
+      expect(conflict.caseConflicts).toEqual([{ found: "theses/nvda.md", expected: nvda }]);
+      expect(readFileSync(join(thesesDir, "nvda.md"), "utf8")).toBe("另一份文件");
+      expect(readFileSync(join(thesesDir, "NVDA.md"), "utf8")).toBe(c2);
+    }
+  });
+
+  it("records an emptied (0-byte) file as an empty version, never as a deletion, and only a missing file as a removal", async () => {
+    const env = await setup();
+    const { store, tools, notesDir } = env;
+    const nvda = thesisPath("NVDA");
+    const file = join(notesDir, "theses", "NVDA.md");
+    store.save({ notePath: nvda, content: thesisText({ instrument: "NVDA" }), source: "user" });
+
+    writeFileSync(file, "");
+    const emptied = store.startupCheck();
+    expect(emptied.recorded.map((r) => [r.revision, r.source, r.eventKind, r.content])).toEqual([
+      [2, "external_edit", "upsert", ""],
+    ]);
+    expect(store.exists(nvda)).toBe(true);
+    expect(store.readCurrent(nvda)).toMatchObject({ content: "", revision: { revision: 2, eventKind: "upsert" } });
+    const got = await call(tools, "thesis_get", { instrument: "NVDA" });
+    expect(got.body).toMatchObject({ found: true, empty: true, revision: 2 });
+    expect(String(got.body.message)).not.toMatch(TECH_WORDS);
+    expect(store.startupCheck().recorded).toEqual([]);
+
+    rmSync(file);
+    const removed = store.startupCheck();
+    expect(removed.recorded.map((r) => [r.revision, r.eventKind])).toEqual([[3, "deleted"]]);
+    expect((await call(tools, "thesis_get", { instrument: "NVDA" })).body).toMatchObject({ found: false });
+
+    writeFileSync(file, "");
+    expect(store.startupCheck().recorded.map((r) => [r.revision, r.eventKind])).toEqual([[4, "upsert"]]);
+    expect(store.history(nvda).map((h) => h.eventKind)).toEqual(["upsert", "upsert", "deleted", "upsert"]);
+    const dbKinds = env.ledger.db
+      .prepare("SELECT revision, event_kind, length(content) AS len FROM note_revision WHERE note_path = ? ORDER BY revision")
+      .all(nvda);
+    expect(dbKinds).toEqual([
+      { revision: 1, event_kind: "upsert", len: thesisText({ instrument: "NVDA" }).length },
+      { revision: 2, event_kind: "upsert", len: 0 },
+      { revision: 3, event_kind: "deleted", len: 0 },
+      { revision: 4, event_kind: "upsert", len: 0 },
+    ]);
+
+    // An emptied thesis can be filled again through a confirmed suggestion.
+    const approvals = createProposalApprovals({ store, proposals: env.proposals, now: env.now });
+    const refill = await call(tools, "note_propose", {
+      path: nvda,
+      patch: { kind: "create", frontmatter: { status: "holding", since: "2026-12-01" }, body: "## 为什么买\n重新写。\n" },
+    });
+    expect(refill.body).toMatchObject({ baseRevision: 4, before: "" });
+    expect(approvals.confirmProposal(String(refill.body.proposalId)).revision.revision).toBe(5);
+  });
+
+  it("keeps two saves within the same millisecond at the real time and makes the second one visible immediately", async () => {
+    const dir = tempDir();
+    const dbPath = join(dir, "ledger.db");
+    const notesDir = join(dir, "notes");
+    const ledger = await openLedgerWriter(dbPath);
+    const reader = openLedgerReader(dbPath);
+    cleanups.push(() => {
+      reader.close();
+      ledger.close();
+    });
+    const fixed = "2026-12-01T00:00:00.000Z" as Instant;
+    const store = new NoteStore({ notesDir, ledger, now: () => fixed });
+    const nvda = thesisPath("NVDA");
+    const r1 = store.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "第一次。" }), source: "user" });
+    const r2 = store.save({
+      notePath: nvda,
+      content: thesisText({ instrument: "NVDA", why: "同一毫秒的第二次。" }),
+      source: "user",
+    });
+    expect([r1.revision.recordedAt, r2.revision.recordedAt]).toEqual([fixed, fixed]);
+    expect([r1.revision.revision, r2.revision.revision]).toEqual([1, 2]);
+    expect(store.revisionAt(nvda, { knownAt: fixed })?.revision).toBe(2);
+    const tools = createCognitionMcpTools({
+      db: reader,
+      search: new NotesSearchIndex({ notesDir, ledgerDb: reader }),
+      proposals: new ProposalStore(),
+      now: () => fixed,
+    });
+    expect((await call(tools, "thesis_get", { instrument: "NVDA" }, ctx(fixed))).body).toMatchObject({ revision: 2 });
+    const hits = (await call(tools, "notes_search", { query: "同一毫秒" }, ctx(fixed))).body.hits as unknown as Array<{
+      noteUri: string;
+    }>;
+    expect(hits.map((h) => h.noteUri)).toEqual(["note://theses/NVDA.md@2#L11"]);
+
+    // An archive move in the same millisecond: both records share it and the move is visible at once.
+    const moved = store.archiveThesis("NVDA");
+    expect([moved.archived.recordedAt, moved.removed.recordedAt]).toEqual([fixed, fixed]);
+    expect(store.revisionAt(nvda, { knownAt: fixed })?.eventKind).toBe("archived");
+
+    // A clock that steps backwards is clamped to the latest instant, never pushed past it.
+    const behind = new NoteStore({ notesDir, ledger, now: () => "2026-11-30T00:00:00.000Z" as Instant });
+    const r3 = behind.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "时钟回拨。" }), source: "user" });
+    expect(r3.revision.recordedAt).toBe(fixed);
+    const latestInstant = ledger.db.prepare("SELECT MAX(recorded_at) AS m FROM note_revision").get() as { m: string };
+    expect(latestInstant.m).toBe(fixed);
+  });
+
+  it("parses inline lists with '#' inside quotes, explains format problems in plain language, and refuses to write an unreadable header", () => {
+    const header = (falsifiersLine: string, extra: string[] = []) =>
+      [
+        "---",
+        "instrument: NVDA",
+        "status: holding",
+        "since: 2026-03-02",
+        "review_by: null",
+        falsifiersLine,
+        ...extra,
+        "---",
+        "## 为什么买",
+        "x",
+        "",
+      ].join("\n");
+    const ok = parseThesis(header('falsifiers: ["第 #1 条：营收下滑", "PEG > 2 # 不是注释"]  # 这才是注释'));
+    expect(ok.ok && ok.value.frontmatter.falsifiers).toEqual(["第 #1 条：营收下滑", "PEG > 2 # 不是注释"]);
+    const listed = parseThesis(header("falsifiers:", ['  - "A # 1"  # 注释', "  - 'B ''#'' 2'"]));
+    expect(listed.ok && listed.value.frontmatter.falsifiers).toEqual(["A # 1", "B '#' 2"]);
+
+    const FIELD_WORDS = /instrument|review_by|falsifiers|\bsince\b|\bstatus\b/;
+    const broken = [
+      "instrument: NVDA\n",
+      header('falsifiers: ["没有结束的引号]'),
+      header("falsifiers: [1, 2]"),
+      header("falsifiers: []").replace("status: holding", "status: sold"),
+      header("falsifiers: []").replace("since: 2026-03-02", "since: 2026-02-30"),
+      header("falsifiers: []").replace("review_by: null", "review_by: someday"),
+      header("falsifiers: []", ["status: watching"]),
+      header("falsifiers: []", ["  stray indented line"]),
+      header("falsifiers: []").replace("instrument: NVDA\n", ""),
+      "---\ninstrument: NVDA\n",
+    ];
+    for (const text of broken) {
+      const res = parseThesis(text);
+      expect(res.ok, text).toBe(false);
+      if (!res.ok) {
+        expect(res.error.message, text).not.toMatch(TECH_WORDS);
+        expect(res.error.message, text).not.toMatch(FIELD_WORDS);
+      }
+    }
+
+    const fm: ThesisFrontmatter = {
+      instrument: "NVDA",
+      status: "holding",
+      since: "2026-03-02",
+      reviewBy: null,
+      falsifiers: ["正常的一条"],
+    };
+    for (const [key, bad] of [
+      ["falsifiers", { ...fm, falsifiers: ["两行\nstatus: exited"] }],
+      ["falsifiers", { ...fm, falsifiers: ["  "] }],
+      ["status", { ...fm, status: "sold" as unknown as "holding" }],
+      ["since", { ...fm, since: "2026-13-01" }],
+      ["instrument", { ...fm, instrument: "NV DA\nstatus: exited" }],
+    ] as const) {
+      expect(() => serializeField(key, bad), key).toThrow(CognitionError);
+      try {
+        serializeField(key, bad);
+      } catch (error) {
+        expect((error as Error).message).not.toMatch(TECH_WORDS);
+        expect((error as Error).message).not.toMatch(FIELD_WORDS);
+      }
+    }
+    expect(() => serializeThesis(fm, "正文\n---\nstatus: exited\n")).toThrow(CognitionError);
+    expect(parseThesis(serializeThesis(fm, "## 为什么买\n正文\n")).ok).toBe(true);
   });
 });

@@ -15,6 +15,8 @@
  * Only this fixed subset is understood (no general YAML); unknown header keys are preserved verbatim.
  */
 
+import { CognitionError } from "./errors.js";
+
 export type ThesisStatus = "watching" | "holding" | "exited";
 export const THESIS_STATUSES: readonly ThesisStatus[] = ["watching", "holding", "exited"];
 
@@ -94,6 +96,46 @@ function stripComment(text: string): string {
   return (match ? text.slice(0, match.index) : text).trim();
 }
 
+/**
+ * Like `stripComment`, but a '#' inside a double- or single-quoted part (e.g. `["第 #1 条", 'a # b']`) is text,
+ * not the start of a comment. Returns null if a quote is left open.
+ */
+function stripCommentOutsideQuotes(text: string): string | null {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote === '"') {
+      if (ch === "\\") i += 1;
+      else if (ch === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        if (text[i + 1] === "'") i += 1;
+        else quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(text[i - 1] ?? ""))) return text.slice(0, i).trim();
+  }
+  return quote === null ? text.trim() : null;
+}
+
+/** Plain-language names of the header keys, used in messages for ordinary users. */
+const FIELD_LABELS: Readonly<Record<ThesisFieldKey, string>> = {
+  instrument: "证券代码",
+  status: "状态",
+  since: "开始日期",
+  review_by: "复看日期",
+  falsifiers: "证伪条件",
+};
+
+const STATUS_HINT = "状态只能填写 watching（观察中）、holding（持有中）或 exited（已结束）";
+
 type ScalarResult = { readonly ok: true; readonly value: string | null } | { readonly ok: false };
 
 /** Parses a scalar header value: double-quoted (JSON escapes), single-quoted ('' escape), or plain (with `# comment`). */
@@ -172,7 +214,7 @@ function findSections(lines: readonly string[], bodyStartLine: number): ThesisSe
 export function parseThesis(content: string): ThesisParseResult {
   if (typeof content !== "string") return fail("内容不是文字", 1);
   const lines = splitLines(content);
-  if (lines[0]?.trim() !== "---") return fail("开头缺少基本信息区（第一行应为 ---）", 1);
+  if (lines[0]?.trim() !== "---") return fail("开头缺少基本信息：第一行应该只有三个短横线", 1);
   let closing = -1;
   for (let i = 1; i < lines.length; i += 1) {
     if ((lines[i] ?? "").trim() === "---") {
@@ -180,7 +222,7 @@ export function parseThesis(content: string): ThesisParseResult {
       break;
     }
   }
-  if (closing < 0) return fail("基本信息区没有结束标记 ---", lines.length);
+  if (closing < 0) return fail("基本信息没有结束：基本信息之后应有一行只有三个短横线", lines.length);
 
   const fields: Partial<Record<ThesisFieldKey, LineSpan>> = {};
   const values: Partial<Record<Exclude<ThesisFieldKey, "falsifiers">, string | null>> = {};
@@ -197,7 +239,7 @@ export function parseThesis(content: string): ThesisParseResult {
       continue;
     }
     const match = KEY_LINE.exec(line);
-    if (!match || /^\s/.test(line)) return fail(`第 ${lineNo} 行无法识别`, lineNo);
+    if (!match || /^\s/.test(line)) return fail(`第 ${lineNo} 行看不懂，请检查这一行的写法`, lineNo);
     const key = match[1] ?? "";
     const rest = match[2] ?? "";
     // Collect indented continuation lines (list items / comments) that belong to this key.
@@ -220,11 +262,12 @@ export function parseThesis(content: string): ThesisParseResult {
       continue;
     }
     const fieldKey = key as ThesisFieldKey;
-    if (fields[fieldKey]) return fail(`第 ${lineNo} 行重复填写了「${key}」`, lineNo);
+    if (fields[fieldKey]) return fail(`第 ${lineNo} 行重复填写了${FIELD_LABELS[fieldKey]}`, lineNo);
     fields[fieldKey] = span;
 
     if (fieldKey === "falsifiers") {
-      const inline = stripComment(rest);
+      const inline = stripCommentOutsideQuotes(rest);
+      if (inline === null) return fail(`第 ${lineNo} 行的证伪条件少了一个引号`, lineNo);
       if (inline !== "") {
         if (inline === "[]") {
           // explicit empty list
@@ -233,10 +276,10 @@ export function parseThesis(content: string): ThesisParseResult {
           try {
             parsed = JSON.parse(inline);
           } catch {
-            return fail(`第 ${lineNo} 行的证伪条件写法无法识别`, lineNo);
+            return fail(`第 ${lineNo} 行的证伪条件写法看不懂，请写成一行一条`, lineNo);
           }
           if (!Array.isArray(parsed) || !parsed.every((v) => typeof v === "string")) {
-            return fail(`第 ${lineNo} 行的证伪条件写法无法识别`, lineNo);
+            return fail(`第 ${lineNo} 行的证伪条件写法看不懂，请写成一行一条`, lineNo);
           }
           for (const v of parsed as string[]) {
             falsifiers.push(v);
@@ -245,17 +288,17 @@ export function parseThesis(content: string): ThesisParseResult {
         }
         for (let k = i + 1; k <= end; k += 1) {
           const extra = (lines[k] ?? "").trim();
-          if (extra !== "" && !extra.startsWith("#")) return fail(`第 ${k + 1} 行无法识别`, k + 1);
+          if (extra !== "" && !extra.startsWith("#")) return fail(`第 ${k + 1} 行看不懂，请检查这一行的写法`, k + 1);
         }
       } else {
         for (let k = i + 1; k <= end; k += 1) {
           const itemLine = lines[k] ?? "";
           if (itemLine.trim() === "" || itemLine.trim().startsWith("#")) continue;
           const item = LIST_ITEM.exec(itemLine);
-          if (!item) return fail(`第 ${k + 1} 行的证伪条件写法无法识别`, k + 1);
+          if (!item) return fail(`第 ${k + 1} 行的证伪条件写法看不懂，请写成一行一条`, k + 1);
           const scalar = parseScalar(item[1] ?? "");
           if (!scalar.ok || scalar.value === null || scalar.value.trim() === "") {
-            return fail(`第 ${k + 1} 行的证伪条件是空的或写法无法识别`, k + 1);
+            return fail(`第 ${k + 1} 行的证伪条件是空的，或写法看不懂`, k + 1);
           }
           falsifiers.push(scalar.value);
           falsifierLines.push(k + 1);
@@ -264,10 +307,10 @@ export function parseThesis(content: string): ThesisParseResult {
     } else {
       for (let k = i + 1; k <= end; k += 1) {
         const extra = (lines[k] ?? "").trim();
-        if (extra !== "" && !extra.startsWith("#")) return fail(`第 ${k + 1} 行无法识别`, k + 1);
+        if (extra !== "" && !extra.startsWith("#")) return fail(`第 ${k + 1} 行看不懂，请检查这一行的写法`, k + 1);
       }
       const scalar = parseScalar(rest);
-      if (!scalar.ok) return fail(`第 ${lineNo} 行「${key}」的写法无法识别`, lineNo);
+      if (!scalar.ok) return fail(`第 ${lineNo} 行的${FIELD_LABELS[fieldKey]}写法看不懂`, lineNo);
       values[fieldKey] = scalar.value;
     }
     i = end + 1;
@@ -275,19 +318,19 @@ export function parseThesis(content: string): ThesisParseResult {
 
   const instrument = values.instrument;
   if (typeof instrument !== "string" || instrument.trim() === "") {
-    return fail("缺少证券代码（instrument）", fields.instrument?.startLine ?? 1);
+    return fail("缺少证券代码", fields.instrument?.startLine ?? 1);
   }
   const status = values.status;
   if (typeof status !== "string" || !(THESIS_STATUSES as readonly string[]).includes(status)) {
-    return fail("状态只能是 watching、holding 或 exited", fields.status?.startLine ?? 1);
+    return fail(STATUS_HINT, fields.status?.startLine ?? 1);
   }
   const since = values.since;
   if (!isCalendarDate(since)) {
-    return fail("开始日期（since）应为 年-月-日", fields.since?.startLine ?? 1);
+    return fail("开始日期应写成 年-月-日，例如 2026-03-02", fields.since?.startLine ?? 1);
   }
   const reviewBy = values.review_by ?? null;
   if (reviewBy !== null && !isCalendarDate(reviewBy)) {
-    return fail("复看日期（review_by）应为 年-月-日 或留空", fields.review_by?.startLine ?? 1);
+    return fail("复看日期应写成 年-月-日，或者留空", fields.review_by?.startLine ?? 1);
   }
 
   const bodyStartLine = closing + 2;
@@ -318,8 +361,44 @@ function quote(value: string): string {
   return JSON.stringify(value);
 }
 
-/** Canonical header lines for one key. */
+function invalid(message: string): CognitionError {
+  return new CognitionError("INVALID_THESIS", message);
+}
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are exactly what we reject
+const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const INSTRUMENT_TEXT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,30}[A-Za-z0-9])?$/;
+
+/** Checks the value of one header key before it is written, so a save can never produce an unreadable header. */
+function validateField(key: ThesisFieldKey, fm: ThesisFrontmatter): void {
+  switch (key) {
+    case "instrument":
+      if (typeof fm.instrument !== "string" || !INSTRUMENT_TEXT.test(fm.instrument)) throw invalid("证券代码不正确");
+      return;
+    case "status":
+      if (!(THESIS_STATUSES as readonly string[]).includes(fm.status)) throw invalid(STATUS_HINT);
+      return;
+    case "since":
+      if (!isCalendarDate(fm.since)) throw invalid("开始日期应写成 年-月-日，例如 2026-03-02");
+      return;
+    case "review_by":
+      if (fm.reviewBy !== null && !isCalendarDate(fm.reviewBy)) throw invalid("复看日期应写成 年-月-日，或者留空");
+      return;
+    case "falsifiers":
+      if (
+        !Array.isArray(fm.falsifiers) ||
+        fm.falsifiers.length > 50 ||
+        !fm.falsifiers.every((f) => typeof f === "string" && f.trim() !== "" && f.length <= 500 && !CONTROL_CHARS.test(f))
+      ) {
+        throw invalid("每条证伪条件应为不空的一行文字");
+      }
+      return;
+  }
+}
+
+/** Canonical header lines for one key (the value is checked first). */
 export function serializeField(key: ThesisFieldKey, fm: ThesisFrontmatter): string[] {
+  validateField(key, fm);
   switch (key) {
     case "instrument":
       return [`instrument: ${fm.instrument}`];
@@ -335,21 +414,15 @@ export function serializeField(key: ThesisFieldKey, fm: ThesisFrontmatter): stri
 }
 
 export function validateFrontmatter(fm: ThesisFrontmatter): void {
-  if (typeof fm.instrument !== "string" || fm.instrument.trim() === "") throw new TypeError("instrument required");
-  if (!(THESIS_STATUSES as readonly string[]).includes(fm.status)) throw new TypeError("invalid status");
-  if (!isCalendarDate(fm.since)) throw new TypeError("invalid since");
-  if (fm.reviewBy !== null && !isCalendarDate(fm.reviewBy)) throw new TypeError("invalid review_by");
-  if (
-    !Array.isArray(fm.falsifiers) ||
-    !fm.falsifiers.every((f) => typeof f === "string" && f.trim() !== "" && !f.includes("\n"))
-  ) {
-    throw new TypeError("invalid falsifiers");
-  }
+  for (const key of THESIS_FIELD_KEYS) validateField(key, fm);
 }
 
 /** Canonical file content for a thesis. `body` is kept verbatim (a trailing newline is ensured). */
 export function serializeThesis(fm: ThesisFrontmatter, body: string): string {
   validateFrontmatter(fm);
+  if (typeof body !== "string" || body.includes("\u0000") || /^---\s*$/m.test(body)) {
+    throw invalid("正文里不能有只含三个短横线的一行");
+  }
   const header = THESIS_FIELD_KEYS.flatMap((key) => serializeField(key, fm));
   const normalizedBody = body.length === 0 || body.endsWith("\n") ? body : `${body}\n`;
   return `---\n${header.join("\n")}\n---\n${normalizedBody}`;

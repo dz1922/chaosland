@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isCanonicalNotePath } from "@chaosland/ledger";
 import { CognitionError } from "./errors.js";
@@ -153,4 +153,75 @@ function isDanglingLink(path: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * The managed spelling of a file path that differs from a canonical note path only by upper/lower case
+ * (e.g. `theses/nvda.md` or `Theses/NVDA.MD` → `theses/NVDA.md`). Returns null when `relPath` is already canonical
+ * or is not a case variant of any managed note path.
+ */
+export function canonicalCaseOf(relPath: string): string | null {
+  const segments = relPath.normalize("NFC").split("/");
+  const lower = segments.map((s) => s.toLowerCase());
+  const last = lower[lower.length - 1] ?? "";
+  if (!last.endsWith(".md")) return null;
+  const upperName = (segment: string) => `${segment.slice(0, -3).toUpperCase()}.md`;
+  let candidate: string | null = null;
+  if (segments.length === 1) {
+    candidate = last;
+  } else if (segments.length === 2 && lower[0] === NOTES_LAYOUT.theses) {
+    candidate = `${NOTES_LAYOUT.theses}/${upperName(segments[1] ?? "")}`;
+  } else if (segments.length === 3 && lower[0] === NOTES_LAYOUT.archive && lower[1] === NOTES_LAYOUT.theses) {
+    candidate = `${NOTES_LAYOUT.archivedTheses}/${upperName(segments[2] ?? "")}`;
+  } else if (segments.length >= 2 && (lower[0] === NOTES_LAYOUT.journal || lower[0] === NOTES_LAYOUT.reviews)) {
+    const rest = segments.slice(1);
+    const name = rest[rest.length - 1] ?? "";
+    rest[rest.length - 1] = `${name.slice(0, -3)}.md`;
+    candidate = [lower[0], ...rest].join("/");
+  }
+  if (candidate === null || candidate === relPath) return null;
+  try {
+    return normalizeNotePath(candidate);
+  } catch {
+    return null;
+  }
+}
+
+export type PhysicalLookup =
+  /** Every segment exists with exactly this spelling. */
+  | { readonly status: "present" }
+  | { readonly status: "absent" }
+  /** Segment `index` exists only under other spellings (case-only differences), listed in `variants`. */
+  | { readonly status: "variant"; readonly index: number; readonly variants: readonly string[] };
+
+function listNames(dir: string): string[] | null {
+  try {
+    return readdirSync(dir).map((name) => String(name));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks a note path against the real directory entries, segment by segment. On a case-insensitive disk
+ * (the macOS default) `stat("theses/NVDA.md")` also succeeds for a file actually named `nvda.md`; this lookup does not,
+ * so a file is only ever treated as a managed note under its exact canonical name.
+ */
+export function physicalLookup(notesDir: string, notePath: string): PhysicalLookup {
+  const segments = normalizeNotePath(notePath).split("/");
+  let dir = resolve(notesDir);
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index] ?? "";
+    const names = listNames(dir);
+    if (names === null) return { status: "absent" };
+    if (names.some((name) => name.normalize("NFC") === segment)) {
+      dir = join(dir, segment);
+      continue;
+    }
+    const folded = segment.toLowerCase();
+    const variants = names.filter((name) => name.normalize("NFC").toLowerCase() === folded);
+    if (variants.length > 0) return { status: "variant", index, variants };
+    return { status: "absent" };
+  }
+  return { status: "present" };
 }

@@ -128,7 +128,7 @@ const REQUIRED_TABLE_COLUMNS_BY_VERSION: Readonly<Record<number, Readonly<Record
     instrument_name_history: ["instrument_id", "recorded_at", "name"],
   },
   3: {
-    note_revision: ["id", "note_path", "revision", "recorded_at", "source", "content_sha256", "content", "summary"],
+    note_revision: ["id", "note_path", "revision", "recorded_at", "source", "content_sha256", "content", "summary", "event_kind"],
   },
 };
 
@@ -928,6 +928,67 @@ function verifyBackupMetaFileStrict(backupPath: string, metaPath: string): Ledge
   return record as LedgerBackupMeta;
 }
 
+type SchemaObjectRow = { readonly type: string; readonly name: string; readonly tbl_name: string; readonly sql: string | null };
+
+function readSchemaObjects(db: DatabaseSync): Map<string, SchemaObjectRow> {
+  const rows = db
+    .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+    .all() as unknown as SchemaObjectRow[];
+  const out = new Map<string, SchemaObjectRow>();
+  for (const row of rows) out.set(`${row.type}:${row.name}`, row);
+  return out;
+}
+
+/** Schema objects (`sqlite_master`) of an empty ledger built in memory from trusted migrations up to `version`. */
+function trustedSchemaObjects(migrations: readonly Migration[], version: number): Map<string, SchemaObjectRow> {
+  const mem = new DatabaseSync(":memory:");
+  try {
+    mem.exec(CREATE_SCHEMA_MIGRATION_SQL);
+    for (const migration of migrations) {
+      if (migration.version > version) break;
+      mem.exec(migration.sql);
+    }
+    return readSchemaObjects(mem);
+  } finally {
+    mem.close();
+  }
+}
+
+function assertSchemaObjectsMatchTrusted(
+  db: DatabaseSync,
+  filePath: string,
+  migrations: readonly Migration[],
+  version: number,
+  field: string,
+): void {
+  const expected = trustedSchemaObjects(migrations, version);
+  const actual = readSchemaObjects(db);
+  const missing: string[] = [];
+  const altered: string[] = [];
+  for (const [key, want] of expected) {
+    const got = actual.get(key);
+    if (!got) {
+      missing.push(key);
+      continue;
+    }
+    if (got.tbl_name !== want.tbl_name || got.sql !== want.sql) altered.push(key);
+  }
+  // `sqlite_stat*` tables are created by ANALYZE / PRAGMA optimize and hold statistics only.
+  const unexpected = [...actual.keys()].filter((key) => !expected.has(key) && !/^table:sqlite_stat\d$/.test(key));
+  if (missing.length > 0 || altered.length > 0 || unexpected.length > 0) {
+    const parts = [
+      missing.length > 0 ? `missing: ${missing.join(", ")}` : null,
+      altered.length > 0 ? `altered: ${altered.join(", ")}` : null,
+      unexpected.length > 0 ? `unexpected: ${unexpected.join(", ")}` : null,
+    ].filter((p): p is string => p !== null);
+    throw new LedgerMaintenanceError(
+      "INVALID_TABLE_SCHEMA",
+      `SQLite file ${filePath} schema objects (tables, constraints, indexes, append-only triggers) do not match the trusted ledger schema v${version}: ${parts.join("; ")}`,
+      field,
+    );
+  }
+}
+
 function verifySqliteSnapshot(
   filePath: string,
   options: {
@@ -1141,6 +1202,11 @@ function verifySqliteSnapshot(
         );
       }
     }
+
+    // Columns alone are not enough: a forged file could drop an append-only guard trigger, loosen a CHECK/UNIQUE
+    // constraint or add its own triggers/views. Every schema object must match a fresh database built from the
+    // trusted migration list up to the same version.
+    assertSchemaObjectsMatchTrusted(db, filePath, migrations, maxVersion, options.field);
 
     return { schemaVersion: maxVersion, hasSchemaMigrationTable: true };
   } catch (error) {

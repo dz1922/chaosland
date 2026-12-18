@@ -1807,6 +1807,58 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     expect(existsSync(targetDb)).toBe(false);
   });
 
+  // P6-a review blocker #2: a backup whose columns are intact but whose append-only guards were removed (or whose
+  // constraints/objects were tampered with) must never be restored, otherwise history could be rewritten afterwards.
+  it("rejects restoring a backup with a dropped append-only trigger, a loosened constraint, or an unexpected schema object", async () => {
+    const dir = createTempDir();
+    const sourceDb = join(dir, "guards-source.db");
+    await seedTwoAccountLedger(sourceDb);
+
+    const tamper = async (label: string, sql: string) => {
+      const backupPath = join(dir, `${label}-backup.db`);
+      const snap = await backupLedger(sourceDb, {
+        backupPath,
+        reason: `tamper-${label}`,
+        now: () => inst("2026-06-18T04:00:00.000Z"),
+      });
+      rmSync(snap.metaPath, { force: true });
+      const mut = new DatabaseSync(backupPath);
+      try {
+        mut.exec(sql);
+      } finally {
+        mut.close();
+      }
+      const target = join(dir, `${label}-target.db`);
+      await expect(restoreLedger(backupPath, target), label).rejects.toMatchObject({
+        name: "LedgerMaintenanceError",
+        code: "INVALID_TABLE_SCHEMA",
+      });
+      expect(existsSync(target), label).toBe(false);
+    };
+
+    // An untouched backup still restores (the check compares against the trusted schema, not a hard-coded list).
+    const okBackup = join(dir, "ok-backup.db");
+    const okSnap = await backupLedger(sourceDb, {
+      backupPath: okBackup,
+      reason: "tamper-baseline",
+      now: () => inst("2026-06-18T04:00:00.000Z"),
+    });
+    rmSync(okSnap.metaPath, { force: true });
+    await expect(restoreLedger(okBackup, join(dir, "ok-target.db"))).resolves.toBeDefined();
+
+    await tamper("drop-note-no-update", "DROP TRIGGER note_revision_no_update;");
+    await tamper("drop-note-no-delete", "DROP TRIGGER note_revision_no_delete;");
+    await tamper("drop-v1-guard", "DROP TRIGGER capture_no_update;");
+    await tamper(
+      "neutered-trigger",
+      "DROP TRIGGER note_revision_no_delete; CREATE TRIGGER note_revision_no_delete BEFORE DELETE ON note_revision WHEN 0 BEGIN SELECT 1; END;",
+    );
+    await tamper("drop-index", "DROP INDEX idx_note_revision_path_rev;");
+    await tamper("extra-trigger", "CREATE TRIGGER sneaky AFTER INSERT ON setting BEGIN SELECT 1; END;");
+    await tamper("extra-view", "CREATE VIEW v_sneaky AS SELECT 1;");
+    await tamper("extra-table", "CREATE TABLE sneaky (x TEXT);");
+  });
+
   // Review Round 3 Regression #4 (Important 2):
   // Overwriting a backup whose prior `.meta.json` is a symlink restores that exact symlink if DB rename fails with EPERM.
   it("restores a symlink-form prior .meta.json when backupLedger overwrite fails on DB rename", async () => {

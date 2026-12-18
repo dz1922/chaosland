@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { type Instant, parseInstant } from "@chaosland/kernel";
-import { type NoteRevisionRecord, readLatestNoteRevision, readNoteRevisionAt } from "@chaosland/ledger";
+import { isNoteTombstone, type NoteRevisionRecord, readLatestNoteRevision, readNoteRevisionAt } from "@chaosland/ledger";
 import type { McpToolCallContext, McpToolCallResult, McpToolDefinition } from "@chaosland/mcp";
 import { CognitionError } from "./errors.js";
 import { archivedThesisPath, canonicalInstrument, thesisPath } from "./paths.js";
@@ -23,6 +23,8 @@ export type CognitionToolsOptions = {
   readonly search: NotesSearchIndex;
   readonly proposals: ProposalStore;
   readonly now?: () => Instant;
+  /** Lifetime of a suggestion made by `note_propose`. Default 30 minutes. */
+  readonly proposalTtlMs?: number;
 };
 
 const READ_ANNOTATIONS = {
@@ -87,7 +89,7 @@ function resolveKnownAt(argValue: unknown, context: McpToolCallContext | undefin
 
 function readAt(db: DatabaseSync, notePath: string, knownAt: Instant | null): NoteRevisionRecord | null {
   const rev = knownAt === null ? readLatestNoteRevision(db, notePath) : readNoteRevisionAt(db, notePath, knownAt);
-  return rev && rev.content.length > 0 ? rev : null;
+  return rev && !isNoteTombstone(rev) ? rev : null;
 }
 
 /** Shape returned by `thesis_get`. Every line carries a clickable citation to the exact saved version. */
@@ -108,6 +110,9 @@ export function describeThesisRevision(rev: NoteRevisionRecord, archived: boolea
     noteUri: noteUri(rev.notePath, rev.revision),
     lines,
   };
+  if (rev.content.length === 0) {
+    return { ...base, empty: true, message: "这份持仓逻辑目前是空的，还没有写内容。" };
+  }
   if (!parsed.ok) {
     return {
       ...base,
@@ -184,7 +189,7 @@ export function createCognitionMcpTools(options: CognitionToolsOptions): readonl
     handler: wrap((args, context) => {
       assertArgs(args, ["query", "includeArchived", "knownAt", "limit"]);
       if (args.includeArchived !== undefined && typeof args.includeArchived !== "boolean") {
-        throw new CognitionError("INVALID_QUERY", "includeArchived 应为是或否");
+        throw new CognitionError("INVALID_QUERY", "是否包括已归档内容的选项应为是或否");
       }
       const knownAt = resolveKnownAt(args.knownAt, context);
       return search.search(String(args.query ?? ""), {
@@ -198,7 +203,7 @@ export function createCognitionMcpTools(options: CognitionToolsOptions): readonl
   const notePropose: McpToolDefinition = {
     name: "note_propose",
     description:
-      "对某只证券的持仓逻辑提出修改建议（改状态/日期/证伪条件、改写某一节，或新建）。只生成修改前后的对比，不会保存；必须由用户在界面上确认后才会保存。",
+      "对某只证券的持仓逻辑提出修改建议（改状态/日期/证伪条件、改写某一节，或新建）。只生成修改前后的对比，不会保存；必须由用户在界面上确认后才会保存，建议过一段时间会失效。只基于本轮对话时间之前已保存的版本。",
     inputSchema: {
       type: "object",
       properties: {
@@ -213,20 +218,26 @@ export function createCognitionMcpTools(options: CognitionToolsOptions): readonl
       additionalProperties: false,
     },
     annotations: PROPOSE_ANNOTATIONS,
-    handler: wrap((args) => {
+    handler: wrap((args, context) => {
       assertArgs(args, ["path", "patch"]);
+      // Never look past the turn's cut-off: the comparison is computed from what was saved at or before it.
+      const knownAt = resolveKnownAt(undefined, context);
       const proposal = createNoteProposal({
         db,
         proposals,
         notePath: args.path,
         patch: args.patch,
+        knownAt,
         ...(options.now ? { now: options.now } : {}),
+        ...(options.proposalTtlMs !== undefined ? { ttlMs: options.proposalTtlMs } : {}),
       });
       return {
         proposalId: proposal.proposalId,
         notePath: proposal.notePath,
         instrument: proposal.instrument,
         baseRevision: proposal.baseRevision,
+        knownAt: proposal.knownAt,
+        expiresAt: proposal.expiresAt,
         before: proposal.before,
         after: proposal.after,
         diffLines: proposal.diffLines,
