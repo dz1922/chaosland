@@ -5,6 +5,7 @@
     { "path": "packages/host" },
     { "path": "packages/ledger" },
     { "path": "packages/mcp" },
+    { "path": "packages/ai" },
     { "path": "packages/testkit" },
     { "path": "apps/desktop" }
   ]

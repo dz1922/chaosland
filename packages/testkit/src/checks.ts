@@ -52,9 +52,13 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   },
   {
     id: "P0-MCP",
-    description: "MCP 会话令牌鉴权、并发隔离、即时撤销与 TTL 过期",
+    description: "MCP 会话令牌鉴权、并发隔离、异步撤销重验与 TTL 过期",
     location: "CI",
     expectedModules: ["packages/mcp/test/server.test.ts"],
+    requiredTests: [
+      "MCP HTTP session authorization, revocation, and TTL expiry > re-verifies session instance identity across async tool completion and rejects replaced or revoked sessions",
+      "MCP HTTP session authorization, revocation, and TTL expiry > [Important 1 / Important 5] re-verifies session instance in async catch path without leaking exception text and audits unknown/unauthorized tool calls",
+    ],
     matchModule: (id) => id === "packages/mcp/test/server.test.ts",
   },
   {
@@ -102,6 +106,38 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     location: "CI",
     expectedModules: ["packages/ledger/test/v4-bitemporal-reproducibility.test.ts"],
     matchModule: (id) => id === "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
+  },
+  {
+    id: "V7",
+    description:
+      "AI 锁得死（P4-a 隔离 ACP 进程：内置工具禁用即杀、标准 session/new 绑定、正常流放行、违规 deny+SIGKILL、环境变量清洗、版本锁定与决定 7；真实提供方端到端在 P6/P7 补齐）",
+    location: "CI",
+    expectedModules: ["packages/ai/test/v7-ai-lockdown.test.ts"],
+    requiredTests: [
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > strips all secrets and non-allowlisted keys in a real child process environment",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > pins exact adapter versions, enforces Decision 7 & §8-R redlines, detects C1 providers, and enforces MCP session auth",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces strict own-property env sanitization, PATH fallback, read-only tool intersection, and C1 probe_error classification",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies full normal ACP chain (initialize -> session/new -> session/prompt -> session/update), env isolation, and flushed ACP deny before SIGKILL",
+    ],
+    matchModule: (id) => id === "packages/ai/test/v7-ai-lockdown.test.ts",
+  },
+  {
+    id: "V8",
+    description:
+      "数字都有出处（P4-a 14 只读 MCP 工具、metrics_get/calc、按轮 knownAt 与离线数字出处语料逐违规项评测；每夜 Lynch 真对话在 P6/P7 补齐）",
+    location: "CI",
+    expectedModules: ["packages/ai/test/v8-numeric-provenance.test.ts"],
+    requiredTests: [
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > exposes all 14 read-only MCP tools over local HTTP with SQLite query_only=ON and produces traceable factIds",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > advances session.knownAt per user turn (§8-B), locks tool calls within a turn, emits Chinese update notice and footer",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > achieves 100% true-error detection and 0% false-positive rate across a 24-case V8 numeric provenance suite",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 1 / Important 3 / Important 6] never silently skips standalone (N), scientific overflow, distinguishes % vs ‰, and scores exact normalized tokens",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 2 / Important 5] binds cutoff strictly to active turn (all 14 tools reject addSession-only knownAt), rejects cross-turn future_fact in V8 verifier, and audits unknown tools",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra",
+    ],
+    matchModule: (id) => id === "packages/ai/test/v8-numeric-provenance.test.ts",
   },
   {
     id: "V14",
