@@ -119,6 +119,38 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/connectors/test/v5-reconciliation.test.ts",
   },
   {
+    id: "V6",
+    description:
+      "截图抄写不会悄悄读错。离线自动验收覆盖：真实合成 PNG 图片（清晰/模糊/有损压缩/裁掉最后一行/缩到 40% 与 28%/整图重度模糊）→ 截图文件库（SHA-256 校验）→ 确定性 B2 图像转写 → 解析/校验/跨页合并/带行号锚点的补丁/入账全链路，静默错读为 0；另含符号级退化模拟、变异测试、对抗审查 9 项回归与文件库加固。不含真实外部多模态大模型（Claude Vision）的实图转写，那部分在接入桌面端视觉调用后由手工/夜间评测补跑",
+    location: "CI",
+    expectedModules: [
+      "packages/screenshot/test/v6-screenshot-import.test.ts",
+      "packages/screenshot/test/screenshot-units.test.ts",
+      "packages/screenshot/test/v6-review-regressions.test.ts",
+      "packages/screenshot/test/blob-store-hardening.test.ts",
+    ],
+    requiredTests: [
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > synthetic degradation eval (clear, blur, compress, crop, 40%/28% small fonts, unreadable) has zero silent misreads and flags every illegible cell as pending",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > real PNG degradation eval: PNG bytes → BlobStore → B2 image transcription → parse/validate/merge keeps silent misreads at 0, flags every blurred/small cell pending, catches the cropped row and asks to re-upload an unreadable image",
+      "[V6] adversarial review regressions (P5-a) > #1 digits split by spaces never merge, currency markers are extracted, a stated row currency never falls back to the header, and conflicts block the row",
+      "[V6] adversarial review regressions (P5-a) > #2 cross-page duplicates need the same currency, and removing a page rebuilds every row from the remaining pages' own rows",
+      "[V6] adversarial review regressions (P5-a) > #3 JSON patches are anchored to the stable lineNo: a stale patch on a same-name same-qty row never lands on its twin",
+      "[V6] adversarial review regressions (P5-a) > #4 every read hands out an independent, deeply frozen snapshot that cannot touch the workspace",
+      "[V6] adversarial review regressions (P5-a) > #5 an unreadable 'other' column blocks its row, and the weight sum states which basis it uses and never calls 120% ≈ 100%",
+      "[V6] adversarial review regressions (P5-a) > #6 ledger price checks match the full instrument identity as known at knownAt and never compare an unknown row currency",
+      "[V6] adversarial review regressions (P5-a) > #7 commit checks the account and draft_id inside the write lock, fixes its metadata before COMMIT, reports rollback failures and recovers a committed draft by draft_id",
+      "[V6] screenshot blob store hardening (review #8) > keeps writing through short writes until every byte is stored, then reads it back verified",
+      "[V6] screenshot blob store hardening (review #8) > removes the temp file and stores nothing when a write or the fsync fails",
+      "[V6] screenshot blob store hardening (review #8) > validates the directory chain: no linked root or blobs/, private permissions, fixed name",
+      "[V6] screenshot blob store hardening (review #8) > never follows a link planted at the blob's name and rejects damaged or non-regular files",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > mutation test: deterministic checks catch single-figure tampering across every row and field",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > §8-P multi-page draft merges cross-page duplicates, checks totals from any page and commits one import capture",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > guarded chat patches reject row-order drift and ambiguous targets, reset rows to pending, re-run checks and interoperate with packages/ai MCP draft tools",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > re-upload for the same account creates a new capture, keeps the old snapshot immutable and persists waivers in capture_waiver",
+    ],
+    matchModule: (id) => id.startsWith("packages/screenshot/test/"),
+  },
+  {
     id: "V7",
     description:
       "AI 锁得死（P4-a 隔离 ACP 进程：内置工具禁用即杀、标准 session/new 绑定、正常流放行、违规 deny+SIGKILL、环境变量清洗、版本锁定与决定 7；真实提供方端到端在 P6/P7 补齐）",

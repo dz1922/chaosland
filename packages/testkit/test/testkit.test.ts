@@ -25,6 +25,32 @@ const V5_REQUIRED_TESTS = [
   "[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & price router failover > handles partial bucket failure (OKX earn), stale SnapTrade sourceAsOf (§8-L), and PriceSourceRouter failover (C3)",
 ] as const;
 
+const V6_REQUIRED_TESTS = [
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > synthetic degradation eval (clear, blur, compress, crop, 40%/28% small fonts, unreadable) has zero silent misreads and flags every illegible cell as pending",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > real PNG degradation eval: PNG bytes → BlobStore → B2 image transcription → parse/validate/merge keeps silent misreads at 0, flags every blurred/small cell pending, catches the cropped row and asks to re-upload an unreadable image",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > mutation test: deterministic checks catch single-figure tampering across every row and field",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > §8-P multi-page draft merges cross-page duplicates, checks totals from any page and commits one import capture",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > guarded chat patches reject row-order drift and ambiguous targets, reset rows to pending, re-run checks and interoperate with packages/ai MCP draft tools",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > re-upload for the same account creates a new capture, keeps the old snapshot immutable and persists waivers in capture_waiver",
+] as const;
+
+const V6_REVIEW_REQUIRED_TESTS = [
+  "[V6] adversarial review regressions (P5-a) > #1 digits split by spaces never merge, currency markers are extracted, a stated row currency never falls back to the header, and conflicts block the row",
+  "[V6] adversarial review regressions (P5-a) > #2 cross-page duplicates need the same currency, and removing a page rebuilds every row from the remaining pages' own rows",
+  "[V6] adversarial review regressions (P5-a) > #3 JSON patches are anchored to the stable lineNo: a stale patch on a same-name same-qty row never lands on its twin",
+  "[V6] adversarial review regressions (P5-a) > #4 every read hands out an independent, deeply frozen snapshot that cannot touch the workspace",
+  "[V6] adversarial review regressions (P5-a) > #5 an unreadable 'other' column blocks its row, and the weight sum states which basis it uses and never calls 120% ≈ 100%",
+  "[V6] adversarial review regressions (P5-a) > #6 ledger price checks match the full instrument identity as known at knownAt and never compare an unknown row currency",
+  "[V6] adversarial review regressions (P5-a) > #7 commit checks the account and draft_id inside the write lock, fixes its metadata before COMMIT, reports rollback failures and recovers a committed draft by draft_id",
+] as const;
+
+const V6_BLOB_REQUIRED_TESTS = [
+  "[V6] screenshot blob store hardening (review #8) > keeps writing through short writes until every byte is stored, then reads it back verified",
+  "[V6] screenshot blob store hardening (review #8) > removes the temp file and stores nothing when a write or the fsync fails",
+  "[V6] screenshot blob store hardening (review #8) > validates the directory chain: no linked root or blobs/, private permissions, fixed name",
+  "[V6] screenshot blob store hardening (review #8) > never follows a link planted at the blob's name and rejects damaged or non-regular files",
+] as const;
+
 const V7_REQUIRED_TESTS = [
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools",
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
@@ -152,6 +178,26 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: V5_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
     },
     {
+      relativeModuleId: "packages/screenshot/test/v6-screenshot-import.test.ts",
+      ok: true,
+      tests: V6_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/screenshot/test/screenshot-units.test.ts",
+      ok: true,
+      tests: [{ fullName: "screenshotUnits", state: "passed" }],
+    },
+    {
+      relativeModuleId: "packages/screenshot/test/v6-review-regressions.test.ts",
+      ok: true,
+      tests: V6_REVIEW_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/screenshot/test/blob-store-hardening.test.ts",
+      ok: true,
+      tests: V6_BLOB_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
       relativeModuleId: "packages/ai/test/v7-ai-lockdown.test.ts",
       ok: true,
       tests: V7_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
@@ -219,7 +265,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 19 checks including V1-V5, V7, V8, V10-V12, V14, V15, and P3-UI with zero stubs", () => {
+  it("reports PASS for all 20 checks including V1-V8, V10-V12, V14, V15, and P3-UI with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -235,6 +281,7 @@ describe("check reporter evaluation and formatting", () => {
       ["V3", "PASS", "CI"],
       ["V4", "PASS", "CI"],
       ["V5", "PASS", "CI"],
+      ["V6", "PASS", "CI"],
       ["V7", "PASS", "CI"],
       ["V8", "PASS", "CI"],
       ["V10", "PASS", "CI"],
@@ -253,6 +300,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V3");
     expect(table).toContain("V4");
     expect(table).toContain("V5");
+    expect(table).toContain("V6");
     expect(table).toContain("V7");
     expect(table).toContain("V8");
     expect(table).toContain("V10");
@@ -261,7 +309,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V14");
     expect(table).toContain("V15");
     expect(table).toContain("P3-UI");
-    expect(table).toContain("汇总：PASS 19 | FAIL 0 | STUB 0");
+    expect(table).toContain("汇总：PASS 20 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -343,6 +391,34 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(v2MissingRequiredCoreTest.hasFailure).toBe(true);
     expect(v2MissingRequiredCoreTest.rows.find((row) => row.id === "V2")?.status).toBe("FAIL");
+
+    const v6MissingRequiredTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/screenshot/test/v6-screenshot-import.test.ts"
+          ? {
+              ...mod,
+              tests: V6_REQUIRED_TESTS.slice(1).map((fullName) => ({ fullName, state: "passed" as const })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v6MissingRequiredTest.hasFailure).toBe(true);
+    expect(v6MissingRequiredTest.rows.find((row) => row.id === "V6")?.status).toBe("FAIL");
+
+    const v6MissingUnitsModule = evaluateChecks(
+      createAllPassingModules().filter((mod) => mod.relativeModuleId !== "packages/screenshot/test/screenshot-units.test.ts"),
+      0,
+    );
+    expect(v6MissingUnitsModule.rows.find((row) => row.id === "V6")?.status).toBe("FAIL");
+
+    const v6MissingReviewRegressions = evaluateChecks(
+      createAllPassingModules().filter(
+        (mod) => mod.relativeModuleId !== "packages/screenshot/test/v6-review-regressions.test.ts",
+      ),
+      0,
+    );
+    expect(v6MissingReviewRegressions.rows.find((row) => row.id === "V6")?.status).toBe("FAIL");
 
     const v7MissingRequiredTest = evaluateChecks(
       createAllPassingModules().map((mod) =>
