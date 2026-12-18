@@ -324,6 +324,7 @@ export type ComputeMetricsInput = {
   readonly sessionId: string;
   readonly turnId?: string | null;
   readonly turnIndex?: number | null;
+  readonly turnSeq?: number | null;
   readonly toolCallId: string;
   readonly knownAt: Instant | null;
   readonly asOf?: Instant | null;
@@ -331,11 +332,12 @@ export type ComputeMetricsInput = {
 };
 
 export function computeInstrumentMetrics(input: ComputeMetricsInput): InstrumentMetricsResult {
-  const { db, instrumentId, sessionId, turnId, turnIndex, toolCallId, knownAt, registry } = input;
+  const { db, instrumentId, sessionId, turnId, turnIndex, turnSeq, toolCallId, knownAt, registry } = input;
   const asOfCutoff = input.asOf ?? knownAt;
   const turnMeta = {
     ...(turnId !== undefined ? { turnId } : {}),
     ...(turnIndex !== undefined ? { turnIndex } : {}),
+    ...(turnSeq !== undefined ? { turnSeq } : {}),
   };
 
   const instrument = queryInstrument(db, instrumentId, knownAt);

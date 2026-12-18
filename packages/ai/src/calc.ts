@@ -356,6 +356,8 @@ type EvalNode = {
   readonly hasSource: boolean;
   readonly isLiteralZero: boolean;
   readonly literalValue?: Decimal;
+  readonly scaledByHundred?: boolean;
+  readonly dividedByHundred?: boolean;
 };
 
 const DIMENSIONLESS_RATIO: CalcDimension = Object.freeze({ exponents: Object.freeze({}), semantic: "ratio" });
@@ -422,7 +424,60 @@ function combineDimensions(a: CalcDimension, b: CalcDimension, op: "*" | "/"): C
   return DIMENSIONLESS_RATIO;
 }
 
+function parseCompoundDimensionFactorKey(label: string): string {
+  const trimmed = label.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "shares" || lower === "share") return "shares";
+  if (lower === "count") return "count";
+  const monetary = parseMonetaryUnit(trimmed);
+  if (monetary && !monetary.isPerShare && monetary.multiplier === "1") {
+    return `currency:${monetary.currency}`;
+  }
+  return `other:${trimmed}`;
+}
+
+function parseCompoundDimensionUnit(rawUnit: string): DimensionVector | null {
+  const trimmed = rawUnit.trim();
+  if (!trimmed || (!trimmed.includes("^") && !trimmed.includes("*") && !trimmed.includes("/"))) {
+    return null;
+  }
+  const slashParts = trimmed.split("/");
+  if (slashParts.length > 2) return null;
+
+  const exponents: Record<string, number> = {};
+  const processPart = (part: string, sign: 1 | -1): boolean => {
+    const cleanPart = part.trim();
+    if (!cleanPart) return false;
+    if (cleanPart === "1") return true;
+    const factors = cleanPart.split("*");
+    for (const factor of factors) {
+      const m = /^([A-Za-z][A-Za-z0-9_.-]*)(?:\^(\d+))?$/.exec(factor.trim());
+      if (!m?.[1]) return false;
+      const exp = m[2] !== undefined ? Number.parseInt(m[2], 10) : 1;
+      if (!Number.isSafeInteger(exp) || exp <= 0 || exp > 16) return false;
+      const key = parseCompoundDimensionFactorKey(m[1]);
+      const next = (exponents[key] ?? 0) + sign * exp;
+      if (next === 0) {
+        delete exponents[key];
+      } else {
+        exponents[key] = next;
+      }
+    }
+    return true;
+  };
+
+  if (!processPart(slashParts[0] ?? "", 1)) return null;
+  if (slashParts.length === 2 && !processPart(slashParts[1] ?? "", -1)) return null;
+  return Object.keys(exponents).length > 0 ? Object.freeze(exponents) : null;
+}
+
 function factToCalcDimension(fact: FactRecord): CalcDimension {
+  if (fact.dimensionExponents !== undefined && Object.keys(fact.dimensionExponents).length > 0) {
+    return {
+      exponents: Object.freeze({ ...fact.dimensionExponents }),
+      semantic: "quantity",
+    };
+  }
   const monetary = parseMonetaryUnit(fact.unit);
   if (monetary) {
     if (monetary.isPerShare) {
@@ -461,6 +516,10 @@ function factToCalcDimension(fact: FactRecord): CalcDimension {
       const lower = fact.dimension.unit.trim().toLowerCase();
       if (lower === "index" || lower === "bps") {
         return DIMENSIONLESS_RATIO;
+      }
+      const compound = parseCompoundDimensionUnit(fact.dimension.unit) ?? parseCompoundDimensionUnit(fact.unit);
+      if (compound) {
+        return { exponents: compound, semantic: "quantity" };
       }
       return { exponents: Object.freeze({ [`other:${fact.dimension.unit.trim()}`]: 1 }), semantic: "quantity" };
     }
@@ -517,6 +576,7 @@ function deriveCanonicalUnitAndDimension(dim: CalcDimension): { readonly unit: s
 function resolveRequestedUnit(
   dim: CalcDimension,
   requestedUnit: string | undefined,
+  options?: { readonly scaledByHundred?: boolean; readonly dividedByHundred?: boolean },
 ): { readonly unit: string; readonly dimension: FactDimension } {
   const derived = deriveCanonicalUnitAndDimension(dim);
   if (requestedUnit === undefined) {
@@ -528,12 +588,27 @@ function resolveRequestedUnit(
   }
   const lower = trimmed.toLowerCase();
 
-  // Dimensionless result: allow only dimensionless presentation units (ratio, percent, index, bps, etc.)
+  // Dimensionless result: strictly prevent relabeling unscaled ratio as percent (e.g. 0.125 ratio -> 0.125 percent)
   if (isDimensionless(dim)) {
     if (lower === "percent" || trimmed === "%" || lower === "pct") {
-      return { unit: "percent", dimension: { kind: "percent" } };
+      if (dim.semantic === "percent" || options?.scaledByHundred === true) {
+        return { unit: "percent", dimension: { kind: "percent" } };
+      }
+      throw new CalcError(
+        "dimension_mismatch",
+        `Cannot relabel dimensionless ratio calc result (${derived.unit}) as '${trimmed}' without explicit * 100 conversion`,
+      );
     }
-    if (lower === "ratio" || lower === "multiple" || lower === "decimal" || lower === "index" || lower === "bps") {
+    if (lower === "ratio" || lower === "multiple" || lower === "decimal") {
+      if (dim.semantic === "percent" && options?.dividedByHundred !== true) {
+        throw new CalcError(
+          "dimension_mismatch",
+          `Cannot relabel percent calc result (${derived.unit}) as '${trimmed}' without explicit / 100 conversion`,
+        );
+      }
+      return { unit: trimmed, dimension: { kind: "ratio" } };
+    }
+    if (lower === "index" || lower === "bps") {
       return { unit: trimmed, dimension: { kind: "ratio" } };
     }
     throw new CalcError("dimension_mismatch", `Cannot relabel dimensionless calc result (${derived.unit}) as '${trimmed}'`);
@@ -654,11 +729,19 @@ class RationalExpressionParser {
           token.op === "+" ? addRational(left.rational, right.rational) : subRational(left.rational, right.rational);
         const semantic =
           left.dimension.semantic === "percent" || right.dimension.semantic === "percent" ? "percent" : left.dimension.semantic;
+        const scaledByHundred =
+          (left.scaledByHundred === true && (right.scaledByHundred === true || right.dimension.semantic === "percent")) ||
+          (right.scaledByHundred === true && (left.scaledByHundred === true || left.dimension.semantic === "percent"));
+        const dividedByHundred =
+          (left.dividedByHundred === true && (right.dividedByHundred === true || right.dimension.semantic === "ratio")) ||
+          (right.dividedByHundred === true && (left.dividedByHundred === true || left.dimension.semantic === "ratio"));
         left = {
           rational,
           dimension: { exponents: left.dimension.exponents, semantic },
           hasSource: left.hasSource || right.hasSource,
           isLiteralZero: false,
+          ...(scaledByHundred ? { scaledByHundred: true } : {}),
+          ...(dividedByHundred ? { dividedByHundred: true } : {}),
         };
       } else {
         break;
@@ -687,11 +770,20 @@ class RationalExpressionParser {
           if (left.isLiteralZero) {
             throw new CalcError("zero_elimination", "Dividing literal 0 by a fact eliminates provenance and is forbidden");
           }
+          const combined = combineDimensions(left.dimension, right.dimension, "/");
+          const dividingByHundred = !right.hasSource && right.literalValue === "100";
+          const scaledByHundred = isDimensionless(combined) && left.scaledByHundred === true && !dividingByHundred;
+          const dividedByHundred =
+            isDimensionless(combined) &&
+            ((left.dimension.semantic === "percent" && dividingByHundred) ||
+              (left.dividedByHundred === true && !dividingByHundred));
           left = {
             rational: divRational(left.rational, right.rational),
-            dimension: combineDimensions(left.dimension, right.dimension, "/"),
+            dimension: combined,
             hasSource: left.hasSource || right.hasSource,
             isLiteralZero: false,
+            ...(scaledByHundred ? { scaledByHundred: true } : {}),
+            ...(dividedByHundred ? { dividedByHundred: true } : {}),
           };
         } else {
           if (left.isLiteralZero || right.isLiteralZero) {
@@ -703,11 +795,27 @@ class RationalExpressionParser {
               "Pure numeric literal multiplication is forbidden to prevent synthesizing arbitrary constants",
             );
           }
+          const combined = combineDimensions(left.dimension, right.dimension, "*");
+          const leftIsLiteral100 = !left.hasSource && left.literalValue === "100";
+          const rightIsLiteral100 = !right.hasSource && right.literalValue === "100";
+          const scaledByHundred =
+            isDimensionless(combined) &&
+            ((left.dimension.semantic === "ratio" && rightIsLiteral100) ||
+              (right.dimension.semantic === "ratio" && leftIsLiteral100) ||
+              left.scaledByHundred === true ||
+              right.scaledByHundred === true);
+          const dividedByHundred =
+            isDimensionless(combined) &&
+            !leftIsLiteral100 &&
+            !rightIsLiteral100 &&
+            (left.dividedByHundred === true || right.dividedByHundred === true);
           left = {
             rational: mulRational(left.rational, right.rational),
-            dimension: combineDimensions(left.dimension, right.dimension, "*"),
+            dimension: combined,
             hasSource: left.hasSource || right.hasSource,
             isLiteralZero: false,
+            ...(scaledByHundred ? { scaledByHundred: true } : {}),
+            ...(dividedByHundred ? { dividedByHundred: true } : {}),
           };
         }
       } else {
@@ -845,6 +953,7 @@ export type EvaluateCalcInput = {
   readonly sessionId: string;
   readonly turnId?: string | null;
   readonly turnIndex?: number | null;
+  readonly turnSeq?: number | null;
   readonly toolCallId: string;
   readonly knownAt: Instant | null;
   readonly registry: SessionFactRegistry;
@@ -895,6 +1004,34 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
       existing.turnIndex > input.turnIndex
     ) {
       throw new CalcError("future_fact", `Fact '${factId}' belongs to a later turn and is not visible`);
+    }
+    if (
+      input.turnSeq !== undefined &&
+      input.turnSeq !== null &&
+      existing.turnSeq !== undefined &&
+      existing.turnSeq !== null &&
+      existing.turnSeq > input.turnSeq
+    ) {
+      throw new CalcError("future_fact", `Fact '${factId}' belongs to a later turn and is not visible`);
+    }
+    if (
+      input.turnId !== undefined &&
+      input.turnId !== null &&
+      existing.turnId !== undefined &&
+      existing.turnId !== null &&
+      existing.turnId !== input.turnId
+    ) {
+      const provenEarlierBySeq =
+        typeof existing.turnSeq === "number" && typeof input.turnSeq === "number" && existing.turnSeq < input.turnSeq;
+      const provenEarlierByIndex =
+        (existing.turnSeq === undefined || existing.turnSeq === null) &&
+        (input.turnSeq === undefined || input.turnSeq === null) &&
+        typeof existing.turnIndex === "number" &&
+        typeof input.turnIndex === "number" &&
+        existing.turnIndex < input.turnIndex;
+      if (!provenEarlierBySeq && !provenEarlierByIndex) {
+        throw new CalcError("future_fact", `Fact '${factId}' belongs to a different or later turn and is not visible`);
+      }
     }
     const existingDepth = input.registry.getDerivationDepth(factId, input.sessionId, MAX_CALC_DERIVATION_DEPTH);
     if (existingDepth + 1 > MAX_CALC_DERIVATION_DEPTH) {
@@ -949,15 +1086,21 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
     throw new CalcError("no_fact_referenced", "calc expression must reference at least one declared factId");
   }
 
-  const resolvedUnit = resolveRequestedUnit(evalResult.dimension, input.unit);
+  const resolvedUnit = resolveRequestedUnit(evalResult.dimension, input.unit, {
+    ...(evalResult.scaledByHundred === true ? { scaledByHundred: true } : {}),
+    ...(evalResult.dividedByHundred === true ? { dividedByHundred: true } : {}),
+  });
+  const hasStructuredExponents = Object.keys(evalResult.dimension.exponents).length > 0;
   const fact = input.registry.register({
     value,
     unit: resolvedUnit.unit,
     dimension: resolvedUnit.dimension,
+    ...(hasStructuredExponents ? { dimensionExponents: evalResult.dimension.exponents } : {}),
     precision,
     sessionId: input.sessionId,
     ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
     ...(input.turnIndex !== undefined ? { turnIndex: input.turnIndex } : {}),
+    ...(input.turnSeq !== undefined ? { turnSeq: input.turnSeq } : {}),
     toolCallId: input.toolCallId,
     toolName: "calc",
     knownAt: input.knownAt,

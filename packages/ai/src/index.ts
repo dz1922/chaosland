@@ -25,10 +25,12 @@ export {
   MAX_LINEAGE_DEPTH,
   type RegisterFactInput,
   SessionFactRegistry,
+  type StructuredDimensionExponents,
 } from "./fact-registry.js";
 export {
   type AcpDenyResponseFrame,
   type AcpInitializePayload,
+  type AcpMcpHeader,
   type AcpMcpServerBinding,
   type AcpSessionNewPayload,
   type AcpSessionUpdateEvent,

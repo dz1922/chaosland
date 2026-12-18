@@ -12,6 +12,11 @@ import {
   SAMPLE_FIXTURES,
 } from "../src/index.js";
 
+const P0_MCP_REQUIRED_TESTS = [
+  "MCP HTTP session authorization, revocation, and TTL expiry > re-verifies session instance identity across async tool completion and rejects replaced or revoked sessions",
+  "MCP HTTP session authorization, revocation, and TTL expiry > [Important 1 / Important 5] re-verifies session instance in async catch path without leaking exception text and audits unknown/unauthorized tool calls",
+] as const;
+
 const V2_REQUIRED_PROPERTY_TEST =
   "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds";
 
@@ -82,7 +87,7 @@ function createAllPassingModules(): CollectedTestSummary[] {
     {
       relativeModuleId: "packages/mcp/test/server.test.ts",
       ok: true,
-      tests: [{ fullName: "mcp auth", state: "passed" }],
+      tests: P0_MCP_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
     },
     {
       relativeModuleId: "packages/testkit/test/testkit.test.ts",
@@ -233,7 +238,7 @@ describe("check reporter evaluation and formatting", () => {
           ? {
               ...mod,
               tests: [
-                { fullName: "mcp auth", state: "passed" as const },
+                ...P0_MCP_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
                 { fullName: "todo-case", state: "pending" as const },
               ],
             }
@@ -243,6 +248,26 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(withTodoTest.hasFailure).toBe(true);
     expect(withTodoTest.rows.find((row) => row.id === "P0-MCP")?.status).toBe("FAIL");
+
+    // Round-3 Important 3: Removing the async revocation regression test MUST cause P0-MCP to FAIL!
+    const p0McpMissingAsyncRevocationTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/mcp/test/server.test.ts"
+          ? {
+              ...mod,
+              tests: [
+                {
+                  fullName: P0_MCP_REQUIRED_TESTS[0],
+                  state: "passed" as const,
+                },
+              ],
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(p0McpMissingAsyncRevocationTest.hasFailure).toBe(true);
+    expect(p0McpMissingAsyncRevocationTest.rows.find((row) => row.id === "P0-MCP")?.status).toBe("FAIL");
 
     const withUnhandledError = evaluateChecks(createAllPassingModules(), 1);
     expect(withUnhandledError.hasFailure).toBe(true);

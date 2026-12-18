@@ -517,11 +517,25 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
     try {
       const initResult = (await okSession.initialize()) as {
         envKeys: string[];
-        receivedInitParams: { tools: string[]; mcpServers: Array<{ url: string; transport: string }> };
+        receivedInitParams: {
+          tools: string[];
+          mcpServers: Array<{
+            name: string;
+            type: string;
+            transport?: unknown;
+            url: string;
+            headers: Array<{ name: string; value: string }>;
+          }>;
+        };
       };
       expect(initResult.receivedInitParams.tools).toEqual([]);
       expect(initResult.receivedInitParams.mcpServers).toHaveLength(1);
-      expect(initResult.receivedInitParams.mcpServers[0]?.url).toBe("http://127.0.0.1:45123/mcp");
+      const initMcp = initResult.receivedInitParams.mcpServers[0];
+      expect(initMcp?.type).toBe("http");
+      expect(initMcp && "transport" in initMcp).toBe(false);
+      expect(initMcp?.url).toBe("http://127.0.0.1:45123/mcp");
+      expect(Array.isArray(initMcp?.headers)).toBe(true);
+      expect(initMcp?.headers).toEqual([{ name: "Authorization", value: "Bearer acp-ephemeral-token" }]);
       expect(initResult.envKeys).not.toContain("ANTHROPIC_API_KEY");
       expect(initResult.envKeys).not.toContain("OPENAI_API_KEY");
       expect(initResult.envKeys).not.toContain("GITHUB_TOKEN");
@@ -532,18 +546,28 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
         receivedSessionNewParams: {
           cwd: string;
           tools: string[];
-          mcpServers: Array<{ name: string; transport: string; url: string; headers?: unknown }>;
+          mcpServers: Array<{
+            name: string;
+            type: string;
+            transport?: unknown;
+            url: string;
+            headers: Array<{ name: string; value: string }>;
+          }>;
           _meta?: { claudeCode?: { options?: { tools?: string[]; allowedTools?: string[] } } };
         };
       };
       expect(sessionNewRes.sessionId).toBe("mock-acp-session-1");
       expect(sessionNewRes.receivedSessionNewParams.tools).toEqual([]);
       expect(sessionNewRes.receivedSessionNewParams.mcpServers).toHaveLength(1);
-      expect(sessionNewRes.receivedSessionNewParams.mcpServers[0]).toMatchObject({
+      const newSessionMcp = sessionNewRes.receivedSessionNewParams.mcpServers[0];
+      expect(newSessionMcp).toEqual({
         name: "chaosland-readonly",
-        transport: "http",
+        type: "http",
         url: "http://127.0.0.1:45123/mcp",
+        headers: [{ name: "Authorization", value: "Bearer acp-ephemeral-token" }],
       });
+      expect(newSessionMcp && "transport" in newSessionMcp).toBe(false);
+      expect(Array.isArray(newSessionMcp?.headers)).toBe(true);
       expect(sessionNewRes.receivedSessionNewParams._meta?.claudeCode?.options?.tools).toEqual([]);
       expect(okSession.getSentSessionNewPayload()).not.toBeNull();
 
@@ -570,6 +594,39 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
     } finally {
       await okSession.close();
     }
+
+    // 1b. Round-3 Blocker 2 exact regression: allowlist ONLY ["calc"]; child emits standard ACP session/update
+    // (`sessionUpdate: "tool_call"`, `title: "calc"`, `rawInput: { expression: "f_review_1 / 3", factIds: ["f_review_1"] }`).
+    // `rawInput.factIds` MUST NOT be mistaken for a tool name; session MUST stay alive and complete normally!
+    const calcOnlySession = LockedAcpSession.spawn(makeConfig("calc-only"), {
+      allowedMcpTools: ["calc"],
+    });
+    try {
+      await calcOnlySession.initialize();
+      const newRes = (await calcOnlySession.newSession({ cwd: "/tmp" })) as { sessionId: string };
+      const calcUpdateRes = (await calcOnlySession.sendRequest("session/prompt", {
+        sessionId: newRes.sessionId,
+        trigger: "calc-tool-call-update",
+      })) as { ok: boolean; stopReason: string };
+      expect(calcUpdateRes.ok).toBe(true);
+      expect(calcUpdateRes.stopReason).toBe("end_turn");
+      expect(calcOnlySession.isTerminated()).toBe(false);
+      expect(calcOnlySession.getSessionUpdates().map((u) => u.sessionUpdate)).toEqual(["tool_call", "tool_call_update"]);
+    } finally {
+      await calcOnlySession.close();
+    }
+
+    // 1c. Counter-check: rogue session/update tool_call declaring `title: "Bash"` MUST still trigger SIGKILL!
+    const rogueToolCallUpdate = LockedAcpSession.spawn(makeConfig("calc-only"), {
+      allowedMcpTools: ["calc"],
+    });
+    await rogueToolCallUpdate.initialize();
+    await rogueToolCallUpdate.newSession({ cwd: "/tmp" });
+    await expect(rogueToolCallUpdate.sendRequest("session/prompt", { trigger: "rogue-tool-call-update" })).rejects.toThrow(
+      LockedAcpSessionViolationError,
+    );
+    expect(rogueToolCallUpdate.isTerminated()).toBe(true);
+    expect((await rogueToolCallUpdate.waitForExit()).signal).toBe("SIGKILL");
 
     // 2. Rogue initialize advertising Bash/Read -> SIGKILL immediately and throw LockedAcpSessionViolationError.
     const badInitSession = LockedAcpSession.spawn(makeConfig("rogue-init-tools"));

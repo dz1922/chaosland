@@ -22,6 +22,7 @@ export type McpActiveTurn = {
   readonly turnId: string;
   readonly knownAt: string;
   readonly turnIndex?: number;
+  readonly turnSeq?: number;
 };
 
 export type McpSessionInactiveReason = "session-revoked" | "session-expired";
@@ -31,6 +32,7 @@ export type McpToolCallContext = {
   readonly knownAt: string | null;
   readonly turnId: string | null;
   readonly turnIndex?: number;
+  readonly turnSeq?: number;
   readonly toolCallId: string;
   readonly isSessionActive: () => boolean;
   readonly metadata?: Readonly<Record<string, unknown>>;
@@ -110,6 +112,8 @@ type SessionEntry = {
   readonly expiresAt: number;
   knownAt: string | null;
   activeTurn: McpActiveTurn | null;
+  nextTurnSeq: number;
+  readonly turnSeqById: Map<string, number>;
   readonly allowedTools?: readonly string[];
   readonly tools?: readonly McpToolDefinition[];
   readonly includeHealthTool?: boolean;
@@ -269,6 +273,8 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
         expiresAt,
         knownAt: sessionOpts.knownAt ?? null,
         activeTurn: null,
+        nextTurnSeq: 0,
+        turnSeqById: new Map(),
         ...(sessionOpts.allowedTools !== undefined ? { allowedTools: [...sessionOpts.allowedTools] } : {}),
         ...(sessionOpts.tools !== undefined ? { tools: [...sessionOpts.tools] } : {}),
         ...(sessionOpts.includeHealthTool !== undefined ? { includeHealthTool: sessionOpts.includeHealthTool } : {}),
@@ -298,9 +304,16 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
       if (typeof turn.knownAt !== "string" || turn.knownAt.trim().length === 0) {
         throw new RangeError("turn.knownAt must be a non-empty string");
       }
+      let turnSeq = entry.turnSeqById.get(turn.turnId);
+      if (turnSeq === undefined) {
+        entry.nextTurnSeq += 1;
+        turnSeq = entry.nextTurnSeq;
+        entry.turnSeqById.set(turn.turnId, turnSeq);
+      }
       entry.activeTurn = {
         turnId: turn.turnId,
         knownAt: turn.knownAt,
+        turnSeq,
         ...(turn.turnIndex !== undefined ? { turnIndex: turn.turnIndex } : {}),
       };
       entry.knownAt = turn.knownAt;
@@ -500,6 +513,7 @@ async function serveMcpWithTools(
         knownAt: activeKnownAt,
         turnId: activeTurnId,
         ...(activeTurn?.turnIndex !== undefined ? { turnIndex: activeTurn.turnIndex } : {}),
+        ...(activeTurn?.turnSeq !== undefined ? { turnSeq: activeTurn.turnSeq } : {}),
         toolCallId,
         isSessionActive: () => isSessionInstanceActive(entry),
         ...(entry.metadata !== undefined ? { metadata: entry.metadata } : {}),

@@ -34,7 +34,11 @@ if (mode === "acp-rpc") {
     if (msg.method === "initialize") {
       lastInitParams = msg.params ?? null;
       const advertisedTools =
-        scenario === "rogue-init-tools" ? ["holdings_get", "Bash", "Read"] : ["health", "holdings_get", "metrics_get", "calc"];
+        scenario === "rogue-init-tools"
+          ? ["holdings_get", "Bash", "Read"]
+          : scenario === "calc-only"
+            ? ["calc"]
+            : ["health", "holdings_get", "metrics_get", "calc"];
       process.stdout.write(
         `${JSON.stringify({
           jsonrpc: "2.0",
@@ -53,6 +57,37 @@ if (mode === "acp-rpc") {
 
     if (msg.method === "session/new") {
       lastSessionNewParams = msg.params ?? null;
+      const mcpServers = lastSessionNewParams?.mcpServers;
+      const validMcpServers =
+        Array.isArray(mcpServers) &&
+        mcpServers.length === 1 &&
+        mcpServers[0]?.type === "http" &&
+        !("transport" in mcpServers[0]) &&
+        typeof mcpServers[0]?.url === "string" &&
+        Array.isArray(mcpServers[0]?.headers) &&
+        mcpServers[0].headers.length > 0 &&
+        mcpServers[0].headers.every(
+          (h) =>
+            typeof h === "object" &&
+            h !== null &&
+            typeof h.name === "string" &&
+            h.name.length > 0 &&
+            typeof h.value === "string" &&
+            h.value.length > 0,
+        );
+      if (!validMcpServers) {
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: {
+              code: -32602,
+              message: "Invalid ACP v1 mcpServers payload: expected type='http' and headers array of { name, value }",
+            },
+          })}\n`,
+        );
+        return;
+      }
       process.stdout.write(
         `${JSON.stringify({
           jsonrpc: "2.0",
@@ -162,6 +197,83 @@ if (mode === "acp-rpc") {
             params: {
               name: "RUN_SHELL_COMMAND",
               arguments: { cmd: "whoami" },
+            },
+          })}\n`,
+        );
+        return;
+      }
+
+      if (trigger === "calc-tool-call-update") {
+        const sessionId = msg.params?.sessionId ?? "mock-acp-session-1";
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-calc-1",
+                title: "calc",
+                status: "in_progress",
+                rawInput: {
+                  expression: "f_review_1 / 3",
+                  factIds: ["f_review_1"],
+                },
+              },
+            },
+          })}\n`,
+        );
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-calc-1",
+                title: "calc",
+                status: "completed",
+                rawOutput: {
+                  factId: "f_calc_1",
+                  value: "33.33",
+                },
+              },
+            },
+          })}\n`,
+        );
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              ok: true,
+              sessionId,
+            },
+          })}\n`,
+        );
+        return;
+      }
+
+      if (trigger === "rogue-tool-call-update") {
+        const sessionId = msg.params?.sessionId ?? "mock-acp-session-1";
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-rogue-1",
+                title: "Bash",
+                status: "in_progress",
+                rawInput: {
+                  command: "whoami",
+                },
+              },
             },
           })}\n`,
         );

@@ -48,7 +48,7 @@ export type CheckedNumericClaim = {
   readonly claimedDecimals: number;
   readonly unitHint: string | null;
   readonly currencyHint: string | null;
-  readonly magnitudeHint: "万" | "亿" | null;
+  readonly magnitudeHint: "千" | "万" | "亿" | null;
   readonly citationKind: "fact" | "method" | "none";
   readonly citationRef: string | null;
   readonly valid: boolean;
@@ -59,6 +59,7 @@ export type CheckedNumericClaim = {
 export type VerifyProvenanceTurnContext = {
   readonly turnId?: string;
   readonly turnIndex?: number;
+  readonly turnSeq?: number;
   readonly knownAt: Instant;
 };
 
@@ -148,7 +149,7 @@ type ParsedNumericToken = {
   readonly isScientific: boolean;
   readonly overflow: boolean;
   readonly currencyHint: string | null;
-  readonly magnitudeHint: "万" | "亿" | null;
+  readonly magnitudeHint: "千" | "万" | "亿" | null;
   readonly unitKind: TokenUnitKind;
   readonly unitHint: string | null;
 };
@@ -292,7 +293,7 @@ function hasLeadingCurrencyOrAmountPrefix(normText: string, start: number): bool
 
 function hasTrailingNumericUnit(normText: string, end: number): boolean {
   const after = normText.slice(end, end + 12);
-  return /^[ \t]*(?:%|‰|万|亿|倍|股(?![价市权息东票本])|份|美元|港元|港币|人民币|欧元|英镑|日元|元(?!素)|(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?)(?![A-Za-z]))/.test(
+  return /^[ \t]*(?:%|‰|千(?!分之)|万|亿|倍|股(?![价市权息东票本])|份|美元|港元|港币|人民币|欧元|英镑|日元|元(?!素)|(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?)(?![A-Za-z]))/.test(
     after,
   );
 }
@@ -374,16 +375,27 @@ function collectTickerExemptions(
   }
 }
 
+const MAX_PAREN_LIST_ORDINAL = 20;
+
+function stripLeadingMarkdownEmphasis(text: string): string {
+  return text.replace(/^[ \t*_~`]+/, "");
+}
+
 function hasValidListItemBodyAfterOrdinal(normText: string, end: number): boolean {
   const lineEndIdx = normText.indexOf("\n", end);
   const restOfLine = lineEndIdx === -1 ? normText.slice(end) : normText.slice(end, lineEndIdx);
-  // Must have horizontal whitespace (or closing bold "**" + whitespace) followed by non-empty list-item prose.
-  const trimmed = restOfLine.replace(/^(?:\*\*)?[ \t]+/, "");
+  // Must have horizontal whitespace (or closing Markdown emphasis + whitespace) followed by non-empty list-item prose.
+  const trimmed = restOfLine.replace(/^(?:[*_~`]+)?[ \t]+/, "");
   if (trimmed.length === 0 || trimmed === restOfLine) {
     return false;
   }
-  // Never exempt if immediately followed by a provenance citation (e.g. `(100) [fact:f_missing]`)
-  if (/^(?:[（(][ \t]*)?\[(?:fact|method):/.test(trimmed)) {
+  const stripped = stripLeadingMarkdownEmphasis(trimmed);
+  if (stripped.length === 0) {
+    return false;
+  }
+  // Never exempt if immediately followed by a provenance citation, even when wrapped in Markdown emphasis
+  // (e.g. `(100) **[fact:f_missing]**`, `(1) _[fact:f_missing]_`, `(1) `[method://lynch/peg]``)
+  if (/^(?:[（(][ \t*_~`]*)?\[(?:fact|method):/.test(stripped)) {
     return false;
   }
   // Never exempt if followed by a currency/amount/unit context (e.g. `(100) USD`, `(100) 美元`, `(100) %`)
@@ -410,11 +422,15 @@ function collectListOrdinalExemptions(
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
   }
 
-  const parenListRe = /(^|\n)([ \t]*)([(（]\d{1,3}[)）])/g;
+  const parenListRe = /(^|\n)([ \t]*(?:[*_~`]+)?)([(（](\d{1,3})[)）])/g;
   for (const match of normText.matchAll(parenListRe)) {
     const base = (match.index ?? 0) + (match[1]?.length ?? 0) + (match[2]?.length ?? 0);
     const len = match[3]?.length ?? 0;
     const end = base + len;
+    const ordinalValue = Number.parseInt(match[4] ?? "", 10);
+    if (!Number.isSafeInteger(ordinalValue) || ordinalValue < 1 || ordinalValue > MAX_PAREN_LIST_ORDINAL) {
+      continue;
+    }
     if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end)) {
       continue;
     }
@@ -510,7 +526,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
   const prefixRatioWord = "(?:百分之|千分之)";
   const prefixCcy = "(?:US\\$|HK\\$|CN¥|[$¥￥€£]|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY)(?=[ \\t]*\\d))";
   const numCore = "(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.(\\d+))?(?:[eE]([+-]?\\d+))?";
-  const trailingMag = "(?:[ \\t]*(万|亿))?";
+  const trailingMag = "(?:[ \\t]*(千(?!分之)|万|亿))?";
   const trailingUnit =
     "(?:[ \\t]*(%|‰|倍|(?<![A-Za-z])[xX](?![A-Za-z])|股(?![价市权息东票本])|份|美元|港元|港币|人民币|欧元|英镑|日元|元(?!素)|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?)(?![A-Za-z])))?";
 
@@ -567,7 +583,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
     const prefixCurrency = prefixCurrencyRaw ? mapCurrencySymbolOrWord(prefixCurrencyRaw) : null;
     const suffixCurrency = unitRaw ? mapCurrencySymbolOrWord(unitRaw) : null;
     const currencyHint = prefixCurrency ?? suffixCurrency;
-    const magnitudeHint: "万" | "亿" | null = magRaw === "万" || magRaw === "亿" ? magRaw : null;
+    const magnitudeHint: "千" | "万" | "亿" | null = magRaw === "千" || magRaw === "万" || magRaw === "亿" ? magRaw : null;
 
     let unitKind: TokenUnitKind = null;
     let unitHint: string | null = null;
@@ -615,7 +631,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
 
 function findAttachedCitation(normText: string, tokenEnd: number, citations: readonly CitationMatch[]): CitationMatch | null {
   const afterTail = normText.slice(tokenEnd);
-  const bridgeMatch = /^[ \t]*(?:[（(][ \t]*)?/.exec(afterTail);
+  const bridgeMatch = /^[ \t*_~`]*(?:[（(][ \t*_~`]*)?/.exec(afterTail);
   const citationStart = tokenEnd + (bridgeMatch?.[0]?.length ?? 0);
   for (const citation of citations) {
     if (citation.start === citationStart) {
@@ -651,36 +667,40 @@ function doesClaimMatchValue(
 ): boolean {
   if (token.overflow) return false;
 
-  // Handle Chinese magnitude suffixes ("万" = 1e4, "亿" = 1e8) with exact decimal shift + ROUND_HALF_UP at scale 2
-  if (token.magnitudeHint === "万" || token.magnitudeHint === "亿") {
-    const powerShift = token.magnitudeHint === "万" ? -4 : -8;
-    const shifted = shiftDecimalByPowerOfTen(sourceValue, powerShift);
+  // Step 1: Convert sourceValue into the token's display unit (handling % vs ‰ jointly with any magnitude suffix).
+  let expectedInUnit = sourceValue;
+  let effectivePrecision = sourcePrecision;
+
+  if (token.unitKind === "permille") {
+    if (sourceDimension.kind === "percent") {
+      // sourceValue is in percent (1‰ = 0.1%, so 12500 percent = 125000‰ = 12.5万‰, NOT 1.25万‰)
+      expectedInUnit = mulDecimal(sourceValue, TEN);
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else if (sourceDimension.kind === "ratio") {
+      // sourceValue is a ratio (0.125 -> 125‰)
+      expectedInUnit = mulDecimal(sourceValue, THOUSAND);
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else {
+      return false;
+    }
+  } else if (token.unitKind === "percent") {
+    if (sourceDimension.kind === "ratio") {
+      expectedInUnit = mulDecimal(sourceValue, HUNDRED);
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else if (sourceDimension.kind !== "percent") {
+      return false;
+    }
+  }
+
+  // Step 2: Apply Chinese magnitude scaling ("千" = 1e3, "万" = 1e4, "亿" = 1e8) AFTER unit conversion.
+  if (token.magnitudeHint === "千" || token.magnitudeHint === "万" || token.magnitudeHint === "亿") {
+    const powerShift = token.magnitudeHint === "千" ? -3 : token.magnitudeHint === "万" ? -4 : -8;
+    const shifted = shiftDecimalByPowerOfTen(expectedInUnit, powerShift);
     if (!shifted) return false;
     return matchesAtStrictPrecision(shifted, token.claimedValue, 2, token.claimedDecimals);
   }
 
-  // Important 3: Explicitly distinguish permille (‰ / 千分之, factor 0.001) vs percent (% / 百分之, factor 0.01)
-  if (token.unitKind === "permille") {
-    if (sourceDimension.kind === "percent") {
-      // sourceValue is in percent (12.5 -> 12.5% = 125‰)
-      const asPermille = mulDecimal(sourceValue, TEN);
-      return matchesAtStrictPrecision(asPermille, token.claimedValue, Math.max(sourcePrecision, 2), token.claimedDecimals);
-    }
-    if (sourceDimension.kind === "ratio") {
-      // sourceValue is a ratio (0.125 -> 125‰)
-      const asPermille = mulDecimal(sourceValue, THOUSAND);
-      return matchesAtStrictPrecision(asPermille, token.claimedValue, Math.max(sourcePrecision, 2), token.claimedDecimals);
-    }
-    return false;
-  }
-
-  // Handle percentage display of a ratio fact (e.g. ratio 0.125 displayed as 12.5% or 百分之12.5)
-  if (token.unitKind === "percent" && sourceDimension.kind === "ratio") {
-    const asPercent = mulDecimal(sourceValue, HUNDRED);
-    return matchesAtStrictPrecision(asPercent, token.claimedValue, Math.max(sourcePrecision, 2), token.claimedDecimals);
-  }
-
-  return matchesAtStrictPrecision(sourceValue, token.claimedValue, sourcePrecision, token.claimedDecimals);
+  return matchesAtStrictPrecision(expectedInUnit, token.claimedValue, effectivePrecision, token.claimedDecimals);
 }
 
 function validateDimensionCompatibility(
@@ -792,6 +812,40 @@ function validateDimensionCompatibility(
   return { ok: true };
 }
 
+function isFactVisibleInTurn(record: FactRecord, turn: VerifyProvenanceTurnContext): boolean {
+  if (record.knownAt === null || record.knownAt > turn.knownAt) {
+    return false;
+  }
+  if (
+    turn.turnIndex !== undefined &&
+    record.turnIndex !== undefined &&
+    record.turnIndex !== null &&
+    record.turnIndex > turn.turnIndex
+  ) {
+    return false;
+  }
+  if (turn.turnSeq !== undefined && record.turnSeq !== undefined && record.turnSeq !== null && record.turnSeq > turn.turnSeq) {
+    return false;
+  }
+  if (record.turnId !== undefined && record.turnId !== null && record.turnId !== turn.turnId) {
+    // Cross-turn citation is ONLY allowed when strictly proven earlier by turnSeq (or turnIndex when neither side has turnSeq).
+    if (typeof record.turnSeq === "number" && typeof turn.turnSeq === "number" && record.turnSeq < turn.turnSeq) {
+      return true;
+    }
+    if (
+      (record.turnSeq === undefined || record.turnSeq === null) &&
+      turn.turnSeq === undefined &&
+      typeof record.turnIndex === "number" &&
+      typeof turn.turnIndex === "number" &&
+      record.turnIndex < turn.turnIndex
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 /**
  * Verifies every business numeric token in an AI answer against session tool facts and declared method constants (V8 / §8-I / §8-T).
  */
@@ -823,10 +877,9 @@ export function verifyNumericProvenance(
   const checkedNumbers: CheckedNumericClaim[] = [];
   const errors: ProvenanceError[] = [];
 
-  const cutoffKnownAt = options.turn?.knownAt ?? options.maxKnownAt ?? null;
-  const maxTurnIndex = options.turn?.turnIndex;
-  const strictTurnId =
-    cutoffKnownAt === null && maxTurnIndex === undefined ? (options.turn?.turnId ?? options.turnId ?? null) : null;
+  const turnCtx = options.turn;
+  const cutoffKnownAt = turnCtx?.knownAt ?? options.maxKnownAt ?? null;
+  const strictTurnId = turnCtx === undefined && cutoffKnownAt === null ? (options.turnId ?? null) : null;
 
   for (const token of tokens) {
     const citation = findAttachedCitation(normText, token.end, citations);
@@ -888,17 +941,14 @@ export function verifyNumericProvenance(
         continue;
       }
 
-      // Blocker 2: Strict per-turn knownAt & turnIndex boundary (prevents Turn 1 footer from citing Turn 2 facts)
-      const violatesCutoff = cutoffKnownAt !== null && (record.knownAt === null || record.knownAt > cutoffKnownAt);
-      const violatesTurnIndex =
-        maxTurnIndex !== undefined &&
-        record.turnIndex !== undefined &&
-        record.turnIndex !== null &&
-        record.turnIndex > maxTurnIndex;
-      const violatesTurnId =
-        strictTurnId !== null && record.turnId !== undefined && record.turnId !== null && record.turnId !== strictTurnId;
+      // Blocker 4: Strict per-turn knownAt, turnSeq & turnId boundary (blocks Turn 1 citing Turn 2 facts even at identical knownAt without turnIndex)
+      const violatesTurnBoundary =
+        turnCtx !== undefined
+          ? !isFactVisibleInTurn(record, turnCtx)
+          : (cutoffKnownAt !== null && (record.knownAt === null || record.knownAt > cutoffKnownAt)) ||
+            (strictTurnId !== null && record.turnId !== undefined && record.turnId !== null && record.turnId !== strictTurnId);
 
-      if (violatesCutoff || violatesTurnIndex || violatesTurnId) {
+      if (violatesTurnBoundary) {
         checkedNumbers.push({
           tokenText: token.tokenText,
           claimedValue: token.claimedValue,

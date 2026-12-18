@@ -360,6 +360,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
   const turnMetaFromContext = (context: McpToolCallContext) => ({
     turnId: context.turnId,
     ...(context.turnIndex !== undefined ? { turnIndex: context.turnIndex } : {}),
+    ...(context.turnSeq !== undefined ? { turnSeq: context.turnSeq } : {}),
   });
 
   /**
@@ -1352,9 +1353,29 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             result: jsonErr("future_fact", `Fact '${args.factId}' belongs to a later turn`),
           };
         }
+        if (
+          context.turnSeq !== undefined &&
+          record.turnSeq !== undefined &&
+          record.turnSeq !== null &&
+          record.turnSeq > context.turnSeq
+        ) {
+          return {
+            result: jsonErr("future_fact", `Fact '${args.factId}' belongs to a later turn`),
+          };
+        }
+        if (record.turnId !== undefined && record.turnId !== null && record.turnId !== context.turnId) {
+          const provenEarlier =
+            typeof record.turnSeq === "number" && typeof context.turnSeq === "number" && record.turnSeq < context.turnSeq;
+          if (!provenEarlier) {
+            return {
+              result: jsonErr("future_fact", `Fact '${args.factId}' belongs to a different or later turn`),
+            };
+          }
+        }
         const chain = registry.getLineageChain(args.factId, context.sessionId, {
           knownAt,
           ...(context.turnIndex !== undefined ? { maxTurnIndex: context.turnIndex } : {}),
+          ...(context.turnSeq !== undefined ? { maxTurnSeq: context.turnSeq } : {}),
         });
         if (!chain) {
           return {

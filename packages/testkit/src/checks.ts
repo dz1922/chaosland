@@ -52,9 +52,13 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   },
   {
     id: "P0-MCP",
-    description: "MCP 会话令牌鉴权、并发隔离、即时撤销与 TTL 过期",
+    description: "MCP 会话令牌鉴权、并发隔离、异步撤销重验与 TTL 过期",
     location: "CI",
     expectedModules: ["packages/mcp/test/server.test.ts"],
+    requiredTests: [
+      "MCP HTTP session authorization, revocation, and TTL expiry > re-verifies session instance identity across async tool completion and rejects replaced or revoked sessions",
+      "MCP HTTP session authorization, revocation, and TTL expiry > [Important 1 / Important 5] re-verifies session instance in async catch path without leaking exception text and audits unknown/unauthorized tool calls",
+    ],
     matchModule: (id) => id === "packages/mcp/test/server.test.ts",
   },
   {

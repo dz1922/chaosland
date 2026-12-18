@@ -22,6 +22,7 @@ export type TurnHandle = {
   readonly turnId: string;
   readonly sessionId: string;
   readonly turnIndex: number;
+  readonly turnSeq: number;
   readonly knownAt: Instant;
   readonly previousKnownAt: Instant | null;
   readonly systemNotice: string | null;
@@ -44,10 +45,12 @@ export type RecordedToolCall = {
   readonly errorCode?: string;
 };
 
-export type TurnCoordinatorMcpSync =
+export type TurnCoordinatorMcpSync = (
   | Pick<McpHttpServer, "setSessionTurn">
   | Pick<McpHttpServer, "updateSessionKnownAt">
-  | Pick<McpHttpServer, "setSessionTurn" | "updateSessionKnownAt">;
+  | Pick<McpHttpServer, "setSessionTurn" | "updateSessionKnownAt">
+) &
+  Partial<Pick<McpHttpServer, "getSessionContext">>;
 
 export type TurnCoordinatorOptions = {
   readonly db: DatabaseSync;
@@ -290,12 +293,16 @@ export class TurnCoordinator {
     const dataCutoffFooter = formatDataCutoffFooter(knownAt, this.timeZone);
     const turnId = `turn_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 
+    let syncedTurnSeq: number | undefined;
     // Atomically synchronize MCP session active turn (turnId + knownAt); roll back and throw on any failure.
     if (this.mcpServer) {
       let updated = false;
       try {
         if ("setSessionTurn" in this.mcpServer && typeof this.mcpServer.setSessionTurn === "function") {
           updated = this.mcpServer.setSessionTurn(sessionId, { turnId, knownAt, turnIndex });
+          if (updated && typeof this.mcpServer.getSessionContext === "function") {
+            syncedTurnSeq = this.mcpServer.getSessionContext(sessionId)?.activeTurn?.turnSeq;
+          }
         } else if ("updateSessionKnownAt" in this.mcpServer && typeof this.mcpServer.updateSessionKnownAt === "function") {
           updated = this.mcpServer.updateSessionKnownAt(sessionId, knownAt);
         }
@@ -319,6 +326,7 @@ export class TurnCoordinator {
       }
     }
 
+    const turnSeq = syncedTurnSeq ?? turnIndex;
     const nextState: SessionTurnState = Object.freeze({ turnId, turnIndex, knownAt });
     this.sessions.set(sessionId, nextState);
 
@@ -326,6 +334,7 @@ export class TurnCoordinator {
       turnId,
       sessionId,
       turnIndex,
+      turnSeq,
       knownAt,
       previousKnownAt,
       systemNotice,

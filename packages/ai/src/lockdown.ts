@@ -548,11 +548,16 @@ export class AdapterLockdownGuard {
   }
 }
 
+export type AcpMcpHeader = {
+  readonly name: string;
+  readonly value: string;
+};
+
 export type AcpMcpServerBinding = {
   readonly name: "chaosland-readonly";
-  readonly transport: "http";
+  readonly type: "http";
   readonly url: string;
-  readonly headers: { readonly Authorization: string };
+  readonly headers: readonly AcpMcpHeader[];
 };
 
 export type AcpInitializePayload = {
@@ -635,28 +640,51 @@ type JsonRpcFrame = {
   readonly error?: { readonly code?: number; readonly message?: string; readonly data?: unknown };
 };
 
-function extractToolNamesFromValue(value: unknown, out: Set<string>, depth = 0): void {
+const TOOL_IDENTITY_KEYS: ReadonlySet<string> = new Set(["title", "toolName", "tool", "name", "command", "action", "builtin"]);
+
+const TOOL_LIST_KEYS: ReadonlySet<string> = new Set(["tools", "toolNames", "allowedTools", "builtins"]);
+
+const IGNORED_PAYLOAD_KEYS: ReadonlySet<string> = new Set([
+  "rawInput",
+  "rawOutput",
+  "input",
+  "output",
+  "arguments",
+  "args",
+  "content",
+  "locations",
+  "options",
+  "meta",
+  "_meta",
+  "factIds",
+  "constants",
+]);
+
+function extractToolNamesFromValue(value: unknown, out: Set<string>, depth = 0, parentKey?: string): void {
   if (depth > 8 || value === null || value === undefined) return;
   if (typeof value === "string") return;
   if (Array.isArray(value)) {
+    const collectStrings = parentKey !== undefined && TOOL_LIST_KEYS.has(parentKey);
     for (const item of value) {
       if (typeof item === "string") {
-        out.add(item);
-      } else {
-        extractToolNamesFromValue(item, out, depth + 1);
+        if (collectStrings && item.trim().length > 0) {
+          out.add(item.trim());
+        }
+      } else if (typeof item === "object" && item !== null) {
+        extractToolNamesFromValue(item, out, depth + 1, parentKey);
       }
     }
     return;
   }
   if (typeof value === "object") {
     const obj = value as Record<string, unknown>;
-    const toolNameKeys = new Set(["toolName", "tool", "name", "command", "action", "builtin"]);
     for (const key of Object.keys(obj)) {
+      if (IGNORED_PAYLOAD_KEYS.has(key)) continue;
       const candidate = obj[key];
-      if (toolNameKeys.has(key) && typeof candidate === "string" && candidate.trim().length > 0) {
+      if (TOOL_IDENTITY_KEYS.has(key) && typeof candidate === "string" && candidate.trim().length > 0) {
         out.add(candidate.trim());
       } else if (typeof candidate === "object" && candidate !== null) {
-        extractToolNamesFromValue(candidate, out, depth + 1);
+        extractToolNamesFromValue(candidate, out, depth + 1, key);
       }
     }
   }
@@ -886,20 +914,65 @@ export class LockedAcpSession {
     return this.exitPromise;
   }
 
-  private buildControlledMcpServers(): readonly [AcpMcpServerBinding] {
-    const binding: AcpMcpServerBinding = {
-      name: "chaosland-readonly",
-      transport: "http",
-      url: this.config.mcp.url,
-      headers: {
-        Authorization: `Bearer ${this.config.mcp.sessionToken}`,
-      },
-    };
+  private validateAcpMcpServerBinding(binding: AcpMcpServerBinding, contextName: string): void {
+    if (binding.type !== "http" || "transport" in binding) {
+      throw new AdapterLockdownError(
+        "invalid_initialize_payload",
+        `ACP ${contextName} MCP server binding must use ACP v1 type: "http" (without non-spec transport field)`,
+      );
+    }
+    if (!Array.isArray(binding.headers) || binding.headers.length === 0) {
+      throw new AdapterLockdownError(
+        "invalid_initialize_payload",
+        `ACP ${contextName} MCP server binding must provide headers as an array of { name, value } entries`,
+      );
+    }
+    const expectedAuthValue = `Bearer ${this.config.mcp.sessionToken}`;
+    let hasAuthHeader = false;
+    for (const header of binding.headers) {
+      if (
+        typeof header !== "object" ||
+        header === null ||
+        typeof header.name !== "string" ||
+        header.name.trim().length === 0 ||
+        typeof header.value !== "string" ||
+        header.value.trim().length === 0
+      ) {
+        throw new AdapterLockdownError(
+          "invalid_initialize_payload",
+          `ACP ${contextName} MCP server header must be a non-empty { name, value } pair`,
+        );
+      }
+      if (header.name === "Authorization" && header.value === expectedAuthValue) {
+        hasAuthHeader = true;
+      }
+    }
+    if (!hasAuthHeader) {
+      throw new AdapterLockdownError(
+        "invalid_initialize_payload",
+        `ACP ${contextName} MCP server binding must include Authorization Bearer session header`,
+      );
+    }
     validateLoopbackMcpConfig({
-      transport: binding.transport,
+      transport: binding.type,
       url: binding.url,
       sessionToken: this.config.mcp.sessionToken,
     });
+  }
+
+  private buildControlledMcpServers(contextName: string): readonly [AcpMcpServerBinding] {
+    const binding: AcpMcpServerBinding = {
+      name: "chaosland-readonly",
+      type: "http",
+      url: this.config.mcp.url,
+      headers: [
+        {
+          name: "Authorization",
+          value: `Bearer ${this.config.mcp.sessionToken}`,
+        },
+      ],
+    };
+    this.validateAcpMcpServerBinding(binding, contextName);
     return [binding];
   }
 
@@ -912,7 +985,7 @@ export class LockedAcpSession {
   }
 
   private buildAndValidateInitializePayload(requestId: number): AcpInitializePayload {
-    const mcpServers = this.buildControlledMcpServers();
+    const mcpServers = this.buildControlledMcpServers("initialize");
     const allowedTools = this.guard.getEffectiveAllowedTools();
     const payload: AcpInitializePayload = {
       jsonrpc: "2.0",
@@ -941,12 +1014,13 @@ export class LockedAcpSession {
         "ACP initialize payload must mount only the controlled MCP server",
       );
     }
+    this.validateAcpMcpServerBinding(payload.params.mcpServers[0], "initialize");
     this.validateAllowedToolsList(payload.params.allowedTools, "initialize");
     return payload;
   }
 
   private buildAndValidateSessionNewPayload(requestId: number, cwd: string): AcpSessionNewPayload {
-    const mcpServers = this.buildControlledMcpServers();
+    const mcpServers = this.buildControlledMcpServers("session/new");
     const allowedTools = this.guard.getEffectiveAllowedTools();
     const payload: AcpSessionNewPayload = {
       jsonrpc: "2.0",
@@ -982,6 +1056,7 @@ export class LockedAcpSession {
         "ACP session/new payload must mount only the controlled MCP server",
       );
     }
+    this.validateAcpMcpServerBinding(payload.params.mcpServers[0], "session/new");
     this.validateAllowedToolsList(payload.params.allowedTools, "session/new");
     return payload;
   }

@@ -1884,6 +1884,31 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
     expect(standaloneCited.checkedNumbers).toHaveLength(1);
     expect(standaloneCited.errors[0]?.code).toBe("unknown_fact");
 
+    // Round-3 Blocker 3 exact counterexample: Markdown emphasis wrapping citation after accounting paren number
+    // `(100) **[fact:f_missing]**` on an empty registry MUST NOT be exempted!
+    const emptyRegistry = new SessionFactRegistry();
+    const boldCited = verifyNumericProvenance("(100) **[fact:f_missing]**", emptyRegistry, { sessionId: s1 });
+    expect(boldCited.valid).toBe(false);
+    expect(boldCited.checkedNumbers).toHaveLength(1);
+    expect(boldCited.errors[0]?.code).toBe("unknown_fact");
+
+    // Also verify small ordinal numbers `(1)` followed by Markdown-wrapped citations are NEVER exempted,
+    // and out-of-range `(100) 亏损说明` / `(25) 亏损说明` are NOT exempted as list ordinals.
+    for (const mdCited of [
+      "(1) **[fact:f_missing]**",
+      "(1) _[fact:f_missing]_",
+      "(1) `[fact:f_missing]`",
+      "(1) ~~[method://lynch/peg]~~",
+    ]) {
+      const r = verifyNumericProvenance(mdCited, emptyRegistry, { sessionId: s1 });
+      expect(r.valid, mdCited).toBe(false);
+      expect(r.checkedNumbers, mdCited).toHaveLength(1);
+    }
+    const largeParenNotOrdinal = verifyNumericProvenance("(100) 亏损说明", emptyRegistry, { sessionId: s1 });
+    expect(largeParenNotOrdinal.valid).toBe(false);
+    expect(largeParenNotOrdinal.checkedNumbers).toHaveLength(1);
+    expect(largeParenNotOrdinal.errors[0]?.code).toBe("missing_citation");
+
     // Standalone `(100)` or `(100) USD` MUST also be checked (not exempted as list ordinal).
     const standaloneBare = verifyNumericProvenance("(100)", registry, { sessionId: s1 });
     expect(standaloneBare.valid).toBe(false);
@@ -1933,6 +1958,41 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       const ok = verifyNumericProvenance(okText, registry, { sessionId: s1 });
       expect(ok.valid, okText).toBe(true);
     }
+
+    // Round-3 Important 1 exact counterexample: magnitude (`万`/`千`) combined with `%` vs `‰`!
+    const largePctFact = registry.register({
+      value: dec("12500"),
+      unit: "percent",
+      precision: 2,
+      sessionId: s1,
+      toolCallId: "tc-large-pct",
+      toolName: "metrics_get",
+      knownAt,
+      turnId: "t1",
+      turnIndex: 1,
+      lineage: { kind: "metric" },
+    });
+    // 12500 percent === 1.25万% -> PASS
+    const wanPercentOk = verifyNumericProvenance(`累计涨幅 1.25万% [fact:${largePctFact.factId}]`, registry, { sessionId: s1 });
+    expect(wanPercentOk.valid).toBe(true);
+
+    // 1.25万‰ === 12500‰ === 1250% !== 12500% -> MUST reject with value_mismatch!
+    const wanPermilleBad = verifyNumericProvenance(`累计涨幅 1.25万‰ [fact:${largePctFact.factId}]`, registry, { sessionId: s1 });
+    expect(wanPermilleBad.valid).toBe(false);
+    expect(wanPermilleBad.errors[0]?.code).toBe("value_mismatch");
+
+    // 12.5万‰ === 125000‰ === 12500% -> PASS; 12.5千% === 12500% -> PASS; 12.5千‰ === 1250% -> value_mismatch
+    expect(verifyNumericProvenance(`累计涨幅 12.5万‰ [fact:${largePctFact.factId}]`, registry, { sessionId: s1 }).valid).toBe(
+      true,
+    );
+    expect(verifyNumericProvenance(`累计涨幅 12.5千% [fact:${largePctFact.factId}]`, registry, { sessionId: s1 }).valid).toBe(
+      true,
+    );
+    const qianPermilleBad = verifyNumericProvenance(`累计涨幅 12.5千‰ [fact:${largePctFact.factId}]`, registry, {
+      sessionId: s1,
+    });
+    expect(qianPermilleBad.valid).toBe(false);
+    expect(qianPermilleBad.errors[0]?.code).toBe("value_mismatch");
 
     // Important 6: Exact normalized token matching in evaluateProvenanceSuite (NO substring `.includes()` false pass!)
     const suiteRes = evaluateProvenanceSuite([
@@ -2066,6 +2126,80 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
         }),
       ]),
     );
+
+    // 3. Round-3 Blocker 4 exact counterexample:
+    // Same `knownAt` AND omitted `turnIndex` via `setSessionTurn(sessionId, { turnId: "turn_2", knownAt })` ->
+    // Turn 1 handle citing a fact produced during `turn_2` MUST still be rejected with `future_fact`!
+    clockDate = new Date("2026-06-17T08:00:00.000Z");
+    runtime.server.addSession("sess-same-knownat", "tok-same-knownat", { ttlMs: 24 * 60 * 60 * 1000 });
+    const sameClient = new Client({ name: "v8-same-knownat", version: "0" });
+    await sameClient.connect(
+      new StreamableHTTPClientTransport(new URL(runtime.server.url), {
+        requestInit: { headers: { authorization: "Bearer tok-same-knownat" } },
+      }),
+    );
+    try {
+      const sameTurn1 = runtime.coordinator.beginTurn("sess-same-knownat");
+      expect(sameTurn1.turnSeq).toBe(1);
+
+      const t1Prices = (await callJsonTool(sameClient, "prices_history", { instrumentId: ids.aapl })) as {
+        prices: Array<{ factId: string; price: string }>;
+      };
+      const t1FactId = t1Prices.prices[0]?.factId;
+      const t1Price = t1Prices.prices[0]?.price;
+      expect(t1FactId).toBeDefined();
+
+      // Switch to turn_2 with IDENTICAL knownAt and NO turnIndex!
+      runtime.server.setSessionTurn("sess-same-knownat", { turnId: "turn_2", knownAt: sameTurn1.knownAt });
+      const t2Ctx = runtime.server.getSessionContext("sess-same-knownat")?.activeTurn;
+      expect(t2Ctx?.turnId).toBe("turn_2");
+      expect(t2Ctx?.turnSeq).toBe(2);
+
+      const t2Holdings = (await callJsonTool(sameClient, "holdings_get", { mode: "now" })) as {
+        total: { usd: { factId: string; value: string } };
+      };
+      const t2FactId = t2Holdings.total.usd.factId;
+      const t2Value = t2Holdings.total.usd.value;
+
+      // Turn 1 handle citing Turn 2 fact (identical knownAt, no turnIndex) -> MUST fail with future_fact!
+      const sameKnownAtLeak = verifyNumericProvenance(`组合总值 ${t2Value} USD [fact:${t2FactId}]`, runtime.registry, {
+        sessionId: "sess-same-knownat",
+        turn: sameTurn1,
+      });
+      expect(sameKnownAtLeak.valid).toBe(false);
+      expect(sameKnownAtLeak.errors).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "future_fact",
+            citation: `[fact:${t2FactId}]`,
+          }),
+        ]),
+      );
+
+      // calc in Turn 1 referencing Turn 2 fact -> MUST also fail with future_fact!
+      expect(() =>
+        evaluateSafeCalc({
+          registry: runtime.registry,
+          sessionId: "sess-same-knownat",
+          turnId: sameTurn1.turnId,
+          turnIndex: sameTurn1.turnIndex,
+          turnSeq: sameTurn1.turnSeq,
+          knownAt: sameTurn1.knownAt,
+          toolCallId: "tc-calc-leak",
+          expression: `${t2FactId} * 1`,
+          factIds: [t2FactId],
+        }),
+      ).toThrow(CalcError);
+
+      // Turn 2 citing Turn 1 fact (earlier turnSeq 1 < 2, knownAt <=) -> MUST pass!
+      const t2CitesT1 = verifyNumericProvenance(`前轮股价 ${t1Price} USD [fact:${t1FactId}]`, runtime.registry, {
+        sessionId: "sess-same-knownat",
+        turn: { turnId: "turn_2", turnSeq: t2Ctx?.turnSeq, knownAt: sameTurn1.knownAt },
+      });
+      expect(t2CitesT1.valid).toBe(true);
+    } finally {
+      await sameClient.close();
+    }
   });
 
   it("[Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra", async () => {
@@ -2381,5 +2515,95 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
         factIds: [quote.factId],
       }),
     ).toThrow(CalcError);
+
+    // Round-3 Important 2a: Cross-call exponent dimension preservation (`USD * USD = USD^2`, then `USD^2 / USD = USD`)
+    const square = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-square",
+      expression: `${quote.factId} * ${quote.factId}`,
+      factIds: [quote.factId],
+    });
+    expect(square.value).toBe("10000");
+    expect(square.unit).toBe("USD^2");
+    expect(square.fact.dimensionExponents).toEqual({ "currency:USD": 2 });
+
+    const backToUsd = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-back-to-usd",
+      expression: `${square.fact.factId} / ${quote.factId}`,
+      factIds: [square.fact.factId, quote.factId],
+      unit: "USD",
+    });
+    expect(backToUsd.value).toBe("100");
+    expect(backToUsd.unit).toBe("USD");
+    expect(backToUsd.fact.dimension).toEqual({ kind: "currency", currency: "USD" });
+
+    // Also verify compound unit fallback parsing when a USD^2 fact is registered without explicit dimensionExponents
+    const externalSquare = calcReg.register({
+      value: dec("10000"),
+      unit: "USD^2",
+      precision: 2,
+      sessionId: sCalc,
+      toolCallId: "tc-ext-sq",
+      toolName: "calc",
+      knownAt: tJune17,
+      lineage: { kind: "derived", formula: "external", inputFactIds: [quote.factId] },
+    });
+    const backFromExternal = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-back-ext",
+      expression: `${externalSquare.factId} / ${quote.factId}`,
+      factIds: [externalSquare.factId, quote.factId],
+      unit: "USD",
+    });
+    expect(backFromExternal.value).toBe("100");
+    expect(backFromExternal.unit).toBe("USD");
+
+    // Round-3 Important 2b: Strictly forbid relabeling `0.125 ratio` as `unit: "percent"` without `* 100`
+    const ratioFact = calcReg.register({
+      value: dec("0.125"),
+      unit: "ratio",
+      precision: 4,
+      sessionId: sCalc,
+      toolCallId: "tc-ratio-0125",
+      toolName: "metrics_get",
+      knownAt: tJune17,
+      lineage: { kind: "metric" },
+    });
+    let relabelErr: unknown = null;
+    try {
+      evaluateSafeCalc({
+        registry: calcReg,
+        sessionId: sCalc,
+        knownAt: tJune17,
+        toolCallId: "tc-bad-pct-relabel",
+        expression: `${ratioFact.factId}`,
+        factIds: [ratioFact.factId],
+        unit: "percent",
+      });
+    } catch (err) {
+      relabelErr = err;
+    }
+    expect(relabelErr).toBeInstanceOf(CalcError);
+    expect((relabelErr as CalcError).code).toBe("dimension_mismatch");
+
+    // Explicit `* 100` conversion from ratio -> percent IS allowed and yields `12.5 percent`
+    const scaledPct = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-good-pct-scale",
+      expression: `${ratioFact.factId} * 100`,
+      factIds: [ratioFact.factId],
+      unit: "percent",
+    });
+    expect(scaledPct.value).toBe("12.5");
+    expect(scaledPct.unit).toBe("percent");
   });
 });
