@@ -276,6 +276,18 @@ importers:
         specifier: 45.7.0
         version: 45.7.0
 
+  packages/screenshot:
+    dependencies:
+      '@chaosland/ai':
+        specifier: workspace:*
+        version: link:../ai
+      '@chaosland/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@chaosland/ledger':
+        specifier: workspace:*
+        version: link:../ledger
+
   packages/testkit:
     devDependencies:
       vitest:
