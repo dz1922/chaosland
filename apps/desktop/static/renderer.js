@@ -100,6 +100,7 @@ function updateModeChrome(ledgerMode) {
       ? "当前为独立演示账本，手动触发将执行模拟同步，不会影响您的正式账本。"
       : "正式账本在接入真实券商或行情数据源后可执行同步；单个来源失败不影响其他账户，也绝不会被误算为 0。";
   }
+  document.dispatchEvent(new CustomEvent("chaosland:mode", { detail: { mode: ledgerMode } }));
 }
 
 function renderTopControls(overview) {
@@ -263,7 +264,19 @@ function createHoldingRowNode() {
   nameWrap.append(nameText, splitEl, staleEl);
   const symbolEl = document.createElement("div");
   symbolEl.className = "holding-symbol";
-  nameCell.append(nameWrap, symbolEl);
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "holding-actions";
+  actionsEl.hidden = true;
+  const noteBtn = document.createElement("button");
+  noteBtn.type = "button";
+  noteBtn.className = "link-btn holding-note-btn";
+  noteBtn.textContent = "持仓逻辑";
+  const lynchBtn = document.createElement("button");
+  lynchBtn.type = "button";
+  lynchBtn.className = "link-btn holding-lynch-btn";
+  lynchBtn.textContent = "林奇评估";
+  actionsEl.append(noteBtn, lynchBtn);
+  nameCell.append(nameWrap, symbolEl, actionsEl);
   tdName.appendChild(nameCell);
 
   const tdAcc = document.createElement("td");
@@ -308,6 +321,9 @@ function createHoldingRowNode() {
     splitEl,
     staleEl,
     symbolEl,
+    actionsEl,
+    noteBtn,
+    lynchBtn,
     accEl,
     mktEl,
     qtyBtn,
@@ -342,6 +358,15 @@ function updateHoldingRowNode(node, row, ctx) {
   if (p.stale !== row.stale) {
     node.staleEl.hidden = !row.stale;
     p.stale = row.stale;
+  }
+  const actionable = Boolean(row.symbol) && row.assetClassLabel !== "现金";
+  const actionSymbol = actionable ? row.symbol : "";
+  if (p.actionSymbol !== actionSymbol) {
+    node.actionsEl.hidden = !actionable;
+    node.noteBtn.dataset.noteSymbol = actionSymbol;
+    node.lynchBtn.dataset.lynchSymbol = actionSymbol;
+    node.lynchBtn.hidden = row.assetClassLabel !== "股票";
+    p.actionSymbol = actionSymbol;
   }
   const symLine = `${row.symbol} · ${row.assetClassLabel}`;
   if (p.symLine !== symLine) {
@@ -1042,6 +1067,7 @@ function switchTab(tab) {
   }
   if (tab === "sync") void refreshSyncHistory();
   if (tab === "settings") void refreshSettings();
+  document.dispatchEvent(new CustomEvent("chaosland:tab", { detail: { tab } }));
 }
 
 function bindEvents() {
@@ -1145,6 +1171,12 @@ function bindEvents() {
 
 async function boot() {
   bindEvents();
+  if (typeof api.onNavigate === "function") {
+    api.onNavigate((target) => {
+      if (target && ["portfolio", "screenshot", "notes", "advisor", "sync", "settings"].includes(target.tab))
+        switchTab(target.tab);
+    });
+  }
   const healthEl = el("health");
   try {
     const info = await api.health();

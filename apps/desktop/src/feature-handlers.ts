@@ -1,0 +1,433 @@
+import type { DatabaseSync } from "node:sqlite";
+import { HostCommandError } from "@chaosland/host/protocol";
+import type { SocketHandlers } from "@chaosland/host/server";
+import { type Currency, instantFromDate } from "@chaosland/kernel";
+import { LYNCH_CATEGORIES, type LynchCategory } from "@chaosland/lynch";
+import { SCREEN_MARKETS, type ScreenMarket } from "@chaosland/screenshot";
+import {
+  CATEGORY_OPTIONS,
+  detectProviders,
+  evaluateLynchView,
+  listLynchCandidates,
+  type ProvidersResult,
+  QaEngine,
+  toProviderViews,
+} from "./advisor-engine.js";
+import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
+import {
+  type CognitionHostService,
+  getNote,
+  listNotes,
+  noteDiff,
+  noteHistory,
+  THESIS_STATUS_VALUES,
+} from "./cognition-service.js";
+import { CONNECTOR_KIND_INFO, CONNECTOR_KINDS, type ConnectorHostService, listSources } from "./connector-service.js";
+import type { LedgerLayout } from "./data-layout.js";
+import type { LedgerMode } from "./desktop-protocol.js";
+import {
+  bool,
+  hhmm,
+  instantParam,
+  instrumentCode,
+  int,
+  modeOf,
+  type Obj,
+  oneOf,
+  opaqueId,
+  optDate,
+  optInt,
+  optOneOf,
+  optStr,
+  paramsObject,
+  str,
+  strList,
+} from "./feature-validation.js";
+import { EDITABLE_FIELDS, type EditableField, listImportAccounts, type ScreenshotHostService } from "./screenshot-service.js";
+
+// Socket handlers for the P7 features. Every handler validates its params against a fixed allow-list first.
+
+const MAX_NOTE_FIELD = 3000;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Reader (read-only)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type ReaderModeContext = {
+  readonly mode: LedgerMode;
+  readonly db: DatabaseSync;
+  readonly layout: LedgerLayout;
+  readonly timeZone: string;
+  readonly displayCurrency: () => Currency;
+};
+
+export type ReaderFeatureOptions = {
+  readonly getContext: (mode: LedgerMode) => ReaderModeContext;
+  readonly now?: () => Date;
+  readonly stubProviders: boolean;
+};
+
+export function createReaderFeatureHandlers(options: ReaderFeatureOptions): SocketHandlers {
+  const now = options.now ?? (() => new Date());
+  let providers: { at: number; result: ProvidersResult } | null = null;
+  const loadProviders = async (refresh: boolean, timeZone: string): Promise<ProvidersResult> => {
+    if (!refresh && providers && Date.now() - providers.at < 5 * 60_000) return providers.result;
+    const detections = await detectProviders({ stub: options.stubProviders });
+    providers = { at: Date.now(), result: toProviderViews(detections, now(), timeZone) };
+    return providers.result;
+  };
+  const ctxFor = (obj: Obj) => options.getContext(modeOf(obj));
+  const notesCtx = (c: ReaderModeContext) => ({ mode: c.mode, db: c.db, notesDir: c.layout.notesDir, timeZone: c.timeZone, now });
+
+  return {
+    "notes.list": (params) => {
+      const p = paramsObject(params, ["query", "status", "includeArchived"]);
+      const c = ctxFor(p);
+      return listNotes(notesCtx(c), {
+        query: optStr(p, "query", { max: 100, label: "搜索词" }) ?? "",
+        status: optOneOf(p, "status", THESIS_STATUS_VALUES, "状态") ?? null,
+        includeArchived: bool(p, "includeArchived", false),
+      });
+    },
+    "notes.get": (params) => {
+      const p = paramsObject(params, ["instrument", "archived", "revision"]);
+      const c = ctxFor(p);
+      return getNote(notesCtx(c), {
+        instrument: instrumentCode(p, "instrument"),
+        archived: bool(p, "archived", false),
+        revision: optInt(p, "revision", { min: 1, label: "版本号" }) ?? null,
+      });
+    },
+    "notes.history": (params) => {
+      const p = paramsObject(params, ["instrument", "archived"]);
+      return noteHistory(notesCtx(ctxFor(p)), {
+        instrument: instrumentCode(p, "instrument"),
+        archived: bool(p, "archived", false),
+      });
+    },
+    "notes.diff": (params) => {
+      const p = paramsObject(params, ["instrument", "archived", "fromRevision", "toRevision"]);
+      return noteDiff(notesCtx(ctxFor(p)), {
+        instrument: instrumentCode(p, "instrument"),
+        archived: bool(p, "archived", false),
+        fromRevision: int(p, "fromRevision", { min: 1, label: "版本号" }),
+        toRevision: int(p, "toRevision", { min: 1, label: "版本号" }),
+      });
+    },
+    "screenshot.accounts": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return { ledgerMode: c.mode, ...listImportAccounts(c.db) };
+    },
+    "advisor.providers": async (params) => {
+      const p = paramsObject(params, ["refresh"]);
+      const c = ctxFor(p);
+      return { ledgerMode: c.mode, ...(await loadProviders(bool(p, "refresh", false), c.timeZone)) };
+    },
+    "advisor.candidates": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return { ledgerMode: c.mode, candidates: listLynchCandidates(c.db), categories: CATEGORY_OPTIONS };
+    },
+    "advisor.lynch": (params) => {
+      const p = paramsObject(params, ["instrumentId", "category"]);
+      const c = ctxFor(p);
+      return evaluateLynchView(c.db, {
+        mode: c.mode,
+        instrumentId: int(p, "instrumentId", { min: 1, label: "标的" }),
+        knownAt: instantFromDate(now()),
+        category: (optOneOf(p, "category", LYNCH_CATEGORIES, "企业分类") ?? null) as LynchCategory | null,
+        timeZone: c.timeZone,
+      });
+    },
+    "advisor.ask": async (params) => {
+      const p = paramsObject(params, ["question"]);
+      const c = ctxFor(p);
+      const question = str(p, "question", { max: 200, label: "问题" });
+      const ready = (await loadProviders(false, c.timeZone).catch(() => null))?.anyReady ?? false;
+      const engine = new QaEngine({ db: c.db, mode: c.mode, timeZone: c.timeZone, displayCurrency: c.displayCurrency() });
+      return engine.answer(question, instantFromDate(now()), ready);
+    },
+    "advisor.reports": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return listReports(c.mode, c.layout.reportsDir, c.timeZone);
+    },
+    "advisor.report": (params) => {
+      const p = paramsObject(params, ["id"]);
+      const c = ctxFor(p);
+      return { ledgerMode: c.mode, report: getReport(c.layout.reportsDir, opaqueId(p, "id", "报告编号")) };
+    },
+    "advisor.tasks": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return listTasks(c.mode, c.layout.tasksFile, c.timeZone);
+    },
+    "sources.list": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return listSources(c.mode, c.layout.connectorsFile, c.timeZone);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Host (sole writer)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type HostModeServices = {
+  readonly mode: LedgerMode;
+  readonly screenshot: ScreenshotHostService;
+  readonly cognition: CognitionHostService;
+  readonly advisor: AdvisorHostService;
+  readonly connectors: ConnectorHostService;
+};
+
+export type HostFeatureOptions = {
+  readonly getServices: (mode: LedgerMode) => Promise<HostModeServices>;
+  readonly onSourcesChanged: (mode: LedgerMode) => void;
+};
+
+function noteForm(p: Obj) {
+  return {
+    instrument: instrumentCode(p, "instrument"),
+    status: oneOf(p, "status", THESIS_STATUS_VALUES, "状态"),
+    since: optDate(p, "since"),
+    reviewBy: optDate(p, "reviewBy"),
+    falsifiers: strList(p, "falsifiers", { maxItems: 20, maxLength: 200, label: "证伪条件" }),
+    buyThesis: optStr(p, "buyThesis", { max: MAX_NOTE_FIELD, multiline: true, label: "核心买入逻辑" }) ?? "",
+    assumptions: optStr(p, "assumptions", { max: MAX_NOTE_FIELD, multiline: true, label: "关键假设" }) ?? "",
+    sellCriteria: optStr(p, "sellCriteria", { max: MAX_NOTE_FIELD, multiline: true, label: "卖出条件" }) ?? "",
+  };
+}
+
+const DECIMAL_TEXT = /^-?[0-9][0-9,]*(?:\.[0-9]+)?$/;
+
+function decimalText(p: Obj, key: string, label: string, optional: boolean): string | null {
+  const v = optStr(p, key, { max: 40, label });
+  if (v === undefined || v === "") {
+    if (optional) return null;
+    throw new HostCommandError("notice", `请填写${label}`);
+  }
+  if (!DECIMAL_TEXT.test(v.trim())) throw new HostCommandError("notice", `${label}只能填写数字`);
+  return v.trim();
+}
+
+export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHandlers {
+  const svc = (p: Obj) => options.getServices(modeOf(p));
+  const draftId = (p: Obj) => opaqueId(p, "draftId", "草稿编号");
+  return {
+    "notes.health": async (params) => (await svc(paramsObject(params, []))).cognition.health(),
+    "notes.save": async (params) => {
+      const p = paramsObject(params, [
+        "instrument",
+        "status",
+        "since",
+        "reviewBy",
+        "falsifiers",
+        "buyThesis",
+        "assumptions",
+        "sellCriteria",
+        "expectedBaseRevision",
+      ]);
+      const s = await svc(p);
+      return s.cognition.save(noteForm(p), optInt(p, "expectedBaseRevision", { min: 0, label: "版本号" }) ?? null);
+    },
+    "notes.restore": async (params) => {
+      const p = paramsObject(params, ["instrument", "revision", "expectedBaseRevision"]);
+      const s = await svc(p);
+      return s.cognition.restore(
+        instrumentCode(p, "instrument"),
+        int(p, "revision", { min: 1, label: "版本号" }),
+        optInt(p, "expectedBaseRevision", { min: 0, label: "版本号" }) ?? null,
+      );
+    },
+    "notes.archive": async (params) => {
+      const p = paramsObject(params, ["instrument"]);
+      return (await svc(p)).cognition.archive(instrumentCode(p, "instrument"));
+    },
+    "notes.suggest": async (params) => {
+      const p = paramsObject(params, ["instrument"]);
+      return (await svc(p)).cognition.suggest(instrumentCode(p, "instrument"));
+    },
+    "notes.proposals": async (params) => {
+      const p = paramsObject(params, ["instrument"]);
+      const instrument = p.instrument === undefined || p.instrument === null ? null : instrumentCode(p, "instrument");
+      return (await svc(p)).cognition.pendingProposals(instrument);
+    },
+    "notes.proposal.accept": async (params) => {
+      const p = paramsObject(params, ["proposalId"]);
+      return (await svc(p)).cognition.acceptProposal(opaqueId(p, "proposalId", "建议编号"));
+    },
+    "notes.proposal.reject": async (params) => {
+      const p = paramsObject(params, ["proposalId"]);
+      return (await svc(p)).cognition.rejectProposal(opaqueId(p, "proposalId", "建议编号"));
+    },
+    "screenshot.create": async (params) => {
+      const p = paramsObject(params, ["accountId", "newAccountLabel"]);
+      const s = await svc(p);
+      const accountId = optInt(p, "accountId", { min: 1, label: "账户" });
+      const newAccountLabel = optStr(p, "newAccountLabel", { max: 40, label: "账户名称" });
+      return s.screenshot.createDraft({
+        ...(accountId !== undefined ? { accountId } : {}),
+        ...(newAccountLabel ? { newAccountLabel } : {}),
+      });
+    },
+    "screenshot.view": async (params) => {
+      const p = paramsObject(params, ["draftId"]);
+      return (await svc(p)).screenshot.view(draftId(p));
+    },
+    "screenshot.sample": async (params) => {
+      const p = paramsObject(params, ["draftId", "page"]);
+      const s = await svc(p);
+      return s.screenshot.addSamplePage(draftId(p), int(p, "page", { min: 1, max: 2, label: "示例页" }) as 1 | 2);
+    },
+    "screenshot.file": async (params) => {
+      const p = paramsObject(params, ["draftId", "path"]);
+      const s = await svc(p);
+      return s.screenshot.addFile(draftId(p), str(p, "path", { max: 1024, label: "图片位置" }));
+    },
+    "screenshot.manual": async (params) => {
+      const p = paramsObject(params, ["draftId", "name", "code", "market", "qty", "price", "marketValue", "currency"]);
+      const s = await svc(p);
+      const code = p.code === undefined || p.code === null || p.code === "" ? null : instrumentCode(p, "code");
+      return s.screenshot.addManualRow(draftId(p), {
+        name: str(p, "name", { max: 60, label: "名称" }).trim(),
+        code,
+        market: oneOf(p, "market", SCREEN_MARKETS as readonly ScreenMarket[], "市场"),
+        qty: decimalText(p, "qty", "数量", false) as string,
+        price: decimalText(p, "price", "现价", true),
+        marketValue: decimalText(p, "marketValue", "市值", false) as string,
+        currency: oneOf(p, "currency", ["USD", "HKD", "CNY", "EUR", "JPY", "USDT"], "币种"),
+      });
+    },
+    "screenshot.confirmInstrument": async (params) => {
+      const p = paramsObject(params, ["draftId", "lineNo", "key", "code"]);
+      const s = await svc(p);
+      const lineNo = int(p, "lineNo", { min: 1, max: 10_000, label: "行号" });
+      if (typeof p.key === "string")
+        return s.screenshot.confirmInstrument(draftId(p), lineNo, str(p, "key", { max: 200, label: "候选" }));
+      return s.screenshot.confirmInstrumentByCode(draftId(p), lineNo, instrumentCode(p, "code"));
+    },
+    "screenshot.confirmRow": async (params) => {
+      const p = paramsObject(params, ["draftId", "lineNo", "acceptChecks"]);
+      const s = await svc(p);
+      return s.screenshot.confirmRow(
+        draftId(p),
+        int(p, "lineNo", { min: 1, max: 10_000, label: "行号" }),
+        strList(p, "acceptChecks", { maxItems: 20, maxLength: 40, label: "提醒项" }),
+      );
+    },
+    "screenshot.acceptChecks": async (params) => {
+      const p = paramsObject(params, ["draftId", "checkIds"]);
+      const s = await svc(p);
+      return s.screenshot.acceptDraftChecks(draftId(p), strList(p, "checkIds", { maxItems: 20, maxLength: 40, label: "提醒项" }));
+    },
+    "screenshot.edit": async (params) => {
+      const p = paramsObject(params, ["draftId", "lineNo", "field", "expectedOldValue", "value"]);
+      const s = await svc(p);
+      const expected =
+        p.expectedOldValue === null || p.expectedOldValue === undefined
+          ? null
+          : str(p, "expectedOldValue", { max: 80, min: 0, label: "原值" });
+      return s.screenshot.editCell(
+        draftId(p),
+        int(p, "lineNo", { min: 1, max: 10_000, label: "行号" }),
+        oneOf(p, "field", EDITABLE_FIELDS as readonly EditableField[], "修改项"),
+        expected,
+        str(p, "value", { max: 80, label: "新值" }).trim(),
+      );
+    },
+    "screenshot.previewCorrection": async (params) => {
+      const p = paramsObject(params, ["draftId", "text"]);
+      const s = await svc(p);
+      return s.screenshot.previewCorrection(draftId(p), str(p, "text", { max: 200, label: "修正说明" }));
+    },
+    "screenshot.applyCorrection": async (params) => {
+      const p = paramsObject(params, ["draftId", "previewId"]);
+      const s = await svc(p);
+      return s.screenshot.applyCorrection(draftId(p), opaqueId(p, "previewId", "修正预览"));
+    },
+    "screenshot.discard": async (params) => {
+      const p = paramsObject(params, ["draftId"]);
+      return (await svc(p)).screenshot.discard(draftId(p));
+    },
+    "screenshot.commit": async (params) => {
+      const p = paramsObject(params, ["draftId"]);
+      return (await svc(p)).screenshot.commit(draftId(p));
+    },
+    "advisor.saveLynch": async (params) => {
+      const p = paramsObject(params, ["instrumentId", "category", "knownAt"]);
+      const s = await svc(p);
+      const report = s.advisor.saveLynchReport({
+        instrumentId: int(p, "instrumentId", { min: 1, label: "标的" }),
+        category: (optOneOf(p, "category", LYNCH_CATEGORIES, "企业分类") ?? null) as LynchCategory | null,
+        knownAt: p.knownAt === undefined || p.knownAt === null ? null : instantParam(p, "knownAt"),
+      });
+      return { ledgerMode: s.mode, report, message: "报告已保存到历史列表" };
+    },
+    "advisor.tasks.add": async (params) => {
+      const p = paramsObject(params, ["kind", "instrumentId", "category", "question", "time"]);
+      const s = await svc(p);
+      const kind = oneOf(p, "kind", ["lynch", "question"] as const, "任务类型");
+      return s.advisor.addTask({
+        kind,
+        instrumentId: kind === "lynch" ? int(p, "instrumentId", { min: 1, label: "标的" }) : null,
+        category:
+          kind === "lynch" ? ((optOneOf(p, "category", LYNCH_CATEGORIES, "企业分类") ?? null) as LynchCategory | null) : null,
+        question: kind === "question" ? str(p, "question", { max: 200, label: "问题" }) : null,
+        time: hhmm(p, "time"),
+      });
+    },
+    "advisor.tasks.toggle": async (params) => {
+      const p = paramsObject(params, ["id", "enabled"]);
+      const s = await svc(p);
+      if (typeof p.enabled !== "boolean") throw new HostCommandError("bad-request", "开关选项格式不正确");
+      return s.advisor.setTaskEnabled(opaqueId(p, "id", "任务编号"), p.enabled);
+    },
+    "advisor.tasks.delete": async (params) => {
+      const p = paramsObject(params, ["id"]);
+      return (await svc(p)).advisor.deleteTask(opaqueId(p, "id", "任务编号"));
+    },
+    "advisor.tasks.run": async (params) => {
+      const p = paramsObject(params, ["id"]);
+      return (await svc(p)).advisor.runTask(opaqueId(p, "id", "任务编号"));
+    },
+    "sources.add": async (params) => {
+      const p = paramsObject(params, ["kind", "name", "host", "port", "credentials"]);
+      const s = await svc(p);
+      const kind = oneOf(p, "kind", CONNECTOR_KINDS, "数据来源类型");
+      const info = CONNECTOR_KIND_INFO[kind];
+      const rawCreds = p.credentials;
+      if (rawCreds !== undefined && (typeof rawCreds !== "object" || rawCreds === null || Array.isArray(rawCreds))) {
+        throw new HostCommandError("bad-request", "凭证格式不正确");
+      }
+      const credObj = paramsObject(
+        rawCreds ?? {},
+        info.fields.map((f) => f.key),
+      );
+      const credentials: Record<string, string> = {};
+      for (const field of info.fields) {
+        const v = optStr(credObj, field.key, { max: 512, label: field.label });
+        if (v !== undefined && v.trim().length > 0) credentials[field.key] = v.trim();
+      }
+      const name = optStr(p, "name", { max: 40, label: "名称" })?.trim() || info.label;
+      const host = info.needsHost ? optStr(p, "host", { max: 64, label: "地址" })?.trim() || "127.0.0.1" : null;
+      const port = info.needsHost ? (optInt(p, "port", { min: 1, max: 65535, label: "端口" }) ?? 11111) : null;
+      const result = await s.connectors.add({ kind, name, host, port, credentials });
+      if (result.saved) options.onSourcesChanged(s.mode);
+      return result;
+    },
+    "sources.test": async (params) => {
+      const p = paramsObject(params, ["id"]);
+      return (await svc(p)).connectors.test(int(p, "id", { min: 1, label: "数据来源" }));
+    },
+    "sources.remove": async (params) => {
+      const p = paramsObject(params, ["id"]);
+      const s = await svc(p);
+      const result = await s.connectors.remove(int(p, "id", { min: 1, label: "数据来源" }));
+      options.onSourcesChanged(s.mode);
+      return result;
+    },
+  };
+}

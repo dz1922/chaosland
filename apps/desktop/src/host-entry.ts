@@ -3,10 +3,18 @@ import { pragma } from "@chaosland/host/db";
 import { createSessionCoordinator, type HostToMain, type MainToHost, type McpToHost } from "@chaosland/host/mcp-link";
 import { type Health, HostCommandError } from "@chaosland/host/protocol";
 import { ensurePrivateDir, startHostServer } from "@chaosland/host/server";
-import { type OpenedLedgerWriter, openLedgerWriter } from "@chaosland/ledger";
+import type { Currency } from "@chaosland/kernel";
+import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@chaosland/ledger";
 import type { MessagePortMain } from "electron";
-import type { DemoActivateResult } from "./desktop-protocol.js";
+import { AdvisorHostService } from "./advisor-service.js";
+import { CognitionHostService } from "./cognition-service.js";
+import { ConnectorHostService, createSecretStoreForMode, demoProbeFactory, realProbeFactory } from "./connector-service.js";
+import { ledgerLayout } from "./data-layout.js";
+import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
+import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
+import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { createPortfolioWriterService, ensureDemoLedgerSeeded, type PortfolioWriterService } from "./portfolio-view.js";
+import { ScreenshotHostService } from "./screenshot-service.js";
 import { validateEmptyParams, validateModeOnlyParams, validateSettingsUpdateParams } from "./validation.js";
 
 // Electron utilityProcess entry: `host-entry <dataDir>`.
@@ -24,15 +32,81 @@ ensurePrivateDir(dataDir);
 const runtimeDir = join(dataDir, "run");
 ensurePrivateDir(runtimeDir);
 
+const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+const isSmoke = process.env.CHAOSLAND_SMOKE_TEST === "1";
+
 // Blocker 1: NEVER seed demo data or overwrite settings in the real ledger `chaosland.db`.
-const liveDbPath = join(dataDir, "chaosland.db");
-const liveHandle = await openLedgerWriter(liveDbPath);
+const liveLayout = ledgerLayout(dataDir, "live");
+const demoLayout = ledgerLayout(dataDir, "demo");
+const liveHandle = await openLedgerWriter(liveLayout.dbPath);
 const liveDb = liveHandle.db;
 const sqliteVersion = String(liveDb.prepare("SELECT sqlite_version() AS v").get()?.v);
-const liveWriter = createPortfolioWriterService(liveDb, { ledgerMode: "live" });
+
+function displayCurrencyOf(db: OpenedLedgerWriter["db"]): () => Currency {
+  return () => {
+    try {
+      const row = db.prepare("SELECT value FROM setting WHERE key = 'ui.display_currency'").get() as
+        | { value: string }
+        | undefined;
+      return (row?.value && /^[A-Z]{3}$/.test(row.value) ? row.value : "USD") as Currency;
+    } catch {
+      return "USD" as Currency;
+    }
+  };
+}
+
+function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeServices {
+  const layout = mode === "demo" ? demoLayout : liveLayout;
+  const ledger = { db: handle.db, repo: handle.repo };
+  const cognition = new CognitionHostService({ mode, ledger, notesDir: layout.notesDir, timeZone });
+  cognition.startupCheck();
+  return {
+    mode,
+    cognition,
+    screenshot: new ScreenshotHostService({ mode, db: handle.db, repo: handle.repo, screenshotsDir: layout.screenshotsDir }),
+    advisor: new AdvisorHostService({
+      mode,
+      db: handle.db,
+      openReadOnly: () => openLedgerReader(layout.dbPath),
+      reportsDir: layout.reportsDir,
+      tasksFile: layout.tasksFile,
+      timeZone,
+      displayCurrency: displayCurrencyOf(handle.db),
+    }),
+    connectors: new ConnectorHostService({
+      mode,
+      connectorsFile: layout.connectorsFile,
+      secretStore: createSecretStoreForMode(mode, process.env),
+      probeFactory: mode === "demo" ? demoProbeFactory : realProbeFactory,
+      timeZone,
+    }),
+  };
+}
+
+const liveServices = buildServices("live", liveHandle);
+
+function makeLiveWriter(): PortfolioWriterService {
+  const executor = liveServices.connectors.syncExecutor(liveHandle.repo);
+  return createPortfolioWriterService(liveDb, { ledgerMode: "live", ...(executor ? { syncExecutor: executor } : {}) });
+}
+
+let liveWriter = makeLiveWriter();
+let liveWriterStale = false;
+let liveSyncsInFlight = 0;
+
+/** Rebuilds the live writer after the source list changed, but never while a sync is running. */
+function refreshLiveWriter(): void {
+  if (liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) {
+    liveWriterStale = true;
+    return;
+  }
+  liveWriter = makeLiveWriter();
+  liveWriterStale = false;
+}
 
 let demoHandle: OpenedLedgerWriter | null = null;
 let demoWriter: PortfolioWriterService | null = null;
+let demoServices: HostModeServices | null = null;
 
 process.once("exit", () => {
   try {
@@ -44,12 +118,22 @@ process.once("exit", () => {
 
 async function ensureDemoWriter(): Promise<PortfolioWriterService> {
   if (demoWriter) return demoWriter;
-  const demoDbPath = join(dataDir, "demo-ledger.db");
+  const demoDbPath = demoLayout.dbPath;
   let opened: OpenedLedgerWriter | null = null;
   try {
     opened = await openLedgerWriter(demoDbPath);
     ensureDemoLedgerSeeded(opened.db);
+    seedDemoLedgerFeatures(opened.db, opened.repo);
+    const services = buildServices("demo", opened);
+    seedDemoContent({
+      db: opened.db,
+      cognition: services.cognition,
+      advisor: services.advisor,
+      connectorsFile: demoLayout.connectorsFile,
+      now: () => new Date(),
+    });
     demoHandle = opened;
+    demoServices = services;
     demoWriter = createPortfolioWriterService(opened.db, { ledgerMode: "demo" });
     return demoWriter;
   } catch {
@@ -60,6 +144,7 @@ async function ensureDemoWriter(): Promise<PortfolioWriterService> {
     }
     demoHandle = null;
     demoWriter = null;
+    demoServices = null;
     throw new HostCommandError("demo-corrupted", "演示账本文件已损坏或无法读取，不影响您的正式账本。");
   }
 }
@@ -152,13 +237,27 @@ await startHostServer(
       }
       return liveWriter.updateSettings(validated);
     },
+    ...createHostFeatureHandlers({
+      getServices: async (mode) => {
+        if (mode === "live") return liveServices;
+        if (!demoServices) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
+        return demoServices;
+      },
+      onSourcesChanged: (mode) => {
+        if (mode === "live") refreshLiveWriter();
+      },
+    }),
     "sync.trigger": (params) => {
       const { mode } = validateModeOnlyParams(params);
       if (mode === "demo") {
         if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
         return demoWriter.triggerSync();
       }
-      return liveWriter.triggerSync();
+      if (liveWriterStale) refreshLiveWriter();
+      liveSyncsInFlight += 1;
+      return liveWriter.triggerSync().finally(() => {
+        liveSyncsInFlight -= 1;
+      });
     },
   },
   {
@@ -166,5 +265,14 @@ await startHostServer(
     publicCommands: new Set(["health"]),
   },
 );
+
+// 定时分析任务: check once a minute (never during automated smoke runs).
+if (!isSmoke) {
+  const timer = setInterval(() => {
+    void liveServices.advisor.runDueTasks().catch(() => 0);
+    if (demoServices) void demoServices.advisor.runDueTasks().catch(() => 0);
+  }, 60_000);
+  timer.unref();
+}
 
 replyToMain({ type: "ready", socketPath });

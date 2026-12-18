@@ -1,0 +1,906 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  createReadOnlyMcpTools,
+  detectLocalProviders,
+  type FactRecord,
+  formatDataCutoffFooter,
+  type LocalProviderDetection,
+  SessionFactRegistry,
+  verifyNumericProvenance,
+} from "@chaosland/ai";
+import { parseThesis, splitLines, thesisPath } from "@chaosland/cognition";
+import { HostCommandError } from "@chaosland/host/protocol";
+import type { Currency, Instant } from "@chaosland/kernel";
+import { isNoteTombstone, readLatestNoteRevision } from "@chaosland/ledger";
+import {
+  BLOCK_A_ITEMS,
+  BLOCK_K_ITEMS,
+  type BlockAItemId,
+  type BlockKItemId,
+  buildLynchReport,
+  defaultLynchManifest,
+  evaluateInstrumentFromLedger,
+  FALSIFIER_STATUS_LABELS,
+  LYNCH_CATEGORIES,
+  LYNCH_CATEGORY_LABELS,
+  type LynchCategory,
+  type LynchJudgment,
+  type LynchJudgments,
+  type LynchThesisInput,
+  MARK_LABELS,
+  normalizeSymbol,
+  type ThesisLine,
+  verifyLynchReport,
+} from "@chaosland/lynch";
+import { formatLocalTime } from "./cognition-service.js";
+import type { LedgerMode } from "./desktop-protocol.js";
+
+// 投资顾问 engine: Peter Lynch evaluation views and the deterministic, read-only 持仓问答. Everything here only
+// reads (the ledger handle may be read-only); numbers shown to the user always come with a clickable source.
+
+// ---------------------------------------------------------------------------------------------------------------
+// Shared view types
+// ---------------------------------------------------------------------------------------------------------------
+
+export type ReportSegment =
+  | { readonly type: "text"; readonly text: string }
+  | { readonly type: "fact"; readonly factId: string }
+  | { readonly type: "method"; readonly label: string }
+  | { readonly type: "note"; readonly instrument: string; readonly revision: number; readonly line: number };
+
+/** Exactly the shape `openLineageDrawer` in the renderer expects. */
+export type FactDrawerDetail = {
+  readonly title: string;
+  readonly summary: string;
+  readonly refLabel: string;
+  readonly sourceLabel: string;
+  readonly accountName: string;
+  readonly recordedTime: string;
+  readonly dataTime: string;
+  readonly pricingLabel: string;
+  readonly fxLabel: null;
+  readonly accounts: readonly never[];
+  readonly breakdown: readonly { readonly label: string; readonly value: string }[];
+  readonly note: string | null;
+  readonly inputFactIds: readonly string[];
+};
+
+const FACT_RE = /\[fact:(?:\/\/)?([A-Za-z0-9_./-]+)\]/g;
+const SEGMENT_RE =
+  /\[fact:(?:\/\/)?([A-Za-z0-9_./-]+)\]|\[method:(?:\/\/)?([A-Za-z0-9_./-]+)\]|（?note:\/\/theses\/([^\s@#）)\]]+)\.md@(\d+)#L(\d+)）?/g;
+
+/** Splits report / answer text into plain text and clickable source chips; the raw markers never reach the screen. */
+export function segmentize(text: string): ReportSegment[] {
+  const out: ReportSegment[] = [];
+  let last = 0;
+  for (const m of text.matchAll(SEGMENT_RE)) {
+    const start = m.index ?? 0;
+    if (start > last) out.push({ type: "text", text: text.slice(last, start) });
+    if (m[1]) out.push({ type: "fact", factId: m[1] });
+    else if (m[2]) out.push({ type: "method", label: "方法标准" });
+    else if (m[3]) out.push({ type: "note", instrument: m[3], revision: Number(m[4]), line: Number(m[5]) });
+    last = start + m[0].length;
+  }
+  if (last < text.length) out.push({ type: "text", text: text.slice(last) });
+  return out;
+}
+
+export function citedFactIds(text: string): string[] {
+  return Array.from(new Set(Array.from(text.matchAll(FACT_RE), (m) => m[1] as string)));
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Number formatting (exact decimal strings, half-up rounding, thousands separators)
+// ---------------------------------------------------------------------------------------------------------------
+
+export function roundDecimal(value: string, digits: number): string {
+  const neg = value.startsWith("-");
+  const abs = neg ? value.slice(1) : value;
+  const [intPart = "0", frac = ""] = abs.split(".");
+  const padded = (frac + "0".repeat(digits + 1)).slice(0, digits + 1);
+  let scaled = BigInt((intPart || "0") + padded.slice(0, digits));
+  if (Number(padded[digits] ?? "0") >= 5) scaled += 1n;
+  let s = scaled.toString().padStart(digits + 1, "0");
+  const i = s.length - digits;
+  s = digits > 0 ? `${s.slice(0, i)}.${s.slice(i)}` : s;
+  return neg && /[1-9]/.test(s) ? `-${s}` : s;
+}
+
+export function formatAmount(value: string, digits: number): string {
+  const r = roundDecimal(value, digits);
+  const neg = r.startsWith("-");
+  const [i = "0", f] = (neg ? r.slice(1) : r).split(".");
+  const grouped = i.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${neg ? "-" : ""}${grouped}${f !== undefined ? `.${f}` : ""}`;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Fact → plain-Chinese source detail
+// ---------------------------------------------------------------------------------------------------------------
+
+const KIND_LABELS: Readonly<Record<string, string>> = {
+  holding: "持仓数据",
+  change: "持仓变化",
+  price: "行情价格",
+  fundamental: "财报与指标数据",
+  capture: "持仓快照",
+  metric: "指标计算",
+  derived: "按公式计算",
+  health: "数据完整度",
+};
+
+const SOURCE_TABLE_LABELS: Readonly<Record<string, string>> = {
+  price_point: "行情价格记录",
+  fundamental_point: "财报与指标记录",
+  position_line: "持仓明细记录",
+  fx_rate: "汇率记录",
+};
+
+export const METRIC_LABELS: Readonly<Record<string, string>> = {
+  eps_ttm: "每股收益（近四个季度）",
+  eps_growth_yoy: "每股收益同比增速",
+  eps_growth_forward: "预期每股收益增速",
+  forward_pe: "预期市盈率",
+  net_debt: "净负债",
+  total_debt: "有息负债",
+  cash: "现金",
+  ebitda_ttm: "息税折旧摊销前利润（近四个季度）",
+  revenue_ttm: "营收（近四个季度）",
+  revenue_growth_yoy: "营收同比增速",
+  net_income_growth_yoy: "净利润同比增速",
+  roe: "净资产收益率",
+  roic: "投入资本回报率",
+  operating_cash_flow_ttm: "经营现金流",
+  capex_ttm: "资本开支",
+  inventory: "存货",
+  inventory_prev_year: "上年同期存货",
+  inventory_growth_yoy: "存货同比增速",
+  pe_history: "历史市盈率",
+  pb: "市净率",
+  dividend_yield: "股息率",
+  normalized_earnings: "正常化盈利",
+  pe: "市盈率",
+  earnings_growth: "盈利增速",
+  peg: "市盈率相对盈利增长比率",
+  net_debt_to_ebitda: "净负债/息税折旧摊销前利润",
+  price: "最新价格",
+};
+
+const CURRENCY_WORDS: Readonly<Record<string, string>> = {
+  USD: "美元",
+  HKD: "港元",
+  CNY: "人民币",
+  EUR: "欧元",
+  JPY: "日元",
+  GBP: "英镑",
+  SGD: "新加坡元",
+  USDT: "泰达币",
+  BTC: "比特币",
+};
+
+export function unitLabel(unit: string): string {
+  if (CURRENCY_WORDS[unit]) return CURRENCY_WORDS[unit] as string;
+  const scaled = /^([A-Z]{3})_(B|M|K)$/.exec(unit);
+  if (scaled) {
+    const word = CURRENCY_WORDS[scaled[1] as string] ?? (scaled[1] as string);
+    return `${scaled[2] === "B" ? "十亿" : scaled[2] === "M" ? "百万" : "千"}${word}`;
+  }
+  const perShare = /^([A-Z]{3})\/share$/.exec(unit);
+  if (perShare) return `${CURRENCY_WORDS[perShare[1] as string] ?? perShare[1]}/股`;
+  switch (unit) {
+    case "shares":
+      return "股";
+    case "percent":
+      return "%";
+    case "ratio":
+      return "倍";
+    case "score":
+    case "points":
+      return "分";
+    case "count":
+      return "个";
+    default:
+      return unit.replace(/_/g, " ");
+  }
+}
+
+/** Turns the English / snake-case labels some tools register into plain Chinese. */
+export function chineseFactLabel(record: Pick<FactRecord, "label" | "lineage">): string {
+  const raw = (record.label ?? "").trim();
+  let label = raw
+    .replace(/^Portfolio total \(([A-Z]{3})\)$/, (_m, c: string) => `组合合计市值（${unitLabel(c)}）`)
+    .replace(/\bunbound\b/g, "未匹配标的")
+    .replace(/ qty$/, " 持有数量")
+    .replace(/ USD value$/, " 美元市值")
+    .replace(/ display value$/, " 市值（显示币种）")
+    .replace(/ earnings growth \(%\)$/, " 盈利增速")
+    .replace(/ Net Debt \/ EBITDA$/, " 净负债/息税折旧摊销前利润")
+    .replace(/ P\/E$/, " 市盈率")
+    .replace(/ PEG$/, " 市盈率相对盈利增长比率")
+    .replace(/ price$/, " 最新价格");
+  label = label.replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z]+)\b/g, (word) => METRIC_LABELS[word] ?? word);
+  if (label.length === 0) label = KIND_LABELS[record.lineage.kind] ?? "数据";
+  return label;
+}
+
+function describeFormula(formula: string): string {
+  return formula
+    .replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)*)\b/g, (word) => METRIC_LABELS[word] ?? word)
+    .replace(/\bf_[A-Za-z0-9_]+\b|\bfact_[A-Za-z0-9_]+\b/g, "输入数据")
+    .replace(/\*/g, "×")
+    .replace(/_/g, " ");
+}
+
+export function factDisplayValue(record: Pick<FactRecord, "value" | "unit" | "precision">): string {
+  const unit = unitLabel(record.unit);
+  const amount = formatAmount(record.value, Math.min(Math.max(record.precision, 0), 6));
+  return unit === "%" ? `${amount}%` : `${amount} ${unit}`;
+}
+
+export function factDetailView(record: FactRecord, timeZone: string): FactDrawerDetail {
+  const lineage = record.lineage;
+  const breakdown: { label: string; value: string }[] = [];
+  breakdown.push({ label: "数据类型", value: KIND_LABELS[lineage.kind] ?? "数据" });
+  const metric = lineage.sourceIds?.metric;
+  if (typeof metric === "string") breakdown.push({ label: "指标", value: METRIC_LABELS[metric] ?? metric.replace(/_/g, " ") });
+  const period = lineage.sourceIds?.period;
+  if (typeof period === "string") breakdown.push({ label: "所属报告期", value: period.replace(/^FY/, "财年 ") });
+  if (lineage.formula) breakdown.push({ label: "计算方式", value: describeFormula(lineage.formula) });
+  for (const c of lineage.constants ?? []) breakdown.push({ label: "方法常量", value: formatAmount(c.value, 4) });
+  const inputs = lineage.inputFactIds ?? [];
+  if (inputs.length > 0) breakdown.push({ label: "参与计算的数据", value: `${inputs.length} 项（可在下方逐项查看）` });
+  const asOf = record.asOf ?? null;
+  return {
+    title: chineseFactLabel(record),
+    summary: factDisplayValue(record),
+    refLabel: `本次评估第 ${record.factId.replace(/\D+/g, " ").trim().split(" ").pop() ?? "—"} 项数据`,
+    sourceLabel:
+      (lineage.sourceTable ? SOURCE_TABLE_LABELS[lineage.sourceTable] : undefined) ?? KIND_LABELS[lineage.kind] ?? "本机账本",
+    accountName: "合并视图",
+    recordedTime: record.knownAt ? formatLocalTime(record.knownAt, timeZone) : "—",
+    dataTime: asOf ? formatLocalTime(asOf, timeZone) : "—",
+    pricingLabel: lineage.kind === "derived" || lineage.kind === "metric" ? "由账本数据按固定公式计算" : "直接取自本机账本",
+    fxLabel: null,
+    accounts: [],
+    breakdown,
+    note: "这个数字来自本机账本，在本次分析锁定的时间点之前就已经记录；不会读取之后才写入的数据。",
+    inputFactIds: inputs,
+  };
+}
+
+/** Collects every cited fact plus its whole input chain, as drawer details keyed by id. */
+export function collectFactDetails(
+  registry: SessionFactRegistry,
+  roots: Iterable<string>,
+  timeZone: string,
+): Record<string, FactDrawerDetail> {
+  const out: Record<string, FactDrawerDetail> = {};
+  const queue = Array.from(roots);
+  while (queue.length > 0 && Object.keys(out).length < 400) {
+    const id = queue.shift() as string;
+    if (out[id]) continue;
+    const record = registry.get(id);
+    if (!record) continue;
+    const detail = factDetailView(record, timeZone);
+    out[id] = detail;
+    for (const input of detail.inputFactIds) if (!out[input]) queue.push(input);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 持仓逻辑 → Lynch thesis input (read from the ledger's note revisions, never from the renderer)
+// ---------------------------------------------------------------------------------------------------------------
+
+const RESERVED_MARKERS = ["[fact:", "[method:", "note://"];
+
+function usableLine(text: string): boolean {
+  const t = text.trim();
+  return t.length > 0 && t !== "（还没有写）" && !RESERVED_MARKERS.some((m) => t.includes(m)) && !/^#{1,6}\s/.test(t);
+}
+
+export function thesisInputFromLedger(db: DatabaseSync, instrument: string): LynchThesisInput | null {
+  let notePath: string;
+  try {
+    notePath = thesisPath(instrument);
+  } catch {
+    return null;
+  }
+  const latest = readLatestNoteRevision(db, notePath);
+  if (!latest || isNoteTombstone(latest)) return null;
+  const parsed = parseThesis(latest.content);
+  if (!parsed.ok) return null;
+  const t = parsed.value;
+  const lines = splitLines(latest.content);
+  const sectionLines = (heading: string): ThesisLine[] => {
+    const section = t.sections.find((s) => s.heading.trim() === heading);
+    if (!section) return [];
+    const out: ThesisLine[] = [];
+    for (let n = section.line + 1; n <= section.endLine; n += 1) {
+      const text = (lines[n - 1] ?? "").trim();
+      if (usableLine(text)) out.push({ lineNo: n, text });
+    }
+    return out;
+  };
+  const falsifiers: ThesisLine[] = [];
+  t.frontmatter.falsifiers.forEach((text, i) => {
+    const lineNo = t.falsifierLines[i];
+    if (lineNo !== undefined && usableLine(text)) falsifiers.push({ lineNo, text: text.trim() });
+  });
+  return {
+    notePath,
+    revision: latest.revision,
+    instrument: t.frontmatter.instrument,
+    status: t.frontmatter.status,
+    reviewBy: t.frontmatter.reviewBy,
+    buyThesis: [...sectionLines("为什么买"), ...sectionLines("关键假设")],
+    sellCriteria: sectionLines("什么时候卖"),
+    falsifiers,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lynch evaluation view
+// ---------------------------------------------------------------------------------------------------------------
+
+export type LynchItemView = {
+  readonly label: string;
+  readonly markLabel: string;
+  readonly mark: string;
+  readonly reason: string;
+  readonly sourceLabel: string;
+  readonly factIds: readonly string[];
+};
+
+export type LynchBlockView = {
+  readonly title: string;
+  readonly scoreText: string;
+  readonly scoreFactId: string;
+  readonly items: readonly LynchItemView[];
+};
+
+export type LynchView = {
+  readonly ledgerMode: LedgerMode;
+  readonly instrumentId: number;
+  readonly symbol: string;
+  readonly displayName: string;
+  readonly knownAt: string;
+  readonly knownTime: string;
+  readonly score100: string;
+  readonly scoreFactId: string;
+  readonly verdictLabel: string;
+  readonly category: LynchCategory;
+  readonly categoryLabel: string;
+  readonly categoryAuto: boolean;
+  readonly categoryNote: string;
+  readonly categoryCheckLabel: string;
+  readonly judgmentNote: string;
+  readonly blocks: readonly LynchBlockView[];
+  readonly valuationNote: string;
+  readonly sections: readonly { readonly title: string; readonly segments: readonly ReportSegment[] }[];
+  readonly falsifiers: readonly {
+    readonly text: string;
+    readonly status: string;
+    readonly statusLabel: string;
+    readonly line: number;
+    readonly revision: number;
+  }[];
+  readonly hasThesis: boolean;
+  readonly thesisRevision: number | null;
+  readonly missing: readonly { readonly label: string; readonly affects: string }[];
+  readonly verified: boolean;
+  readonly verifyIssues: readonly string[];
+  readonly factDetails: Readonly<Record<string, FactDrawerDetail>>;
+  readonly footer: string;
+};
+
+export type LynchCandidate = {
+  readonly instrumentId: number;
+  readonly symbol: string;
+  readonly displayName: string;
+  readonly hasFundamentals: boolean;
+};
+
+export function listLynchCandidates(db: DatabaseSync): LynchCandidate[] {
+  const rows = db
+    .prepare(
+      `SELECT i.id AS id, i.symbol AS symbol, i.name AS name,
+              EXISTS (SELECT 1 FROM fundamental_point f WHERE f.instrument_id = i.id) AS has_f
+         FROM instrument i
+        WHERE i.class = 'equity'
+        ORDER BY has_f DESC, i.symbol`,
+    )
+    .all() as { id: number; symbol: string; name: string | null; has_f: number }[];
+  return rows.map((r) => ({
+    instrumentId: r.id,
+    symbol: r.symbol,
+    displayName: r.name ? `${r.name}（${r.symbol}）` : r.symbol,
+    hasFundamentals: r.has_f === 1,
+  }));
+}
+
+export const CATEGORY_OPTIONS = LYNCH_CATEGORIES.map((c) => ({ value: c, label: LYNCH_CATEGORY_LABELS[c] }));
+
+function latestFundamental(db: DatabaseSync, instrumentId: number, metric: string, knownAt: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT value FROM fundamental_point
+        WHERE instrument_id = ? AND metric = ? AND recorded_at <= ? AND as_of <= ?
+        ORDER BY period_end DESC, as_of DESC, recorded_at DESC LIMIT 1`,
+    )
+    .get(instrumentId, metric, knownAt, knownAt) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+/** Picks a starting category from the revenue growth on file (the user can always override it). */
+export function autoCategory(
+  db: DatabaseSync,
+  instrumentId: number,
+  knownAt: string,
+): { category: LynchCategory; reason: string } {
+  const growth = latestFundamental(db, instrumentId, "revenue_growth_yoy", knownAt);
+  if (growth === null) return { category: "stalwart", reason: "账本里没有营收增速，先按稳健股评估，你可以手动改成别的类别" };
+  const manifest = defaultLynchManifest();
+  const fast = Number(manifest.constants.b1_rev_growth_yes_min.value);
+  const slow = Number(manifest.constants.b1_rev_growth_partial_min.value);
+  const g = Number(growth);
+  if (g >= fast) return { category: "fast_grower", reason: "营收增速达到快速成长的标准" };
+  if (g < slow) return { category: "slow_grower", reason: "营收增速低于稳健增长的标准" };
+  return { category: "stalwart", reason: "营收增速处在稳健增长区间" };
+}
+
+/** Demo-only preset judgments for the qualitative checklist items; live mode leaves them missing (scored as partial). */
+export function demoJudgments(): Pick<LynchJudgments, "blockA" | "blockK"> {
+  const blockA: Partial<Record<BlockAItemId, LynchJudgment>> = {};
+  for (const { id, label } of BLOCK_A_ITEMS) {
+    if (id === "A1_net_cash_low_lev") continue;
+    const mark = id === "A2_earnings_quality" || id === "A4_moat_niche" ? "yes" : id === "A6_buyback" ? "no" : "partial";
+    blockA[id] = { mark, reason: `演示判断：${label}按虚构公开资料粗略估计` };
+  }
+  const blockK: Partial<Record<BlockKItemId, LynchJudgment>> = {};
+  for (const { id, label } of BLOCK_K_ITEMS) {
+    blockK[id] = { mark: id === "K9_tech_user" ? "yes" : "no", reason: `演示判断：${label}按虚构业务描述判断` };
+  }
+  return { blockA, blockK };
+}
+
+const SOURCE_LABELS: Readonly<Record<string, string>> = { ledger: "账本数据", judgment: "人工判断", missing: "缺数据" };
+
+function issueText(reason: string): string {
+  return reason.replace(/\[(?:fact|method):[^\]]*\]/g, "").replace(/note:\/\/\S+/g, "笔记引用");
+}
+
+export type EvaluateViewOptions = {
+  readonly mode: LedgerMode;
+  readonly instrumentId: number;
+  readonly knownAt: Instant;
+  readonly category: LynchCategory | null;
+  readonly timeZone: string;
+  readonly sessionId?: string;
+};
+
+export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions): LynchView {
+  const inst = db.prepare("SELECT id, symbol, name, class FROM instrument WHERE id = ?").get(options.instrumentId) as
+    | { id: number; symbol: string; name: string | null; class: string }
+    | undefined;
+  if (inst?.class !== "equity") throw new HostCommandError("notice", "这个标的暂时不支持彼得·林奇评估（只支持股票）");
+  const auto = autoCategory(db, inst.id, options.knownAt);
+  const category = options.category ?? auto.category;
+  const judgments: LynchJudgments = {
+    category,
+    categoryReason: options.category ? "按你选择的类别评估" : auto.reason,
+    ...(options.mode === "demo" ? demoJudgments() : {}),
+  };
+  const registry = new SessionFactRegistry();
+  const sessionId = options.sessionId ?? `lynch-${randomUUID()}`;
+  const turn = { turnId: `${sessionId}-t1`, turnIndex: 1, turnSeq: 1 };
+  let thesis: LynchThesisInput | null = null;
+  try {
+    thesis = thesisInputFromLedger(db, inst.symbol);
+    if (thesis) {
+      const a = normalizeSymbol(thesis.instrument);
+      const b = normalizeSymbol(inst.symbol);
+      if (a.canonical !== b.canonical) thesis = null;
+    }
+  } catch {
+    thesis = null;
+  }
+  let ev: ReturnType<typeof evaluateInstrumentFromLedger>;
+  try {
+    ev = evaluateInstrumentFromLedger(db, {
+      instrumentId: inst.id,
+      knownAt: options.knownAt,
+      sessionId,
+      registry,
+      judgments,
+      ...turn,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new HostCommandError("notice", `暂时无法评估这个标的：${issueText(message)}`);
+  }
+  const report = buildLynchReport(ev, { thesis, registry });
+  const verification = verifyLynchReport(report, registry, {
+    sessionId,
+    knownAt: options.knownAt,
+    theses: thesis ? [thesis] : [],
+  });
+  const verifyIssues = [
+    ...verification.provenance.errors.map((e) => `数字「${e.tokenText}」核对没通过`),
+    ...verification.noteRefErrors.map((e) => `持仓逻辑引用有问题：${issueText(e.reason)}`),
+    ...verification.bindingErrors.map((e) => `引用和本次评估不一致：${issueText(e.reason)}`),
+    ...verification.methodContextErrors.map((e) => `方法标准引用位置不对：${issueText(e.reason)}`),
+    ...verification.structureErrors.map((e) => `报告结构不完整：${issueText(e.reason)}`),
+  ];
+  const sf = ev.scoreFacts;
+  const block = (
+    title: string,
+    fact: FactRecord,
+    items: readonly { label: string; mark: string; reason: string; source: string; factIds: readonly string[] }[],
+  ): LynchBlockView => ({
+    title,
+    scoreText: formatAmount(fact.value, 1),
+    scoreFactId: fact.factId,
+    items: items.map((i) => ({
+      label: i.label,
+      mark: i.mark,
+      markLabel: MARK_LABELS[i.mark as keyof typeof MARK_LABELS] ?? i.mark,
+      reason: i.reason,
+      sourceLabel: SOURCE_LABELS[i.source] ?? "账本数据",
+      factIds: i.factIds,
+    })),
+  });
+  const blocks: LynchBlockView[] = [
+    block("质量与业务（满分 10 分）", sf.aSub, ev.blockA),
+    block(
+      "财务表现（满分 10 分）",
+      sf.bSub,
+      ev.blockB.map((b) => ({
+        label: b.label,
+        mark: b.mark,
+        reason: b.basis,
+        source: b.rule === "missing" ? "missing" : "ledger",
+        factIds: Object.values(b.valueFacts).map((f) => f.factId),
+      })),
+    ),
+    {
+      title: "估值（满分 10 分）",
+      scoreText: formatAmount(sf.c.value, 1),
+      scoreFactId: sf.c.factId,
+      items: ev.valuation.inputs.map((input) => ({
+        label: input.label,
+        mark: input.origin,
+        markLabel: input.origin === "ledger" ? "账本数据" : input.origin === "judgment" ? "人工判断" : "方法默认值",
+        reason: input.fact ? factDisplayValue(input.fact) : `${formatAmount(input.value, 2)}（方法默认值）`,
+        sourceLabel: input.origin === "ledger" ? "账本数据" : "方法标准",
+        factIds: input.fact ? [input.fact.factId] : [],
+      })),
+    },
+    block("林奇特征（满分 10 分）", sf.kSub, ev.blockK),
+  ];
+  const collectRoots = new Set<string>([...ev.factIds, ...citedFactIds(report.text)]);
+  const factDetails = collectFactDetails(registry, collectRoots, options.timeZone);
+  const composite = Number(ev.score.composite);
+  const score100 = Number.isFinite(composite) ? String(Math.round(composite * 10)) : "—";
+  const categoryCheckLabel =
+    ev.categoryCheck.status === "plausible"
+      ? "类别和账本数据吻合"
+      : ev.categoryCheck.status === "questionable"
+        ? `类别可能不合适：${ev.categoryCheck.reason}`
+        : `类别暂时无法用数据核对：${ev.categoryCheck.reason}`;
+  return {
+    ledgerMode: options.mode,
+    instrumentId: inst.id,
+    symbol: inst.symbol,
+    displayName: inst.name ? `${inst.name}（${inst.symbol}）` : inst.symbol,
+    knownAt: options.knownAt,
+    knownTime: formatLocalTime(options.knownAt, options.timeZone),
+    score100,
+    scoreFactId: sf.composite.factId,
+    verdictLabel: ev.score.verdictLabel,
+    category: ev.category,
+    categoryLabel: LYNCH_CATEGORY_LABELS[ev.category],
+    categoryAuto: options.category === null,
+    categoryNote: judgments.categoryReason ?? "",
+    categoryCheckLabel,
+    judgmentNote:
+      options.mode === "demo"
+        ? "演示模式：质量与特征两组清单使用预置的演示判断。"
+        : "质量与特征两组清单需要人工判断，目前缺判断的项目按「部分符合」计分。",
+    blocks,
+    valuationNote:
+      ev.valuation.status === "ok"
+        ? `按「${LYNCH_CATEGORY_LABELS[ev.category]}」的估值标准计算。${ev.valuation.basisNotes.join("；")}`
+        : `估值缺数据：${ev.valuation.missingReason ?? "缺少必要的数据"}`,
+    sections: report.sections.map((s) => ({ title: s.title, segments: segmentize(s.body) })),
+    falsifiers: report.falsifierChecks.map((c) => ({
+      text: c.text,
+      status: c.status,
+      statusLabel: c.status === "clear" ? "正常" : c.status === "triggered" ? "已触发" : FALSIFIER_STATUS_LABELS[c.status],
+      line: c.lineNo,
+      revision: thesis?.revision ?? 0,
+    })),
+    hasThesis: thesis !== null,
+    thesisRevision: thesis?.revision ?? null,
+    missing: ev.missingData.map((m) => ({ label: m.label, affects: m.affects })),
+    verified: verification.valid,
+    verifyIssues,
+    factDetails,
+    footer: `${formatDataCutoffFooter(options.knownAt, options.timeZone).replace("数据截至", "数据截止至")}（${formatLocalTime(options.knownAt, options.timeZone)}）`,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 持仓问答 (deterministic, read-only, locked to one knownAt)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type QaAnswer = {
+  readonly ledgerMode: LedgerMode;
+  readonly question: string;
+  readonly answered: boolean;
+  readonly paragraphs: readonly (readonly ReportSegment[])[];
+  readonly factDetails: Readonly<Record<string, FactDrawerDetail>>;
+  readonly footer: string;
+  readonly usage: string;
+  readonly modeLabel: string;
+  readonly verified: boolean;
+};
+
+type ToolPayload = Record<string, unknown>;
+
+type HoldingRow = {
+  readonly instrumentId: number | null;
+  readonly symbol: string | null;
+  readonly name: string | null;
+  readonly qty: { readonly value: string; readonly factId: string };
+  readonly usd: { readonly value: string; readonly factId: string } | null;
+};
+
+const QA_EXAMPLES = [
+  "我现在一共有多少钱？",
+  "我持有哪些股票？",
+  "最大的持仓是什么？",
+  "腾讯控股占我多少比例？",
+  "苹果的市盈率是多少？",
+];
+
+function usd(value: string, factId: string): string {
+  return `$${formatAmount(value, 2)} [fact:${factId}]`;
+}
+
+function quantity(row: HoldingRow): string {
+  const n = formatAmount(row.qty.value, 4).replace(/\.?0+$/, "");
+  // Crypto is counted in coins, not shares.
+  return row.symbol && /^(BTC|ETH|USDT|SOL)$/i.test(row.symbol)
+    ? `数量 ${n} [fact:${row.qty.factId}]`
+    : `${n} 股 [fact:${row.qty.factId}]`;
+}
+
+export class QaEngine {
+  readonly #db: DatabaseSync;
+  readonly #mode: LedgerMode;
+  readonly #timeZone: string;
+  readonly #displayCurrency: Currency;
+
+  constructor(options: { db: DatabaseSync; mode: LedgerMode; timeZone: string; displayCurrency: Currency }) {
+    this.#db = options.db;
+    this.#mode = options.mode;
+    this.#timeZone = options.timeZone;
+    this.#displayCurrency = options.displayCurrency;
+  }
+
+  async answer(question: string, knownAt: Instant, localAiReady: boolean): Promise<QaAnswer> {
+    const registry = new SessionFactRegistry();
+    const { tools } = createReadOnlyMcpTools({
+      db: this.#db,
+      registry,
+      defaultDayTz: this.#timeZone,
+      defaultDisplayCurrency: this.#displayCurrency,
+    });
+    const sessionId = `qa-${randomUUID()}`;
+    const turn = { turnId: `${sessionId}-t1`, turnIndex: 1, turnSeq: 1, knownAt };
+    let callNo = 0;
+    const call = async (name: string, args: Record<string, unknown>): Promise<ToolPayload | null> => {
+      const tool = tools.find((t) => t.name === name);
+      if (!tool) return null;
+      callNo += 1;
+      const result = await tool.handler(args, {
+        sessionId,
+        knownAt,
+        turnId: turn.turnId,
+        turnIndex: turn.turnIndex,
+        turnSeq: turn.turnSeq,
+        toolCallId: `${turn.turnId}-c${callNo}`,
+        isSessionActive: () => true,
+      });
+      const first = result.content[0];
+      if (result.isError || !first || first.type !== "text") return null;
+      try {
+        return JSON.parse(first.text) as ToolPayload;
+      } catch {
+        return null;
+      }
+    };
+
+    const holdingsPayload = await call("holdings_get", { mode: "day" });
+    const holdings = ((holdingsPayload?.holdings as HoldingRow[] | undefined) ?? []).filter((h) => h.symbol !== null);
+    const total = holdingsPayload?.total as { usd?: { value: string; factId: string } } | undefined;
+    const lines: string[] = [];
+    const q = question.trim();
+    const target = this.#matchHolding(q, holdings);
+    const sorted = [...holdings].filter((h) => h.usd !== null).sort((a, b) => Number(b.usd?.value) - Number(a.usd?.value));
+
+    if (!holdingsPayload || !total?.usd) {
+      lines.push("账本里还没有可以回答的持仓数据。可以先连接数据来源，或者用截图导入一份持仓。");
+    } else if (target && /市盈率|估值|PEG|增速|盈利|负债|指标/i.test(q)) {
+      const metrics = target.instrumentId !== null ? await call("metrics_get", { instrumentId: target.instrumentId }) : null;
+      const m = metrics?.metrics as
+        | Record<string, { status: string; factId?: string; value?: string; precision?: number; reason?: string }>
+        | undefined;
+      const name = target.name ?? target.symbol ?? "这个标的";
+      if (!m) {
+        lines.push(`账本里没有${name}的财报指标，暂时回答不了估值问题。`);
+      } else {
+        lines.push(`${name}的估值指标（按账本记录计算）：`);
+        const describe = (key: string, label: string, suffix: string) => {
+          const e = m[key];
+          if (e && e.status === "ok" && e.factId && e.value !== undefined) {
+            lines.push(`· ${label} ${formatAmount(e.value, e.precision ?? 2)}${suffix} [fact:${e.factId}]`);
+          } else {
+            lines.push(`· ${label}：缺少计算所需的数据`);
+          }
+        };
+        describe("pe", "市盈率", " 倍");
+        describe("earnings_growth", "盈利增速", "%");
+        describe("peg", "市盈率相对盈利增长比率", "");
+        describe("net_debt_to_ebitda", "净负债/息税折旧摊销前利润", " 倍");
+      }
+    } else if (target) {
+      const name = target.name ?? target.symbol ?? "这个标的";
+      lines.push(`你合计持有${name}，${quantity(target)}。`);
+      if (target.usd) {
+        lines.push(`按最新价格折算市值 ${usd(target.usd.value, target.usd.factId)}。`);
+        const share = await call("calc", {
+          expression: `(${target.usd.factId} / ${total.usd.factId}) * 100`,
+          factIds: [target.usd.factId, total.usd.factId],
+          unit: "percent",
+          displayPrecision: 2,
+          label: `${name} 占合并持仓比例`,
+        });
+        if (share && typeof share.factId === "string" && typeof share.value === "string") {
+          const pct = formatAmount(share.value, 2);
+          lines.push(`占合并持仓总市值的 ${pct}% [fact:${share.factId}]。`);
+        }
+      } else {
+        lines.push("这个标的暂时没有可用的价格，算不出市值。");
+      }
+    } else if (/多少钱|总资产|总市值|一共|合计|总共|身家/.test(q)) {
+      lines.push(`你的合并持仓总市值为 ${usd(total.usd.value, total.usd.factId)}。`);
+      lines.push(`一共 ${holdings.length} 个持仓标的（含现金）。`.replace(/\d+/, (n) => n));
+    } else if (/最大|最多|重仓|第一/.test(q) && sorted[0]?.usd) {
+      const top = sorted[0];
+      const name = top.name ?? top.symbol ?? "—";
+      lines.push(`市值最大的持仓是${name}，市值 ${usd(top.usd?.value ?? "0", top.usd?.factId ?? "")}。`);
+    } else if (/持有|持仓|哪些|列表|股票|组合/.test(q)) {
+      lines.push(`按市值从高到低，你的持仓有：`);
+      for (const h of sorted.slice(0, 12)) {
+        lines.push(`· ${h.name ?? h.symbol}：${quantity(h)}，市值 ${usd(h.usd?.value ?? "0", h.usd?.factId ?? "")}`);
+      }
+      lines.push(`合计 ${usd(total.usd.value, total.usd.factId)}。`);
+    } else {
+      lines.push("这个问题目前还回答不了。可以试试这样问：");
+      for (const ex of QA_EXAMPLES) lines.push(`· ${ex}`);
+    }
+
+    // "一共 N 个持仓标的" is a count, not a ledger number: drop it rather than show an unsourced figure.
+    const text = lines.filter((l) => !/^一共 \d+ 个持仓标的/.test(l)).join("\n");
+    const knownTickers = holdings.map((h) => h.symbol).filter((s): s is string => typeof s === "string");
+    const verdict = verifyNumericProvenance(text, registry, { sessionId, turn, knownTickers });
+    const answered = citedFactIds(text).length > 0;
+    const footer = `数据截止至 ${formatLocalTime(knownAt, this.#timeZone)}`;
+    const modeLabel = localAiReady ? "本地确定性核验模式（只读）" : "确定性问答（只读）";
+    if (!verdict.valid) {
+      return {
+        ledgerMode: this.#mode,
+        question: q,
+        answered: false,
+        paragraphs: [[{ type: "text", text: "这次回答里有数字没能核对出处，为了不给你错误的信息，已经停止显示。请稍后再试。" }]],
+        factDetails: {},
+        footer,
+        usage: `本次调用 ${callNo} 次账本查询`,
+        modeLabel,
+        verified: false,
+      };
+    }
+    return {
+      ledgerMode: this.#mode,
+      question: q,
+      answered,
+      paragraphs: text.split("\n").map((line) => segmentize(line)),
+      factDetails: collectFactDetails(registry, citedFactIds(text), this.#timeZone),
+      footer,
+      usage: `本次调用 ${callNo} 次账本查询，未使用任何外部服务`,
+      modeLabel,
+      verified: true,
+    };
+  }
+
+  #matchHolding(q: string, holdings: readonly HoldingRow[]): HoldingRow | null {
+    const upper = q.toUpperCase();
+    const aliases: Readonly<Record<string, string>> = {
+      苹果: "AAPL",
+      微软: "MSFT",
+      腾讯: "0700.HK",
+      茅台: "600519.SH",
+      比特币: "BTC",
+    };
+    for (const h of holdings) {
+      if (h.symbol && upper.includes(h.symbol.toUpperCase())) return h;
+      if (h.name && q.includes(h.name)) return h;
+      const short = h.name?.replace(/(控股|集团|公司|股份|-W|-SW)$/u, "");
+      if (short && short.length >= 2 && q.includes(short)) return h;
+    }
+    for (const [word, symbol] of Object.entries(aliases)) {
+      if (q.includes(word)) {
+        const hit = holdings.find((h) => h.symbol?.toUpperCase() === symbol);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Local AI assistant status (never touches credentials; detection runs `--version` / status commands only)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type ProviderView = {
+  readonly provider: string;
+  readonly name: string;
+  readonly statusLabel: string;
+  readonly status: string;
+  readonly guidance: string;
+};
+
+export type ProvidersResult = {
+  readonly providers: readonly ProviderView[];
+  readonly anyReady: boolean;
+  readonly checkedTime: string;
+};
+
+const PROVIDER_NAMES: Readonly<Record<string, string>> = { claude: "Claude", codex: "Codex", copilot: "Copilot" };
+const PROVIDER_GUIDANCE: Readonly<Record<string, string>> = {
+  logged_in: "已在本机登录，可以随时使用。",
+  not_logged_in: "已安装但还没登录：请打开它自己的应用，按官方流程登录后回到这里刷新。",
+  not_installed: "本机没有安装。需要时可以去官方网站下载安装并登录。",
+  probe_error: "暂时无法确认状态，请稍后刷新再试。",
+};
+
+export function toProviderViews(detections: readonly LocalProviderDetection[], now: Date, timeZone: string): ProvidersResult {
+  const providers = detections.map((d) => ({
+    provider: d.provider,
+    name: PROVIDER_NAMES[d.provider] ?? d.provider,
+    status: d.statusCode,
+    statusLabel: d.statusLabel,
+    guidance: PROVIDER_GUIDANCE[d.statusCode] ?? "",
+  }));
+  return {
+    providers,
+    anyReady: detections.some((d) => d.statusCode === "logged_in"),
+    checkedTime: formatLocalTime(now.toISOString(), timeZone),
+  };
+}
+
+export async function detectProviders(options: { readonly stub: boolean }): Promise<readonly LocalProviderDetection[]> {
+  if (options.stub) {
+    // Smoke / test runs never spawn the real assistants.
+    return detectLocalProviders({
+      probe: async (provider) =>
+        provider === "claude"
+          ? { installed: true, loggedIn: true, executable: "claude" }
+          : { installed: false, loggedIn: false, executable: provider },
+    });
+  }
+  return detectLocalProviders();
+}

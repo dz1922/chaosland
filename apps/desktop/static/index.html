@@ -19,6 +19,9 @@
 
         <div class="nav-tabs" role="tablist" aria-label="主导航">
           <button type="button" role="tab" class="nav-tab is-active" data-tab="portfolio" aria-selected="true">持仓与变化</button>
+          <button type="button" role="tab" class="nav-tab" data-tab="screenshot" aria-selected="false">截图导入</button>
+          <button type="button" role="tab" class="nav-tab" data-tab="notes" aria-selected="false">持仓逻辑</button>
+          <button type="button" role="tab" class="nav-tab" data-tab="advisor" aria-selected="false">投资顾问</button>
           <button type="button" role="tab" class="nav-tab" data-tab="sync" aria-selected="false">同步</button>
           <button type="button" role="tab" class="nav-tab" data-tab="settings" aria-selected="false">设置</button>
         </div>
@@ -155,6 +158,279 @@
           </div>
         </section>
 
+        <!-- 页面：截图导入 -->
+        <section id="page-screenshot" class="page-panel" data-page="screenshot" hidden>
+          <section class="card feature-hero">
+            <div>
+              <h2 class="section-title">截图导入持仓</h2>
+              <p class="section-desc">把券商 App 的持仓截图导入到一个手动账户。每一行都要你确认后才会写入账本，之前的记录会完整保留。</p>
+            </div>
+            <div class="feature-form-row">
+              <label class="control-field" for="shot-account-select">
+                <span class="control-label">导入到账户</span>
+                <select id="shot-account-select" class="form-control"></select>
+              </label>
+              <label class="control-field" for="shot-new-account">
+                <span class="control-label">或新建一个手动账户</span>
+                <input id="shot-new-account" class="form-control" maxlength="40" placeholder="例如：我的港股账户" />
+              </label>
+              <button type="button" id="shot-start-btn" class="primary-btn">开始导入</button>
+            </div>
+          </section>
+
+          <section id="shot-workspace" class="section-block" hidden>
+            <div id="shot-dropzone" class="card shot-dropzone">
+              <p class="shot-drop-title">把截图拖到这里，可以一次放入多张（会自动合并跨页重复的持仓）</p>
+              <div class="shot-drop-actions">
+                <button type="button" id="shot-pick-btn" class="secondary-btn">选择图片</button>
+                <button type="button" id="shot-sample-btn" class="secondary-btn" hidden>载入示例持仓截图</button>
+              </div>
+              <p id="shot-account-label" class="hint-text"></p>
+              <ul id="shot-pages" class="shot-pages"></ul>
+            </div>
+
+            <div id="shot-notice" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+            <div id="shot-merge-notices" class="hint-list"></div>
+            <div id="shot-draft-findings" class="finding-list"></div>
+
+            <div class="card table-card">
+              <table class="shot-table">
+                <thead>
+                  <tr>
+                    <th>名称</th>
+                    <th>代码</th>
+                    <th>市场</th>
+                    <th class="align-right">数量</th>
+                    <th class="align-right">现价</th>
+                    <th class="align-right">市值</th>
+                    <th>币种</th>
+                    <th>状态</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="shot-rows"></tbody>
+              </table>
+              <p id="shot-empty" class="hint-text">还没有内容：请先放入截图，或在下方手动补录一行。</p>
+            </div>
+
+            <details class="card shot-manual">
+              <summary>手动补录一行</summary>
+              <form id="shot-manual-form" class="feature-form-grid">
+                <label class="control-field"><span class="control-label">名称</span><input name="name" class="form-control" maxlength="60" required /></label>
+                <label class="control-field"><span class="control-label">代码（可选）</span><input name="code" class="form-control" maxlength="32" /></label>
+                <label class="control-field"><span class="control-label">市场</span>
+                  <select name="market" class="form-control">
+                    <option value="HK">港股</option>
+                    <option value="US">美股</option>
+                    <option value="CN">A 股</option>
+                    <option value="CRYPTO">数字资产</option>
+                    <option value="OTHER">其他</option>
+                  </select>
+                </label>
+                <label class="control-field"><span class="control-label">数量</span><input name="qty" class="form-control" inputmode="decimal" required /></label>
+                <label class="control-field"><span class="control-label">现价（可选）</span><input name="price" class="form-control" inputmode="decimal" /></label>
+                <label class="control-field"><span class="control-label">市值</span><input name="marketValue" class="form-control" inputmode="decimal" required /></label>
+                <label class="control-field"><span class="control-label">币种</span>
+                  <select name="currency" class="form-control">
+                    <option value="HKD">港元</option>
+                    <option value="USD">美元</option>
+                    <option value="CNY">人民币</option>
+                    <option value="EUR">欧元</option>
+                    <option value="JPY">日元</option>
+                  </select>
+                </label>
+                <div class="form-actions"><button type="submit" class="secondary-btn">加入这一行</button></div>
+              </form>
+            </details>
+
+            <section class="card shot-correction">
+              <h3 class="sub-heading">用一句话修正</h3>
+              <p class="hint-text">例如：「把腾讯控股数量改为 300 股」。修改前会先给你看改动前后的对比。</p>
+              <div class="feature-form-row">
+                <input id="shot-correction-input" class="form-control grow" maxlength="200" placeholder="把小米集团数量改为 2000 股" />
+                <button type="button" id="shot-correction-preview-btn" class="secondary-btn">预览修改</button>
+              </div>
+              <div id="shot-correction-preview" class="correction-preview" hidden>
+                <p id="shot-correction-text"></p>
+                <div class="form-actions">
+                  <button type="button" id="shot-correction-apply-btn" class="primary-btn">确认修改</button>
+                  <button type="button" id="shot-correction-cancel-btn" class="secondary-btn">取消</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="card shot-commit-bar">
+              <div>
+                <h3 class="sub-heading">写入账本前的检查</h3>
+                <ul id="shot-blockers" class="blocker-list"></ul>
+              </div>
+              <div class="form-actions">
+                <button type="button" id="shot-discard-btn" class="secondary-btn">放弃这次导入</button>
+                <button type="button" id="shot-commit-btn" class="primary-btn" disabled>确认写入账本</button>
+              </div>
+            </section>
+          </section>
+
+          <section id="shot-result" class="card success-card" role="status" hidden></section>
+        </section>
+
+        <!-- 页面：持仓逻辑 -->
+        <section id="page-notes" class="page-panel" data-page="notes" hidden>
+          <div id="notes-health" class="inline-feedback calm" role="status"></div>
+          <div id="notes-due" class="due-banner" hidden></div>
+          <div class="notes-layout">
+            <aside class="card notes-sidebar">
+              <div class="feature-form-row">
+                <input id="notes-search" class="form-control grow" maxlength="100" placeholder="搜索关键词" aria-label="搜索持仓逻辑" />
+                <select id="notes-status-filter" class="form-control" aria-label="按状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="holding">持有中</option>
+                  <option value="watching">观察中</option>
+                  <option value="exited">已结束</option>
+                </select>
+              </div>
+              <label class="check-label"><input type="checkbox" id="notes-include-archived" /> 显示已归档</label>
+              <p id="notes-search-note" class="hint-text"></p>
+              <button type="button" id="notes-new-btn" class="primary-btn full-width">新建持仓逻辑</button>
+              <ul id="notes-list" class="notes-list"></ul>
+            </aside>
+
+            <section class="notes-main">
+              <form id="note-form" class="card note-form" hidden>
+                <div class="note-form-head">
+                  <h2 id="note-form-title" class="section-title">持仓逻辑</h2>
+                  <span id="note-revision-label" class="hint-text"></span>
+                </div>
+                <div class="feature-form-grid">
+                  <label class="control-field"><span class="control-label">标的代码</span><input id="note-instrument" class="form-control" maxlength="32" required placeholder="例如 AAPL 或 0700.HK" /></label>
+                  <label class="control-field"><span class="control-label">状态</span>
+                    <select id="note-status" class="form-control">
+                      <option value="holding">持有中</option>
+                      <option value="watching">观察中</option>
+                      <option value="exited">已结束</option>
+                    </select>
+                  </label>
+                  <label class="control-field"><span class="control-label">复看日期</span><input id="note-review-by" type="date" class="form-control" /></label>
+                </div>
+                <label class="control-field"><span class="control-label">核心买入逻辑</span><textarea id="note-buy" class="form-control" rows="4" maxlength="3000"></textarea></label>
+                <label class="control-field"><span class="control-label">关键假设</span><textarea id="note-assumptions" class="form-control" rows="3" maxlength="3000"></textarea></label>
+                <label class="control-field"><span class="control-label">什么时候卖</span><textarea id="note-sell" class="form-control" rows="3" maxlength="3000"></textarea></label>
+                <div class="control-field">
+                  <span class="control-label">证伪条件（每条一行，例如「P/E &gt; 35」「营收增速 &lt; 5%」）</span>
+                  <ul id="note-falsifiers" class="falsifier-edit-list"></ul>
+                  <button type="button" id="note-add-falsifier" class="secondary-btn">添加一条</button>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" id="note-save-btn" class="primary-btn">保存为新版本</button>
+                  <button type="button" id="note-suggest-btn" class="secondary-btn">请求修改建议</button>
+                  <button type="button" id="note-archive-btn" class="secondary-btn danger-text">归档</button>
+                  <span id="note-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+                </div>
+              </form>
+
+              <section id="note-proposals" class="card" hidden>
+                <h3 class="sub-heading">修改建议（需要你确认）</h3>
+                <p class="hint-text">建议只是草稿：接受后才会保存为新版本，忽略则什么都不会改变。</p>
+                <div id="note-proposals-list"></div>
+              </section>
+
+              <section id="note-history" class="card" hidden>
+                <h3 class="sub-heading">历史版本</h3>
+                <ul id="note-history-list" class="history-list"></ul>
+                <div id="note-version-view" class="version-view" hidden>
+                  <div class="version-view-head">
+                    <strong id="note-version-title"></strong>
+                    <div class="form-actions">
+                      <button type="button" id="note-version-diff-btn" class="secondary-btn">和当前版本对比</button>
+                      <button type="button" id="note-version-restore-btn" class="secondary-btn">恢复为新版本</button>
+                    </div>
+                  </div>
+                  <ol id="note-version-lines" class="note-lines"></ol>
+                  <div id="note-diff" class="diff-view" hidden></div>
+                </div>
+              </section>
+
+              <section id="note-empty" class="card empty-state">从左侧选择一份持仓逻辑，或新建一份。</section>
+            </section>
+          </div>
+        </section>
+
+        <!-- 页面：投资顾问 -->
+        <section id="page-advisor" class="page-panel" data-page="advisor" hidden>
+          <section class="card provider-card">
+            <div class="provider-head">
+              <h2 class="section-title">本机 AI 助手</h2>
+              <button type="button" id="advisor-providers-refresh" class="secondary-btn">重新检查</button>
+            </div>
+            <p class="hint-text">只检查本机是否安装和登录，不会读取或转发你的登录信息。</p>
+            <ul id="advisor-providers" class="provider-list"></ul>
+          </section>
+
+          <section class="card">
+            <h2 class="section-title">彼得·林奇评估</h2>
+            <div class="feature-form-row">
+              <label class="control-field"><span class="control-label">标的</span><select id="lynch-instrument" class="form-control"></select></label>
+              <label class="control-field"><span class="control-label">企业分类</span><select id="lynch-category" class="form-control"></select></label>
+              <button type="button" id="lynch-run-btn" class="primary-btn">开始评估</button>
+              <button type="button" id="lynch-save-btn" class="secondary-btn" disabled>保存报告</button>
+            </div>
+            <div id="lynch-result" class="lynch-result" hidden>
+              <div class="lynch-score-row">
+                <div class="lynch-score">
+                  <span class="card-label">总分（100 分制）</span>
+                  <button type="button" id="lynch-score" class="num-btn lynch-score-figure tabular"></button>
+                </div>
+                <div>
+                  <div id="lynch-verdict" class="lynch-verdict"></div>
+                  <div id="lynch-category-label" class="hint-text"></div>
+                  <div id="lynch-category-check" class="hint-text"></div>
+                  <div id="lynch-judgment-note" class="hint-text"></div>
+                </div>
+                <div id="lynch-verified" class="match-pill"></div>
+              </div>
+              <div id="lynch-blocks" class="lynch-blocks"></div>
+              <p id="lynch-valuation-note" class="hint-text"></p>
+              <div class="section-block">
+                <h3 class="sub-heading">持仓逻辑与证伪检查</h3>
+                <ul id="lynch-falsifiers" class="falsifier-check-list"></ul>
+              </div>
+              <div id="lynch-sections" class="report-sections"></div>
+              <p id="lynch-footer" class="hint-text"></p>
+            </div>
+          </section>
+
+          <section class="card">
+            <h2 class="section-title">持仓问答</h2>
+            <p id="qa-mode-label" class="hint-text">确定性问答（只读）</p>
+            <form id="qa-form" class="feature-form-row">
+              <input id="qa-input" class="form-control grow" maxlength="200" placeholder="例如：我现在一共有多少钱？" />
+              <button type="submit" id="qa-ask-btn" class="primary-btn">提问</button>
+            </form>
+            <div id="qa-answer" class="qa-answer" hidden></div>
+          </section>
+
+          <section class="card">
+            <h2 class="section-title">定时分析任务</h2>
+            <form id="task-form" class="feature-form-row">
+              <select id="task-kind" class="form-control" aria-label="任务类型">
+                <option value="lynch">彼得·林奇评估</option>
+                <option value="question">自定义问题</option>
+              </select>
+              <select id="task-instrument" class="form-control" aria-label="评估标的"></select>
+              <input id="task-question" class="form-control grow" maxlength="200" placeholder="要定时回答的问题" hidden />
+              <input id="task-time" type="time" class="form-control" value="08:30" aria-label="每天运行时间" />
+              <button type="submit" class="secondary-btn">添加任务</button>
+            </form>
+            <ul id="task-list" class="task-list"></ul>
+          </section>
+
+          <section class="card">
+            <h2 class="section-title">历史报告</h2>
+            <ul id="report-list" class="report-list"></ul>
+            <div id="report-view" class="report-view" hidden></div>
+          </section>
+        </section>
+
         <!-- 页面 2：同步 -->
         <section id="page-sync" class="page-panel" data-page="sync" hidden>
           <section class="card sync-hero">
@@ -169,6 +445,33 @@
           </section>
 
           <div id="sync-feedback" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+
+
+          <section class="section-block" aria-label="数据来源">
+            <div class="section-header">
+              <div>
+                <h3 class="section-title">数据来源</h3>
+                <p id="sources-readonly-note" class="section-desc">仅需只读权限，本应用不支持任何下单或转账。</p>
+              </div>
+              <button type="button" id="sources-add-toggle" class="secondary-btn">添加数据来源</button>
+            </div>
+            <div id="sources-warning" class="danger-banner" role="alert" hidden></div>
+            <form id="sources-form" class="card feature-form-stack" hidden>
+              <div class="feature-form-row">
+                <label class="control-field"><span class="control-label">类型</span><select id="sources-kind" class="form-control"></select></label>
+                <label class="control-field"><span class="control-label">名称（可选）</span><input id="sources-name" class="form-control" maxlength="40" /></label>
+              </div>
+              <p id="sources-kind-desc" class="hint-text"></p>
+              <div id="sources-fields" class="feature-form-grid"></div>
+              <p class="hint-text">填写的凭证只会保存到这台 Mac 的系统钥匙串里，不会写进任何文件。保存前会先检查连接和权限。</p>
+              <div class="form-actions">
+                <button type="submit" id="sources-save-btn" class="primary-btn">检查并保存</button>
+                <span id="sources-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+              </div>
+            </form>
+            <div id="sources-probe" class="card probe-card" hidden></div>
+            <div id="sources-list" class="sources-stack"></div>
+          </section>
 
           <section class="section-block" aria-label="最近同步记录">
             <div class="section-header">
@@ -288,5 +591,10 @@
     </aside>
 
     <script src="renderer.js"></script>
+    <script src="feature-common.js"></script>
+    <script src="screenshot.js"></script>
+    <script src="notes.js"></script>
+    <script src="advisor.js"></script>
+    <script src="sources.js"></script>
   </body>
 </html>

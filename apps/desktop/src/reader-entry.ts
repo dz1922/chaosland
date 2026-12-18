@@ -4,8 +4,11 @@ import type { DatabaseSync } from "node:sqlite";
 import { pragma } from "@chaosland/host/db";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { ensurePrivateDir, startSocketServer } from "@chaosland/host/server";
+import type { Currency } from "@chaosland/kernel";
 import { openLedgerReader, warmupLedgerReader } from "@chaosland/ledger";
+import { ledgerLayout } from "./data-layout.js";
 import type { LedgerMode, ReaderHealth } from "./desktop-protocol.js";
+import { createReaderFeatureHandlers, type ReaderModeContext } from "./feature-handlers.js";
 import { createPortfolioReaderService, type PortfolioReaderService } from "./portfolio-view.js";
 import { validateModeOnlyParams, validatePortfolioLineageParams, validatePortfolioOverviewParams } from "./validation.js";
 
@@ -24,8 +27,11 @@ ensurePrivateDir(dataDir);
 const runtimeDir = join(dataDir, "run");
 ensurePrivateDir(runtimeDir);
 
-const liveDbPath = join(dataDir, "chaosland.db");
-const demoDbPath = join(dataDir, "demo-ledger.db");
+const liveLayout = ledgerLayout(dataDir, "live");
+const demoLayout = ledgerLayout(dataDir, "demo");
+const liveDbPath = liveLayout.dbPath;
+const demoDbPath = demoLayout.dbPath;
+const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
 const liveReaderDb = openLedgerReader(liveDbPath);
 warmupLedgerReader(liveReaderDb);
@@ -70,6 +76,20 @@ function getReaderForMode(mode: LedgerMode): PortfolioReaderService {
   }
 }
 
+/** Feature context per mode: the same read-only handle the portfolio views use (never a writable one). */
+function featureContext(mode: LedgerMode): ReaderModeContext {
+  const reader = getReaderForMode(mode);
+  const db = mode === "live" ? liveReaderDb : demoReaderDb;
+  if (!db) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
+  return {
+    mode,
+    db,
+    layout: mode === "live" ? liveLayout : demoLayout,
+    timeZone,
+    displayCurrency: () => reader.getSettings().displayCurrency as Currency,
+  };
+}
+
 function health(): ReaderHealth {
   return {
     status: "ok",
@@ -101,6 +121,10 @@ await startSocketServer(
       const { mode } = validateModeOnlyParams(params);
       return getReaderForMode(mode).getSettings();
     },
+    ...createReaderFeatureHandlers({
+      getContext: featureContext,
+      stubProviders: process.env.CHAOSLAND_SMOKE_TEST === "1",
+    }),
   },
   {
     authToken: ipcAuthToken,

@@ -6,6 +6,7 @@ import {
   MAX_RESPONSE_FRAME_BYTES,
   requestSocket,
 } from "@chaosland/host/protocol";
+import { findP7ForbiddenTerms } from "./ui-terms.js";
 
 export type LedgerMode = "live" | "demo";
 export type PortfolioGroupBy = "instrument" | "account" | "market" | "assetClass";
@@ -363,6 +364,7 @@ export type DesktopErrorCode =
   | "unknown-command"
   | "host-unavailable"
   | "reader-unavailable"
+  | "notice"
   | "failed";
 
 const ERROR_CODE_MESSAGES: Readonly<Record<DesktopErrorCode, string>> = {
@@ -384,11 +386,16 @@ const ERROR_CODE_MESSAGES: Readonly<Record<DesktopErrorCode, string>> = {
   "unknown-command": "当前版本不支持该操作，请重启应用后再试。",
   "host-unavailable": "账本写入服务暂时不可用，当前仍可查看历史资产记录，请稍后再尝试同步或保存设置。",
   "reader-unavailable": "账本读取服务暂时不可用，请稍后重试或重新打开应用。",
+  notice: "操作未能完成，请检查填写内容后重试。",
   failed: "操作未能完成，请稍后重试。",
 };
 
 export function toFriendlyErrorMessage(error: unknown, fallbackCode: DesktopErrorCode = "failed"): string {
   if (error instanceof HostCommandError) {
+    // `notice` carries a message written for the user (plain Chinese); still screened for technical words.
+    if (error.code === "notice" && /[\u4e00-\u9fff]/.test(error.message) && findP7ForbiddenTerms(error.message).length === 0) {
+      return error.message;
+    }
     const mapped = ERROR_CODE_MESSAGES[error.code as DesktopErrorCode];
     if (mapped) return mapped;
     return ERROR_CODE_MESSAGES[fallbackCode];

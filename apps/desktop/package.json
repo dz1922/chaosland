@@ -5,10 +5,15 @@
   "type": "module",
   "main": "dist/main.js",
   "dependencies": {
+    "@chaosland/ai": "workspace:*",
+    "@chaosland/cognition": "workspace:*",
+    "@chaosland/connectors": "workspace:*",
     "@chaosland/host": "workspace:*",
     "@chaosland/kernel": "workspace:*",
     "@chaosland/ledger": "workspace:*",
-    "@chaosland/mcp": "workspace:*"
+    "@chaosland/lynch": "workspace:*",
+    "@chaosland/mcp": "workspace:*",
+    "@chaosland/screenshot": "workspace:*"
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

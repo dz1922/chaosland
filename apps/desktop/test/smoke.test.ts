@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -10,6 +10,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { _electron, type ElectronApplication } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { findP7ForbiddenTerms } from "../src/ui-terms.js";
 import { startStatusNotifierWatcher } from "./status-notifier-watcher.js";
 
 const APP_DIR = join(import.meta.dirname, "..");
@@ -497,4 +498,227 @@ describe("desktop shell", () => {
       rmSync(isolatedDir, { recursive: true, force: true });
     }
   });
+  it("P7 demo end-to-end: screenshot import → confirm → commit, notes & history, Lynch report with source jumps, Q&A, data sources", async () => {
+    const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-p7-e2e-"));
+    let isolatedApp: ElectronApplication | undefined;
+    try {
+      const launchArgs =
+        isLinux && (process.env.CI || process.env.CHAOSLAND_ELECTRON_NO_SANDBOX === "1") ? ["--no-sandbox", APP_DIR] : [APP_DIR];
+      isolatedApp = await _electron.launch({
+        executablePath: electronPath,
+        args: launchArgs,
+        env: { ...process.env, CHAOSLAND_DATA_DIR: isolatedDir, CHAOSLAND_SMOKE_TEST: "1" },
+      });
+      const page = await isolatedApp.firstWindow();
+      await page.waitForLoadState("domcontentloaded");
+      const visibleTextIsPlain = async () => {
+        const text = await page.evaluate(() => document.body.textContent ?? "");
+        const found = findP7ForbiddenTerms(text);
+        const context = found.map((term) => {
+          const at = text.toLowerCase().indexOf(term.toLowerCase());
+          return `${term}: …${text.slice(Math.max(0, at - 60), at + 40)}…`;
+        });
+        expect(context).toEqual([]);
+      };
+
+      // Enter the isolated demo ledger.
+      await page.locator("#ledger-mode-toggle-btn").click();
+      await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 20_000 }).toBe(true);
+      await expect
+        .poll(async () => await page.locator("#holdings-groups .holding-note-btn").count(), { timeout: 15_000 })
+        .toBeGreaterThan(0);
+
+      // ---- 截图导入 ----
+      await page.locator('.nav-tab[data-tab="screenshot"]').click();
+      await expect
+        .poll(async () => (await page.locator("#shot-account-select").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("演示手动账户");
+      await page.locator("#shot-new-account").fill("端到端测试账户");
+      await page.locator("#shot-start-btn").click();
+      await expect.poll(async () => await page.locator("#shot-sample-btn").isVisible(), { timeout: 10_000 }).toBe(true);
+      await page.locator("#shot-sample-btn").click();
+      await expect.poll(async () => await page.locator("#shot-rows tr.shot-row").count(), { timeout: 15_000 }).toBe(4);
+      await expect
+        .poll(async () => (await page.locator("#shot-pages").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("第 2 张");
+      expect(await page.locator("#shot-commit-btn").isDisabled()).toBe(true);
+      expect(await page.locator("#shot-rows").textContent()).toContain("待确认");
+      await visibleTextIsPlain();
+
+      await page.locator("#shot-correction-input").fill("把小米集团-W数量改为 2000 股");
+      await page.locator("#shot-correction-preview-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#shot-correction-text").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("2000");
+      await page.locator("#shot-correction-apply-btn").click();
+      await expect.poll(async () => await page.locator("#shot-correction-preview").isVisible(), { timeout: 10_000 }).toBe(false);
+
+      const codes: Record<string, string> = {
+        "美团-W": "3690.HK",
+        "小米集团-W": "1810.HK",
+        盈富基金: "2800.HK",
+        友邦保险: "1299.HK",
+      };
+      for (let i = 0; i < 12; i += 1) {
+        const candidate = page.locator("#shot-rows .candidate-btn").first();
+        const codeInput = page.locator("#shot-rows .code-input").first();
+        if ((await candidate.count()) > 0) {
+          const before = await page.locator("#shot-rows .code-confirmed").count();
+          await candidate.click();
+          await expect
+            .poll(async () => await page.locator("#shot-rows .code-confirmed").count(), { timeout: 10_000 })
+            .toBe(before + 1);
+        } else if ((await codeInput.count()) > 0) {
+          const row = page.locator("#shot-rows tr.shot-row", { has: page.locator(".code-input") }).first();
+          const name = ((await row.locator(".cell-primary").first().textContent()) ?? "").trim();
+          const before = await page.locator("#shot-rows .code-confirmed").count();
+          await row.locator(".code-input").fill(codes[name] ?? "0001.HK");
+          await row.locator("button", { hasText: "确认代码" }).click();
+          await expect
+            .poll(async () => await page.locator("#shot-rows .code-confirmed").count(), { timeout: 10_000 })
+            .toBe(before + 1);
+        } else {
+          break;
+        }
+      }
+      expect(await page.locator("#shot-rows .code-confirmed").count()).toBe(4);
+      for (let i = 0; i < 8; i += 1) {
+        const btn = page.locator("#shot-rows .shot-confirm-row:not([disabled])").first();
+        if ((await btn.count()) === 0) break;
+        const before = await page.locator("#shot-rows .status-pill.status-confirmed").count();
+        await btn.click();
+        await expect
+          .poll(async () => await page.locator("#shot-rows .status-pill.status-confirmed").count(), { timeout: 10_000 })
+          .toBe(before + 1);
+      }
+      for (let i = 0; i < 6; i += 1) {
+        const accept = page.locator("#shot-draft-findings button", { hasText: "我已核对" }).first();
+        if ((await accept.count()) === 0) break;
+        await accept.click();
+        await page.waitForTimeout(300);
+      }
+      await expect.poll(async () => await page.locator("#shot-commit-btn").isEnabled(), { timeout: 10_000 }).toBe(true);
+      await page.locator("#shot-commit-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#shot-result").textContent()) ?? "", { timeout: 15_000 })
+        .toContain("已写入账本");
+      await visibleTextIsPlain();
+
+      // ---- 持仓逻辑：新建、修改、历史、对比 ----
+      await page.locator('.nav-tab[data-tab="notes"]').click();
+      await expect
+        .poll(async () => (await page.locator("#notes-list").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("AAPL");
+      await expect
+        .poll(async () => (await page.locator("#notes-health").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("持仓逻辑");
+      await page.locator("#notes-new-btn").click();
+      await page.locator("#note-instrument").fill("MSFT");
+      await page.locator("#note-buy").fill("云业务增长快");
+      await page.locator("#note-falsifiers input").first().fill("PEG > 3");
+      await page.locator("#note-save-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#note-revision-label").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("第 1 版");
+      await page.locator("#note-buy").fill("云业务增长快，客户黏性强");
+      await page.locator("#note-save-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#note-revision-label").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("第 2 版");
+      await expect.poll(async () => await page.locator("#note-history-list li").count(), { timeout: 10_000 }).toBe(2);
+      await page.locator('#note-history-list button[data-revision="1"]').click();
+      await expect.poll(async () => await page.locator("#note-version-view").isVisible(), { timeout: 10_000 }).toBe(true);
+      await page.locator("#note-version-diff-btn").click();
+      await expect.poll(async () => await page.locator("#note-diff .diff-add").count(), { timeout: 10_000 }).toBeGreaterThan(0);
+      await page.locator("#note-suggest-btn").click();
+      await expect.poll(async () => await page.locator("#note-proposals").isVisible(), { timeout: 10_000 }).toBe(true);
+      await visibleTextIsPlain();
+
+      // ---- 投资顾问：林奇评估、出处、笔记跳转、问答 ----
+      await page.locator('.nav-tab[data-tab="advisor"]').click();
+      await expect.poll(async () => await page.locator("#advisor-providers li").count(), { timeout: 20_000 }).toBe(3);
+      await expect
+        .poll(async () => (await page.locator("#lynch-instrument").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("AAPL");
+      const aaplValue = await page.locator("#lynch-instrument option", { hasText: "AAPL" }).first().getAttribute("value");
+      await page.locator("#lynch-instrument").selectOption(aaplValue ?? "");
+      await page.locator("#lynch-run-btn").click();
+      await expect.poll(async () => await page.locator("#lynch-sections .report-section").count(), { timeout: 20_000 }).toBe(6);
+      expect(await page.locator("#lynch-verified").textContent()).toBe("出处核对通过");
+      expect(Number(await page.locator("#lynch-score").textContent())).toBeGreaterThan(0);
+      expect(await page.locator("#lynch-falsifiers").textContent()).toContain("已触发");
+      await visibleTextIsPlain();
+      await page.locator("#lynch-sections .source-chip").first().click();
+      await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(true);
+      expect(((await page.locator("#lineage-title").textContent()) ?? "").length).toBeGreaterThan(0);
+      await page.locator("#lineage-close").click();
+      await page.locator("#lynch-save-btn").click();
+      await expect.poll(async () => await page.locator("#report-list li").count(), { timeout: 10_000 }).toBeGreaterThan(1);
+      await page.locator("#lynch-sections .note-chip").first().click();
+      await expect.poll(async () => await page.locator("#page-notes").isVisible(), { timeout: 10_000 }).toBe(true);
+      await expect
+        .poll(async () => await page.locator("#note-version-lines .note-line.is-highlight").count(), { timeout: 10_000 })
+        .toBe(1);
+
+      await page.locator('.nav-tab[data-tab="advisor"]').click();
+      await page.locator("#qa-input").fill("我现在一共有多少钱？");
+      await page.locator("#qa-ask-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#qa-answer").textContent()) ?? "", { timeout: 15_000 })
+        .toContain("数据截止至");
+      expect(await page.locator("#qa-answer .source-chip").count()).toBeGreaterThan(0);
+      expect(await page.locator("#qa-mode-label").textContent()).toContain("本地确定性核验模式（只读）");
+      await visibleTextIsPlain();
+
+      // ---- 数据来源 ----
+      await page.locator('.nav-tab[data-tab="sync"]').click();
+      await expect
+        .poll(async () => await page.locator("#sources-list .source-card").count(), { timeout: 10_000 })
+        .toBeGreaterThanOrEqual(2);
+      expect(await page.locator("#sources-list").textContent()).toContain("演示富途牛牛");
+      expect(await page.locator("#sources-readonly-note").textContent()).toContain("本应用不支持任何下单或转账");
+      await page.locator("#sources-add-toggle").click();
+      await page.locator("#sources-kind").selectOption("okx");
+      for (const input of await page.locator("#sources-fields input[data-credential]").all())
+        await input.fill("demo-trade-withdraw");
+      await page.locator("#sources-save-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#sources-warning").textContent()) ?? "", { timeout: 15_000 })
+        .toContain("危险");
+      expect(await page.locator("#sources-list .source-card").count()).toBe(2);
+      await visibleTextIsPlain();
+
+      // Sync-complete notification click → main window on the 同步 tab.
+      await page.locator('.nav-tab[data-tab="portfolio"]').click();
+      await isolatedApp.evaluate(async () => {
+        const navigate = (globalThis as Record<symbol, unknown>)[Symbol.for("chaosland.desktop.navigate")] as (
+          tab: string,
+        ) => Promise<void>;
+        await navigate("sync");
+      });
+      await expect.poll(async () => await page.locator("#page-sync").isVisible(), { timeout: 10_000 }).toBe(true);
+
+      // Holdings row shortcut → 持仓逻辑.
+      await page.locator('.nav-tab[data-tab="portfolio"]').click();
+      await page.locator("#holdings-groups .holding-note-btn").first().click();
+      await expect.poll(async () => await page.locator("#page-notes").isVisible(), { timeout: 10_000 }).toBe(true);
+
+      // Live ledger files were never touched by any demo step.
+      // The live notes folder may exist (start-up creates its search index) but holds no note written by the demo.
+      const noteFiles = (dir: string) =>
+        existsSync(dir)
+          ? readdirSync(dir, { recursive: true })
+              .map(String)
+              .filter((f) => f.endsWith(".md"))
+          : [];
+      expect(noteFiles(join(isolatedDir, "notes"))).toEqual([]);
+      expect(noteFiles(join(isolatedDir, "demo-notes")).some((f) => f.includes("MSFT"))).toBe(true);
+      expect(existsSync(join(isolatedDir, "reports"))).toBe(false);
+      expect(existsSync(join(isolatedDir, "connectors.json"))).toBe(false);
+      expect(existsSync(join(isolatedDir, "demo-notes"))).toBe(true);
+    } finally {
+      await isolatedApp?.close();
+      rmSync(isolatedDir, { recursive: true, force: true });
+    }
+  }, 240_000);
 });

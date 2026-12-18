@@ -184,6 +184,15 @@ importers:
 
   apps/desktop:
     dependencies:
+      '@chaosland/ai':
+        specifier: workspace:*
+        version: link:../../packages/ai
+      '@chaosland/cognition':
+        specifier: workspace:*
+        version: link:../../packages/cognition
+      '@chaosland/connectors':
+        specifier: workspace:*
+        version: link:../../packages/connectors
       '@chaosland/host':
         specifier: workspace:*
         version: link:../../packages/host
@@ -193,9 +202,15 @@ importers:
       '@chaosland/ledger':
         specifier: workspace:*
         version: link:../../packages/ledger
+      '@chaosland/lynch':
+        specifier: workspace:*
+        version: link:../../packages/lynch
       '@chaosland/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@chaosland/screenshot':
+        specifier: workspace:*
+        version: link:../../packages/screenshot
     devDependencies:
       '@modelcontextprotocol/sdk':
         specifier: 1.32.2

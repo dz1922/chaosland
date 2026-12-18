@@ -1,11 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { lstatSync } from "node:fs";
+import { basename, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HostToMain, MainToHost } from "@chaosland/host/mcp-link";
 import type { McpSession } from "@chaosland/host/protocol";
 import {
   app,
   BrowserWindow,
+  dialog,
   type IpcMainInvokeEvent,
   ipcMain,
   Menu,
@@ -27,6 +29,7 @@ import {
   type SyncTriggerResult,
   toFriendlyErrorMessage,
 } from "./desktop-protocol.js";
+import { FEATURE_CHANNELS, requestFeature } from "./feature-protocol.js";
 
 // Main owns the tray, the window and the child processes. It never opens the ledger.
 
@@ -50,6 +53,37 @@ type SessionControl = {
 const TRAY_SYMBOL = Symbol.for("chaosland.desktop.tray");
 const SESSIONS_SYMBOL = Symbol.for("chaosland.desktop.sessions");
 const HOST_PROC_SYMBOL = Symbol.for("chaosland.desktop.hostProc");
+const NAVIGATE_SYMBOL = Symbol.for("chaosland.desktop.navigate");
+
+// Picked / dropped screenshot files: the renderer only ever holds an opaque token, never a file path.
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg"]);
+const MAX_PICKED_FILES = 200;
+const pickedFiles = new Map<string, string>();
+
+function registerPickedFile(filePath: string): { token: string; name: string } | null {
+  if (typeof filePath !== "string" || !isAbsolute(filePath) || !IMAGE_EXTENSIONS.has(extname(filePath).toLowerCase()))
+    return null;
+  try {
+    const st = lstatSync(filePath);
+    if (!st.isFile() || st.size === 0 || st.size > 20 * 1024 * 1024) return null;
+  } catch {
+    return null;
+  }
+  const token = randomBytes(16).toString("hex");
+  pickedFiles.set(token, filePath);
+  while (pickedFiles.size > MAX_PICKED_FILES) {
+    const oldest = pickedFiles.keys().next().value;
+    if (oldest === undefined) break;
+    pickedFiles.delete(oldest);
+  }
+  return { token, name: basename(filePath) };
+}
+
+function isPlainParams(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype
+  );
+}
 
 const children: UtilityProcess[] = [];
 let tray: Tray | undefined;
@@ -236,11 +270,21 @@ function assertTrustedSender(event: IpcMainInvokeEvent): void {
   }
 }
 
+/** Shows the main window and switches it to a tab (used by the sync-complete notification). */
+async function navigateTo(tab: "sync"): Promise<void> {
+  await showWindow();
+  window?.webContents.send("chaosland:navigate", { tab });
+}
+
 function maybeNotifySyncResult(result: SyncTriggerResult): void {
   if (process.env.CHAOSLAND_SMOKE_TEST === "1") return;
   if (!Notification.isSupported()) return;
   const title = result.isDemo ? `chaosland · ${result.statusLabel}（演示）` : `chaosland · ${result.statusLabel}`;
-  new Notification({ title, body: result.summary }).show();
+  const notification = new Notification({ title, body: result.summary });
+  notification.on("click", () => {
+    void navigateTo("sync").catch((error: unknown) => console.error(error));
+  });
+  notification.show();
 }
 
 function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
@@ -278,6 +322,7 @@ function cleanupRuntime(): void {
   delete (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL];
   delete (globalThis as Record<symbol, unknown>)[SESSIONS_SYMBOL];
   delete (globalThis as Record<symbol, unknown>)[HOST_PROC_SYMBOL];
+  delete (globalThis as Record<symbol, unknown>)[NAVIGATE_SYMBOL];
   while (children.length > 0) {
     const child = children.pop();
     try {
@@ -418,6 +463,59 @@ async function boot(): Promise<void> {
     activeMode = "live";
     return { mode: "live", isDemo: false, label: "正式账本" };
   });
+
+  // P7 feature commands: one fixed channel per command; params must be a plain object, the ledger mode is always
+  // forced by main (the renderer cannot pick another ledger), and file paths never come from the renderer.
+  for (const [channel, route] of Object.entries(FEATURE_CHANNELS)) {
+    ipcMain.handle(channel, async (event, rawParams?: unknown) => {
+      assertTrustedSender(event);
+      if (rawParams !== undefined && !isPlainParams(rawParams)) throw new Error("请求内容格式不正确，请重新操作。");
+      const params: Record<string, unknown> = { ...(rawParams ?? {}) };
+      delete params.mode;
+      delete params.path;
+      if (route.cmd === "screenshot.file") {
+        const token = params.fileToken;
+        delete params.fileToken;
+        const filePath = typeof token === "string" ? pickedFiles.get(token) : undefined;
+        if (!filePath) throw new Error("找不到这张图片，请重新选择。");
+        params.path = filePath;
+      }
+      try {
+        return await requestFeature(
+          route.target === "reader" ? readerSocket : hostSocket,
+          route.cmd,
+          { ...params, mode: activeMode },
+          route.timeoutMs,
+          ipcAuthToken,
+        );
+      } catch (error) {
+        wrapIpcError(error, route.target === "reader" ? "reader-unavailable" : "host-unavailable");
+      }
+    });
+  }
+
+  ipcMain.handle("files:pick-screenshots", async (event) => {
+    assertTrustedSender(event);
+    const options = {
+      title: "选择持仓截图",
+      properties: ["openFile", "multiSelections"] as ("openFile" | "multiSelections")[],
+      filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg"] }],
+    };
+    const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+    if (picked.canceled) return { files: [] };
+    return { files: picked.filePaths.map(registerPickedFile).filter((f) => f !== null) };
+  });
+
+  ipcMain.handle("files:register-dropped", async (event, filePath: unknown) => {
+    assertTrustedSender(event);
+    const registered = typeof filePath === "string" ? registerPickedFile(filePath) : null;
+    if (!registered) throw new Error("只能导入 PNG 或 JPG 格式的截图（单张不超过 20MB）。");
+    return registered;
+  });
+
+  if (process.env.CHAOSLAND_SMOKE_TEST === "1") {
+    (globalThis as Record<symbol, unknown>)[NAVIGATE_SYMBOL] = navigateTo;
+  }
 
   tray = createTray(hostSocket, ipcAuthToken);
   if (process.env.CHAOSLAND_SMOKE_TEST === "1") {
