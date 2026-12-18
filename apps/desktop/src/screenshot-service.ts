@@ -35,6 +35,7 @@ import {
   assertSafeDataLayout,
   DataLayoutError,
   readStructuredFileInside,
+  removeFileInside,
   screenshotsFolderName,
   writeStructuredFileInside,
 } from "./data-layout.js";
@@ -862,29 +863,41 @@ export class ScreenshotHostService {
     );
     if (asOf === null || asOf > now) asOf = now;
     const asOfFinal = asOf;
-    const result = guard(() =>
-      commitScreenshotDraft(this.#workspace, draftId, { db: this.#db, asOf: asOfFinal, recordedAt: now }),
-    );
-    const accountLabel = this.#accountLabel(state.accountId);
-    // Link the kept original pictures (by fingerprint) to the new snapshot.
+    // Link the kept original pictures (by fingerprint) to the snapshot. The link is written and flushed to disk
+    // BEFORE the ledger write (keyed by the draft, which the snapshot records), so "written to the ledger" always
+    // means "pictures linked" (P1-3): if the link cannot be saved nothing is written; if the ledger write then fails
+    // the link is removed again.
     const images = state.pages
       .filter((p) => p.blobPath)
       .map((p) => ({ pageNo: p.pageNo, sha256: p.source.fileSha256, blobPath: p.blobPath }));
-    let linked = "";
-    if (images.length > 0) {
+    const evidencePath = images.length > 0 ? this.#draftEvidencePath(draftId) : null;
+    if (evidencePath !== null) {
       try {
-        this.#writeEvidence(result.captureId, {
-          captureId: result.captureId,
+        writeStructuredFileInside(this.#screenshotsDir, evidencePath, {
           draftId,
           accountId: state.accountId,
           recordedAt: now,
           images,
         });
-        linked = `已关联 ${images.length} 张截图原图。`;
       } catch {
-        linked = "";
+        throw new HostCommandError("notice", EVIDENCE_UNSAVED_MESSAGE);
       }
     }
+    let result: ReturnType<typeof commitScreenshotDraft>;
+    try {
+      result = guard(() => commitScreenshotDraft(this.#workspace, draftId, { db: this.#db, asOf: asOfFinal, recordedAt: now }));
+    } catch (error) {
+      if (evidencePath !== null && !this.#draftCommitted(draftId)) {
+        try {
+          removeFileInside(this.#screenshotsDir, evidencePath);
+        } catch {
+          // An unlinked evidence file without a snapshot is never shown (it is found only through a snapshot).
+        }
+      }
+      throw error;
+    }
+    const accountLabel = this.#accountLabel(state.accountId);
+    const linked = images.length > 0 ? `已关联 ${images.length} 张截图原图。` : "";
     return {
       ledgerMode: this.mode,
       captureId: result.captureId,
@@ -898,28 +911,57 @@ export class ScreenshotHostService {
    * The evidence folder of this ledger, after checking the isolation of both ledgers' folders and that the folder
    * chain (data folder → screenshot folder → evidence) is made of plain folders of this ledger only.
    */
-  #evidencePath(captureId: number): string {
-    if (!Number.isSafeInteger(captureId) || captureId < 1) throw new DataLayoutError("快照编号不正确");
+  #evidenceDir(): string {
     if (basename(this.#screenshotsDir) !== screenshotsFolderName(this.mode) || dirname(this.#screenshotsDir) !== this.#dataDir) {
       throw new DataLayoutError("截图文件夹和账本模式对不上，为保护账本已停止");
     }
     assertSafeDataLayout(this.#dataDir);
-    return join(this.#screenshotsDir, "evidence", `capture-${captureId}.json`);
+    return join(this.#screenshotsDir, "evidence");
   }
 
-  #writeEvidence(captureId: number, record: unknown): void {
-    writeStructuredFileInside(this.#screenshotsDir, this.#evidencePath(captureId), record);
+  #draftEvidencePath(draftId: string): string {
+    if (!SAFE_DRAFT_ID.test(draftId)) throw new DataLayoutError("草稿编号不正确");
+    return join(this.#evidenceDir(), `draft-${draftId}.json`);
+  }
+
+  /** Older layout: evidence written after the ledger write, keyed by the snapshot number. */
+  #legacyEvidencePath(captureId: number): string {
+    if (!Number.isSafeInteger(captureId) || captureId < 1) throw new DataLayoutError("快照编号不正确");
+    return join(this.#evidenceDir(), `capture-${captureId}.json`);
+  }
+
+  #draftCommitted(draftId: string): boolean {
+    try {
+      return this.#db.prepare("SELECT 1 AS one FROM capture WHERE draft_id = ?").get(draftId) !== undefined;
+    } catch {
+      // Unknown: keep the evidence rather than risk a snapshot without its pictures.
+      return true;
+    }
   }
 
   /** Fingerprints of the original pictures linked to a committed snapshot (empty when none). */
   evidenceFor(captureId: number): readonly string[] {
     try {
-      return readScreenshotEvidence(this.#screenshotsDir, this.#evidencePath(captureId));
+      if (!Number.isSafeInteger(captureId) || captureId < 1) return [];
+      const row = this.#db.prepare("SELECT draft_id FROM capture WHERE id = ?").get(captureId) as
+        | { draft_id: string | null }
+        | undefined;
+      const draftId = row?.draft_id;
+      if (typeof draftId === "string" && SAFE_DRAFT_ID.test(draftId)) {
+        const linked = readScreenshotEvidence(this.#screenshotsDir, this.#draftEvidencePath(draftId), draftId);
+        if (linked.length > 0) return linked;
+      }
+      return readScreenshotEvidence(this.#screenshotsDir, this.#legacyEvidencePath(captureId), null);
     } catch {
       return [];
     }
   }
 }
+
+const SAFE_DRAFT_ID = /^[A-Za-z0-9_]{1,64}$/;
+
+export const EVIDENCE_UNSAVED_MESSAGE =
+  "截图原图的关联记录无法保存到本机，已停止写入账本，账本没有任何改动。请确认数据文件夹可以正常写入后再试。";
 
 export const MANUAL_FROM_IMAGE_MODEL = "对照截图手动录入";
 
@@ -940,13 +982,15 @@ function manualFields(input: ManualRowInput): Partial<Record<PositionField, Cell
   return fields;
 }
 
-function readScreenshotEvidence(root: string, path: string): readonly string[] {
-  const parsed = readStructuredFileInside<{ images?: { sha256?: unknown }[] } | null>(
+function readScreenshotEvidence(root: string, path: string, draftId: string | null): readonly string[] {
+  const parsed = readStructuredFileInside<{ draftId?: unknown; images?: { sha256?: unknown }[] } | null>(
     root,
     path,
     null,
-    (v): v is { images?: { sha256?: unknown }[] } | null => v === null || (typeof v === "object" && !Array.isArray(v)),
+    (v): v is { draftId?: unknown; images?: { sha256?: unknown }[] } | null =>
+      v === null || (typeof v === "object" && !Array.isArray(v)),
   );
+  if (parsed && draftId !== null && parsed.draftId !== draftId) return [];
   return (parsed?.images ?? []).map((i) => i.sha256).filter((x): x is string => typeof x === "string");
 }
 

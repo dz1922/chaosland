@@ -377,17 +377,17 @@ export function migrateLynchView(raw: unknown): LynchView {
       (b) => typeof b?.scoreText !== "string" || !/\/ 10 分$/.test(b.scoreText as string),
     );
   const { details, broken } = migrateFactDetails(v.factDetails);
-  // Saved in the current format: only the drawer wording is refreshed.
-  if (!isLegacy && !broken) return { ...(v as unknown as LynchView), factDetails: details };
   const scoreText =
     tenPointText(v.scoreText) ?? (legacyScore100 !== null ? formatAmount(String(Number(legacyScore100) / 10), 1) : null);
   const scoreFactId = str(v.scoreFactId);
   const composite = scoreFactId ? details[scoreFactId] : undefined;
-  // The headline must be backed by its own source, with the same value.
+  // Every saved report (legacy or current) must have its headline and every block backed by its own source with the
+  // same value; current-format reports must already carry the `/ 10 分` unit on their score sources as well (P2-3).
   if (scoreText === null || !composite || broken || leadingNumber(composite.summary) === null) {
     return unverifiableLegacyView(v);
   }
   if (Math.abs((leadingNumber(composite.summary) as number) - Number(scoreText)) > 0.05) return unverifiableLegacyView(v);
+  if (!isLegacy && composite.summary !== `${scoreText} / 10 分`) return unverifiableLegacyView(v);
   details[scoreFactId] = { ...composite, summary: `${scoreText} / 10 分` };
   const blocks: LynchBlockView[] = [];
   for (const b of arr<Record<string, unknown>>(v.blocks)) {
@@ -396,6 +396,7 @@ export function migrateLynchView(raw: unknown): LynchView {
     const detail = factId ? details[factId] : undefined;
     if (text === null || !detail || leadingNumber(detail.summary) === null) return unverifiableLegacyView(v);
     if (Math.abs((leadingNumber(detail.summary) as number) - Number(text)) > 0.05) return unverifiableLegacyView(v);
+    if (!isLegacy && detail.summary !== `${text} / 10 分`) return unverifiableLegacyView(v);
     details[factId] = { ...detail, summary: `${text} / 10 分` };
     blocks.push({
       title: str(b.title),

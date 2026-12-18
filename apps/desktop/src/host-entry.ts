@@ -46,6 +46,8 @@ const demoLayout = ledgerLayout(dataDir, "demo");
 const liveHandle = await openLedgerWriter(liveLayout.dbPath);
 const liveDb = liveHandle.db;
 const sqliteVersion = String(liveDb.prepare("SELECT sqlite_version() AS v").get()?.v);
+// Touch schema table once on the writer so WAL companions (`-wal` / `-shm`) exist before the read-only reader opens.
+liveDb.prepare("SELECT COUNT(*) FROM sqlite_master").get();
 
 function displayCurrencyOf(db: OpenedLedgerWriter["db"]): () => Currency {
   return () => {

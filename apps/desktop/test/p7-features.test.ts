@@ -61,6 +61,7 @@ import {
   ConnectorHostService,
   createSecretStoreForMode,
   demoProbeFactory,
+  isSourcesFileShape,
   ledgerUsedSourceIdFloor,
   listSources,
   type ProbeFactory,
@@ -80,7 +81,12 @@ import {
 import { seedDemoContent, seedDemoLedgerFeatures } from "../src/demo-features.js";
 import { buildDemoSamplePage } from "../src/demo-screenshot.js";
 import { toFriendlyErrorMessage } from "../src/desktop-protocol.js";
-import { createHostFeatureHandlers, createReaderFeatureHandlers, type HostModeServices } from "../src/feature-handlers.js";
+import {
+  createHostFeatureHandlers,
+  createReaderFeatureHandlers,
+  type HostModeServices,
+  withAssistantCancel,
+} from "../src/feature-handlers.js";
 import {
   ASSISTANT_TURN_BUDGET_MS,
   FEATURE_CHANNELS,
@@ -98,7 +104,7 @@ import {
   validateDroppedImage,
 } from "../src/mode-guard.js";
 import { ensureDemoLedgerSeeded, findForbiddenTechnicalTerms } from "../src/portfolio-view.js";
-import { readScreenshotFile, ScreenshotHostService } from "../src/screenshot-service.js";
+import { EVIDENCE_UNSAVED_MESSAGE, readScreenshotFile, ScreenshotHostService } from "../src/screenshot-service.js";
 import { findP7ForbiddenTerms } from "../src/ui-terms.js";
 
 const TZ = "Asia/Shanghai";
@@ -1086,7 +1092,7 @@ describe("[P7-a review] regressions", () => {
       positions: [
         { market: "HK", name: "腾讯控股", currency: "HKD", qty: "100", price: "300.00", marketValue: "30,000.00", legible: true },
         {
-          market: "MARS",
+          market: "OTHER",
           name: "小米集团-W",
           currency: "HKD",
           qty: "1O0O; DROP",
@@ -1468,7 +1474,10 @@ class FakeNode {
 type PageApiCall = { readonly method: string; readonly params: Record<string, unknown> };
 
 /** Loads the shared page helpers plus the data-source and screenshot pages into an isolated page context. */
-function loadPages(api: Record<string, Record<string, (params?: Record<string, unknown>) => Promise<unknown>>>) {
+function loadPages(
+  api: Record<string, Record<string, (params?: Record<string, unknown>) => Promise<unknown>>>,
+  files: readonly string[] = ["feature-common.js", "sources.js", "screenshot.js"],
+) {
   const nodes = new Map<string, FakeNode>();
   const docListeners = new Map<string, ((event: { detail?: unknown }) => void)[]>();
   const banners: string[] = [];
@@ -1528,7 +1537,7 @@ function loadPages(api: Record<string, Record<string, (params?: Record<string, u
     Uint8Array,
     Map,
   });
-  for (const file of ["feature-common.js", "sources.js", "screenshot.js"]) {
+  for (const file of files) {
     vm.runInContext(readFileSync(join(APP_DIR, "static", file), "utf8"), context, { filename: file });
   }
   const emit = (type: string, detail: unknown) => document.dispatchEvent(new CustomEvent(type, { detail }) as never);
@@ -2242,5 +2251,333 @@ describe("[P7-a review 2] regressions", () => {
     saved("legacy3", noSource);
     const noSourceView = getReport(reportsDir, "legacy3");
     expect(noSourceView.kind === "lynch" && noSourceView.view.blocked).toBe(true);
+  });
+});
+
+describe("[P7-a review 3] regressions", () => {
+  it("P1-1: ledger switch resets advisor task kind, time, Lynch category, and instrument selects so old inputs never submit", async () => {
+    const calls: PageApiCall[] = [];
+    const record =
+      (method: string, result: (params: Record<string, unknown>) => unknown = () => undefined) =>
+      async (params: Record<string, unknown> = {}) => {
+        calls.push({ method, params });
+        return result(params);
+      };
+    const page = loadPages(
+      {
+        advisor: {
+          providers: record("advisor.providers", () => ({ providers: [] })),
+          candidates: record("advisor.candidates", () => ({
+            instruments: [{ instrumentId: 1, label: "AAPL · 苹果" }],
+          })),
+          tasks: record("advisor.tasks", () => ({ tasks: [] })),
+          reports: record("advisor.reports", () => ({ reports: [] })),
+          saveTask: record("advisor.saveTask", () => ({ tasks: [] })),
+        },
+      },
+      ["feature-common.js", "advisor.js"],
+    );
+    page.show("live", 1);
+    // Simulate user editing every advisor draft control under live ledger (epoch 1).
+    page.run('advisor.formGuard = { expectedMode: "live", modeEpoch: 1 };');
+    page.el("task-kind").value = "question";
+    page.el("task-time").value = "21:15";
+    page.el("task-question").value = "今天收益如何？";
+    page.el("task-question").hidden = false;
+    page.el("task-instrument").hidden = true;
+    page.el("lynch-category").value = "fast_grower";
+    page.el("qa-input").value = "仓位集中吗？";
+    page.el("lynch-result").hidden = false;
+    page.el("qa-answer").hidden = false;
+    page.el("report-view").hidden = false;
+
+    // Switch to demo ledger (epoch 2): every advisor control is wiped back to defaults.
+    page.switchTo("demo", 2);
+    expect(page.el("task-kind").value).toBe("lynch");
+    expect(page.el("task-time").value).toBe("08:30");
+    expect(page.el("task-question").value).toBe("");
+    expect(page.el("task-question").hidden).toBe(true);
+    expect(page.el("task-instrument").hidden).toBe(false);
+    expect(page.el("lynch-category").value).toBe("");
+    expect(page.el("qa-input").value).toBe("");
+    expect(page.el("lynch-result").hidden).toBe(true);
+    expect(page.el("qa-answer").hidden).toBe(true);
+    expect(page.el("report-view").hidden).toBe(true);
+    expect(page.run("advisor.formGuard")).toBeNull();
+
+    // Trying to submit the task form before reloading for the new ledger sends nothing.
+    await page.el("task-form").fire("submit");
+    expect(calls.filter((c) => c.method === "advisor.saveTask")).toHaveLength(0);
+    expect(page.banners.at(-1)).toContain("账本模式刚刚切换");
+  });
+
+  it("P1-2: sources.json with nextSourceId <= 0, non-integer, or <= existing source id is rejected as damaged (never reset to 100)", async () => {
+    const sampleSource = {
+      id: 105,
+      kind: "binance",
+      name: "只读币安",
+      host: null,
+      port: null,
+      secretRefs: { apiKey: "ref-1" },
+      capabilities: ["holdings"],
+      auditStatus: "verified_readonly",
+      addedAt: "2026-01-01T00:00:00.000Z",
+      lastCheckAt: "2026-01-01T00:00:00.000Z",
+      lastCheckOk: true,
+      lastMessage: "通过",
+      enabled: true,
+      disabledReason: null,
+    };
+    expect(isSourcesFileShape({ version: 2, nextSourceId: 106, sources: [sampleSource] })).toBe(true);
+    for (const bad of [
+      { version: 2, nextSourceId: 0, sources: [] },
+      { version: 2, nextSourceId: -1, sources: [] },
+      { version: 2, nextSourceId: 99, sources: [] },
+      { version: 2, nextSourceId: 100.5, sources: [] },
+      { version: 2, nextSourceId: 105, sources: [sampleSource] },
+      { version: 2, nextSourceId: 104, sources: [sampleSource] },
+      { version: 2, nextSourceId: 200, sources: [sampleSource, { ...sampleSource }] },
+    ]) {
+      expect(isSourcesFileShape(bad)).toBe(false);
+    }
+
+    const env = await liveEnv(demoProbeFactory);
+    const badText = `${JSON.stringify({ version: 2, nextSourceId: 0, sources: [] }, null, 2)}\n`;
+    writeFileSync(env.layout.connectorsFile, badText, { mode: 0o600 });
+    expect(() => readSourcesFile(env.layout.connectorsFile)).toThrow(SourcesFileDamagedError);
+    await expect(
+      env.services.connectors.add({
+        kind: "binance",
+        name: "不应该分配100",
+        host: null,
+        port: null,
+        credentials: { apiKey: "k", apiSecret: "s" },
+      }),
+    ).rejects.toThrow(HostCommandError);
+    expect(readFileSync(env.layout.connectorsFile, "utf8")).toBe(badText);
+  });
+
+  it("P1-3: screenshot commit refuses to write the ledger when the evidence link cannot be saved", async () => {
+    const env = await liveEnv(demoProbeFactory);
+    const shot = env.services.screenshot;
+    const png = samplePng();
+    const sha = createHash("sha256").update(png).digest("hex");
+    let draft = shot.createDraft({ newAccountLabel: "证据保护账户" });
+    draft = await shot.addImage(draft.draftId, png, "holdings.png", {
+      kind: "ready",
+      label: "本机 AI 助手",
+      transcribe: async (input) => {
+        const parsed = transcriptionFromReply(
+          JSON.stringify({
+            broker: "某券商",
+            account: "证据保护账户",
+            positions: [
+              {
+                market: "US",
+                name: "苹果",
+                currency: "USD",
+                qty: "10",
+                price: "200.00",
+                marketValue: "2000.00",
+                legible: true,
+              },
+            ],
+          }),
+          { sha256: input.sha256, at: input.at },
+        );
+        if (!parsed) throw new Error("unusable");
+        return parsed;
+      },
+    });
+    const lineNo = draft.rows[0]?.lineNo ?? 1;
+    draft = shot.confirmInstrumentByCode(draft.draftId, lineNo, "AAPL");
+    draft = shot.confirmRow(draft.draftId, lineNo, []);
+    expect(draft.canCommit).toBe(true);
+
+    // Replace the evidence folder with a regular file so anchored evidence write fails.
+    const evidencePath = join(env.layout.screenshotsDir, "evidence");
+    rmSync(evidencePath, { recursive: true, force: true });
+    writeFileSync(evidencePath, "not-a-directory", { mode: 0o600 });
+
+    const before = captureCount(env.writer.db);
+    let thrown: unknown = null;
+    try {
+      shot.commit(draft.draftId);
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(HostCommandError);
+    expect((thrown as HostCommandError).message).toBe(EVIDENCE_UNSAVED_MESSAGE);
+    expect(captureCount(env.writer.db)).toBe(before);
+
+    // Once the evidence folder is restored as a normal folder, commit writes both evidence and snapshot cleanly.
+    rmSync(evidencePath, { force: true });
+    const committed = shot.commit(draft.draftId);
+    expect(captureCount(env.writer.db)).toBe(before + 1);
+    expect(shot.evidenceFor(committed.captureId)).toEqual([sha]);
+  });
+
+  it("P1-5: invalid market rejects the whole page; production screenshot.file wires cancel signal and stops hung adapter", async () => {
+    const png = samplePng();
+    const sha = createHash("sha256").update(png).digest("hex");
+    const badMarketReply = JSON.stringify({
+      broker: "某券商",
+      account: "我的账户",
+      positions: [
+        { market: "MARS", name: "未知市场", currency: "USD", qty: "10", price: "10.00", marketValue: "100.00", legible: true },
+      ],
+    });
+    expect(transcriptionFromReply(badMarketReply, { sha256: sha, at: instantFromDate(new Date()) })).toBeNull();
+
+    // Test withAssistantCancel directly on disconnect.
+    const disconnect = new AbortController();
+    let seenAborted = false;
+    const cancelPromise = withAssistantCancel("screenshot.file", { signal: disconnect.signal }, {}, async (signal) => {
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      seenAborted = signal.aborted;
+      return "aborted";
+    });
+    disconnect.abort();
+    expect(await cancelPromise).toBe("aborted");
+    expect(seenAborted).toBe(true);
+
+    // End-to-end through createHostFeatureHandlers("screenshot.file"): hung stub ACP adapter is started and killed on timeout.
+    const env = await liveEnv(demoProbeFactory);
+    const workDir = join(tempDir(), "work");
+    mkdirSync(workDir, { recursive: true });
+    const logFile = join(workDir, "hang.log");
+    const stubPath = join(APP_DIR, "test", "stub-acp-adapter.mjs");
+    const bridge = new AssistantBridge({
+      mode: "live",
+      ledgerPath: env.layout.dbPath,
+      workDir,
+      timeZone: TZ,
+      displayCurrency: () => "USD" as never,
+      locateAdapter: () => ({ adapterEntryPath: stubPath, bundledNodePath: process.execPath }),
+      sourceEnv: { PATH: "/usr/bin:/bin", HOME: workDir },
+      launchOverride: (config) => ({
+        ...config,
+        args: [...config.args, "--scenario", "hang", "--log", logFile, "--reply", "{}"],
+      }),
+    });
+    const handlers = createHostFeatureHandlers({
+      getServices: async () => ({ ...env.services, assistant: bridge }),
+      onSourcesChanged: () => {},
+      stubProviders: false,
+      timeZone: TZ,
+      detect: async () => [
+        {
+          provider: "claude",
+          statusCode: "logged_in",
+          statusLabel: "已登录",
+          binaryFound: true,
+          loggedIn: true,
+          detail: "测试已登录",
+          checkedAt: instantFromDate(new Date()),
+        } as never,
+      ],
+      requestTimeoutMs: () => 500,
+    });
+    const draft = env.services.screenshot.createDraft({ newAccountLabel: "超时取消测试账户" });
+    const handler = handlers["screenshot.file"];
+    if (!handler) throw new Error("missing screenshot.file handler");
+    const started = Date.now();
+    const res = (await handler(
+      { mode: "live", draftId: draft.draftId, imageBase64: Buffer.from(png).toString("base64"), name: "hang.png" },
+      { signal: new AbortController().signal },
+    )) as { notice: string; rows: unknown[] };
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeLessThan(8_000);
+    expect(res.rows).toHaveLength(0);
+    expect(res.notice).toContain("已取消这次本机 AI 助手的处理");
+    expect(existsSync(logFile)).toBe(true);
+    const startEntry = readFileSync(logFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { event: string; pid?: number })
+      .find((e) => e.event === "start");
+    expect(startEntry?.pid).toBeGreaterThan(0);
+    // Confirm the hung child process actually exited.
+    let alive = true;
+    for (let i = 0; i < 30 && alive; i += 1) {
+      try {
+        process.kill(startEntry?.pid as number, 0);
+        await sleep(50);
+      } catch {
+        alive = false;
+      }
+    }
+    expect(alive).toBe(false);
+  }, 20_000);
+
+  it("P2-1: reader refuses to open a bare WAL ledger without -wal/-shm and leaves zero new database side files on disk", async () => {
+    const dataDir = tempDir();
+    const live = ledgerLayout(dataDir, "live");
+    const writer = await openLedgerWriter(live.dbPath);
+    writer.close();
+    const runDir = join(dataDir, "run");
+    mkdirSync(runDir, { mode: 0o700 });
+    chmodSync(runDir, 0o750);
+
+    // After clean close, only chaosland.db exists (no -wal and no -shm).
+    expect(existsSync(`${live.dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${live.dbPath}-shm`)).toBe(false);
+
+    const entry = join(APP_DIR, "dist", "reader-entry.js");
+    const parentPortShim =
+      'data:text/javascript,process.parentPort={postMessage(m){process.stdout.write(JSON.stringify(m)+"\\n")},on(){}};';
+    const child = spawn(process.execPath, ["--no-warnings", "--import", parentPortShim, entry, dataDir], {
+      env: { PATH: "/usr/bin:/bin", CHAOSLAND_IPC_TOKEN: "t".repeat(43) },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const code = await new Promise<number | null>((resolve) => child.once("exit", (c) => resolve(c)));
+    expect(code).not.toBe(0);
+    expect(existsSync(`${live.dbPath}-wal`)).toBe(false);
+    expect(existsSync(`${live.dbPath}-shm`)).toBe(false);
+    expect(statSync(runDir).mode & 0o777).toBe(0o750);
+  }, 20_000);
+
+  it("P2-3: current-format Lynch reports still cross-check score & unit against provenance (never leak 9.9 倍)", async () => {
+    const env = await demoEnv();
+    const view = evaluateLynchView(env.reader, {
+      mode: "demo",
+      instrumentId: instrumentIdOf(env.reader, "AAPL"),
+      knownAt: instantFromDate(new Date()),
+      category: null,
+      timeZone: TZ,
+    });
+    expect(view.blocked).toBe(false);
+    const reportsDir = join(tempDir(), "reports");
+    mkdirSync(reportsDir, { recursive: true });
+    const tampered = JSON.parse(JSON.stringify(view)) as typeof view;
+    const composite = tampered.factDetails[view.scoreFactId];
+    if (!composite) throw new Error("missing composite fact");
+    // Current-format display fields (scoreText + scoreUnit) present, but provenance carries a mismatched unit/value.
+    (composite as { summary: string }).summary = "9.9 倍";
+    writeFileSync(
+      join(reportsDir, "tampered1.json"),
+      JSON.stringify({
+        kind: "lynch",
+        id: "tampered1",
+        title: "彼得·林奇评估：苹果",
+        savedAt: instantFromDate(new Date()),
+        knownAt: view.knownAt,
+        taskId: null,
+        slot: null,
+        view: tampered,
+      }),
+    );
+
+    const detail = getReport(reportsDir, "tampered1");
+    if (detail.kind !== "lynch") throw new Error("wrong kind");
+    expect(detail.view.blocked).toBe(true);
+    expect(detail.view.blockedReason).toBe(LEGACY_REPORT_UNVERIFIABLE);
+    expect(detail.view.blocks).toEqual([]);
+    expect(detail.view.factDetails).toEqual({});
+    expect(JSON.stringify(detail)).not.toContain("9.9 倍");
+
+    const listed = listReports("demo", reportsDir, TZ).reports.find((r) => r.id === "tampered1");
+    expect(listed?.headline).toContain("旧报告无法核对出处");
+    expect(listed?.headline).not.toContain("倍");
   });
 });

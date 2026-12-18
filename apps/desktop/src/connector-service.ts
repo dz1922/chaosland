@@ -173,26 +173,62 @@ export type AddSourceResult = {
 
 const FIRST_SOURCE_ID = 100;
 
-function isSourceList(value: unknown): value is StoredSource[] {
+const CAPABILITY_VALUES: readonly ConnectorCapability[] = ["holdings", "prices", "corporate-actions", "fundamentals"];
+const AUDIT_VALUES: readonly StoredSource["auditStatus"][] = ["verified_readonly", "unverified", "dangerous"];
+
+function isStringOrNull(v: unknown): boolean {
+  return v === null || typeof v === "string";
+}
+
+/** One stored source with every field present and of the right type (nothing is guessed or filled in). */
+function isStoredSource(value: unknown): value is StoredSource {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const s = value as Record<string, unknown>;
+  const refs = s.secretRefs;
   return (
-    Array.isArray(value) &&
-    value.every(
-      (s) =>
-        typeof s === "object" &&
-        s !== null &&
-        Number.isSafeInteger((s as StoredSource).id) &&
-        CONNECTOR_KINDS.includes((s as StoredSource).kind) &&
-        typeof (s as StoredSource).name === "string" &&
-        typeof (s as StoredSource).secretRefs === "object",
-    )
+    Number.isSafeInteger(s.id) &&
+    (s.id as number) > 0 &&
+    typeof s.kind === "string" &&
+    CONNECTOR_KINDS.includes(s.kind as ConnectorKind) &&
+    typeof s.name === "string" &&
+    isStringOrNull(s.host) &&
+    (s.port === null || (Number.isSafeInteger(s.port) && (s.port as number) > 0 && (s.port as number) <= 65535)) &&
+    typeof refs === "object" &&
+    refs !== null &&
+    !Array.isArray(refs) &&
+    Object.values(refs).every((r) => typeof r === "string") &&
+    Array.isArray(s.capabilities) &&
+    s.capabilities.every((c) => CAPABILITY_VALUES.includes(c as ConnectorCapability)) &&
+    AUDIT_VALUES.includes(s.auditStatus as StoredSource["auditStatus"]) &&
+    typeof s.addedAt === "string" &&
+    isStringOrNull(s.lastCheckAt) &&
+    (s.lastCheckOk === null || typeof s.lastCheckOk === "boolean") &&
+    isStringOrNull(s.lastMessage) &&
+    (s.enabled === undefined || typeof s.enabled === "boolean") &&
+    (s.disabledReason === undefined || isStringOrNull(s.disabledReason))
   );
 }
 
-function isSourcesFileShape(value: unknown): value is SourcesFile | StoredSource[] {
-  if (isSourceList(value)) return true;
+/** Every record complete and every number used once. */
+function isSourceList(value: unknown): value is StoredSource[] {
+  if (!Array.isArray(value) || !value.every(isStoredSource)) return false;
+  return new Set(value.map((s) => s.id)).size === value.length;
+}
+
+/**
+ * Strict check of the whole file (P1-2). Version 2: `version === 2`, a complete source list and a counter that is a
+ * safe integer, at least the first number and strictly above every number already on the list. Anything else —
+ * 0, a negative, a fraction, a string, or a counter at or below an existing number — makes the file damaged; it is
+ * never "repaired" by restarting the count. A version 1 file (bare array, no counter) must still be complete.
+ */
+export function isSourcesFileShape(value: unknown): value is SourcesFile | StoredSource[] {
+  if (Array.isArray(value)) return isSourceList(value);
   if (typeof value !== "object" || value === null) return false;
-  const v = value as SourcesFile;
-  return v.version === 2 && Number.isSafeInteger(v.nextSourceId) && isSourceList(v.sources);
+  const v = value as Record<string, unknown>;
+  if (v.version !== 2 || !isSourceList(v.sources)) return false;
+  const next = v.nextSourceId;
+  if (typeof next !== "number" || !Number.isSafeInteger(next) || next < FIRST_SOURCE_ID) return false;
+  return v.sources.every((s) => s.id < next);
 }
 
 function maxId(ids: Iterable<number>): number {
@@ -225,11 +261,8 @@ export function readSourcesFile(connectorsFile: string): SourcesFile {
   if (Array.isArray(raw)) {
     return { version: 2, nextSourceId: maxId(raw.map((s) => s.id)) + 1, sources: raw };
   }
-  return {
-    version: 2,
-    nextSourceId: Math.max(raw.nextSourceId, maxId(raw.sources.map((s) => s.id)) + 1),
-    sources: raw.sources,
-  };
+  // Already checked strictly: the counter is used as stored (never lowered, never reset).
+  return { version: 2, nextSourceId: raw.nextSourceId, sources: raw.sources };
 }
 
 export function readSources(connectorsFile: string): StoredSource[] {

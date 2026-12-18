@@ -18,6 +18,24 @@ function wipeAdvisorDrafts() {
     const input = el(id);
     if (input) input.value = "";
   }
+  const taskKind = el("task-kind");
+  if (taskKind) taskKind.value = "lynch";
+  const taskTime = el("task-time");
+  if (taskTime) taskTime.value = "08:30";
+  const lynchCategory = el("lynch-category");
+  if (lynchCategory) lynchCategory.value = "";
+  const taskInstrument = el("task-instrument");
+  if (taskInstrument) taskInstrument.hidden = false;
+  const taskQuestion = el("task-question");
+  if (taskQuestion) taskQuestion.hidden = true;
+  for (const id of ["lynch-instrument", "task-instrument"]) {
+    const select = el(id);
+    if (select) clear(select);
+  }
+  for (const id of ["lynch-result", "qa-answer", "report-view"]) {
+    const panel = el(id);
+    if (panel) panel.hidden = true;
+  }
   const saveBtn = el("lynch-save-btn");
   if (saveBtn) saveBtn.disabled = true;
 }

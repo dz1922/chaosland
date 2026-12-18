@@ -1,4 +1,4 @@
-import { existsSync, lstatSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { pragma } from "@chaosland/host/db";
@@ -34,6 +34,38 @@ function assertExistingPrivateDir(path: string): void {
   if (uid !== undefined && st.uid !== uid) throw new Error("reader: data folder belongs to another user");
 }
 
+/**
+ * Opening a WAL-mode SQLite file when its `-wal` / `-shm` companions are absent causes SQLite to create them on disk,
+ * even in `mode=ro`. The reader must never create database sidecars (P2-1): verify the database is a plain file and,
+ * if its header specifies WAL mode (header bytes 18 or 19 === 2), verify both `-wal` and `-shm` already exist first.
+ */
+function assertReadOnlyDbReady(dbPath: string): void {
+  const fd = openSync(dbPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink > 1) throw new Error("reader: ledger file is not a plain single-link file");
+    const header = Buffer.alloc(20);
+    const n = readSync(fd, header, 0, 20, 0);
+    if (n === 20 && header.subarray(0, 16).toString("ascii") === "SQLite format 3\0") {
+      const isWal = header[18] === 2 || header[19] === 2;
+      if (isWal) {
+        for (const suffix of ["-wal", "-shm"] as const) {
+          const companion = `${dbPath}${suffix}`;
+          if (!existsSync(companion)) {
+            throw new Error(`reader: WAL companion missing (${suffix}); host must open ledger before reader`);
+          }
+          const cst = lstatSync(companion);
+          if (cst.isSymbolicLink() || !cst.isFile() || cst.nlink > 1) {
+            throw new Error(`reader: WAL companion (${suffix}) is not a plain file`);
+          }
+        }
+      }
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
 assertExistingPrivateDir(dataDir);
 const runtimeDir = join(dataDir, "run");
 assertExistingPrivateDir(runtimeDir);
@@ -45,6 +77,7 @@ const liveDbPath = liveLayout.dbPath;
 const demoDbPath = demoLayout.dbPath;
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
+assertReadOnlyDbReady(liveDbPath);
 const liveReaderDb = openLedgerReader(liveDbPath);
 warmupLedgerReader(liveReaderDb);
 const sqliteVersion = String(liveReaderDb.prepare("SELECT sqlite_version() AS v").get()?.v);
@@ -71,6 +104,7 @@ function getReaderForMode(mode: LedgerMode): PortfolioReaderService {
   }
   let openedDb: DatabaseSync | null = null;
   try {
+    assertReadOnlyDbReady(demoDbPath);
     openedDb = openLedgerReader(demoDbPath);
     warmupLedgerReader(openedDb);
     demoReaderDb = openedDb;

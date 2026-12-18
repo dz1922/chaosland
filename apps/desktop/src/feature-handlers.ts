@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { HostCommandError } from "@chaosland/host/protocol";
-import type { SocketHandlers } from "@chaosland/host/server";
+import type { SocketCommandContext, SocketHandlers } from "@chaosland/host/server";
 import { type Currency, instantFromDate } from "@chaosland/kernel";
 import { LYNCH_CATEGORIES, type LynchCategory } from "@chaosland/lynch";
 import { SCREEN_MARKETS, type ScreenMarket } from "@chaosland/screenshot";
@@ -27,6 +27,7 @@ import {
 import { CONNECTOR_KIND_INFO, CONNECTOR_KINDS, type ConnectorHostService, listSources } from "./connector-service.js";
 import type { LedgerLayout } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import { hostTimeout } from "./feature-protocol.js";
 import {
   bool,
   hhmm,
@@ -192,6 +193,8 @@ export type HostFeatureOptions = {
   readonly now?: () => Date;
   /** Test seam for the local assistant check. */
   readonly detect?: typeof detectProviders;
+  /** Test seam: shorten the request-level wait before cancelling the local assistant. */
+  readonly requestTimeoutMs?: (cmd: string) => number;
 };
 
 /** Largest dropped picture accepted over the socket (base64 text of a 20 MB picture). */
@@ -235,6 +238,31 @@ function decimalText(p: Obj, key: string, label: string, optional: boolean): str
   return v.trim();
 }
 
+/**
+ * Runs one request that may start the local assistant with a cancel signal that fires when the window's wait for
+ * this request runs out (same limit as the window uses) or when the window's connection goes away — whichever comes
+ * first. The assistant bridge then stops its process right away instead of finishing for nobody (P1-5).
+ */
+export async function withAssistantCancel<T>(
+  cmd: string,
+  context: SocketCommandContext | undefined,
+  options: Pick<HostFeatureOptions, "requestTimeoutMs">,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const limit = options.requestTimeoutMs?.(cmd) ?? hostTimeout(cmd);
+  const timer = setTimeout(() => controller.abort(), limit);
+  const onDisconnect = () => controller.abort();
+  if (context?.signal.aborted) controller.abort();
+  else context?.signal.addEventListener("abort", onDisconnect, { once: true });
+  try {
+    return await run(controller.signal);
+  } finally {
+    clearTimeout(timer);
+    context?.signal.removeEventListener("abort", onDisconnect);
+  }
+}
+
 export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHandlers {
   const svc = (p: Obj) => options.getServices(modeOf(p));
   const draftId = (p: Obj) => opaqueId(p, "draftId", "草稿编号");
@@ -253,11 +281,11 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     return s.assistant.available(ready) ? s.assistant : null;
   };
   /** Formal ledger: the locked local assistant reads pictures when it is ready; otherwise the honest reason. */
-  const pictureReader = async (s: HostModeServices): Promise<PictureReader | undefined> => {
+  const pictureReader = async (s: HostModeServices, signal: AbortSignal): Promise<PictureReader | undefined> => {
     if (s.mode !== "live") return undefined;
     const assistant = await readyAssistant(s);
     if (!assistant) return { kind: "unavailable", reason: ASSISTANT_NOT_READY_PICTURE };
-    return { kind: "ready", label: "本机 AI 助手", transcribe: (input) => assistant.transcribe(input) };
+    return { kind: "ready", label: "本机 AI 助手", transcribe: (input) => assistant.transcribe({ ...input, signal }) };
   };
   return {
     "advisor.providers": async (params) => {
@@ -265,14 +293,14 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       const s = await svc(p);
       return { ledgerMode: s.mode, ...(await loadProviders(bool(p, "refresh", false))) };
     },
-    "advisor.ask": async (params): Promise<QaAnswer> => {
+    "advisor.ask": async (params, context): Promise<QaAnswer> => {
       const p = paramsObject(params, ["question"]);
       const s = await svc(p);
       const question = str(p, "question", { max: 200, label: "问题" }).trim();
       const assistant = await readyAssistant(s);
       if (assistant) {
         try {
-          return await assistant.ask(question);
+          return await withAssistantCancel("advisor.ask", context, options, (signal) => assistant.ask(question, signal));
         } catch {
           const offline = await s.advisor.answerOffline(question);
           return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
@@ -309,7 +337,7 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       const p = paramsObject(params, ["instrument"]);
       return (await svc(p)).cognition.archive(instrumentCode(p, "instrument"));
     },
-    "notes.suggest": async (params) => {
+    "notes.suggest": async (params, context) => {
       const p = paramsObject(params, ["instrument"]);
       const s = await svc(p);
       const instrument = instrumentCode(p, "instrument");
@@ -317,7 +345,9 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       let fallback: string | null = s.mode === "live" && !assistant ? ASSISTANT_NOT_READY_SUGGEST : null;
       if (assistant) {
         try {
-          const result = await s.cognition.assistantSuggest(instrument, (thesis, tool) => assistant.suggest(thesis, tool));
+          const result = await withAssistantCancel("notes.suggest", context, options, (signal) =>
+            s.cognition.assistantSuggest(instrument, (thesis, tool) => assistant.suggest(thesis, tool, signal)),
+          );
           if (result) return result;
           fallback = "本机 AI 助手这次没有提出可用的建议。";
         } catch (error) {
@@ -362,14 +392,16 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       const s = await svc(p);
       return s.screenshot.addSamplePage(draftId(p), int(p, "page", { min: 1, max: 2, label: "示例页" }) as 1 | 2);
     },
-    "screenshot.file": async (params) => {
+    "screenshot.file": async (params, context) => {
       // Only the bytes of a picture travel here (read by the main process from the file the user picked in the
       // system dialog, or dropped onto the window); a file location is never accepted.
       const p = paramsObject(params, ["draftId", "imageBase64", "name"]);
       const s = await svc(p);
       const name = optStr(p, "name", { max: 200, label: "图片名称" });
       const bytes = imageBytesParam(p);
-      return s.screenshot.addImage(draftId(p), bytes, name ?? "截图", await pictureReader(s));
+      return withAssistantCancel("screenshot.file", context, options, async (signal) =>
+        s.screenshot.addImage(draftId(p), bytes, name ?? "截图", await pictureReader(s, signal)),
+      );
     },
     "screenshot.imagePreview": async (params) => {
       const p = paramsObject(params, ["draftId", "imageId"]);

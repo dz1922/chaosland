@@ -238,6 +238,6 @@ export function seedDemoContent(options: {
         lastMessage: null,
       },
     ];
-    writeStructuredFileAtomic(options.connectorsFile, demoSources);
+    writeStructuredFileAtomic(options.connectorsFile, { version: 2, nextSourceId: 102, sources: demoSources });
   }
 }

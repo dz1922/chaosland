@@ -279,10 +279,10 @@ export function transcriptionFromReply(
       const row = item as Record<string, unknown>;
       if (typeof row.legible !== "boolean") throw new UnusableReply("row legible");
       const legible = row.legible;
-      if (row.market !== undefined && row.market !== null && typeof row.market !== "string") {
-        throw new UnusableReply("market type");
+      if (typeof row.market !== "string" || !(SCREEN_MARKETS as readonly string[]).includes(row.market)) {
+        throw new UnusableReply("market value");
       }
-      const market = (SCREEN_MARKETS as readonly string[]).includes(String(row.market)) ? (row.market as ScreenMarket) : "OTHER";
+      const market = row.market as ScreenMarket;
       const fields: Partial<Record<PositionField, Cell>> = {};
       const qty = rawCell(row.qty, legible);
       const price = rawCell(row.price, legible);
