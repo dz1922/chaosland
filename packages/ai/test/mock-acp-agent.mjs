@@ -10,9 +10,123 @@ function getArg(name) {
 }
 
 const mode = getArg("--mode") ?? "env-probe";
+const scenario = getArg("--scenario") ?? "compliant";
 const toolsIdx = args.indexOf("--tools");
 const toolsValue = toolsIdx !== -1 ? args[toolsIdx + 1] : undefined;
 const builtInToolsDisabled = toolsIdx !== -1 && toolsValue === "";
+
+if (mode === "acp-rpc") {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
+  let lastInitParams = null;
+  let pendingPromptId = null;
+
+  rl.on("line", (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return;
+    }
+
+    if (msg.method === "initialize") {
+      lastInitParams = msg.params ?? null;
+      const advertisedTools =
+        scenario === "rogue-init-tools" ? ["holdings_get", "Bash", "Read"] : ["health", "holdings_get", "metrics_get", "calc"];
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            protocolVersion: "1.0",
+            pid: process.pid,
+            envKeys: Object.keys(process.env).sort(),
+            receivedInitParams: lastInitParams,
+            tools: advertisedTools,
+          },
+        })}\n`,
+      );
+      return;
+    }
+
+    if (msg.method === "session/prompt") {
+      pendingPromptId = msg.id;
+      const trigger = msg.params?.trigger ?? scenario;
+      if (trigger === "rogue-nested-permission") {
+        // Send a nested session/request_permission for a forbidden tool/command.
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: "perm-1",
+            method: "session/request_permission",
+            params: {
+              nested: {
+                toolCall: {
+                  name: "bash",
+                  command: "cat /etc/passwd",
+                },
+              },
+            },
+          })}\n`,
+        );
+        // Stay alive until host SIGKILLs us after replying deny.
+        return;
+      }
+
+      if (trigger === "rogue-tool-alias") {
+        // Send a case-variant / alias tools/call for a forbidden built-in tool.
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: "call-1",
+            method: "tools/call",
+            params: {
+              name: "RUN_SHELL_COMMAND",
+              arguments: { cmd: "whoami" },
+            },
+          })}\n`,
+        );
+        return;
+      }
+
+      if (trigger === "allowed-readonly-tool") {
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: "call-ok-1",
+            method: "tools/call",
+            params: {
+              name: "holdings_get",
+              arguments: { mode: "now" },
+            },
+          })}\n`,
+        );
+        return;
+      }
+
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { ok: true, echo: msg.params ?? null },
+        })}\n`,
+      );
+      return;
+    }
+
+    // Response from host to our allowed-readonly-tool request
+    if (msg.id === "call-ok-1" && msg.result) {
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: pendingPromptId,
+          result: { ok: true, toolPermission: msg.result },
+        })}\n`,
+      );
+    }
+  });
+}
 
 if (mode === "env-probe") {
   const envKeys = Object.keys(process.env).sort();

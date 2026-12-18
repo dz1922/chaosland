@@ -89,6 +89,7 @@ export type McpHttpServer = {
 
 type SessionEntry = {
   readonly sessionId: string;
+  readonly instanceNonce: string;
   readonly tokenHash: Buffer;
   readonly expiresAt: number;
   knownAt: string | null;
@@ -144,11 +145,15 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
   }
   const now = options?.now ?? Date.now;
   const sessions = new Map<string, SessionEntry>();
-  const isSessionActive = (sessionId: string): boolean => {
-    const entry = sessions.get(sessionId);
-    if (!entry) return false;
-    if (entry.expiresAt <= now()) {
-      sessions.delete(sessionId);
+  const isSessionInstanceActive = (entry: SessionEntry): boolean => {
+    const current = sessions.get(entry.sessionId);
+    if (!current || current !== entry || current.instanceNonce !== entry.instanceNonce) {
+      return false;
+    }
+    if (current.expiresAt <= now()) {
+      if (sessions.get(entry.sessionId) === current) {
+        sessions.delete(entry.sessionId);
+      }
       return false;
     }
     return true;
@@ -173,8 +178,8 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
         options?.includeHealthTool === false,
     );
     const handlerPromise = hasCustomTools
-      ? serveMcpWithTools(req, res, entry, isSessionActive, readLedger, options, now)
-      : serveMcp(req, res, entry.sessionId, isSessionActive, readLedger);
+      ? serveMcpWithTools(req, res, entry, isSessionInstanceActive, readLedger, options, now)
+      : serveMcp(req, res, entry, isSessionInstanceActive, readLedger);
     handlerPromise.catch(() => {
       if (!res.headersSent) res.writeHead(500).end();
     });
@@ -198,6 +203,7 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
       const expiresAt = now() + effectiveTtl;
       sessions.set(sessionId, {
         sessionId,
+        instanceNonce: randomUUID(),
         tokenHash: digest(token),
         expiresAt,
         knownAt: sessionOpts.knownAt ?? null,
@@ -261,8 +267,8 @@ function authorize(req: IncomingMessage, sessions: Map<string, SessionEntry>, no
 async function serveMcp(
   req: IncomingMessage,
   res: ServerResponse,
-  sessionId: string,
-  isSessionActive: (sessionId: string) => boolean,
+  entry: SessionEntry,
+  isSessionInstanceActive: (entry: SessionEntry) => boolean,
   readLedger: () => unknown,
 ): Promise<void> {
   const server = new McpServer({ name: "chaosland", version: "0.0.0" });
@@ -270,11 +276,11 @@ async function serveMcp(
     "health",
     { description: "Report that the chaosland MCP server is up and can read the ledger.", annotations: { readOnlyHint: true } },
     () => {
-      // Re-verify session validity immediately before reading ledger data.
-      if (!isSessionActive(sessionId)) {
+      // Re-verify exact session instance validity immediately before reading ledger data.
+      if (!isSessionInstanceActive(entry)) {
         return { isError: true, content: [{ type: "text", text: "session expired or revoked" }] };
       }
-      const health: McpHealth = { status: "ok", pid: process.pid, sessionId, ledger: readLedger() };
+      const health: McpHealth = { status: "ok", pid: process.pid, sessionId: entry.sessionId, ledger: readLedger() };
       return { content: [{ type: "text", text: JSON.stringify(health) }] };
     },
   );
@@ -297,7 +303,7 @@ async function serveMcpWithTools(
   req: IncomingMessage,
   res: ServerResponse,
   entry: SessionEntry,
-  isSessionActive: (sessionId: string) => boolean,
+  isSessionInstanceActive: (entry: SessionEntry) => boolean,
   readLedger: () => unknown,
   options: McpServerOptions | undefined,
   now: () => number,
@@ -335,21 +341,26 @@ async function serveMcpWithTools(
 
   const server = new Server({ name: "chaosland", version: "0.0.0" }, { capabilities: { tools: {} } });
 
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: visibleTools.map((tool) => ({
-      name: tool.name,
-      description: tool.description,
-      inputSchema: tool.inputSchema ?? EMPTY_JSON_SCHEMA,
-      annotations: tool.annotations ?? { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-    })),
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, () => {
+    if (!isSessionInstanceActive(entry)) {
+      throw new Error("session expired or revoked");
+    }
+    return {
+      tools: visibleTools.map((tool) => ({
+        name: tool.name,
+        description: tool.description,
+        inputSchema: tool.inputSchema ?? EMPTY_JSON_SCHEMA,
+        annotations: tool.annotations ?? { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      })),
+    };
+  });
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name;
     const toolCallId = `tc_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
     const activeKnownAt = entry.knownAt;
 
-    if (!isSessionActive(entry.sessionId)) {
+    if (!isSessionInstanceActive(entry)) {
       options?.onToolCall?.({
         sessionId: entry.sessionId,
         toolCallId,
@@ -383,9 +394,21 @@ async function serveMcpWithTools(
         sessionId: entry.sessionId,
         knownAt: activeKnownAt,
         toolCallId,
-        isSessionActive: () => isSessionActive(entry.sessionId),
+        isSessionActive: () => isSessionInstanceActive(entry),
         ...(entry.metadata !== undefined ? { metadata: entry.metadata } : {}),
       });
+      // Re-verify exact session instance validity BEFORE returning async tool results.
+      if (!isSessionInstanceActive(entry)) {
+        options?.onToolCall?.({
+          sessionId: entry.sessionId,
+          toolCallId,
+          toolName,
+          knownAt: activeKnownAt,
+          isError: true,
+          timestamp: now(),
+        });
+        return { isError: true, content: [{ type: "text", text: "session expired or revoked" }] };
+      }
       options?.onToolCall?.({
         sessionId: entry.sessionId,
         toolCallId,

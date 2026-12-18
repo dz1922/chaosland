@@ -1,9 +1,14 @@
 import type { ChildProcess } from "node:child_process";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import path from "node:path";
 import { promisify } from "node:util";
 import { READ_ONLY_MCP_TOOL_NAMES } from "./mcp-tools.js";
 
 const execFileAsync = promisify(execFile);
+
+export const SAFE_FALLBACK_PATH = "/usr/bin:/bin";
+
+const FIXED_READ_ONLY_TOOL_SET: ReadonlySet<string> = new Set<string>(["health", ...READ_ONLY_MCP_TOOL_NAMES]);
 
 export type AiProviderId = "claude" | "codex" | "copilot";
 
@@ -91,42 +96,77 @@ export const DEFAULT_CHILD_ENV_ALLOWLIST = Object.freeze([
   "TZ",
 ] as const);
 
+const FIXED_CHILD_ENV_ALLOWLIST_SET: ReadonlySet<string> = new Set<string>(DEFAULT_CHILD_ENV_ALLOWLIST);
+
 const SENSITIVE_ENV_KEY_RE =
   /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|COOKIE|AUTH|PRIVATE)(?:$|_)|^(?:ANTHROPIC|CLAUDE|OPENAI|CODEX|COPILOT|GITHUB|GH|AWS|AZURE|GCP|SNAPTRADE|OKX|BINANCE|FUTU|TWELVEDATA|FMP)_|^ELECTRON_RUN_AS_NODE$/i;
 
 export type SanitizeChildEnvOptions = {
-  readonly allowlist?: readonly string[];
-  readonly extraVars?: Readonly<Record<string, string>>;
+  /** Optional subset of DEFAULT_CHILD_ENV_ALLOWLIST. Keys outside the fixed allowlist are rejected. */
+  readonly allowlist?: readonly (typeof DEFAULT_CHILD_ENV_ALLOWLIST)[number][];
 };
+
+function isCanonicalAbsolutePathSegment(segment: string): boolean {
+  if (segment.length === 0) return false;
+  if (!segment.startsWith("/")) return false;
+  const parts = segment.split("/");
+  for (const part of parts) {
+    if (part === "." || part === "..") return false;
+  }
+  const normalized = path.posix.normalize(segment);
+  // Reject unnormalized paths (e.g. double slashes, trailing slash on non-root, relative traversal)
+  return normalized === segment;
+}
+
+export function sanitizePathEnv(rawPath: string | undefined): string {
+  if (typeof rawPath !== "string" || rawPath.length === 0) {
+    return SAFE_FALLBACK_PATH;
+  }
+  const segments = rawPath.split(":");
+  if (segments.length === 0) return SAFE_FALLBACK_PATH;
+  for (const segment of segments) {
+    if (!isCanonicalAbsolutePathSegment(segment)) {
+      return SAFE_FALLBACK_PATH;
+    }
+  }
+  return segments.join(":");
+}
 
 /**
  * Builds a strictly allowlisted environment object for spawning AI adapter child processes (V7-③).
- * Strips all host secrets, API keys, tokens, provider credentials, and ELECTRON_RUN_AS_NODE.
+ * - Uses Object.hasOwn exclusively (blocks prototype-inherited keys).
+ * - Only accepts keys in the fixed DEFAULT_CHILD_ENV_ALLOWLIST (no arbitrary extraVars).
+ * - Drops empty string values.
+ * - Strictly validates PATH segments as canonical absolute paths, falling back to /usr/bin:/bin.
  */
 export function buildSanitizedChildEnv(
   sourceEnv: Readonly<Record<string, string | undefined>>,
   options?: SanitizeChildEnvOptions,
 ): Record<string, string> {
-  const allowlist = options?.allowlist ?? DEFAULT_CHILD_ENV_ALLOWLIST;
+  const allowlist: readonly string[] = options?.allowlist ?? DEFAULT_CHILD_ENV_ALLOWLIST;
   const sanitized: Record<string, string> = {};
 
   for (const key of allowlist) {
     if (SENSITIVE_ENV_KEY_RE.test(key)) {
       throw new Error(`Refusing to allowlist sensitive environment variable '${key}'`);
     }
+    if (!FIXED_CHILD_ENV_ALLOWLIST_SET.has(key)) {
+      throw new Error(`Refusing to allowlist environment variable '${key}': not in the strict child env allowlist`);
+    }
+    if (!Object.hasOwn(sourceEnv, key)) continue;
     const value = sourceEnv[key];
-    if (typeof value === "string") {
+    if (typeof value !== "string" || value.trim().length === 0) continue;
+
+    if (key === "PATH") {
+      sanitized.PATH = sanitizePathEnv(value);
+    } else {
       sanitized[key] = value;
     }
   }
 
-  if (options?.extraVars) {
-    for (const [key, value] of Object.entries(options.extraVars)) {
-      if (SENSITIVE_ENV_KEY_RE.test(key)) {
-        throw new Error(`Refusing to inject sensitive environment variable '${key}' into adapter child process`);
-      }
-      sanitized[key] = value;
-    }
+  // Always guarantee a safe canonical PATH when PATH is in the requested allowlist
+  if (allowlist.includes("PATH") && !Object.hasOwn(sanitized, "PATH")) {
+    sanitized.PATH = SAFE_FALLBACK_PATH;
   }
 
   return sanitized;
@@ -136,6 +176,7 @@ export const FORBIDDEN_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
   "Bash",
   "Shell",
   "Exec",
+  "Execute",
   "Command",
   "RunCommand",
   "Terminal",
@@ -146,6 +187,10 @@ export const FORBIDDEN_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
   "Delete",
   "FileRead",
   "FileWrite",
+  "ReadFile",
+  "WriteFile",
+  "EditFile",
+  "DeleteFile",
   "Glob",
   "Grep",
   "NotebookEdit",
@@ -156,6 +201,49 @@ export const FORBIDDEN_BUILTIN_TOOLS: ReadonlySet<string> = new Set([
   "HttpRequest",
   "NetworkFetch",
 ]);
+
+const FORBIDDEN_BUILTIN_TOOLS_LOWER: ReadonlySet<string> = new Set(
+  Array.from(FORBIDDEN_BUILTIN_TOOLS, (t) => t.toLowerCase()).concat([
+    "run_command",
+    "exec_command",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "delete_file",
+    "apply_patch",
+    "file_read",
+    "file_write",
+    "web_fetch",
+    "web_search",
+    "http_request",
+    "network_fetch",
+    "sh",
+    "zsh",
+    "cmd",
+    "powershell",
+  ]),
+);
+
+function isForbiddenBuiltinToolName(name: string): boolean {
+  return FORBIDDEN_BUILTIN_TOOLS_LOWER.has(name.trim().toLowerCase());
+}
+
+/**
+ * Intersects any caller-provided allowed tool list with the fixed read-only MCP tool allowlist.
+ * A custom list can narrow permissions further, NEVER expand beyond READ_ONLY_MCP_TOOL_NAMES.
+ */
+export function intersectReadOnlyAllowedTools(customAllowedTools?: readonly string[]): readonly string[] {
+  if (!customAllowedTools) {
+    return [...READ_ONLY_MCP_TOOL_NAMES];
+  }
+  const unique = new Set<string>();
+  for (const name of customAllowedTools) {
+    if (FIXED_READ_ONLY_TOOL_SET.has(name) && !isForbiddenBuiltinToolName(name)) {
+      unique.add(name);
+    }
+  }
+  return Array.from(unique);
+}
 
 export type AdapterMcpConfig = {
   readonly transport: "http";
@@ -185,7 +273,6 @@ export type BuildAdapterLaunchConfigInput = {
   readonly binaryPath?: string;
   readonly allowedMcpTools?: readonly string[];
   readonly extraArgs?: readonly string[];
-  readonly extraEnv?: Readonly<Record<string, string>>;
 };
 
 export type LockdownAuditEvent = {
@@ -204,7 +291,8 @@ export class AdapterLockdownError extends Error {
     | "invalid_mcp_endpoint"
     | "decision7_violation"
     | "electron_run_as_node_forbidden"
-    | "sensitive_env_leak";
+    | "sensitive_env_leak"
+    | "invalid_initialize_payload";
 
   constructor(code: AdapterLockdownError["code"], message: string) {
     super(message);
@@ -241,10 +329,8 @@ function validateLoopbackMcpConfig(mcp: AdapterMcpConfig): void {
  */
 export function buildAdapterLaunchConfig(input: BuildAdapterLaunchConfigInput): AdapterLaunchConfig {
   const spec = LOCKED_ADAPTER_VERSIONS[input.provider];
-  const env = buildSanitizedChildEnv(input.sourceEnv, {
-    ...(input.extraEnv !== undefined ? { extraVars: input.extraEnv } : {}),
-  });
-  const allowedMcpTools = [...(input.allowedMcpTools ?? READ_ONLY_MCP_TOOL_NAMES)];
+  const env = buildSanitizedChildEnv(input.sourceEnv);
+  const allowedMcpTools = intersectReadOnlyAllowedTools(input.allowedMcpTools);
   const extraArgs = [...(input.extraArgs ?? [])];
 
   let executable: string;
@@ -310,8 +396,13 @@ export class AdapterLockdownGuard {
     readonly now?: () => number;
   }) {
     this.provider = options.provider;
-    this.allowedMcpTools = new Set(options.allowedMcpTools ?? READ_ONLY_MCP_TOOL_NAMES);
+    // Always intersect custom allowed tools with the fixed read-only allowlist (Blocker 4).
+    this.allowedMcpTools = new Set(intersectReadOnlyAllowedTools(options.allowedMcpTools));
     this.now = options.now ?? Date.now;
+  }
+
+  getEffectiveAllowedTools(): readonly string[] {
+    return Array.from(this.allowedMcpTools);
   }
 
   validateLaunchConfig(config: AdapterLaunchConfig): void {
@@ -334,7 +425,17 @@ export class AdapterLockdownGuard {
       throw new AdapterLockdownError("forbidden_builtin_tool", reason);
     }
 
-    // 3. Decision 7 & §8-R hard lines
+    // 3. Every tool in config.allowedMcpTools must belong to the fixed read-only allowlist
+    const disallowedConfiguredTools = config.allowedMcpTools.filter(
+      (t) => !FIXED_READ_ONLY_TOOL_SET.has(t) || isForbiddenBuiltinToolName(t),
+    );
+    if (disallowedConfiguredTools.length > 0) {
+      const reason = `Launch config allowedMcpTools contains non-read-only tools: ${disallowedConfiguredTools.join(", ")}`;
+      this.record("launch_rejected", reason, { disallowedConfiguredTools });
+      throw new AdapterLockdownError("forbidden_builtin_tool", reason);
+    }
+
+    // 4. Decision 7 & §8-R hard lines
     for (const arg of config.args) {
       if (arg === "--hide-claude-auth" || arg.startsWith("--hide-claude-auth=")) {
         const reason = "Decision 7 violation: --hide-claude-auth is strictly prohibited";
@@ -348,24 +449,24 @@ export class AdapterLockdownGuard {
       throw new AdapterLockdownError("electron_run_as_node_forbidden", reason);
     }
     for (const envKey of Object.keys(config.env)) {
-      if (SENSITIVE_ENV_KEY_RE.test(envKey)) {
-        const reason = `Sensitive environment variable '${envKey}' leaked into adapter launch env`;
+      if (SENSITIVE_ENV_KEY_RE.test(envKey) || !FIXED_CHILD_ENV_ALLOWLIST_SET.has(envKey)) {
+        const reason = `Unauthorized or sensitive environment variable '${envKey}' in adapter launch env`;
         this.record("launch_rejected", reason, { envKey });
         throw new AdapterLockdownError("sensitive_env_leak", reason);
       }
     }
 
-    // 4. Local HTTP MCP + per-session token (§8-H)
+    // 5. Local HTTP MCP + per-session token (§8-H)
     validateLoopbackMcpConfig(config.mcp);
   }
 
   /**
    * V7-①: Inspect tools advertised by a live ACP child process during handshake.
-   * If ANY unauthorized or built-in tool appears (e.g. tools: [] was stripped),
+   * If ANY unauthorized or built-in tool appears (including case variants),
    * immediately kill the child process with SIGKILL and record an audit event.
    */
   inspectAdvertisedTools(advertisedTools: readonly string[], childProcess?: ChildProcess): InspectAdvertisedToolsResult {
-    const offendingTools = advertisedTools.filter((tool) => FORBIDDEN_BUILTIN_TOOLS.has(tool) || !this.allowedMcpTools.has(tool));
+    const offendingTools = advertisedTools.filter((tool) => isForbiddenBuiltinToolName(tool) || !this.allowedMcpTools.has(tool));
     if (offendingTools.length === 0) {
       return { ok: true, allowedTools: [...advertisedTools] };
     }
@@ -387,7 +488,7 @@ export class AdapterLockdownGuard {
   evaluateRuntimeRequest(request: RuntimeToolOrPermissionRequest): RuntimeGuardDecision {
     if (request.kind === "tool_call") {
       const name = request.toolName ?? "";
-      if (name.length > 0 && !FORBIDDEN_BUILTIN_TOOLS.has(name) && this.allowedMcpTools.has(name)) {
+      if (name.length > 0 && !isForbiddenBuiltinToolName(name) && this.allowedMcpTools.has(name)) {
         return { allowed: true, decision: "allow" };
       }
       const reason = `Denied unauthorized tool call '${name || "<unnamed>"}'`;
@@ -409,19 +510,474 @@ export class AdapterLockdownGuard {
     return [...this.auditEvents];
   }
 
-  private record(kind: LockdownAuditEvent["kind"], reason: string, details?: Readonly<Record<string, unknown>>): void {
-    this.auditEvents.push({
+  recordExternalEvent(
+    kind: LockdownAuditEvent["kind"],
+    reason: string,
+    details?: Readonly<Record<string, unknown>>,
+  ): LockdownAuditEvent {
+    return this.record(kind, reason, details);
+  }
+
+  private record(
+    kind: LockdownAuditEvent["kind"],
+    reason: string,
+    details?: Readonly<Record<string, unknown>>,
+  ): LockdownAuditEvent {
+    const event: LockdownAuditEvent = {
       timestamp: this.now(),
       provider: this.provider,
       kind,
       reason,
       ...(details !== undefined ? { details } : {}),
-    });
+    };
+    this.auditEvents.push(event);
+    return event;
   }
 }
 
-export type ProviderStatusCode = "logged_in" | "not_installed" | "not_logged_in";
-export type ProviderStatusLabel = "已登录" | "未安装" | "未登录";
+export type AcpInitializePayload = {
+  readonly jsonrpc: "2.0";
+  readonly id: number;
+  readonly method: "initialize";
+  readonly params: {
+    readonly protocolVersion: number;
+    readonly provider: AiProviderId;
+    readonly adapterVersion: string;
+    readonly tools: readonly string[];
+    readonly allowedTools: readonly string[];
+    readonly mcpServers: readonly [
+      {
+        readonly name: "chaosland-readonly";
+        readonly transport: "http";
+        readonly url: string;
+        readonly headers: { readonly Authorization: string };
+      },
+    ];
+  };
+};
+
+export class LockedAcpSessionViolationError extends Error {
+  readonly auditEvent: LockdownAuditEvent;
+  readonly killed: boolean;
+  readonly deniedMessageId: string | number | null;
+
+  constructor(message: string, auditEvent: LockdownAuditEvent, killed: boolean, deniedMessageId: string | number | null) {
+    super(message);
+    this.name = "LockedAcpSessionViolationError";
+    this.auditEvent = auditEvent;
+    this.killed = killed;
+    this.deniedMessageId = deniedMessageId;
+  }
+}
+
+type JsonRpcFrame = {
+  readonly jsonrpc?: string;
+  readonly id?: string | number;
+  readonly method?: string;
+  readonly params?: unknown;
+  readonly result?: unknown;
+  readonly error?: { readonly code?: number; readonly message?: string; readonly data?: unknown };
+};
+
+function extractToolNamesFromValue(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 8 || value === null || value === undefined) return;
+  if (typeof value === "string") return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "string") {
+        out.add(item);
+      } else {
+        extractToolNamesFromValue(item, out, depth + 1);
+      }
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const toolNameKeys = new Set(["toolName", "tool", "name", "command", "action", "builtin"]);
+    for (const key of Object.keys(obj)) {
+      const candidate = obj[key];
+      if (toolNameKeys.has(key) && typeof candidate === "string" && candidate.trim().length > 0) {
+        out.add(candidate.trim());
+      } else if (typeof candidate === "object" && candidate !== null) {
+        extractToolNamesFromValue(candidate, out, depth + 1);
+      }
+    }
+  }
+}
+
+function isProtocolPermissionOrToolMethod(method: string): boolean {
+  const lower = method.trim().toLowerCase();
+  return (
+    lower === "session/request_permission" ||
+    lower === "request_permission" ||
+    lower === "permission/request" ||
+    lower === "tools/call" ||
+    lower === "tool/call" ||
+    lower === "session/tool_call" ||
+    lower.startsWith("fs/") ||
+    lower.startsWith("exec/") ||
+    lower.startsWith("shell/") ||
+    lower.startsWith("network/") ||
+    lower.includes("permission") ||
+    lower.includes("tool")
+  );
+}
+
+/**
+ * Real ACP JSON-RPC 2.0 child-process session wrapper (Blocker 4 / V7).
+ * - Validates and sends the actual JSON-RPC `initialize` payload (`tools: []`, single loopback HTTP MCP server, no `--hide-claude-auth`).
+ * - Inspects advertised tools returned by the child; kills via SIGKILL on any unauthorized tool.
+ * - Intercepts top-level and nested `session/request_permission` / `tools/call` / case variants / built-in aliases:
+ *   writes a `deny` JSON-RPC response, immediately calls `child.kill("SIGKILL")`, marks session terminated,
+ *   and records a structured LockdownAuditEvent.
+ */
+export class LockedAcpSession {
+  readonly config: AdapterLaunchConfig;
+  readonly guard: AdapterLockdownGuard;
+  private readonly child: ChildProcess;
+  private readonly effectiveAllowedTools: ReadonlySet<string>;
+  private readonly pending = new Map<
+    number,
+    {
+      readonly resolve: (value: unknown) => void;
+      readonly reject: (err: Error) => void;
+    }
+  >();
+  private nextRequestId = 1;
+  private stdoutBuffer = "";
+  private stderrOutput = "";
+  private sentInitializePayload: AcpInitializePayload | null = null;
+  private terminated = false;
+  private violationError: LockedAcpSessionViolationError | null = null;
+  private exitInfo: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null = null;
+  private readonly exitPromise: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
+
+  private constructor(config: AdapterLaunchConfig, guard: AdapterLockdownGuard, child: ChildProcess) {
+    this.config = config;
+    this.guard = guard;
+    this.child = child;
+    this.effectiveAllowedTools = new Set(guard.getEffectiveAllowedTools());
+
+    this.exitPromise = new Promise((resolve) => {
+      child.once("exit", (code, signal) => {
+        this.exitInfo = { code, signal };
+        this.terminated = true;
+        const rejectErr =
+          this.violationError ?? new Error(`ACP child process exited (code=${String(code)}, signal=${String(signal)})`);
+        for (const entry of this.pending.values()) {
+          entry.reject(rejectErr);
+        }
+        this.pending.clear();
+        resolve(this.exitInfo);
+      });
+    });
+
+    child.stdout?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
+      this.stdoutBuffer += chunk;
+      let newlineIdx = this.stdoutBuffer.indexOf("\n");
+      while (newlineIdx !== -1) {
+        const line = this.stdoutBuffer.slice(0, newlineIdx).trim();
+        this.stdoutBuffer = this.stdoutBuffer.slice(newlineIdx + 1);
+        if (line.length > 0) {
+          this.handleInboundLine(line);
+        }
+        newlineIdx = this.stdoutBuffer.indexOf("\n");
+      }
+    });
+
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      this.stderrOutput += chunk;
+    });
+  }
+
+  static spawn(
+    config: AdapterLaunchConfig,
+    options?: {
+      readonly allowedMcpTools?: readonly string[];
+      readonly now?: () => number;
+    },
+  ): LockedAcpSession {
+    const effectiveAllowed = intersectReadOnlyAllowedTools(options?.allowedMcpTools ?? config.allowedMcpTools);
+    const guard = new AdapterLockdownGuard({
+      provider: config.provider,
+      allowedMcpTools: effectiveAllowed,
+      ...(options?.now !== undefined ? { now: options.now } : {}),
+    });
+    guard.validateLaunchConfig(config);
+
+    const child = spawn(config.executable, [...config.args], {
+      env: { ...config.env },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    return new LockedAcpSession(config, guard, child);
+  }
+
+  get pid(): number | undefined {
+    return this.child.pid;
+  }
+
+  isTerminated(): boolean {
+    return this.terminated;
+  }
+
+  getSentInitializePayload(): AcpInitializePayload | null {
+    return this.sentInitializePayload;
+  }
+
+  getAuditEvents(): readonly LockdownAuditEvent[] {
+    return this.guard.getAuditEvents();
+  }
+
+  getViolationError(): LockedAcpSessionViolationError | null {
+    return this.violationError;
+  }
+
+  getStderr(): string {
+    return this.stderrOutput;
+  }
+
+  async waitForExit(): Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }> {
+    return this.exitPromise;
+  }
+
+  private buildAndValidateInitializePayload(requestId: number): AcpInitializePayload {
+    const payload: AcpInitializePayload = {
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "initialize",
+      params: {
+        protocolVersion: 1,
+        provider: this.config.provider,
+        adapterVersion: this.config.adapterVersion,
+        tools: [],
+        allowedTools: this.guard.getEffectiveAllowedTools(),
+        mcpServers: [
+          {
+            name: "chaosland-readonly",
+            transport: "http",
+            url: this.config.mcp.url,
+            headers: {
+              Authorization: `Bearer ${this.config.mcp.sessionToken}`,
+            },
+          },
+        ],
+      },
+    };
+
+    // Validate the actual wire payload before sending
+    if (!Array.isArray(payload.params.tools) || payload.params.tools.length !== 0) {
+      throw new AdapterLockdownError("invalid_initialize_payload", "ACP initialize payload must set tools: []");
+    }
+    if (payload.params.mcpServers.length !== 1) {
+      throw new AdapterLockdownError(
+        "invalid_initialize_payload",
+        "ACP initialize payload must mount only the controlled MCP server",
+      );
+    }
+    validateLoopbackMcpConfig({
+      transport: payload.params.mcpServers[0].transport,
+      url: payload.params.mcpServers[0].url,
+      sessionToken: this.config.mcp.sessionToken,
+    });
+    for (const tool of payload.params.allowedTools) {
+      if (!FIXED_READ_ONLY_TOOL_SET.has(tool) || isForbiddenBuiltinToolName(tool)) {
+        throw new AdapterLockdownError("forbidden_builtin_tool", `ACP initialize payload contains disallowed tool '${tool}'`);
+      }
+    }
+    return payload;
+  }
+
+  async initialize(timeoutMs = 5000): Promise<Record<string, unknown>> {
+    if (this.terminated) {
+      throw this.violationError ?? new Error("ACP session has already terminated");
+    }
+    const id = this.nextRequestId;
+    this.nextRequestId += 1;
+    const payload = this.buildAndValidateInitializePayload(id);
+    this.sentInitializePayload = payload;
+
+    const rawResult = await this.sendRawFrameWithResponse(id, payload, timeoutMs);
+    const resultObj = (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
+
+    // Extract advertised tools from initialize result and enforce V7-①
+    const advertised: string[] = [];
+    const candidates = [
+      resultObj.advertisedTools,
+      resultObj.tools,
+      (resultObj.capabilities as Record<string, unknown> | undefined)?.tools,
+    ];
+    for (const cand of candidates) {
+      if (Array.isArray(cand)) {
+        for (const item of cand) {
+          if (typeof item === "string") {
+            advertised.push(item);
+          } else if (typeof item === "object" && item !== null && typeof (item as { name?: unknown }).name === "string") {
+            advertised.push((item as { name: string }).name);
+          }
+        }
+      }
+    }
+
+    const inspection = this.guard.inspectAdvertisedTools(advertised, this.child);
+    if (!inspection.ok) {
+      this.terminated = true;
+      const events = this.guard.getAuditEvents();
+      const latestEvent = events[events.length - 1] ?? {
+        timestamp: Date.now(),
+        provider: this.config.provider,
+        kind: "tool_list_violation_killed" as const,
+        reason: inspection.reason,
+      };
+      const violation = new LockedAcpSessionViolationError(inspection.reason, latestEvent, inspection.killed, null);
+      this.violationError = violation;
+      throw violation;
+    }
+
+    return resultObj;
+  }
+
+  async sendRequest(method: string, params: Record<string, unknown> = {}, timeoutMs = 5000): Promise<unknown> {
+    if (this.terminated) {
+      throw this.violationError ?? new Error("ACP session has already terminated");
+    }
+    const id = this.nextRequestId;
+    this.nextRequestId += 1;
+    return this.sendRawFrameWithResponse(id, { jsonrpc: "2.0", id, method, params }, timeoutMs);
+  }
+
+  async close(): Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }> {
+    if (!this.terminated && !this.child.killed) {
+      this.child.stdin?.end();
+      this.child.kill("SIGTERM");
+    }
+    return this.exitPromise;
+  }
+
+  private sendRawFrameWithResponse(id: number, frame: unknown, timeoutMs: number): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      if (this.terminated || !this.child.stdin || !this.child.stdin.writable) {
+        reject(this.violationError ?? new Error("ACP child stdin is not writable"));
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`ACP request id=${id} timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolve(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.child.stdin.write(`${JSON.stringify(frame)}\n`);
+    });
+  }
+
+  private handleInboundLine(line: string): void {
+    let frame: JsonRpcFrame;
+    try {
+      frame = JSON.parse(line) as JsonRpcFrame;
+    } catch {
+      return;
+    }
+
+    // Inbound request/notification from child -> host
+    if (typeof frame.method === "string") {
+      this.handleChildInboundRequest(frame);
+      return;
+    }
+
+    // Response to host -> child request
+    if (typeof frame.id === "number") {
+      const waiter = this.pending.get(frame.id);
+      if (!waiter) return;
+      this.pending.delete(frame.id);
+      if (frame.error) {
+        waiter.reject(new Error(frame.error.message ?? `ACP JSON-RPC error ${String(frame.error.code ?? "")}`));
+      } else {
+        waiter.resolve(frame.result);
+      }
+    }
+  }
+
+  private handleChildInboundRequest(frame: JsonRpcFrame): void {
+    const method = frame.method ?? "";
+    const lowerMethod = method.trim().toLowerCase();
+    const extractedTools = new Set<string>();
+    extractToolNamesFromValue(frame.params, extractedTools);
+
+    const isPermissionReq =
+      lowerMethod === "session/request_permission" ||
+      lowerMethod === "request_permission" ||
+      lowerMethod === "permission/request" ||
+      lowerMethod.includes("permission");
+
+    const isToolOrExecReq = isProtocolPermissionOrToolMethod(method);
+    const toolList = Array.from(extractedTools);
+    const offendingTools = toolList.filter((name) => isForbiddenBuiltinToolName(name) || !this.effectiveAllowedTools.has(name));
+
+    const allow =
+      !isPermissionReq &&
+      isToolOrExecReq &&
+      toolList.length > 0 &&
+      offendingTools.length === 0 &&
+      toolList.every((name) => this.effectiveAllowedTools.has(name));
+
+    if (allow) {
+      if (frame.id !== undefined && this.child.stdin?.writable) {
+        this.child.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { decision: "allow", allowed: true } })}\n`,
+        );
+      }
+      return;
+    }
+
+    // Deny + SIGKILL hard termination + structured audit event (Blocker 4)
+    const reason = `Protocol guard denied '${method}'${offendingTools.length > 0 ? ` (offending tools: ${offendingTools.join(", ")})` : ""}`;
+    if (frame.id !== undefined && this.child.stdin?.writable) {
+      this.child.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { decision: "deny", allowed: false, reason } })}\n`,
+      );
+    }
+
+    let killed = false;
+    if (!this.child.killed) {
+      killed = this.child.kill("SIGKILL");
+    }
+    this.terminated = true;
+
+    const auditEvent = this.guard.recordExternalEvent("runtime_request_denied", reason, {
+      method,
+      offendingTools,
+      requestedTools: toolList,
+      deniedMessageId: frame.id ?? null,
+      killed,
+      signal: "SIGKILL",
+      pid: this.child.pid ?? null,
+    });
+
+    const violation = new LockedAcpSessionViolationError(reason, auditEvent, killed, frame.id ?? null);
+    this.violationError = violation;
+
+    for (const waiter of this.pending.values()) {
+      waiter.reject(violation);
+    }
+    this.pending.clear();
+  }
+}
+
+export type ProviderStatusCode = "logged_in" | "not_installed" | "not_logged_in" | "probe_error";
+export type ProviderStatusLabel = "已登录" | "未安装" | "未登录" | "探测异常";
 
 export type LocalProviderDetection = {
   readonly provider: AiProviderId;
@@ -434,6 +990,8 @@ export type LocalProviderDetection = {
 export type ProviderProbeResult = {
   readonly installed: boolean;
   readonly loggedIn: boolean;
+  readonly statusCode?: ProviderStatusCode;
+  readonly error?: string;
   readonly executable?: string;
   readonly detail?: string;
 };
@@ -444,6 +1002,7 @@ const STATUS_LABELS: Readonly<Record<ProviderStatusCode, ProviderStatusLabel>> =
   logged_in: "已登录",
   not_installed: "未安装",
   not_logged_in: "未登录",
+  probe_error: "探测异常",
 };
 
 const DEFAULT_PROVIDER_EXECUTABLES: Readonly<Record<AiProviderId, string>> = {
@@ -452,41 +1011,109 @@ const DEFAULT_PROVIDER_EXECUTABLES: Readonly<Record<AiProviderId, string>> = {
   copilot: "copilot",
 };
 
-async function defaultProviderProbe(provider: AiProviderId): Promise<ProviderProbeResult> {
-  const executable = DEFAULT_PROVIDER_EXECUTABLES[provider];
-  try {
-    await execFileAsync(executable, ["--version"], { timeout: 3000 });
-  } catch {
-    return { installed: false, loggedIn: false, executable };
-  }
+type ExecFileErrorLike = Error & {
+  readonly code?: string | number;
+  readonly killed?: boolean;
+  readonly signal?: NodeJS.Signals | null;
+};
 
-  // Never read, parse, or inspect credential files or env tokens (Decision 7).
-  // Only invoke provider's own read-only status subcommand when supported.
-  try {
-    const statusArgs =
-      provider === "claude" ? ["auth", "status"] : provider === "codex" ? ["login", "status"] : ["auth", "status"];
-    await execFileAsync(executable, statusArgs, { timeout: 3000 });
-    return { installed: true, loggedIn: true, executable };
-  } catch {
-    return { installed: true, loggedIn: false, executable };
-  }
+export type ExecFileLike = (
+  file: string,
+  args: readonly string[],
+  options: { readonly timeout: number; readonly env: Record<string, string> },
+) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+
+export function createSanitizedProviderProbe(
+  sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
+  execFn: ExecFileLike = async (file, args, opts) => {
+    const res = await execFileAsync(file, [...args], opts);
+    return { stdout: String(res.stdout), stderr: String(res.stderr) };
+  },
+): ProviderProbeFn {
+  return async (provider: AiProviderId): Promise<ProviderProbeResult> => {
+    const executable = DEFAULT_PROVIDER_EXECUTABLES[provider];
+    const sanitizedEnv = buildSanitizedChildEnv(sourceEnv);
+
+    try {
+      await execFn(executable, ["--version"], { timeout: 3000, env: sanitizedEnv });
+    } catch (err) {
+      const e = err as ExecFileErrorLike;
+      if (e?.code === "ENOENT") {
+        return { installed: false, loggedIn: false, statusCode: "not_installed", executable };
+      }
+      return {
+        installed: false,
+        loggedIn: false,
+        statusCode: "probe_error",
+        executable,
+        error: e?.message ?? String(err),
+        detail: e?.killed || e?.signal || e?.code === "ETIMEDOUT" ? "探测超时" : (e?.message ?? "执行异常"),
+      };
+    }
+
+    // Never read, parse, or inspect credential files or env tokens (Decision 7).
+    // Only invoke provider's own read-only status subcommand with sanitized env.
+    try {
+      const statusArgs =
+        provider === "claude" ? ["auth", "status"] : provider === "codex" ? ["login", "status"] : ["auth", "status"];
+      await execFn(executable, statusArgs, { timeout: 3000, env: sanitizedEnv });
+      return { installed: true, loggedIn: true, statusCode: "logged_in", executable };
+    } catch (err) {
+      const e = err as ExecFileErrorLike;
+      // Timeout, signal kill, permission error, or non-exit-code failure is a probe_error, not "not_logged_in".
+      if (e?.killed || e?.signal || e?.code === "ETIMEDOUT" || typeof e?.code !== "number") {
+        return {
+          installed: true,
+          loggedIn: false,
+          statusCode: "probe_error",
+          executable,
+          error: e?.message ?? String(err),
+          detail: e?.killed || e?.signal || e?.code === "ETIMEDOUT" ? "登录状态探测超时" : (e?.message ?? "探测执行异常"),
+        };
+      }
+      return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
+    }
+  };
 }
 
 /**
  * Detects local Claude, Codex, and Copilot availability and login state (C1).
- * Outputs normalized Chinese status labels: "已登录" | "未安装" | "未登录".
- * Supports injectable probe for deterministic offline CI testing.
+ * Uses sanitized child env by default (never inherits host secrets) and classifies
+ * "logged_in" | "not_installed" | "not_logged_in" | "probe_error".
  */
 export async function detectLocalProviders(options?: {
   readonly probe?: ProviderProbeFn;
+  readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+  readonly execFn?: ExecFileLike;
 }): Promise<readonly LocalProviderDetection[]> {
-  const probe = options?.probe ?? defaultProviderProbe;
+  const probe = options?.probe ?? createSanitizedProviderProbe(options?.sourceEnv ?? process.env, options?.execFn);
   const providers: readonly AiProviderId[] = ["claude", "codex", "copilot"];
   const results: LocalProviderDetection[] = [];
 
   for (const provider of providers) {
-    const probed = await probe(provider);
-    const statusCode: ProviderStatusCode = !probed.installed ? "not_installed" : probed.loggedIn ? "logged_in" : "not_logged_in";
+    let probed: ProviderProbeResult;
+    try {
+      probed = await probe(provider);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      probed = {
+        installed: false,
+        loggedIn: false,
+        statusCode: "probe_error",
+        detail: message,
+      };
+    }
+
+    const statusCode: ProviderStatusCode =
+      probed.statusCode ??
+      (probed.error !== undefined
+        ? "probe_error"
+        : !probed.installed
+          ? "not_installed"
+          : probed.loggedIn
+            ? "logged_in"
+            : "not_logged_in");
+
     results.push({
       provider,
       statusCode,

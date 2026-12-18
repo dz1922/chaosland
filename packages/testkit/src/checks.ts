@@ -105,7 +105,8 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   },
   {
     id: "V7",
-    description: "AI 锁得死（内置工具禁用即杀、兜底拒绝、真实子进程环境变量白名单、适配器精确版本锁定与决定 7）",
+    description:
+      "AI 锁得死（P4-a 隔离 ACP 进程：内置工具禁用即杀、协议拦截 deny+SIGKILL、环境变量清洗、版本锁定与决定 7；真实提供方端到端在 P6/P7 补齐）",
     location: "CI",
     expectedModules: ["packages/ai/test/v7-ai-lockdown.test.ts"],
     requiredTests: [
@@ -118,7 +119,8 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
   },
   {
     id: "V8",
-    description: "数字都有出处（14 只读 MCP 工具、metrics_get/calc、按轮推进 knownAt 与 24 组零误拒/100% 检出评测）",
+    description:
+      "数字都有出处（P4-a 14 只读 MCP 工具、metrics_get/calc、按轮 knownAt 与离线数字出处语料逐违规项评测；每夜 Lynch 真对话在 P6/P7 补齐）",
     location: "CI",
     expectedModules: ["packages/ai/test/v8-numeric-provenance.test.ts"],
     requiredTests: [

@@ -1,19 +1,16 @@
-import {
-  addDecimal,
-  type Decimal,
-  divDecimal,
-  type Instant,
-  mulDecimal,
-  negateDecimal,
-  parseDecimal,
-  subDecimal,
-} from "@chaosland/kernel";
-import type { FactRecord, SessionFactRegistry } from "./fact-registry.js";
+import { type Decimal, type Instant, parseDecimal, type RoundingMode } from "@chaosland/kernel";
+import { type DerivedConstantRef, type FactRecord, MAX_LINEAGE_DEPTH, type SessionFactRegistry } from "./fact-registry.js";
+import { type MethodConstantDeclaration, normalizeMethodUri } from "./provenance-verifier.js";
 
 export const MAX_CALC_EXPRESSION_LENGTH = 512;
 export const MAX_CALC_TOKEN_COUNT = 128;
 export const MAX_CALC_PAREN_DEPTH = 16;
 export const DEFAULT_CALC_DIVISION_SCALE = 12;
+export const MAX_CALC_INPUT_DIGITS = 64;
+export const MAX_CALC_RATIONAL_BITS = 2048;
+export const MAX_CALC_DERIVATION_DEPTH = MAX_LINEAGE_DEPTH;
+
+export const ALLOWED_CALC_LITERALS: ReadonlySet<string> = new Set(["0", "1", "2", "100"]);
 
 export type CalcErrorCode =
   | "expression_too_long"
@@ -24,10 +21,14 @@ export type CalcErrorCode =
   | "paren_depth_exceeded"
   | "undeclared_variable"
   | "unknown_fact"
-  | "cross_session_fact"
+  | "future_fact"
   | "division_by_zero"
   | "no_fact_referenced"
-  | "invalid_precision";
+  | "invalid_precision"
+  | "unprovenanced_literal"
+  | "undeclared_method_constant"
+  | "bit_width_exceeded"
+  | "derivation_depth_exceeded";
 
 export class CalcError extends Error {
   readonly code: CalcErrorCode;
@@ -37,6 +38,194 @@ export class CalcError extends Error {
     this.name = "CalcError";
     this.code = code;
   }
+}
+
+type Rational = {
+  readonly num: bigint;
+  readonly den: bigint;
+};
+
+function absBigInt(n: bigint): bigint {
+  return n < 0n ? -n : n;
+}
+
+function bitLength(n: bigint): number {
+  const abs = absBigInt(n);
+  return abs === 0n ? 0 : abs.toString(2).length;
+}
+
+function gcdBigInt(a: bigint, b: bigint): bigint {
+  let x = absBigInt(a);
+  let y = absBigInt(b);
+  while (y !== 0n) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x === 0n ? 1n : x;
+}
+
+function assertRationalBitWidth(num: bigint, den: bigint): void {
+  if (bitLength(num) > MAX_CALC_RATIONAL_BITS || bitLength(den) > MAX_CALC_RATIONAL_BITS) {
+    throw new CalcError(
+      "bit_width_exceeded",
+      `Intermediate rational bit width exceeded maximum allowed ${MAX_CALC_RATIONAL_BITS} bits`,
+    );
+  }
+}
+
+function makeRational(num: bigint, den: bigint): Rational {
+  if (den === 0n) {
+    throw new CalcError("division_by_zero", "Division by zero in calc expression");
+  }
+  if (num === 0n) {
+    return { num: 0n, den: 1n };
+  }
+  const signedNum = den < 0n ? -num : num;
+  const posDen = den < 0n ? -den : den;
+  const g = gcdBigInt(signedNum, posDen);
+  const reducedNum = signedNum / g;
+  const reducedDen = posDen / g;
+  assertRationalBitWidth(reducedNum, reducedDen);
+  return { num: reducedNum, den: reducedDen };
+}
+
+function assertDecimalInputWidth(value: Decimal, label: string): void {
+  const digitsOnly = value.replace(/[^0-9]/g, "");
+  if (digitsOnly.length > MAX_CALC_INPUT_DIGITS) {
+    throw new CalcError(
+      "bit_width_exceeded",
+      `Input '${label}' digit count ${digitsOnly.length} exceeds maximum allowed ${MAX_CALC_INPUT_DIGITS}`,
+    );
+  }
+}
+
+function decimalToRational(value: Decimal, label: string): Rational {
+  assertDecimalInputWidth(value, label);
+  const negative = value.startsWith("-");
+  const unsigned = negative ? value.slice(1) : value;
+  const dot = unsigned.indexOf(".");
+  if (dot === -1) {
+    const mag = BigInt(unsigned);
+    return makeRational(negative ? -mag : mag, 1n);
+  }
+  const intPart = unsigned.slice(0, dot);
+  const fracPart = unsigned.slice(dot + 1);
+  const mag = BigInt(intPart + fracPart);
+  const den = 10n ** BigInt(fracPart.length);
+  return makeRational(negative ? -mag : mag, den);
+}
+
+function guardPreProductBits(a: bigint, b: bigint): void {
+  if (bitLength(a) + bitLength(b) > MAX_CALC_RATIONAL_BITS * 2) {
+    throw new CalcError(
+      "bit_width_exceeded",
+      `Operation would exceed maximum allowed rational bit width (${MAX_CALC_RATIONAL_BITS} bits)`,
+    );
+  }
+}
+
+function addRational(a: Rational, b: Rational): Rational {
+  guardPreProductBits(a.num, b.den);
+  guardPreProductBits(b.num, a.den);
+  guardPreProductBits(a.den, b.den);
+  return makeRational(a.num * b.den + b.num * a.den, a.den * b.den);
+}
+
+function subRational(a: Rational, b: Rational): Rational {
+  guardPreProductBits(a.num, b.den);
+  guardPreProductBits(b.num, a.den);
+  guardPreProductBits(a.den, b.den);
+  return makeRational(a.num * b.den - b.num * a.den, a.den * b.den);
+}
+
+function mulRational(a: Rational, b: Rational): Rational {
+  // Cross-cancel before multiplying to prevent unnecessary intermediate growth
+  const g1 = gcdBigInt(a.num, b.den);
+  const g2 = gcdBigInt(b.num, a.den);
+  const an = a.num / g1;
+  const bd = b.den / g1;
+  const bn = b.num / g2;
+  const ad = a.den / g2;
+  guardPreProductBits(an, bn);
+  guardPreProductBits(ad, bd);
+  return makeRational(an * bn, ad * bd);
+}
+
+function divRational(a: Rational, b: Rational): Rational {
+  if (b.num === 0n) {
+    throw new CalcError("division_by_zero", "Division by zero in calc expression");
+  }
+  return mulRational(a, { num: b.den, den: b.num });
+}
+
+function negateRational(a: Rational): Rational {
+  return { num: -a.num, den: a.den };
+}
+
+function trimTrailingZeros(digits: string): string {
+  let end = digits.length;
+  while (end > 0 && digits.charCodeAt(end - 1) === 48) {
+    end -= 1;
+  }
+  return end === digits.length ? digits : digits.slice(0, end);
+}
+
+function formatScaledBigInt(unscaled: bigint, scale: number): Decimal {
+  if (unscaled === 0n) return "0" as Decimal;
+  const negative = unscaled < 0n;
+  const absStr = (negative ? -unscaled : unscaled).toString();
+  if (scale === 0) {
+    return (negative ? `-${absStr}` : absStr) as Decimal;
+  }
+  const padded = absStr.padStart(scale + 1, "0");
+  const splitAt = padded.length - scale;
+  const intPart = padded.slice(0, splitAt);
+  const fracPart = trimTrailingZeros(padded.slice(splitAt));
+  const magnitude = fracPart.length > 0 ? `${intPart}.${fracPart}` : intPart;
+  return (negative ? `-${magnitude}` : magnitude) as Decimal;
+}
+
+function exactDecimalScaleIfTerminating(den: bigint, maxScale: number): number | null {
+  let rem = den;
+  let twos = 0;
+  let fives = 0;
+  while (rem % 2n === 0n) {
+    rem /= 2n;
+    twos += 1;
+    if (twos > maxScale) return null;
+  }
+  while (rem % 5n === 0n) {
+    rem /= 5n;
+    fives += 1;
+    if (fives > maxScale) return null;
+  }
+  if (rem !== 1n) return null;
+  return Math.max(twos, fives);
+}
+
+function rationalToDecimal(r: Rational, maxScale: number, rounding: RoundingMode): Decimal {
+  if (r.num === 0n) return "0" as Decimal;
+  const exactScale = exactDecimalScaleIfTerminating(r.den, maxScale);
+  const targetScale = exactScale !== null ? exactScale : maxScale;
+  const factor = 10n ** BigInt(targetScale);
+  const negative = r.num < 0n;
+  const absNum = negative ? -r.num : r.num;
+  const scaledNum = absNum * factor;
+  let quotient = scaledNum / r.den;
+  const remainder = scaledNum % r.den;
+
+  if (remainder !== 0n) {
+    if (rounding === "half-up") {
+      if (remainder * 2n >= r.den) quotient += 1n;
+    } else if (rounding === "half-even") {
+      const twice = remainder * 2n;
+      if (twice > r.den || (twice === r.den && (quotient & 1n) === 1n)) {
+        quotient += 1n;
+      }
+    }
+  }
+  return formatScaledBigInt(negative && quotient !== 0n ? -quotient : quotient, targetScale);
 }
 
 type Token =
@@ -126,18 +315,19 @@ function tokenize(expression: string): readonly Token[] {
   return tokens;
 }
 
-class ExpressionParser {
+class RationalExpressionParser {
   private pos = 0;
   private depth = 0;
-  readonly usedVariables = new Set<string>();
+  readonly usedFactIds = new Set<string>();
+  readonly usedConstants = new Map<string, DerivedConstantRef>();
 
   constructor(
     private readonly tokens: readonly Token[],
-    private readonly variables: ReadonlyMap<string, Decimal>,
-    private readonly divisionScale: number,
+    private readonly factValues: ReadonlyMap<string, Rational>,
+    private readonly constantValues: ReadonlyMap<string, { readonly rational: Rational; readonly ref: DerivedConstantRef }>,
   ) {}
 
-  parse(): Decimal {
+  parse(): Rational {
     const result = this.parseAdditive();
     if (this.pos < this.tokens.length) {
       throw new CalcError("syntax_error", `Unexpected token at position ${this.pos}`);
@@ -158,14 +348,14 @@ class ExpressionParser {
     return token;
   }
 
-  private parseAdditive(): Decimal {
+  private parseAdditive(): Rational {
     let left = this.parseMultiplicative();
     while (true) {
       const token = this.peek();
       if (token?.type === "op" && (token.op === "+" || token.op === "-")) {
         this.consume();
         const right = this.parseMultiplicative();
-        left = token.op === "+" ? addDecimal(left, right) : subDecimal(left, right);
+        left = token.op === "+" ? addRational(left, right) : subRational(left, right);
       } else {
         break;
       }
@@ -173,25 +363,14 @@ class ExpressionParser {
     return left;
   }
 
-  private parseMultiplicative(): Decimal {
+  private parseMultiplicative(): Rational {
     let left = this.parseUnary();
     while (true) {
       const token = this.peek();
       if (token?.type === "op" && (token.op === "*" || token.op === "/")) {
         this.consume();
         const right = this.parseUnary();
-        if (token.op === "*") {
-          left = mulDecimal(left, right);
-        } else {
-          const divided = divDecimal(left, right, { scale: this.divisionScale, rounding: "half-even" });
-          if (!divided.ok) {
-            if (divided.error.code === "division-by-zero") {
-              throw new CalcError("division_by_zero", "Division by zero in calc expression");
-            }
-            throw new CalcError("syntax_error", divided.error.message);
-          }
-          left = divided.value;
-        }
+        left = token.op === "*" ? mulRational(left, right) : divRational(left, right);
       } else {
         break;
       }
@@ -199,17 +378,17 @@ class ExpressionParser {
     return left;
   }
 
-  private parseUnary(): Decimal {
+  private parseUnary(): Rational {
     const token = this.peek();
     if (token?.type === "op" && (token.op === "+" || token.op === "-")) {
       this.consume();
       const operand = this.parseUnary();
-      return token.op === "-" ? negateDecimal(operand) : operand;
+      return token.op === "-" ? negateRational(operand) : operand;
     }
     return this.parsePrimary();
   }
 
-  private parsePrimary(): Decimal {
+  private parsePrimary(): Rational {
     const token = this.peek();
     if (!token) {
       throw new CalcError("syntax_error", "Expected operand before end of expression");
@@ -217,21 +396,32 @@ class ExpressionParser {
 
     if (token.type === "number") {
       this.consume();
-      return token.value;
+      if (!ALLOWED_CALC_LITERALS.has(token.value)) {
+        throw new CalcError(
+          "unprovenanced_literal",
+          `Numeric literal '${token.raw}' is not in the allowlisted dimensionless constants (${Array.from(ALLOWED_CALC_LITERALS).join(", ")}); bind method:// constants explicitly via constants`,
+        );
+      }
+      this.usedConstants.set(`literal:${token.value}`, { name: token.raw, value: token.value });
+      return decimalToRational(token.value, token.raw);
     }
 
     if (token.type === "ident") {
       this.consume();
-      // Reject function-call-like syntax `foo(...)` explicitly.
       if (this.peek()?.type === "lparen") {
         throw new CalcError("syntax_error", `Function calls are not permitted: '${token.name}(...)'`);
       }
-      const value = this.variables.get(token.name);
-      if (value === undefined) {
-        throw new CalcError("undeclared_variable", `Variable '${token.name}' is not declared in factIds`);
+      const factVal = this.factValues.get(token.name);
+      if (factVal !== undefined) {
+        this.usedFactIds.add(token.name);
+        return factVal;
       }
-      this.usedVariables.add(token.name);
-      return value;
+      const constEntry = this.constantValues.get(token.name);
+      if (constEntry !== undefined) {
+        this.usedConstants.set(`const:${token.name}`, constEntry.ref);
+        return constEntry.rational;
+      }
+      throw new CalcError("undeclared_variable", `Variable '${token.name}' is not declared in factIds or constants`);
     }
 
     if (token.type === "lparen") {
@@ -254,9 +444,30 @@ class ExpressionParser {
   }
 }
 
+function buildMethodConstantMap(
+  input?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[],
+): Map<string, MethodConstantDeclaration> {
+  const map = new Map<string, MethodConstantDeclaration>();
+  if (!input) return map;
+  if (input instanceof Map) {
+    for (const [k, v] of input.entries()) {
+      const normalized = normalizeMethodUri(k);
+      map.set(normalized, { ...v, uri: normalized });
+    }
+  } else {
+    for (const item of input as readonly MethodConstantDeclaration[]) {
+      const normalized = normalizeMethodUri(item.uri);
+      map.set(normalized, { ...item, uri: normalized });
+    }
+  }
+  return map;
+}
+
 export type EvaluateCalcInput = {
   readonly expression: string;
   readonly factIds: readonly string[];
+  readonly constants?: Readonly<Record<string, string>>;
+  readonly declaredMethodConstants?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[];
   readonly sessionId: string;
   readonly toolCallId: string;
   readonly knownAt: Instant | null;
@@ -264,6 +475,7 @@ export type EvaluateCalcInput = {
   readonly unit?: string;
   readonly displayPrecision?: number;
   readonly divisionScale?: number;
+  readonly rounding?: RoundingMode;
   readonly label?: string;
   readonly requireFactReference?: boolean;
 };
@@ -275,6 +487,7 @@ export type EvaluateCalcOutput = {
   readonly unit: string;
   readonly precision: number;
   readonly inputFactIds: readonly string[];
+  readonly constants: readonly DerivedConstantRef[];
 };
 
 export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
@@ -286,24 +499,60 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
   if (!Number.isSafeInteger(divisionScale) || divisionScale < 0 || divisionScale > 28) {
     throw new CalcError("invalid_precision", `divisionScale must be an integer in [0, 28], got ${String(divisionScale)}`);
   }
+  const rounding: RoundingMode = input.rounding ?? "half-up";
 
-  const variables = new Map<string, Decimal>();
+  const factValues = new Map<string, Rational>();
   for (const factId of input.factIds) {
-    const existing = input.registry.get(factId);
+    // Use session-scoped lookup so nonexistent and cross-session factIds return identical errors (zero info leak).
+    const existing = input.registry.getForSession(input.sessionId, factId);
     if (!existing) {
-      throw new CalcError("unknown_fact", `Fact '${factId}' does not exist`);
+      throw new CalcError("unknown_fact", `Fact '${factId}' does not exist or is not visible in this session`);
     }
-    if (existing.sessionId !== input.sessionId) {
-      throw new CalcError("cross_session_fact", `Fact '${factId}' belongs to another session and cannot be referenced`);
+    if (input.knownAt !== null && (existing.knownAt === null || existing.knownAt > input.knownAt)) {
+      throw new CalcError("future_fact", `Fact '${factId}' is not visible at current turn knownAt`);
     }
-    variables.set(factId, existing.value);
+    const existingDepth = input.registry.getDerivationDepth(factId, input.sessionId, MAX_CALC_DERIVATION_DEPTH);
+    if (existingDepth + 1 > MAX_CALC_DERIVATION_DEPTH) {
+      throw new CalcError(
+        "derivation_depth_exceeded",
+        `Derivation lineage depth for '${factId}' exceeds maximum allowed ${MAX_CALC_DERIVATION_DEPTH}`,
+      );
+    }
+    factValues.set(factId, decimalToRational(existing.value, factId));
+  }
+
+  const constantValues = new Map<string, { readonly rational: Rational; readonly ref: DerivedConstantRef }>();
+  if (input.constants) {
+    const methodMap = buildMethodConstantMap(input.declaredMethodConstants);
+    for (const [alias, rawUri] of Object.entries(input.constants)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias)) {
+        throw new CalcError("invalid_token", `Invalid constant identifier '${alias}'`);
+      }
+      if (factValues.has(alias)) {
+        throw new CalcError("invalid_token", `Constant identifier '${alias}' conflicts with a declared factId`);
+      }
+      const normalizedUri = normalizeMethodUri(rawUri);
+      const decl = methodMap.get(normalizedUri);
+      if (!decl) {
+        throw new CalcError(
+          "undeclared_method_constant",
+          `Method constant '${normalizedUri}' referenced by '${alias}' is not declared`,
+        );
+      }
+      constantValues.set(alias, {
+        rational: decimalToRational(decl.value, normalizedUri),
+        ref: { name: alias, uri: normalizedUri, value: decl.value },
+      });
+    }
   }
 
   const tokens = tokenize(input.expression);
-  const parser = new ExpressionParser(tokens, variables, divisionScale);
-  const value = parser.parse();
+  const parser = new RationalExpressionParser(tokens, factValues, constantValues);
+  const rationalResult = parser.parse();
+  const value = rationalToDecimal(rationalResult, divisionScale, rounding);
 
-  const usedFactIds = Array.from(parser.usedVariables);
+  const usedFactIds = Array.from(parser.usedFactIds);
+  const usedConstants = Array.from(parser.usedConstants.values());
   if ((input.requireFactReference ?? true) && usedFactIds.length === 0) {
     throw new CalcError("no_fact_referenced", "calc expression must reference at least one declared factId");
   }
@@ -322,6 +571,7 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
       kind: "derived",
       formula: input.expression.trim(),
       inputFactIds: usedFactIds,
+      ...(usedConstants.length > 0 ? { constants: usedConstants } : {}),
     },
   });
 
@@ -332,5 +582,6 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
     unit,
     precision,
     inputFactIds: usedFactIds,
+    constants: usedConstants,
   };
 }

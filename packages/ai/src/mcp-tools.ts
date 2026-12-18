@@ -17,9 +17,10 @@ import {
   type McpToolDefinition,
   startMcpServer,
 } from "@chaosland/mcp";
-import { evaluateSafeCalc } from "./calc.js";
+import { CalcError, evaluateSafeCalc } from "./calc.js";
 import { SessionFactRegistry } from "./fact-registry.js";
 import { computeInstrumentMetrics } from "./metrics.js";
+import type { MethodConstantDeclaration } from "./provenance-verifier.js";
 import { TurnCoordinator } from "./turn-coordinator.js";
 
 export const READ_ONLY_MCP_TOOL_NAMES = [
@@ -39,15 +40,27 @@ export const READ_ONLY_MCP_TOOL_NAMES = [
   "calc",
 ] as const;
 
+export const READONLY_MCP_TOOL_NAMES = READ_ONLY_MCP_TOOL_NAMES;
+
 export type ReadOnlyMcpToolName = (typeof READ_ONLY_MCP_TOOL_NAMES)[number];
+
+export type StoredReportVersion = {
+  readonly createdAt: Instant;
+  readonly updatedAt?: Instant;
+  readonly knownAt: Instant;
+  readonly title: string;
+  readonly summary: string;
+};
 
 export type StoredReportSummary = {
   readonly reportId: string;
   readonly expert: string;
   readonly title: string;
   readonly createdAt: Instant;
+  readonly updatedAt?: Instant;
   readonly knownAt: Instant;
   readonly summary: string;
+  readonly versions?: readonly StoredReportVersion[];
 };
 
 export type DraftLineItem = {
@@ -62,25 +75,34 @@ export type DraftLineItem = {
   readonly status: "pending" | "confirmed" | "warning";
 };
 
+export type ScreenshotDraftVersion = {
+  readonly recordedAt: Instant;
+  readonly updatedAt?: Instant;
+  readonly status: "editing" | "confirmed" | "discarded";
+  readonly lines: readonly DraftLineItem[];
+};
+
 export type ScreenshotDraftRecord = {
   readonly draftId: string;
   readonly accountId: number;
   readonly createdAt: Instant;
+  readonly updatedAt?: Instant;
   readonly status: "editing" | "confirmed" | "discarded";
   readonly lines: readonly DraftLineItem[];
+  readonly versions?: readonly ScreenshotDraftVersion[];
 };
 
 export type ReadOnlyReportStore = {
   listReports(filter: {
     readonly reportId?: string;
     readonly expert?: string;
-    readonly knownAt: Instant | null;
+    readonly knownAt: Instant;
     readonly limit: number;
   }): readonly StoredReportSummary[];
 };
 
 export type ReadOnlyDraftStore = {
-  getDraft(draftId: string): ScreenshotDraftRecord | undefined;
+  getDraft(draftId: string, knownAt?: Instant): ScreenshotDraftRecord | undefined;
 };
 
 export type ReadOnlyMcpToolsetOptions = {
@@ -88,6 +110,7 @@ export type ReadOnlyMcpToolsetOptions = {
   readonly registry?: SessionFactRegistry;
   readonly reportStore?: ReadOnlyReportStore;
   readonly draftStore?: ReadOnlyDraftStore;
+  readonly declaredMethodConstants?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[];
   readonly defaultDayTz?: string;
   readonly defaultDisplayCurrency?: Currency;
   readonly onToolCall?: (event: {
@@ -96,6 +119,8 @@ export type ReadOnlyMcpToolsetOptions = {
     readonly toolName: string;
     readonly knownAt: Instant | null;
     readonly factIds: readonly string[];
+    readonly isError: boolean;
+    readonly errorCode?: string;
   }) => void;
 };
 
@@ -129,6 +154,18 @@ function jsonErr(code: string, message: string, details?: unknown): McpToolCallR
   };
 }
 
+function extractErrorCodeFromResult(result: McpToolCallResult): string | undefined {
+  if (!result.isError) return undefined;
+  const text = result.content[0]?.text;
+  if (!text) return undefined;
+  try {
+    const parsed = JSON.parse(text) as { error?: { code?: unknown } };
+    return typeof parsed.error?.code === "string" ? parsed.error.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function parseOptionalInstant(value: unknown, field: string): Instant | null {
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string") {
@@ -141,7 +178,7 @@ function parseOptionalInstant(value: unknown, field: string): Instant | null {
   return parsed.value;
 }
 
-function resolveCutoffFromDate(dateStr: string | undefined, knownAt: Instant | null): Instant {
+function resolveCutoffFromDate(dateStr: string | undefined, knownAt: Instant): Instant {
   if (dateStr !== undefined && dateStr.trim().length > 0) {
     const trimmed = dateStr.trim();
     if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
@@ -151,7 +188,7 @@ function resolveCutoffFromDate(dateStr: string | undefined, knownAt: Instant | n
     if (parsed.ok) return parsed.value;
     throw new Error(`Invalid date '${dateStr}': expected YYYY-MM-DD or ISO Instant`);
   }
-  return knownAt ?? (`${new Date().toISOString().slice(0, 23)}Z` as Instant);
+  return knownAt;
 }
 
 function resolveCurrency(raw: unknown, fallback: Currency): Currency {
@@ -173,7 +210,7 @@ function resolveLimit(raw: unknown, fallback: number, max = 500): number {
 function buildViewKey(
   db: DatabaseSync,
   cutoff: Instant,
-  knownAt: Instant | null,
+  knownAt: Instant,
   display: Currency,
   dayTz: string,
   mode: "day" | "now",
@@ -200,12 +237,80 @@ function resolveContextKnownAt(context: McpToolCallContext): Instant | null {
   return parsed.value;
 }
 
+function resolveReportAtKnownAt(report: StoredReportSummary, knownAt: Instant): StoredReportSummary | null {
+  if (report.createdAt > knownAt) return null;
+  if (report.versions && report.versions.length > 0) {
+    const eligible = report.versions
+      .filter((v) => v.createdAt <= knownAt && (v.updatedAt === undefined || v.updatedAt <= knownAt))
+      .sort((a, b) => (a.updatedAt ?? a.createdAt).localeCompare(b.updatedAt ?? b.createdAt));
+    const latest = eligible[eligible.length - 1];
+    if (!latest) return null;
+    return {
+      reportId: report.reportId,
+      expert: report.expert,
+      title: latest.title,
+      createdAt: report.createdAt,
+      ...(latest.updatedAt !== undefined ? { updatedAt: latest.updatedAt } : {}),
+      knownAt: latest.knownAt,
+      summary: latest.summary,
+    };
+  }
+  if (report.updatedAt !== undefined && report.updatedAt > knownAt) {
+    return null;
+  }
+  return {
+    reportId: report.reportId,
+    expert: report.expert,
+    title: report.title,
+    createdAt: report.createdAt,
+    ...(report.updatedAt !== undefined ? { updatedAt: report.updatedAt } : {}),
+    knownAt: report.knownAt,
+    summary: report.summary,
+  };
+}
+
+function resolveDraftAtKnownAt(draft: ScreenshotDraftRecord | undefined, knownAt: Instant): ScreenshotDraftRecord | undefined {
+  if (!draft) return undefined;
+  if (draft.createdAt > knownAt) return undefined;
+  if (draft.versions && draft.versions.length > 0) {
+    const eligible = draft.versions
+      .filter((v) => v.recordedAt <= knownAt && (v.updatedAt === undefined || v.updatedAt <= knownAt))
+      .sort((a, b) => (a.updatedAt ?? a.recordedAt).localeCompare(b.updatedAt ?? b.recordedAt));
+    const latest = eligible[eligible.length - 1];
+    if (!latest) return undefined;
+    return {
+      draftId: draft.draftId,
+      accountId: draft.accountId,
+      createdAt: draft.createdAt,
+      ...(latest.updatedAt !== undefined ? { updatedAt: latest.updatedAt } : { updatedAt: latest.recordedAt }),
+      status: latest.status,
+      lines: latest.lines,
+    };
+  }
+  if (draft.updatedAt !== undefined && draft.updatedAt > knownAt) {
+    return undefined;
+  }
+  return {
+    draftId: draft.draftId,
+    accountId: draft.accountId,
+    createdAt: draft.createdAt,
+    ...(draft.updatedAt !== undefined ? { updatedAt: draft.updatedAt } : {}),
+    status: draft.status,
+    lines: draft.lines,
+  };
+}
+
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: false,
 } as const;
+
+type BusinessToolHandlerResult = {
+  readonly result: McpToolCallResult;
+  readonly factIds?: readonly string[];
+};
 
 export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
   readonly tools: readonly McpToolDefinition[];
@@ -217,19 +322,70 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
   const defaultDayTz = options.defaultDayTz ?? "UTC";
   const defaultDisplayCurrency = options.defaultDisplayCurrency ?? ("USD" as Currency);
 
-  const emitAudit = (context: McpToolCallContext, toolName: string, knownAt: Instant | null, factIds: readonly string[]) => {
+  const emitAudit = (
+    context: McpToolCallContext,
+    toolName: string,
+    knownAt: Instant | null,
+    factIds: readonly string[],
+    isError: boolean,
+    errorCode?: string,
+  ) => {
     options.onToolCall?.({
       sessionId: context.sessionId,
       toolCallId: context.toolCallId,
       toolName,
       knownAt,
       factIds,
+      isError,
+      ...(errorCode !== undefined ? { errorCode } : {}),
     });
   };
 
+  /**
+   * Enforces Blocker 2 (strict non-null active turn knownAt) and Important 5 (audits both success and error calls)
+   * uniformly across all 14 read-only business tools.
+   */
+  const makeBusinessTool = (
+    spec: Omit<McpToolDefinition, "handler" | "annotations"> & {
+      readonly handler: (
+        args: Record<string, unknown>,
+        context: McpToolCallContext,
+        knownAt: Instant,
+      ) => BusinessToolHandlerResult;
+    },
+  ): McpToolDefinition => ({
+    name: spec.name,
+    description: spec.description,
+    ...(spec.inputSchema !== undefined ? { inputSchema: spec.inputSchema } : {}),
+    annotations: READ_ONLY_ANNOTATIONS,
+    handler: (args, context) => {
+      const knownAt = resolveContextKnownAt(context);
+      if (knownAt === null) {
+        emitAudit(context, spec.name, null, [], true, "turn-not-active");
+        return jsonErr(
+          "turn-not-active",
+          `Cannot call '${spec.name}' without an active turn; call beginTurn to lock session knownAt first`,
+        );
+      }
+
+      try {
+        const { result, factIds = [] } = spec.handler(args, context, knownAt);
+        const isError = result.isError === true;
+        const errorCode = extractErrorCodeFromResult(result);
+        emitAudit(context, spec.name, knownAt, factIds, isError, errorCode);
+        return result;
+      } catch (err) {
+        const errorCode = err instanceof CalcError ? err.code : "tool_error";
+        const message = err instanceof Error ? err.message : String(err);
+        emitAudit(context, spec.name, knownAt, [], true, errorCode);
+        return jsonErr(errorCode, message);
+      }
+    },
+  });
+
   const tools: McpToolDefinition[] = [
     // 1. holdings_get
-    {
+    makeBusinessTool({
       name: "holdings_get",
       description: "Read consolidated holdings at the session knownAt timestamp with per-field provenance factIds.",
       inputSchema: {
@@ -243,9 +399,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
-        const knownAt = resolveContextKnownAt(context);
+      handler: (args, context, knownAt) => {
         const cutoff = resolveCutoffFromDate(typeof args.date === "string" ? args.date : undefined, knownAt);
         const display = resolveCurrency(args.displayCurrency, defaultDisplayCurrency);
         const dayTz = typeof args.dayTz === "string" && args.dayTz.length > 0 ? args.dayTz : defaultDayTz;
@@ -255,43 +409,26 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         const view = holdingsAt(db, buildViewKey(db, cutoff, knownAt, display, dayTz, mode, includeHidden));
         const producedFactIds: string[] = [];
 
-        const totalUsdFact = registry.register({
-          value: view.total.usd,
-          unit: "USD",
-          precision: 2,
-          sessionId: context.sessionId,
-          toolCallId: context.toolCallId,
-          toolName: "holdings_get",
-          knownAt,
-          asOf: cutoff,
-          label: "Portfolio total (USD)",
-          lineage: { kind: "holding", sourceTable: "position_line", note: `holdingsAt(${cutoff})` },
-        });
-        producedFactIds.push(totalUsdFact.factId);
-
-        const totalDisplayFact = view.total.display
-          ? registry.register({
-              value: view.total.display.amount,
-              unit: view.total.display.currency,
-              precision: 2,
-              sessionId: context.sessionId,
-              toolCallId: context.toolCallId,
-              toolName: "holdings_get",
-              knownAt,
-              asOf: cutoff,
-              label: `Portfolio total (${view.total.display.currency})`,
-              lineage: { kind: "holding", sourceTable: "position_line", note: `holdingsAt(${cutoff})` },
-            })
-          : null;
-        if (totalDisplayFact) producedFactIds.push(totalDisplayFact.factId);
+        const allHoldingIds: string[] = [];
+        const allCaptureIdsSet = new Set<number>();
+        const rowUsdFactIds: string[] = [];
+        const rowDisplayFactIds: string[] = [];
 
         const holdings = view.holdings.map((h) => {
-          const lineSource = h.lines[0];
+          const rowHoldingIds = h.lines.map((line) => `${line.accountId}:${line.captureId}:${line.lineNo}`);
+          const rowCaptureIds = Array.from(new Set(h.lines.map((line) => line.captureId)));
+          for (const hid of rowHoldingIds) allHoldingIds.push(hid);
+          for (const cid of rowCaptureIds) allCaptureIdsSet.add(cid);
+
+          const latestLineAsOf =
+            h.lines.length > 0 ? (h.lines.map((l) => l.captureAsOf).sort()[h.lines.length - 1] ?? cutoff) : cutoff;
+
           const sourceIds = {
             instrument_id: h.instrumentId,
-            capture_id: lineSource?.captureId ?? null,
-            line_no: lineSource?.lineNo ?? null,
+            capture_ids: rowCaptureIds,
+            holding_ids: rowHoldingIds,
           };
+
           const qtyFact = registry.register({
             value: h.qty,
             unit: "shares",
@@ -300,9 +437,15 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             toolCallId: context.toolCallId,
             toolName: "holdings_get",
             knownAt,
-            asOf: lineSource?.captureAsOf ?? cutoff,
+            asOf: latestLineAsOf,
             label: `${h.symbol ?? "unbound"} qty`,
-            lineage: { kind: "holding", sourceTable: "position_line", sourceIds },
+            lineage: {
+              kind: "holding",
+              sourceTable: "position_line",
+              sourceIds,
+              holdingIds: rowHoldingIds,
+              captureIds: rowCaptureIds,
+            },
           });
           producedFactIds.push(qtyFact.factId);
 
@@ -317,10 +460,19 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                 knownAt,
                 asOf: cutoff,
                 label: `${h.symbol ?? "unbound"} USD value`,
-                lineage: { kind: "holding", sourceTable: "position_line", sourceIds },
+                lineage: {
+                  kind: "holding",
+                  sourceTable: "position_line",
+                  sourceIds,
+                  holdingIds: rowHoldingIds,
+                  captureIds: rowCaptureIds,
+                },
               })
             : null;
-          if (usdFact) producedFactIds.push(usdFact.factId);
+          if (usdFact) {
+            producedFactIds.push(usdFact.factId);
+            rowUsdFactIds.push(usdFact.factId);
+          }
 
           const displayFact = h.display
             ? registry.register({
@@ -333,10 +485,19 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                 knownAt,
                 asOf: cutoff,
                 label: `${h.symbol ?? "unbound"} display value`,
-                lineage: { kind: "holding", sourceTable: "position_line", sourceIds },
+                lineage: {
+                  kind: "holding",
+                  sourceTable: "position_line",
+                  sourceIds,
+                  holdingIds: rowHoldingIds,
+                  captureIds: rowCaptureIds,
+                },
               })
             : null;
-          if (displayFact) producedFactIds.push(displayFact.factId);
+          if (displayFact) {
+            producedFactIds.push(displayFact.factId);
+            rowDisplayFactIds.push(displayFact.factId);
+          }
 
           return {
             instrumentId: h.instrumentId,
@@ -346,33 +507,91 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             currency: h.currency,
             incomplete: h.incomplete,
             accounts: h.accounts,
+            holdingIds: rowHoldingIds,
+            captureIds: rowCaptureIds,
             qty: { value: qtyFact.value, factId: qtyFact.factId },
             usd: usdFact ? { value: usdFact.value, currency: "USD", factId: usdFact.factId } : null,
             display: displayFact ? { value: displayFact.value, currency: displayFact.unit, factId: displayFact.factId } : null,
           };
         });
 
-        emitAudit(context, "holdings_get", knownAt, producedFactIds);
-        return jsonOk({
+        const allCaptureIds = Array.from(allCaptureIdsSet).sort((a, b) => a - b);
+
+        const totalUsdFact = registry.register({
+          value: view.total.usd,
+          unit: "USD",
+          precision: 2,
+          sessionId: context.sessionId,
+          toolCallId: context.toolCallId,
+          toolName: "holdings_get",
           knownAt,
-          cutoff,
-          displayCurrency: display,
-          incomplete: view.incomplete,
-          gapCount: view.gaps.length,
-          total: {
-            usd: { value: totalUsdFact.value, currency: "USD", factId: totalUsdFact.factId },
-            display: totalDisplayFact
-              ? { value: totalDisplayFact.value, currency: totalDisplayFact.unit, factId: totalDisplayFact.factId }
-              : null,
+          asOf: cutoff,
+          label: "Portfolio total (USD)",
+          lineage: {
+            kind: "holding",
+            sourceTable: "position_line",
+            sourceIds: {
+              capture_ids: allCaptureIds,
+              holding_ids: allHoldingIds,
+            },
+            holdingIds: allHoldingIds,
+            captureIds: allCaptureIds,
+            inputFactIds: rowUsdFactIds,
+            note: `holdingsAt(${cutoff})`,
           },
-          holdings,
-          gaps: view.gaps,
         });
+        producedFactIds.push(totalUsdFact.factId);
+
+        const totalDisplayFact = view.total.display
+          ? registry.register({
+              value: view.total.display.amount,
+              unit: view.total.display.currency,
+              precision: 2,
+              sessionId: context.sessionId,
+              toolCallId: context.toolCallId,
+              toolName: "holdings_get",
+              knownAt,
+              asOf: cutoff,
+              label: `Portfolio total (${view.total.display.currency})`,
+              lineage: {
+                kind: "holding",
+                sourceTable: "position_line",
+                sourceIds: {
+                  capture_ids: allCaptureIds,
+                  holding_ids: allHoldingIds,
+                },
+                holdingIds: allHoldingIds,
+                captureIds: allCaptureIds,
+                inputFactIds: rowDisplayFactIds,
+                note: `holdingsAt(${cutoff})`,
+              },
+            })
+          : null;
+        if (totalDisplayFact) producedFactIds.push(totalDisplayFact.factId);
+
+        return {
+          factIds: producedFactIds,
+          result: jsonOk({
+            knownAt,
+            cutoff,
+            displayCurrency: display,
+            incomplete: view.incomplete,
+            gapCount: view.gaps.length,
+            total: {
+              usd: { value: totalUsdFact.value, currency: "USD", factId: totalUsdFact.factId },
+              display: totalDisplayFact
+                ? { value: totalDisplayFact.value, currency: totalDisplayFact.unit, factId: totalDisplayFact.factId }
+                : null,
+            },
+            holdings,
+            gaps: view.gaps,
+          }),
+        };
       },
-    },
+    }),
 
     // 2. holdings_changes
-    {
+    makeBusinessTool({
       name: "holdings_changes",
       description: "Read daily/period holding change decomposition with §8-F largest-remainder display rounding and factIds.",
       inputSchema: {
@@ -387,12 +606,10 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, context, knownAt) => {
         if (typeof args.fromDate !== "string" || typeof args.toDate !== "string") {
-          return jsonErr("invalid_args", "fromDate and toDate are required strings");
+          return { result: jsonErr("invalid_args", "fromDate and toDate are required strings") };
         }
-        const knownAt = resolveContextKnownAt(context);
         const fromCutoff = resolveCutoffFromDate(args.fromDate, knownAt);
         const toCutoff = resolveCutoffFromDate(args.toDate, knownAt);
         const display = resolveCurrency(args.displayCurrency, defaultDisplayCurrency);
@@ -402,6 +619,13 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         const before = holdingsAt(db, buildViewKey(db, fromCutoff, knownAt, display, dayTz, "day", false));
         const after = holdingsAt(db, buildViewKey(db, toCutoff, knownAt, display, dayTz, "day", false));
         const diff = diffHoldings(before, after, { displayScale });
+
+        const captureIds = Array.from(
+          new Set([
+            ...before.holdings.flatMap((h) => h.lines.map((l) => l.captureId)),
+            ...after.holdings.flatMap((h) => h.lines.map((l) => l.captureId)),
+          ]),
+        ).sort((a, b) => a - b);
 
         const producedFactIds: string[] = [];
 
@@ -414,7 +638,11 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           toolName: "holdings_changes",
           knownAt,
           label: "Total USD change",
-          lineage: { kind: "change", note: `diffHoldings(${fromCutoff} -> ${toCutoff})` },
+          lineage: {
+            kind: "change",
+            captureIds,
+            note: `diffHoldings(${fromCutoff} -> ${toCutoff})`,
+          },
         });
         producedFactIds.push(usdDeltaFact.factId);
 
@@ -428,7 +656,11 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
               toolName: "holdings_changes",
               knownAt,
               label: `Total ${diff.total.displayDelta.currency} change`,
-              lineage: { kind: "change", note: `diffHoldings(${fromCutoff} -> ${toCutoff})` },
+              lineage: {
+                kind: "change",
+                captureIds,
+                note: `diffHoldings(${fromCutoff} -> ${toCutoff})`,
+              },
             })
           : null;
         if (displayDeltaFact) producedFactIds.push(displayDeltaFact.factId);
@@ -446,7 +678,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             toolName: "holdings_changes",
             knownAt,
             label: `change[${idx}] (${change.reason}) USD`,
-            lineage: { kind: "change", note: `reason=${change.reason}` },
+            lineage: { kind: "change", captureIds, note: `reason=${change.reason}` },
           });
           producedFactIds.push(usdFact.factId);
 
@@ -461,7 +693,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                   toolName: "holdings_changes",
                   knownAt,
                   label: `change[${idx}] (${change.reason}) ${roundedDisplay.currency}`,
-                  lineage: { kind: "change", note: `reason=${change.reason}` },
+                  lineage: { kind: "change", captureIds, note: `reason=${change.reason}` },
                 })
               : null;
           if (dispFact) producedFactIds.push(dispFact.factId);
@@ -480,34 +712,36 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           };
         });
 
-        emitAudit(context, "holdings_changes", knownAt, producedFactIds);
-        return jsonOk({
-          knownAt,
-          fromCutoff,
-          toCutoff,
-          displayCurrency: display,
-          total: {
-            usdDelta: {
-              exact: diff.total.usdDelta,
-              rounded: diff.rounded.usd.totalDelta,
-              factId: usdDeltaFact.factId,
+        return {
+          factIds: producedFactIds,
+          result: jsonOk({
+            knownAt,
+            fromCutoff,
+            toCutoff,
+            displayCurrency: display,
+            total: {
+              usdDelta: {
+                exact: diff.total.usdDelta,
+                rounded: diff.rounded.usd.totalDelta,
+                factId: usdDeltaFact.factId,
+              },
+              displayDelta: displayDeltaFact
+                ? {
+                    exact: diff.total.displayDelta?.amount ?? null,
+                    rounded: diff.rounded.display?.totalDelta.amount ?? null,
+                    currency: displayDeltaFact.unit,
+                    factId: displayDeltaFact.factId,
+                  }
+                : null,
             },
-            displayDelta: displayDeltaFact
-              ? {
-                  exact: diff.total.displayDelta?.amount ?? null,
-                  rounded: diff.rounded.display?.totalDelta.amount ?? null,
-                  currency: displayDeltaFact.unit,
-                  factId: displayDeltaFact.factId,
-                }
-              : null,
-          },
-          changes,
-        });
+            changes,
+          }),
+        };
       },
-    },
+    }),
 
-    // 3. accounts_list
-    {
+    // 3. accounts_list (strict knownAt visibility & historical label; blocks future-backfilled accounts)
+    makeBusinessTool({
       name: "accounts_list",
       description: "List accounts visible at the session knownAt timestamp.",
       inputSchema: {
@@ -515,56 +749,60 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         properties: { includeHidden: { type: "boolean" } },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
-        const knownAt = resolveContextKnownAt(context);
+      handler: (args, _context, knownAt) => {
         const includeHidden = args.includeHidden === true;
         const hiddenSet = new Set(resolveHiddenAccountsAt(db, knownAt));
         const rows = db
           .prepare(
-            `SELECT a.id, a.source_kind, a.connector_id, a.institution, a.masked_number, a.created_at,
-                    COALESCE(
-                      (SELECT h.label FROM account_label_history h
-                       WHERE h.account_id = a.id AND (? IS NULL OR h.recorded_at <= ?)
-                       ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1),
-                      a.label
-                    ) AS label
+            `SELECT a.id, a.source_kind, a.connector_id, a.created_at,
+                    (SELECT h.label FROM account_label_history h
+                     WHERE h.account_id = a.id AND h.recorded_at <= ?
+                     ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1) AS hist_label,
+                    a.label AS fallback_label,
+                    (SELECT COUNT(*) FROM capture c
+                     WHERE c.account_id = a.id AND c.recorded_at <= ?) AS capture_count,
+                    (SELECT MAX(c.as_of) FROM capture c
+                     WHERE c.account_id = a.id AND c.recorded_at <= ?) AS latest_capture_as_of
              FROM account a
-             WHERE (? IS NULL OR a.created_at <= ?)
+             WHERE a.created_at <= ?
+               AND (
+                 EXISTS (SELECT 1 FROM account_label_history h WHERE h.account_id = a.id AND h.recorded_at <= ?)
+                 OR EXISTS (SELECT 1 FROM capture c WHERE c.account_id = a.id AND c.recorded_at <= ?)
+               )
              ORDER BY a.id ASC`,
           )
-          .all(knownAt, knownAt, knownAt, knownAt) as Array<{
+          .all(knownAt, knownAt, knownAt, knownAt, knownAt, knownAt) as Array<{
           readonly id: number;
           readonly source_kind: string;
           readonly connector_id: number | null;
-          readonly institution: string | null;
-          readonly masked_number: string | null;
           readonly created_at: Instant;
-          readonly label: string;
+          readonly hist_label: string | null;
+          readonly fallback_label: string;
+          readonly capture_count: number;
+          readonly latest_capture_as_of: Instant | null;
         }>;
 
         const accounts = rows
           .filter((row) => includeHidden || !hiddenSet.has(row.id))
           .map((row) => ({
             id: row.id,
-            label: row.label,
+            label: row.hist_label ?? row.fallback_label,
             sourceKind: row.source_kind,
             connectorId: row.connector_id,
-            institution: row.institution,
-            maskedNumber: row.masked_number,
             hidden: hiddenSet.has(row.id),
             createdAt: row.created_at,
+            captureCountAtKnownAt: Number(row.capture_count ?? 0),
+            latestCaptureAsOf: row.latest_capture_as_of,
           }));
 
-        emitAudit(context, "accounts_list", knownAt, []);
-        return jsonOk({ knownAt, accounts });
+        return { result: jsonOk({ knownAt, accounts }) };
       },
-    },
+    }),
 
-    // 4. instrument_search
-    {
+    // 4. instrument_search (strict knownAt existence, historical name match, latest effective alias_binding only)
+    makeBusinessTool({
       name: "instrument_search",
-      description: "Search instruments by symbol, name, or alias.",
+      description: "Search instruments visible at the session knownAt timestamp by symbol, historical name, or active alias.",
       inputSchema: {
         type: "object",
         required: ["query"],
@@ -576,9 +814,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
-        const knownAt = resolveContextKnownAt(context);
+      handler: (args, _context, knownAt) => {
         const query = typeof args.query === "string" ? args.query.trim() : "";
         const limit = resolveLimit(args.limit, 50, 200);
         const market = typeof args.market === "string" ? args.market : null;
@@ -587,32 +823,58 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
 
         const rows = db
           .prepare(
-            `SELECT i.id, i.class, i.symbol, i.venue, i.market, i.currency,
-                    COALESCE(
-                      (SELECT h.name FROM instrument_name_history h
-                       WHERE h.instrument_id = i.id AND (? IS NULL OR h.recorded_at <= ?)
-                       ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1),
-                      i.name
-                    ) AS name
-             FROM instrument i
-             WHERE (? IS NULL OR i.market = ?)
-               AND (? IS NULL OR i.class = ?)
-               AND (
-                 ? = ''
-                 OR i.symbol LIKE ? COLLATE NOCASE
-                 OR i.name LIKE ? COLLATE NOCASE
+            `WITH visible_instruments AS (
+               SELECT i.id, i.class, i.symbol, i.venue, i.market, i.currency,
+                      COALESCE(
+                        (SELECT h.name FROM instrument_name_history h
+                         WHERE h.instrument_id = i.id AND h.recorded_at <= ?
+                         ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1),
+                        CASE
+                          WHEN NOT EXISTS (SELECT 1 FROM instrument_name_history h2 WHERE h2.instrument_id = i.id)
+                          THEN i.name
+                          ELSE NULL
+                        END
+                      ) AS hist_name
+               FROM instrument i
+               WHERE (
+                 EXISTS (SELECT 1 FROM instrument_name_history h WHERE h.instrument_id = i.id AND h.recorded_at <= ?)
                  OR EXISTS (
                    SELECT 1 FROM alias_binding ab
-                   JOIN alias a ON a.id = ab.alias_id
-                   WHERE ab.instrument_id = i.id
-                     AND (? IS NULL OR ab.recorded_at <= ?)
-                     AND (a.raw_key LIKE ? COLLATE NOCASE OR COALESCE(a.raw_name, '') LIKE ? COLLATE NOCASE)
+                   WHERE ab.instrument_id = i.id AND ab.recorded_at <= ?
+                 )
+                 OR EXISTS (SELECT 1 FROM price_point p WHERE p.instrument_id = i.id AND p.recorded_at <= ?)
+                 OR EXISTS (SELECT 1 FROM fundamental_point f WHERE f.instrument_id = i.id AND f.recorded_at <= ?)
+                 OR EXISTS (SELECT 1 FROM corporate_action c WHERE c.instrument_id = i.id AND c.recorded_at <= ?)
+               )
+             )
+             SELECT v.id, v.class, v.symbol, v.venue, v.market, v.currency, v.hist_name AS name
+             FROM visible_instruments v
+             WHERE (? IS NULL OR v.market = ?)
+               AND (? IS NULL OR v.class = ?)
+               AND (
+                 ? = ''
+                 OR v.symbol LIKE ? COLLATE NOCASE
+                 OR COALESCE(v.hist_name, '') LIKE ? COLLATE NOCASE
+                 OR EXISTS (
+                   SELECT 1 FROM alias a
+                   WHERE (a.raw_key LIKE ? COLLATE NOCASE OR COALESCE(a.raw_name, '') LIKE ? COLLATE NOCASE)
+                     AND (
+                       SELECT ab.instrument_id
+                       FROM alias_binding ab
+                       WHERE ab.alias_id = a.id AND ab.recorded_at <= ?
+                       ORDER BY ab.recorded_at DESC
+                       LIMIT 1
+                     ) = v.id
                  )
                )
-             ORDER BY i.id ASC
+             ORDER BY v.id ASC
              LIMIT ?`,
           )
           .all(
+            knownAt,
+            knownAt,
+            knownAt,
+            knownAt,
             knownAt,
             knownAt,
             market,
@@ -622,20 +884,18 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             query,
             likePattern,
             likePattern,
-            knownAt,
-            knownAt,
             likePattern,
             likePattern,
+            knownAt,
             limit,
           );
 
-        emitAudit(context, "instrument_search", knownAt, []);
-        return jsonOk({ knownAt, instruments: rows });
+        return { result: jsonOk({ knownAt, instruments: rows }) };
       },
-    },
+    }),
 
     // 5. prices_history
-    {
+    makeBusinessTool({
       name: "prices_history",
       description: "Read bitemporal price history for an instrument with provenance factIds.",
       inputSchema: {
@@ -649,12 +909,10 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, context, knownAt) => {
         if (typeof args.instrumentId !== "number" || !Number.isSafeInteger(args.instrumentId)) {
-          return jsonErr("invalid_args", "instrumentId must be an integer");
+          return { result: jsonErr("invalid_args", "instrumentId must be an integer") };
         }
-        const knownAt = resolveContextKnownAt(context);
         const fromInstant = parseOptionalInstant(args.from, "from");
         const toInstant = parseOptionalInstant(args.to, "to");
         const limit = resolveLimit(args.limit, 100, 500);
@@ -664,12 +922,12 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             `SELECT instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy
              FROM price_point
              WHERE instrument_id = ?
-               AND (? IS NULL OR recorded_at <= ?)
+               AND recorded_at <= ?
                AND (? IS NULL OR as_of >= ?)
                AND (? IS NULL OR as_of <= ?)
              ORDER BY as_of DESC, connector_id ASC, recorded_at DESC`,
           )
-          .all(args.instrumentId, knownAt, knownAt, fromInstant, fromInstant, toInstant, toInstant) as Array<{
+          .all(args.instrumentId, knownAt, fromInstant, fromInstant, toInstant, toInstant) as Array<{
           readonly instrument_id: number;
           readonly as_of: Instant;
           readonly connector_id: number;
@@ -678,7 +936,6 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           readonly price_ccy: string;
         }>;
 
-        // Deduplicate (as_of, connector_id) keeping latest recorded_at <= knownAt
         const deduped: typeof rows = [];
         const seen = new Set<string>();
         for (const row of rows) {
@@ -722,13 +979,12 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           };
         });
 
-        emitAudit(context, "prices_history", knownAt, producedFactIds);
-        return jsonOk({ knownAt, instrumentId: args.instrumentId, prices });
+        return { factIds: producedFactIds, result: jsonOk({ knownAt, instrumentId: args.instrumentId, prices }) };
       },
-    },
+    }),
 
     // 6. fundamentals_get
-    {
+    makeBusinessTool({
       name: "fundamentals_get",
       description: "Read bitemporal fundamental data points for an instrument with provenance factIds.",
       inputSchema: {
@@ -742,12 +998,10 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, context, knownAt) => {
         if (typeof args.instrumentId !== "number" || !Number.isSafeInteger(args.instrumentId)) {
-          return jsonErr("invalid_args", "instrumentId must be an integer");
+          return { result: jsonErr("invalid_args", "instrumentId must be an integer") };
         }
-        const knownAt = resolveContextKnownAt(context);
         const period = typeof args.period === "string" && args.period.length > 0 ? args.period : null;
         const metricsFilter = Array.isArray(args.metrics)
           ? new Set(args.metrics.filter((m): m is string => typeof m === "string"))
@@ -759,11 +1013,11 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             `SELECT instrument_id, metric, period, period_end, as_of, connector_id, recorded_at, value, unit
              FROM fundamental_point
              WHERE instrument_id = ?
-               AND (? IS NULL OR recorded_at <= ?)
+               AND recorded_at <= ?
                AND (? IS NULL OR period = ?)
              ORDER BY metric ASC, period_end DESC, as_of DESC, recorded_at DESC`,
           )
-          .all(args.instrumentId, knownAt, knownAt, period, period) as Array<{
+          .all(args.instrumentId, knownAt, period, period) as Array<{
           readonly instrument_id: number;
           readonly metric: string;
           readonly period: string;
@@ -791,7 +1045,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           const fact = registry.register({
             value: row.value,
             unit: row.unit,
-            precision: row.unit === "percent" ? 2 : 4,
+            precision: row.unit === "percent" || row.unit === "%" ? 2 : 4,
             sessionId: context.sessionId,
             toolCallId: context.toolCallId,
             toolName: "fundamentals_get",
@@ -825,13 +1079,12 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           };
         });
 
-        emitAudit(context, "fundamentals_get", knownAt, producedFactIds);
-        return jsonOk({ knownAt, instrumentId: args.instrumentId, points });
+        return { factIds: producedFactIds, result: jsonOk({ knownAt, instrumentId: args.instrumentId, points }) };
       },
-    },
+    }),
 
     // 7. captures_get
-    {
+    makeBusinessTool({
       name: "captures_get",
       description: "Read account capture records visible at the session knownAt timestamp.",
       inputSchema: {
@@ -845,9 +1098,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
-        const knownAt = resolveContextKnownAt(context);
+      handler: (args, context, knownAt) => {
         const accountId = typeof args.accountId === "number" && Number.isSafeInteger(args.accountId) ? args.accountId : null;
         const fromInstant = parseOptionalInstant(args.from, "from");
         const toInstant = parseOptionalInstant(args.to, "to");
@@ -859,7 +1110,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             `SELECT id, account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, draft_id, supersedes,
                     status, line_count, waiver_count, reported_total_amount, reported_total_ccy
              FROM capture
-             WHERE (? IS NULL OR recorded_at <= ?)
+             WHERE recorded_at <= ?
                AND (? IS NULL OR account_id = ?)
                AND (? IS NULL OR as_of >= ?)
                AND (? IS NULL OR as_of <= ?)
@@ -867,19 +1118,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
              ORDER BY as_of DESC, recorded_at DESC
              LIMIT ?`,
           )
-          .all(
-            knownAt,
-            knownAt,
-            accountId,
-            accountId,
-            fromInstant,
-            fromInstant,
-            toInstant,
-            toInstant,
-            status,
-            status,
-            limit,
-          ) as Array<{
+          .all(knownAt, accountId, accountId, fromInstant, fromInstant, toInstant, toInstant, status, status, limit) as Array<{
           readonly id: number;
           readonly account_id: number;
           readonly as_of: Instant;
@@ -910,7 +1149,12 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                   toolName: "captures_get",
                   knownAt,
                   asOf: row.as_of,
-                  lineage: { kind: "capture", sourceTable: "capture", sourceIds: { capture_id: row.id } },
+                  lineage: {
+                    kind: "capture",
+                    sourceTable: "capture",
+                    sourceIds: { capture_id: row.id },
+                    captureIds: [row.id],
+                  },
                 })
               : null;
           if (totalFact) producedFactIds.push(totalFact.factId);
@@ -929,13 +1173,12 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           };
         });
 
-        emitAudit(context, "captures_get", knownAt, producedFactIds);
-        return jsonOk({ knownAt, captures });
+        return { factIds: producedFactIds, result: jsonOk({ knownAt, captures }) };
       },
-    },
+    }),
 
-    // 8. reports_get
-    {
+    // 8. reports_get (strict <= knownAt filtering on createdAt/updatedAt/versions)
+    makeBusinessTool({
       name: "reports_get",
       description: "Read saved analysis reports visible at the session knownAt timestamp.",
       inputSchema: {
@@ -947,11 +1190,9 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
-        const knownAt = resolveContextKnownAt(context);
+      handler: (args, _context, knownAt) => {
         const limit = resolveLimit(args.limit, 20, 100);
-        const reports = options.reportStore
+        const rawReports = options.reportStore
           ? options.reportStore.listReports({
               ...(typeof args.reportId === "string" ? { reportId: args.reportId } : {}),
               ...(typeof args.expert === "string" ? { expert: args.expert } : {}),
@@ -959,13 +1200,23 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
               limit,
             })
           : [];
-        emitAudit(context, "reports_get", knownAt, []);
-        return jsonOk({ knownAt, reports });
+
+        const reports: StoredReportSummary[] = [];
+        for (const item of rawReports) {
+          if (typeof args.reportId === "string" && item.reportId !== args.reportId) continue;
+          if (typeof args.expert === "string" && item.expert !== args.expert) continue;
+          const visible = resolveReportAtKnownAt(item, knownAt);
+          if (visible) {
+            reports.push(visible);
+            if (reports.length >= limit) break;
+          }
+        }
+        return { result: jsonOk({ knownAt, reports }) };
       },
-    },
+    }),
 
     // 9. data_health
-    {
+    makeBusinessTool({
       name: "data_health",
       description: "Inspect ledger completeness, staleness gaps, and recent price fetch failures at session knownAt.",
       inputSchema: {
@@ -977,9 +1228,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
-        const knownAt = resolveContextKnownAt(context);
+      handler: (args, context, knownAt) => {
         const cutoff = resolveCutoffFromDate(typeof args.date === "string" ? args.date : undefined, knownAt);
         const display = resolveCurrency(args.displayCurrency, defaultDisplayCurrency);
         const dayTz = typeof args.dayTz === "string" && args.dayTz.length > 0 ? args.dayTz : defaultDayTz;
@@ -989,11 +1238,11 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           .prepare(
             `SELECT id, connector_id, at, recorded_at, error_json, wanted_json
              FROM price_fetch
-             WHERE status = 'failed' AND (? IS NULL OR recorded_at <= ?)
+             WHERE status = 'failed' AND recorded_at <= ?
              ORDER BY at DESC
              LIMIT 20`,
           )
-          .all(knownAt, knownAt);
+          .all(knownAt);
 
         const gapCountFact = registry.register({
           value: String(view.gaps.length) as Decimal,
@@ -1007,77 +1256,84 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           lineage: { kind: "health", note: `holdingsAt(${cutoff})` },
         });
 
-        emitAudit(context, "data_health", knownAt, [gapCountFact.factId]);
-        return jsonOk({
-          knownAt,
-          cutoff,
-          incomplete: view.incomplete,
-          gapCount: { value: gapCountFact.value, factId: gapCountFact.factId },
-          gaps: view.gaps,
-          recentFailedPriceFetches: failedFetches,
-        });
+        return {
+          factIds: [gapCountFact.factId],
+          result: jsonOk({
+            knownAt,
+            cutoff,
+            incomplete: view.incomplete,
+            gapCount: { value: gapCountFact.value, factId: gapCountFact.factId },
+            gaps: view.gaps,
+            recentFailedPriceFetches: failedFetches,
+          }),
+        };
       },
-    },
+    }),
 
-    // 10. lineage
-    {
+    // 10. lineage (strict session isolation + knownAt <= currentTurn.knownAt, zero cross-session leak)
+    makeBusinessTool({
       name: "lineage",
-      description: "Return full ledger provenance lineage chain for a factId produced in the current session.",
+      description:
+        "Return full ledger provenance lineage chain for a factId produced in the current session at or before knownAt.",
       inputSchema: {
         type: "object",
         required: ["factId"],
         properties: { factId: { type: "string" } },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, context, knownAt) => {
         if (typeof args.factId !== "string" || args.factId.trim().length === 0) {
-          return jsonErr("invalid_args", "factId must be a non-empty string");
+          return { result: jsonErr("invalid_args", "factId must be a non-empty string") };
         }
-        const knownAt = resolveContextKnownAt(context);
-        const raw = registry.get(args.factId);
-        if (!raw) {
-          return jsonErr("unknown_fact", `Fact '${args.factId}' not found`);
+        const record = registry.getForSession(context.sessionId, args.factId);
+        if (!record) {
+          return {
+            result: jsonErr("unknown_fact", `Fact '${args.factId}' does not exist or is not visible in this session`),
+          };
         }
-        if (raw.sessionId !== context.sessionId) {
-          return jsonErr("cross_session_fact", `Fact '${args.factId}' does not belong to this session`);
+        if (record.knownAt === null || record.knownAt > knownAt) {
+          return {
+            result: jsonErr("future_fact", `Fact '${args.factId}' is not visible at current turn knownAt`),
+          };
         }
-        const chain = registry.getLineageChain(args.factId, context.sessionId);
-        emitAudit(context, "lineage", knownAt, []);
-        return jsonOk({ lineage: chain });
+        const chain = registry.getLineageChain(args.factId, context.sessionId, { knownAt });
+        if (!chain) {
+          return {
+            result: jsonErr("unknown_fact", `Fact '${args.factId}' does not exist or is not visible in this session`),
+          };
+        }
+        return { result: jsonOk({ lineage: chain }) };
       },
-    },
+    }),
 
-    // 11. draft_get
-    {
+    // 11. draft_get (strict <= knownAt visibility on createdAt/updatedAt/versions)
+    makeBusinessTool({
       name: "draft_get",
-      description: "Read a screenshot import draft without mutating any state.",
+      description: "Read a screenshot import draft visible at the session knownAt without mutating any state.",
       inputSchema: {
         type: "object",
         required: ["draftId"],
         properties: { draftId: { type: "string" } },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, _context, knownAt) => {
         if (typeof args.draftId !== "string" || args.draftId.trim().length === 0) {
-          return jsonErr("invalid_args", "draftId must be a non-empty string");
+          return { result: jsonErr("invalid_args", "draftId must be a non-empty string") };
         }
-        const knownAt = resolveContextKnownAt(context);
-        const draft = options.draftStore?.getDraft(args.draftId);
+        const rawDraft = options.draftStore?.getDraft(args.draftId, knownAt);
+        const draft = resolveDraftAtKnownAt(rawDraft, knownAt);
         if (!draft) {
-          return jsonErr("draft_not_found", `Draft '${args.draftId}' not found`);
+          return { result: jsonErr("not_found", `Draft '${args.draftId}' not found`) };
         }
-        emitAudit(context, "draft_get", knownAt, []);
-        return jsonOk({ draft });
+        return { result: jsonOk({ knownAt, draft }) };
       },
-    },
+    }),
 
-    // 12. draft_propose_patch (validates preconditions ONLY; never writes to DB or mutates draft)
-    {
+    // 12. draft_propose_patch (validates <= knownAt visibility & preconditions ONLY; never writes)
+    makeBusinessTool({
       name: "draft_propose_patch",
       description:
-        "Validate preconditions and propose a targeted patch for a screenshot draft line. Never writes to the ledger or mutates the draft.",
+        "Validate preconditions and propose a targeted patch for a screenshot draft line visible at knownAt. Never writes to the ledger or mutates the draft.",
       inputSchema: {
         type: "object",
         required: ["draftId", "lineNo", "field", "expectedOldValue", "proposedNewValue"],
@@ -1091,79 +1347,81 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, _context, knownAt) => {
         if (
           typeof args.draftId !== "string" ||
           typeof args.lineNo !== "number" ||
           !Number.isSafeInteger(args.lineNo) ||
           typeof args.field !== "string"
         ) {
-          return jsonErr("invalid_args", "draftId, integer lineNo, and field are required");
+          return { result: jsonErr("invalid_args", "draftId, integer lineNo, and field are required") };
         }
         if (!PATCHABLE_DRAFT_FIELDS.has(args.field as keyof DraftLineItem)) {
-          return jsonErr("invalid_field", `Field '${args.field}' cannot be patched`);
+          return { result: jsonErr("invalid_field", `Field '${args.field}' cannot be patched`) };
         }
         const expectedOldValue =
           args.expectedOldValue === null || typeof args.expectedOldValue === "string" ? args.expectedOldValue : undefined;
         const proposedNewValue =
           args.proposedNewValue === null || typeof args.proposedNewValue === "string" ? args.proposedNewValue : undefined;
         if (expectedOldValue === undefined || proposedNewValue === undefined) {
-          return jsonErr("invalid_args", "expectedOldValue and proposedNewValue must be string or null");
+          return { result: jsonErr("invalid_args", "expectedOldValue and proposedNewValue must be string or null") };
         }
 
-        const draft = options.draftStore?.getDraft(args.draftId);
+        const rawDraft = options.draftStore?.getDraft(args.draftId, knownAt);
+        const draft = resolveDraftAtKnownAt(rawDraft, knownAt);
         if (!draft) {
-          return jsonErr("draft_not_found", `Draft '${args.draftId}' not found`);
+          return { result: jsonErr("not_found", `Draft '${args.draftId}' not found`) };
         }
         if (draft.status !== "editing") {
-          return jsonErr("draft_not_editable", `Draft '${args.draftId}' is in status '${draft.status}'`);
+          return { result: jsonErr("draft_not_editable", `Draft '${args.draftId}' is in status '${draft.status}'`) };
         }
         const line = draft.lines.find((l) => l.lineNo === args.lineNo);
         if (!line) {
-          return jsonErr("line_not_found", `Line ${args.lineNo} not found in draft '${args.draftId}'`);
+          return { result: jsonErr("line_not_found", `Line ${args.lineNo} not found in draft '${args.draftId}'`) };
         }
 
         const fieldKey = args.field as keyof DraftLineItem;
         const currentValue = (line[fieldKey] ?? null) as string | null;
         if (currentValue !== expectedOldValue) {
-          return jsonErr("precondition_failed", "Draft field value has changed since last observed", {
-            draftId: args.draftId,
-            lineNo: args.lineNo,
-            field: args.field,
-            expectedOldValue,
-            actualCurrentValue: currentValue,
-          });
+          return {
+            result: jsonErr("precondition_failed", "Draft field value has changed since last observed", {
+              draftId: args.draftId,
+              lineNo: args.lineNo,
+              field: args.field,
+              expectedOldValue,
+              actualCurrentValue: currentValue,
+            }),
+          };
         }
         if (currentValue === proposedNewValue) {
-          return jsonErr("no_op_patch", "proposedNewValue is identical to currentValue");
+          return { result: jsonErr("no_op_patch", "proposedNewValue is identical to currentValue") };
         }
 
-        const knownAt = resolveContextKnownAt(context);
-        emitAudit(context, "draft_propose_patch", knownAt, []);
-        return jsonOk({
-          status: "proposed",
-          persisted: false,
-          preconditionsMet: true,
-          patchId: `patch_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
-          patch: {
-            draftId: args.draftId,
-            lineNo: args.lineNo,
-            field: args.field,
-            expectedOldValue,
-            proposedNewValue,
-            nextLineStatus: "pending",
-            ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
-          },
-        });
+        return {
+          result: jsonOk({
+            status: "proposed",
+            persisted: false,
+            preconditionsMet: true,
+            patchId: `patch_${randomUUID().replaceAll("-", "").slice(0, 12)}`,
+            patch: {
+              draftId: args.draftId,
+              lineNo: args.lineNo,
+              field: args.field,
+              expectedOldValue,
+              proposedNewValue,
+              nextLineStatus: "pending",
+              ...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+            },
+          }),
+        };
       },
-    },
+    }),
 
     // 13. metrics_get (§8-I)
-    {
+    makeBusinessTool({
       name: "metrics_get",
       description:
-        "Compute deterministic Decimal financial metrics (P/E, earnings growth, PEG, Net Debt / EBITDA) with explicit formulas, input factIds, and missing-field reporting.",
+        "Compute deterministic financial metrics (P/E, earnings growth, PEG, Net Debt / EBITDA) at knownAt with strict currency/unit/period validation and provenance factIds.",
       inputSchema: {
         type: "object",
         required: ["instrumentId"],
@@ -1173,22 +1431,29 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, context, knownAt) => {
         if (typeof args.instrumentId !== "number" || !Number.isSafeInteger(args.instrumentId)) {
-          return jsonErr("invalid_args", "instrumentId must be an integer");
+          return { result: jsonErr("invalid_args", "instrumentId must be an integer") };
         }
-        const knownAt = resolveContextKnownAt(context);
         const asOf = parseOptionalInstant(args.asOf, "asOf");
-        const result = computeInstrumentMetrics({
-          db,
-          instrumentId: args.instrumentId,
-          sessionId: context.sessionId,
-          toolCallId: context.toolCallId,
-          knownAt,
-          ...(asOf !== null ? { asOf } : {}),
-          registry,
-        });
+        let result: ReturnType<typeof computeInstrumentMetrics>;
+        try {
+          result = computeInstrumentMetrics({
+            db,
+            instrumentId: args.instrumentId,
+            sessionId: context.sessionId,
+            toolCallId: context.toolCallId,
+            knownAt,
+            ...(asOf !== null ? { asOf } : {}),
+            registry,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (message.includes("not found")) {
+            return { result: jsonErr("not_found", message) };
+          }
+          throw err;
+        }
 
         const producedFactIds: string[] = [];
         if (result.priceFact) producedFactIds.push(result.priceFact.factId);
@@ -1197,40 +1462,54 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           if (m.status === "ok") producedFactIds.push(m.factId);
         }
 
-        emitAudit(context, "metrics_get", knownAt, producedFactIds);
-        return jsonOk(result);
+        return { factIds: producedFactIds, result: jsonOk(result) };
       },
-    },
+    }),
 
     // 14. calc (§8-I)
-    {
+    makeBusinessTool({
       name: "calc",
       description:
-        "Safely evaluate an arithmetic expression (+ - * / parentheses) referencing current-session factIds using exact Decimal arithmetic.",
+        "Safely evaluate an exact rational arithmetic expression (+ - * / parentheses) referencing current-session factIds, allowlisted dimensionless literals (0, 1, 2, 100), and optional declared method:// constants.",
       inputSchema: {
         type: "object",
         required: ["expression", "factIds"],
         properties: {
           expression: { type: "string" },
           factIds: { type: "array", items: { type: "string" } },
+          constants: { type: "object", additionalProperties: { type: "string" } },
           unit: { type: "string" },
           displayPrecision: { type: "integer" },
           label: { type: "string" },
         },
         additionalProperties: false,
       },
-      annotations: READ_ONLY_ANNOTATIONS,
-      handler: (args, context) => {
+      handler: (args, context, knownAt) => {
         if (typeof args.expression !== "string") {
-          return jsonErr("invalid_args", "expression must be a string");
+          return { result: jsonErr("invalid_args", "expression must be a string") };
         }
         if (!Array.isArray(args.factIds) || !args.factIds.every((id) => typeof id === "string")) {
-          return jsonErr("invalid_args", "factIds must be an array of strings");
+          return { result: jsonErr("invalid_args", "factIds must be an array of strings") };
         }
-        const knownAt = resolveContextKnownAt(context);
+        let constants: Record<string, string> | undefined;
+        if (args.constants !== undefined) {
+          if (typeof args.constants !== "object" || args.constants === null || Array.isArray(args.constants)) {
+            return { result: jsonErr("invalid_args", "constants must be a string-to-URI map") };
+          }
+          constants = {};
+          for (const [k, v] of Object.entries(args.constants as Record<string, unknown>)) {
+            if (typeof v !== "string") {
+              return { result: jsonErr("invalid_args", `constants['${k}'] must be a method:// URI string`) };
+            }
+            constants[k] = v;
+          }
+        }
+
         const output = evaluateSafeCalc({
           expression: args.expression,
           factIds: args.factIds,
+          ...(constants !== undefined ? { constants } : {}),
+          ...(options.declaredMethodConstants !== undefined ? { declaredMethodConstants: options.declaredMethodConstants } : {}),
           sessionId: context.sessionId,
           toolCallId: context.toolCallId,
           knownAt,
@@ -1240,17 +1519,20 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           ...(typeof args.label === "string" ? { label: args.label } : {}),
         });
 
-        emitAudit(context, "calc", knownAt, [output.fact.factId]);
-        return jsonOk({
-          factId: output.fact.factId,
-          value: output.value,
-          unit: output.unit,
-          precision: output.precision,
-          expression: output.expression,
-          lineage: output.fact.lineage,
-        });
+        return {
+          factIds: [output.fact.factId],
+          result: jsonOk({
+            factId: output.fact.factId,
+            value: output.value,
+            unit: output.unit,
+            precision: output.precision,
+            expression: output.expression,
+            constants: output.constants,
+            lineage: output.fact.lineage,
+          }),
+        };
       },
-    },
+    }),
   ];
 
   return { tools, registry };
@@ -1273,6 +1555,7 @@ export type StartReadOnlyMcpRuntimeOptions = {
   readonly defaultDisplayCurrency?: Currency;
   readonly reportStore?: ReadOnlyReportStore;
   readonly draftStore?: ReadOnlyDraftStore;
+  readonly declaredMethodConstants?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[];
   readonly mcpOptions?: Pick<McpServerOptions, "defaultSessionTtlMs">;
   readonly includeHealthTool?: boolean;
 };
@@ -1293,16 +1576,19 @@ export async function startReadOnlyMcpRuntime(options: StartReadOnlyMcpRuntimeOp
     registry,
     ...(options.reportStore !== undefined ? { reportStore: options.reportStore } : {}),
     ...(options.draftStore !== undefined ? { draftStore: options.draftStore } : {}),
+    ...(options.declaredMethodConstants !== undefined ? { declaredMethodConstants: options.declaredMethodConstants } : {}),
     ...(options.defaultDayTz !== undefined ? { defaultDayTz: options.defaultDayTz } : {}),
     ...(options.defaultDisplayCurrency !== undefined ? { defaultDisplayCurrency: options.defaultDisplayCurrency } : {}),
     onToolCall: (event) => {
-      if (coordinator && coordinator.getCurrentKnownAt(event.sessionId) !== null) {
+      if (coordinator) {
         coordinator.recordToolCall({
           sessionId: event.sessionId,
           toolCallId: event.toolCallId,
           toolName: event.toolName,
-          ...(event.knownAt !== null ? { knownAt: event.knownAt } : {}),
+          knownAt: event.knownAt,
           factIds: event.factIds,
+          isError: event.isError,
+          ...(event.errorCode !== undefined ? { errorCode: event.errorCode } : {}),
         });
       }
     },

@@ -11,11 +11,18 @@ import {
   AdapterLockdownGuard,
   buildAdapterLaunchConfig,
   buildSanitizedChildEnv,
+  createSanitizedProviderProbe,
   DEFAULT_CHILD_ENV_ALLOWLIST,
   detectLocalProviders,
+  intersectReadOnlyAllowedTools,
   isExactSemver,
   LOCKED_ADAPTER_VERSIONS,
+  LockedAcpSession,
+  LockedAcpSessionViolationError,
+  READONLY_MCP_TOOL_NAMES,
   type RuntimeToolOrPermissionRequest,
+  SAFE_FALLBACK_PATH,
+  sanitizePathEnv,
   verifyLockedAdapterVersion,
 } from "../src/index.js";
 
@@ -337,5 +344,190 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
       body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
     });
     expect(afterRevoke.status).toBe(401);
+  });
+
+  // P4-a scope note: covers isolated ACP child process lockdown, JSON-RPC framing, env sanitization,
+  // and C1 probe classification; real upstream provider E2E is scheduled for P6/P7.
+  it("enforces strict own-property env sanitization, PATH fallback, read-only tool intersection, and C1 probe_error classification", async () => {
+    // 1. Prototype-inherited keys are ignored; empty strings are stripped; non-allowlisted keys are rejected.
+    const proto = { HOME: "/evil/proto-home", PATH: "/usr/bin:/bin", LANG: "en_US.UTF-8" };
+    const inheritedEnv = Object.create(proto) as Record<string, string | undefined>;
+    inheritedEnv.PATH = "/usr/bin:/bin";
+    inheritedEnv.HOME = "";
+    inheritedEnv.TMPDIR = "   ";
+
+    const sanitizedInherited = buildSanitizedChildEnv(inheritedEnv);
+    expect(sanitizedInherited).toEqual({ PATH: "/usr/bin:/bin" });
+    expect(sanitizedInherited.HOME).toBeUndefined();
+    expect(sanitizedInherited.LANG).toBeUndefined();
+    expect(sanitizedInherited.TMPDIR).toBeUndefined();
+
+    // Non-allowlisted custom key cannot be injected via allowlist.
+    expect(() =>
+      buildSanitizedChildEnv({ PATH: "/usr/bin:/bin", CUSTOM_VAR: "1" }, { allowlist: ["PATH", "CUSTOM_VAR"] }),
+    ).toThrow(/not in the strict child env allowlist/i);
+
+    // 2. PATH sanitization rejects ".", empty segments, relative segments, and non-canonical ".." paths.
+    for (const unsafePath of [
+      ".:/usr/bin:/bin",
+      "/usr/bin::/bin",
+      ":/usr/bin",
+      "/usr/bin:",
+      "relative/bin:/usr/bin",
+      "/usr/../bin:/bin",
+      "",
+    ]) {
+      expect(sanitizePathEnv(unsafePath)).toBe(SAFE_FALLBACK_PATH);
+      const envOut = buildSanitizedChildEnv({ PATH: unsafePath });
+      expect(envOut.PATH).toBe(SAFE_FALLBACK_PATH);
+    }
+    expect(sanitizePathEnv("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")).toBe(
+      "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+    );
+
+    // 3. Custom allowedMcpTools is strictly intersected with READONLY_MCP_TOOL_NAMES.
+    const intersected = intersectReadOnlyAllowedTools(["holdings_get", "Bash", "write_ledger", "exec", "metrics_get"]);
+    expect([...intersected].sort()).toEqual(["holdings_get", "metrics_get"]);
+    expect(READONLY_MCP_TOOL_NAMES).toContain("holdings_get");
+
+    const customGuard = new AdapterLockdownGuard({
+      provider: "claude",
+      allowedMcpTools: ["holdings_get", "Bash", "write_ledger"],
+    });
+    expect(customGuard.evaluateRuntimeRequest({ kind: "tool_call", toolName: "holdings_get" }).allowed).toBe(true);
+    expect(customGuard.evaluateRuntimeRequest({ kind: "tool_call", toolName: "Bash" }).allowed).toBe(false);
+    expect(customGuard.evaluateRuntimeRequest({ kind: "tool_call", toolName: "bash" }).allowed).toBe(false);
+    expect(customGuard.evaluateRuntimeRequest({ kind: "tool_call", toolName: "write_ledger" }).allowed).toBe(false);
+
+    // 4. C1 probe explicitly passes sanitized env to execFile and classifies timeout/error as probe_error.
+    const observedEnvs: Array<Record<string, string> | undefined> = [];
+    const fakeExecFile = async (
+      file: string,
+      _args: readonly string[],
+      options: { timeout: number; env: Record<string, string> },
+    ) => {
+      observedEnvs.push(options.env);
+      if (file === "claude") {
+        return { stdout: "authenticated", stderr: "" };
+      }
+      if (file === "codex") {
+        const err = Object.assign(new Error("Command timed out"), { code: "ETIMEDOUT", killed: true });
+        throw err;
+      }
+      const err = Object.assign(new Error("spawn copilot ENOENT"), { code: "ENOENT" });
+      throw err;
+    };
+
+    const probe = createSanitizedProviderProbe(
+      {
+        PATH: "/usr/bin:/bin",
+        HOME: "/Users/test",
+        ANTHROPIC_API_KEY: "sk-ant-must-not-reach-c1-probe",
+        GITHUB_TOKEN: "ghp_must-not-reach-c1-probe",
+      },
+      fakeExecFile,
+    );
+
+    const detected = await detectLocalProviders({ probe });
+    expect(observedEnvs.length).toBeGreaterThanOrEqual(3);
+    for (const env of observedEnvs) {
+      expect(env?.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(env?.GITHUB_TOKEN).toBeUndefined();
+      expect(env?.PATH).toBe("/usr/bin:/bin");
+    }
+    expect(detected.map((d) => [d.provider, d.statusCode, d.statusLabel])).toEqual([
+      ["claude", "logged_in", "已登录"],
+      ["codex", "probe_error", "探测异常"],
+      ["copilot", "not_installed", "未安装"],
+    ]);
+  });
+
+  it("runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies initialize payload, env isolation, and deny+SIGKILL on rogue requests", async () => {
+    const poisonedEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      HOME: "/Users/acp-sanitized",
+      LANG: "en_US.UTF-8",
+      ANTHROPIC_API_KEY: "sk-ant-acp-secret-canary",
+      OPENAI_API_KEY: "sk-openai-acp-secret-canary",
+      GITHUB_TOKEN: "ghp_acp_secret_canary",
+      SNAPTRADE_CONSUMER_KEY: "snap-acp-secret",
+    };
+
+    const makeConfig = (scenario: string) => {
+      const base = buildAdapterLaunchConfig({
+        provider: "claude",
+        mcpUrl: "http://127.0.0.1:45123/mcp",
+        sessionToken: "acp-ephemeral-token",
+        sourceEnv: poisonedEnv,
+        allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
+      });
+      return {
+        ...base,
+        executable: process.execPath,
+        args: [MOCK_AGENT_PATH, "--mode", "acp-rpc", "--scenario", scenario, "--tools", ""],
+      };
+    };
+
+    // 1. Compliant ACP session: verifies actual initialize payload, child env isolation, and allowlisted read-only call.
+    const okSession = LockedAcpSession.spawn(makeConfig("compliant"), {
+      allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
+    });
+    try {
+      const initResult = (await okSession.initialize()) as {
+        envKeys: string[];
+        receivedInitParams: { tools: string[]; mcpServers: Array<{ url: string; transport: string }> };
+      };
+      expect(initResult.receivedInitParams.tools).toEqual([]);
+      expect(initResult.receivedInitParams.mcpServers).toHaveLength(1);
+      expect(initResult.receivedInitParams.mcpServers[0]?.url).toBe("http://127.0.0.1:45123/mcp");
+      expect(initResult.envKeys).not.toContain("ANTHROPIC_API_KEY");
+      expect(initResult.envKeys).not.toContain("OPENAI_API_KEY");
+      expect(initResult.envKeys).not.toContain("GITHUB_TOKEN");
+      expect(initResult.envKeys).not.toContain("SNAPTRADE_CONSUMER_KEY");
+
+      const promptRes = (await okSession.sendRequest("session/prompt", { trigger: "allowed-readonly-tool" })) as {
+        ok: boolean;
+        toolPermission: { decision: string; allowed: boolean };
+      };
+      expect(promptRes.ok).toBe(true);
+      expect(promptRes.toolPermission).toEqual({ decision: "allow", allowed: true });
+    } finally {
+      await okSession.close();
+    }
+
+    // 2. Rogue initialize advertising Bash/Read -> SIGKILL immediately and throw LockedAcpSessionViolationError.
+    const badInitSession = LockedAcpSession.spawn(makeConfig("rogue-init-tools"));
+    await expect(badInitSession.initialize()).rejects.toThrow(LockedAcpSessionViolationError);
+    expect(badInitSession.isTerminated()).toBe(true);
+    const badInitExit = await badInitSession.waitForExit();
+    expect(badInitExit.signal).toBe("SIGKILL");
+
+    // 3. Rogue nested session/request_permission ("bash" + command) -> JSON-RPC deny + immediate SIGKILL + structured audit.
+    const nestedRogue = LockedAcpSession.spawn(makeConfig("compliant"), {
+      allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
+    });
+    await nestedRogue.initialize();
+    await expect(nestedRogue.sendRequest("session/prompt", { trigger: "rogue-nested-permission" })).rejects.toThrow(
+      LockedAcpSessionViolationError,
+    );
+    expect(nestedRogue.isTerminated()).toBe(true);
+    const nestedExit = await nestedRogue.waitForExit();
+    expect(nestedExit.signal).toBe("SIGKILL");
+    const nestedAudit = nestedRogue.getAuditEvents().find((e) => e.kind === "runtime_request_denied");
+    expect(nestedAudit).toBeDefined();
+    expect(nestedAudit?.details?.signal).toBe("SIGKILL");
+    expect(nestedAudit?.details?.offendingTools).toEqual(expect.arrayContaining(["bash"]));
+
+    // 4. Rogue case-variant / alias tools/call ("RUN_SHELL_COMMAND") -> JSON-RPC deny + immediate SIGKILL.
+    const aliasRogue = LockedAcpSession.spawn(makeConfig("compliant"), {
+      allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
+    });
+    await aliasRogue.initialize();
+    await expect(aliasRogue.sendRequest("session/prompt", { trigger: "rogue-tool-alias" })).rejects.toThrow(
+      LockedAcpSessionViolationError,
+    );
+    expect(aliasRogue.isTerminated()).toBe(true);
+    const aliasExit = await aliasRogue.waitForExit();
+    expect(aliasExit.signal).toBe("SIGKILL");
   });
 });

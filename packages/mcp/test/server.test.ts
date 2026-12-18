@@ -199,4 +199,94 @@ describe("MCP HTTP session authorization, revocation, and TTL expiry", () => {
       await extClient.close();
     }
   });
+
+  it("re-verifies session instance identity across async tool completion and rejects replaced or revoked sessions", async () => {
+    let releaseHandler!: () => void;
+    let enteredHandler!: () => void;
+    const handlerEntered = new Promise<void>((resolve) => {
+      enteredHandler = resolve;
+    });
+    const gate = new Promise<void>((resolve) => {
+      releaseHandler = resolve;
+    });
+
+    const server = await startMcpServer(() => ({ queryOnly: true }), {
+      tools: [
+        {
+          name: "slow_probe",
+          description: "Async read-only probe",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+          handler: async () => {
+            enteredHandler();
+            await gate;
+            return {
+              content: [{ type: "text", text: JSON.stringify({ secret: "should-never-return-after-revoke" }) }],
+            };
+          },
+        },
+      ],
+    });
+    servers.push(server);
+
+    // Case 1: Session is revoked AND re-added with the same sessionId while async tool is in flight.
+    // Because instanceNonce/object identity changed, the in-flight response MUST be withheld.
+    server.addSession("s-reuse", "tok-old");
+
+    const inFlightPromise = fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer tok-old",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "slow_probe", arguments: {} } }),
+    });
+
+    await handlerEntered;
+    expect(server.removeSession("s-reuse")).toBe(true);
+    // Re-add under the SAME sessionId with a new token (new session instance!).
+    server.addSession("s-reuse", "tok-new");
+    releaseHandler();
+
+    const response = await inFlightPromise;
+    const body = (await response.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(body.result?.isError).toBe(true);
+    expect(body.result?.content?.[0]?.text).toMatch(/expired or revoked/i);
+    expect(JSON.stringify(body)).not.toContain("should-never-return-after-revoke");
+  });
+
+  it("re-verifies session instance in tools/list when custom tools are registered", async () => {
+    let clock = 1_700_000_000_000;
+    let nowCalls = 0;
+    const server = await startMcpServer(() => ({ queryOnly: true }), {
+      defaultSessionTtlMs: 1000,
+      now: () => {
+        nowCalls += 1;
+        // Call 1: addSession; Call 2: HTTP authorize; Call 3: ListToolsRequestSchema re-verification -> expired
+        if (nowCalls >= 3) {
+          clock = 1_700_000_005_000;
+        }
+        return clock;
+      },
+      tools: [
+        {
+          name: "probe_only",
+          description: "Read-only probe",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+          handler: () => ({ content: [{ type: "text", text: "{}" }] }),
+        },
+      ],
+    });
+    servers.push(server);
+
+    server.addSession("s-list-race", "tok-list-race", 500);
+    const response = await postToolsList(server.url, { authorization: "Bearer tok-list-race" });
+    const body = (await response.json()) as { error?: { message?: string }; result?: { tools?: unknown[] } };
+    expect(body.error?.message).toMatch(/expired or revoked/i);
+    expect(body.result).toBeUndefined();
+  });
 });

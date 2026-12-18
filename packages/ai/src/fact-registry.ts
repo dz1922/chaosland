@@ -1,13 +1,33 @@
 import type { Decimal, Instant } from "@chaosland/kernel";
 
+export const MAX_LINEAGE_DEPTH = 32;
+
 export type FactKind = "holding" | "change" | "price" | "fundamental" | "capture" | "metric" | "derived" | "health";
+
+export type FactDimension =
+  | { readonly kind: "currency"; readonly currency: string }
+  | { readonly kind: "shares" }
+  | { readonly kind: "percent" }
+  | { readonly kind: "ratio" }
+  | { readonly kind: "count" }
+  | { readonly kind: "method_threshold" }
+  | { readonly kind: "other"; readonly unit: string };
+
+export type DerivedConstantRef = {
+  readonly name: string;
+  readonly value: Decimal;
+  readonly uri?: string;
+};
 
 export type FactLineage = {
   readonly kind: FactKind;
   readonly sourceTable?: string;
-  readonly sourceIds?: Readonly<Record<string, string | number | null>>;
+  readonly sourceIds?: Readonly<Record<string, string | number | null | readonly (string | number)[]>>;
+  readonly holdingIds?: readonly string[];
+  readonly captureIds?: readonly number[];
   readonly formula?: string;
   readonly inputFactIds?: readonly string[];
+  readonly constants?: readonly DerivedConstantRef[];
   readonly note?: string;
 };
 
@@ -15,6 +35,7 @@ export type FactRecord = {
   readonly factId: string;
   readonly value: Decimal;
   readonly unit: string;
+  readonly dimension: FactDimension;
   readonly precision: number;
   readonly sessionId: string;
   readonly toolCallId: string;
@@ -25,14 +46,16 @@ export type FactRecord = {
   readonly lineage: FactLineage;
 };
 
-export type RegisterFactInput = Omit<FactRecord, "factId"> & {
+export type RegisterFactInput = Omit<FactRecord, "factId" | "dimension"> & {
   readonly factId?: string;
+  readonly dimension?: FactDimension;
 };
 
 export type FactLineageNode = {
   readonly factId: string;
   readonly value: Decimal;
   readonly unit: string;
+  readonly dimension: FactDimension;
   readonly precision: number;
   readonly sessionId: string;
   readonly toolCallId: string;
@@ -45,6 +68,32 @@ export type FactLineageNode = {
 };
 
 const VALID_FACT_ID = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const CURRENCY_UNIT_RE = /^([A-Z]{3})(?:_(?:K|M|MM|B|BN|T|TN|THOUSAND|MILLION|BILLION|TRILLION|PER_SHARE)|\/share)?$/;
+
+export function inferDimensionFromUnit(unit: string): FactDimension {
+  const trimmed = unit.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower === "shares" || lower === "share" || trimmed === "股") {
+    return { kind: "shares" };
+  }
+  if (lower === "percent" || trimmed === "%" || lower === "pct") {
+    return { kind: "percent" };
+  }
+  if (lower === "ratio" || lower === "multiple" || lower === "decimal") {
+    return { kind: "ratio" };
+  }
+  if (lower === "count") {
+    return { kind: "count" };
+  }
+  if (lower === "method_threshold") {
+    return { kind: "method_threshold" };
+  }
+  const ccyMatch = CURRENCY_UNIT_RE.exec(trimmed);
+  if (ccyMatch?.[1]) {
+    return { kind: "currency", currency: ccyMatch[1] };
+  }
+  return { kind: "other", unit: trimmed };
+}
 
 function sanitizeSessionSlug(sessionId: string): string {
   const cleaned = sessionId
@@ -81,6 +130,7 @@ export class SessionFactRegistry {
       factId,
       value: input.value,
       unit: input.unit,
+      dimension: input.dimension ?? inferDimensionFromUnit(input.unit),
       precision: input.precision,
       sessionId: input.sessionId,
       toolCallId: input.toolCallId,
@@ -102,9 +152,12 @@ export class SessionFactRegistry {
     return this.byId.get(factId);
   }
 
-  getForSession(sessionId: string, factId: string): FactRecord | undefined {
+  getForSession(sessionId: string, factId: string, knownAt?: Instant | null): FactRecord | undefined {
     const record = this.byId.get(factId);
     if (!record || record.sessionId !== sessionId) return undefined;
+    if (knownAt !== undefined && knownAt !== null) {
+      if (record.knownAt === null || record.knownAt > knownAt) return undefined;
+    }
     return record;
   }
 
@@ -112,10 +165,25 @@ export class SessionFactRegistry {
     return [...(this.bySession.get(sessionId) ?? [])];
   }
 
-  getLineageChain(factId: string, sessionId?: string): FactLineageNode | undefined {
+  getDerivationDepth(factId: string, sessionId?: string, maxDepth = MAX_LINEAGE_DEPTH): number {
     const root = sessionId !== undefined ? this.getForSession(sessionId, factId) : this.get(factId);
+    if (!root) return 0;
+    return this.computeDepth(root, sessionId, new Set<string>(), 0, maxDepth);
+  }
+
+  getLineageChain(
+    factId: string,
+    sessionId?: string,
+    options?: { readonly knownAt?: Instant | null; readonly maxDepth?: number },
+  ): FactLineageNode | undefined {
+    const knownAt = options?.knownAt;
+    const maxDepth = Math.min(options?.maxDepth ?? MAX_LINEAGE_DEPTH, MAX_LINEAGE_DEPTH);
+    const root = sessionId !== undefined ? this.getForSession(sessionId, factId, knownAt) : this.get(factId);
     if (!root) return undefined;
-    return this.buildLineageNode(root, sessionId, new Set<string>());
+    if (knownAt !== undefined && knownAt !== null && (root.knownAt === null || root.knownAt > knownAt)) {
+      return undefined;
+    }
+    return this.buildLineageNode(root, sessionId, knownAt, new Set<string>(), 0, maxDepth);
   }
 
   clearSession(sessionId: string): void {
@@ -128,16 +196,52 @@ export class SessionFactRegistry {
     this.sessionCounters.delete(sessionId);
   }
 
-  private buildLineageNode(record: FactRecord, sessionId: string | undefined, visited: Set<string>): FactLineageNode {
+  private computeDepth(
+    record: FactRecord,
+    sessionId: string | undefined,
+    visited: Set<string>,
+    depth: number,
+    maxDepth: number,
+  ): number {
+    if (depth > maxDepth) return depth;
+    const nextVisited = new Set(visited);
+    nextVisited.add(record.factId);
+    let deepest = depth;
+    for (const inputId of record.lineage.inputFactIds ?? []) {
+      if (nextVisited.has(inputId)) continue;
+      const inputRecord = sessionId !== undefined ? this.getForSession(sessionId, inputId) : this.get(inputId);
+      if (inputRecord) {
+        const childDepth = this.computeDepth(inputRecord, sessionId, nextVisited, depth + 1, maxDepth);
+        if (childDepth > deepest) deepest = childDepth;
+        if (deepest > maxDepth) return deepest;
+      }
+    }
+    return deepest;
+  }
+
+  private buildLineageNode(
+    record: FactRecord,
+    sessionId: string | undefined,
+    knownAt: Instant | null | undefined,
+    visited: Set<string>,
+    depth: number,
+    maxDepth: number,
+  ): FactLineageNode {
+    if (depth > maxDepth) {
+      throw new Error(`Lineage expansion exceeded maximum depth ${maxDepth}`);
+    }
     const nextVisited = new Set(visited);
     nextVisited.add(record.factId);
 
     const inputs: FactLineageNode[] = [];
     for (const inputId of record.lineage.inputFactIds ?? []) {
       if (nextVisited.has(inputId)) continue;
-      const inputRecord = sessionId !== undefined ? this.getForSession(sessionId, inputId) : this.get(inputId);
+      const inputRecord = sessionId !== undefined ? this.getForSession(sessionId, inputId, knownAt) : this.get(inputId);
       if (inputRecord) {
-        inputs.push(this.buildLineageNode(inputRecord, sessionId, nextVisited));
+        if (knownAt !== undefined && knownAt !== null && (inputRecord.knownAt === null || inputRecord.knownAt > knownAt)) {
+          continue;
+        }
+        inputs.push(this.buildLineageNode(inputRecord, sessionId, knownAt, nextVisited, depth + 1, maxDepth));
       }
     }
 
@@ -145,6 +249,7 @@ export class SessionFactRegistry {
       factId: record.factId,
       value: record.value,
       unit: record.unit,
+      dimension: record.dimension,
       precision: record.precision,
       sessionId: record.sessionId,
       toolCallId: record.toolCallId,
