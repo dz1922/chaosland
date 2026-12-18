@@ -3581,18 +3581,51 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
     }
   });
 
-  it("handles both silent RAISE(IGNORE) on setting write and SecretRedactor colliding with 'Overflow' marker without sealing succeeded", async () => {
-    for (const variant of ["raise-ignore", "redacted-overflow"] as const) {
+  it("handles RAISE(IGNORE) on setting write and SecretRedactor colliding with 'Overflow' or 'unpersisted' without sealing succeeded or leaking raw bytes", async () => {
+    const variants = [
+      { name: "raise-ignore", secret: null },
+      { name: "redacted-overflow", secret: "Overflow" },
+      { name: "redacted-setting-key", secret: "unpersisted" },
+    ] as const;
+    let secretAssertionsRan = 0;
+
+    for (const { name: variant, secret } of variants) {
       const dir = createTempDir();
       dirsToCleanup.push(dir);
-      const ledger = await openLedgerWriter(join(dir, `v10-round9-${variant}.db`));
+      const dbPath = join(dir, `v10-round9-${variant}.db`);
+      const ledger = await openLedgerWriter(dbPath);
       try {
         const redactor = new SecretRedactor();
-        if (variant === "redacted-overflow") {
-          redactor.register("Overflow");
+        if (secret !== null) {
+          redactor.register(secret);
         }
         const clock = createFakeClock("2026-03-27T02:00:00.000Z");
 
+        const assertNoSecretResidue = (needle: string): void => {
+          secretAssertionsRan += 1;
+          const allRuns = ledger.db.prepare("SELECT error_json FROM run").all() as Array<{
+            error_json: string | null;
+          }>;
+          for (const r of allRuns) {
+            expect(r.error_json ?? "").not.toContain(needle);
+          }
+          const allSettings = ledger.db.prepare("SELECT key, value FROM setting").all() as Array<{
+            key: string;
+            value: string;
+          }>;
+          for (const s of allSettings) {
+            expect(s.key).not.toContain(needle);
+            expect(s.value).not.toContain(needle);
+          }
+          const walPath = `${dbPath}-wal`;
+          if (existsSync(walPath)) {
+            expect(readFileSync(walPath).includes(Buffer.from(needle, "utf8"))).toBe(false);
+          }
+          ledger.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          expect(readFileSync(dbPath).includes(Buffer.from(needle, "utf8"))).toBe(false);
+        };
+
+        const hasSettingTrigger = variant !== "redacted-setting-key";
         const settingAction =
           variant === "raise-ignore" ? "SELECT RAISE(IGNORE);" : "SELECT RAISE(ABORT, 'simulated setting write failure');";
         ledger.db.exec(`
@@ -3602,12 +3635,16 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
           BEGIN
             SELECT RAISE(ABORT, 'simulated 48-source account insert failure');
           END;
-          CREATE TRIGGER block_setting_48_r9
+          ${
+            hasSettingTrigger
+              ? `CREATE TRIGGER block_setting_48_r9
           BEFORE INSERT ON setting
-          WHEN NEW.key LIKE 'sync.retry.unpersisted.run.%'
+          WHEN NEW.key LIKE 'sync.retry.%'
           BEGIN
             ${settingAction}
-          END;
+          END;`
+              : ""
+          }
         `);
 
         let round = 0;
@@ -3679,14 +3716,23 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
         const att1Row = ledger.db.prepare("SELECT error_json FROM run WHERE id = ?").get(att1.runId) as {
           readonly error_json: string;
         };
-        if (variant === "raise-ignore") {
-          expect(att1Row.error_json).toContain("retryOverflow=y;");
-        } else {
+        if (variant === "redacted-overflow") {
           expect(att1Row.error_json).not.toContain("Overflow");
           expect(att1Row.error_json).toContain("[redacted]");
+        } else {
+          expect(att1Row.error_json).toContain("retryOverflow=y;");
+        }
+        if (variant === "redacted-setting-key") {
+          const retrySettingCount = ledger.db
+            .prepare("SELECT COUNT(*) AS c FROM setting WHERE key LIKE 'sync.retry.unpersisted.run.%'")
+            .get() as { readonly c: number };
+          expect(retrySettingCount.c).toBe(0);
+        }
+        if (secret !== null) {
+          assertNoSecretResidue(secret);
         }
 
-        ledger.db.exec("DROP TRIGGER block_48_fail_r9; DROP TRIGGER block_setting_48_r9;");
+        ledger.db.exec("DROP TRIGGER block_48_fail_r9; DROP TRIGGER IF EXISTS block_setting_48_r9;");
 
         round = 2;
         const att2 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
@@ -3696,6 +3742,15 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
           readonly state: string;
         };
         expect(att2Row.state).toBe("failed");
+        if (variant === "redacted-setting-key") {
+          const retrySettingCount = ledger.db
+            .prepare("SELECT COUNT(*) AS c FROM setting WHERE key LIKE 'sync.retry.unpersisted.run.%'")
+            .get() as { readonly c: number };
+          expect(retrySettingCount.c).toBe(0);
+        }
+        if (secret !== null) {
+          assertNoSecretResidue(secret);
+        }
 
         round = 3;
         const att3 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
@@ -3705,30 +3760,20 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
           readonly state: string;
         };
         expect(att3Row.state).toBe("failed");
-
-        if (variant === "redact-overflow") {
-          const allRuns = ledger.db.prepare("SELECT error_json FROM run").all() as Array<{ error_json: string | null }>;
-          for (const r of allRuns) {
-            expect(r.error_json ?? "").not.toContain("Overflow");
-          }
-          const allSettings = ledger.db.prepare("SELECT key, value FROM setting").all() as Array<{
-            key: string;
-            value: string;
-          }>;
-          for (const s of allSettings) {
-            expect(s.key).not.toContain("Overflow");
-            expect(s.value).not.toContain("Overflow");
-          }
-          const walPath = `${ledger.dbPath}-wal`;
-          if (existsSync(walPath)) {
-            expect(readFileSync(walPath).includes(Buffer.from("Overflow", "utf8"))).toBe(false);
-          }
-          ledger.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-          expect(readFileSync(ledger.dbPath).includes(Buffer.from("Overflow", "utf8"))).toBe(false);
+        if (variant === "redacted-setting-key") {
+          const retrySettingCount = ledger.db
+            .prepare("SELECT COUNT(*) AS c FROM setting WHERE key LIKE 'sync.retry.unpersisted.run.%'")
+            .get() as { readonly c: number };
+          expect(retrySettingCount.c).toBe(0);
+        }
+        if (secret !== null) {
+          assertNoSecretResidue(secret);
         }
       } finally {
         ledger.close();
       }
     }
+
+    expect(secretAssertionsRan).toBe(6);
   });
 });
