@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
+import { DatabaseSync } from "node:sqlite";
 import { threadId as CURRENT_THREAD_ID } from "node:worker_threads";
 import { asUntrusted, type Currency, type Instant, instantFromDate, type SafeError } from "@chaosland/kernel";
 import {
@@ -164,59 +164,101 @@ const DEFAULT_MAX_BACKFILL_DAYS = 7;
 const MEMORY_DB_IDS = new WeakMap<DatabaseSync, number>();
 let nextMemoryDbId = 1;
 const THREAD_ACTIVE_RUNS = new Set<string>();
-const THREAD_SENTINEL_FILES = new Map<string, string>();
+const THREAD_RUN_LOCKS = new Map<string, { readonly db: DatabaseSync; readonly path: string }>();
 const RUN_SENTINEL_DIR = join(tmpdir(), "chaosland-sync-runs");
 
-function sentinelPathForRun(runKey: string, pid: number, tid: number): string {
+function lockPathForRun(runKey: string, pid: number, tid: number): string {
   const digest = createHash("sha256").update(runKey).digest("hex").slice(0, 24);
-  return join(RUN_SENTINEL_DIR, `p${pid}-t${tid}-${digest}.alive`);
+  return join(RUN_SENTINEL_DIR, `p${pid}-t${tid}-${digest}.lock`);
 }
 
-function registerActiveRun(runKey: string, pid: number, tid: number): void {
-  THREAD_ACTIVE_RUNS.add(runKey);
-  if (pid !== process.pid) return;
-  try {
-    mkdirSync(RUN_SENTINEL_DIR, { recursive: true, mode: 0o700 });
-    const filePath = sentinelPathForRun(runKey, pid, tid);
-    writeFileSync(filePath, "", { mode: 0o600 });
-    THREAD_SENTINEL_FILES.set(runKey, filePath);
-  } catch {
-    // Best-effort sentinel for cross-worker liveness; same-thread registry still applies.
-  }
-}
-
-function deregisterActiveRun(runKey: string): void {
-  THREAD_ACTIVE_RUNS.delete(runKey);
-  const filePath = THREAD_SENTINEL_FILES.get(runKey);
-  if (filePath !== undefined) {
-    THREAD_SENTINEL_FILES.delete(runKey);
+function removeLockFiles(lockPath: string): void {
+  for (const suffix of ["", "-journal", "-wal", "-shm"]) {
     try {
-      rmSync(filePath, { force: true });
+      rmSync(`${lockPath}${suffix}`, { force: true });
     } catch {
       // Ignore cleanup errors.
     }
   }
 }
 
-function hasLiveRunSentinel(runKey: string, pid: number, tid: number): boolean {
+function registerActiveRun(runKey: string, pid: number, tid: number): void {
+  THREAD_ACTIVE_RUNS.add(runKey);
+  if (pid !== process.pid || THREAD_RUN_LOCKS.has(runKey)) return;
   try {
-    return existsSync(sentinelPathForRun(runKey, pid, tid));
+    mkdirSync(RUN_SENTINEL_DIR, { recursive: true, mode: 0o700 });
+    const filePath = lockPathForRun(runKey, pid, tid);
+    const lockDb = new DatabaseSync(filePath);
+    try {
+      chmodSync(filePath, 0o600);
+    } catch {
+      // Ignore chmod error on platforms without POSIX mode support.
+    }
+    // Hold an exclusive SQLite lock for the entire lifetime of this run.
+    // SQLite's in-process unix VFS tracks locks per connection even within the same OS PID,
+    // and Node.js automatically closes all native DatabaseSync handles when a worker_threads
+    // Worker exits or is abruptly terminated via worker.terminate() — regardless of module load order.
+    lockDb.exec(
+      "PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY); INSERT OR REPLACE INTO run_lock (id) VALUES (1);",
+    );
+    THREAD_RUN_LOCKS.set(runKey, { db: lockDb, path: filePath });
+  } catch {
+    // Best-effort lock for cross-worker liveness; same-thread registry still applies.
+  }
+}
+
+function deregisterActiveRun(runKey: string): void {
+  THREAD_ACTIVE_RUNS.delete(runKey);
+  const entry = THREAD_RUN_LOCKS.get(runKey);
+  if (entry !== undefined) {
+    THREAD_RUN_LOCKS.delete(runKey);
+    try {
+      entry.db.close();
+    } catch {
+      // Ignore close errors.
+    }
+    removeLockFiles(entry.path);
+  }
+}
+
+function hasLiveRunLock(runKey: string, pid: number, tid: number): boolean {
+  const filePath = lockPathForRun(runKey, pid, tid);
+  try {
+    if (!existsSync(filePath)) return false;
+    const probe = new DatabaseSync(filePath);
+    let acquired = false;
+    try {
+      probe.exec("PRAGMA busy_timeout = 5; BEGIN IMMEDIATE;");
+      acquired = true;
+      probe.exec("ROLLBACK;");
+    } catch {
+      // SQLITE_BUSY / locked => owning worker thread still holds EXCLUSIVE lock -> alive!
+      return true;
+    } finally {
+      try {
+        probe.close();
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    if (acquired) {
+      // Owning thread is dead (its DatabaseSync handle was closed on exit/terminate); clean up orphaned lock file.
+      removeLockFiles(filePath);
+      return false;
+    }
+    return false;
   } catch {
     return false;
   }
 }
 
-function cleanupSentinelsForThread(pid: number, tid: number): void {
+function cleanupLocksForThread(pid: number, tid: number): void {
   const prefix = `p${pid}-t${tid}-`;
   try {
     if (!existsSync(RUN_SENTINEL_DIR)) return;
     for (const entry of readdirSync(RUN_SENTINEL_DIR)) {
-      if (entry.startsWith(prefix) && entry.endsWith(".alive")) {
-        try {
-          rmSync(join(RUN_SENTINEL_DIR, entry), { force: true });
-        } catch {
-          // Ignore individual unlink failures.
-        }
+      if (entry.startsWith(prefix) && entry.endsWith(".lock")) {
+        removeLockFiles(join(RUN_SENTINEL_DIR, entry));
       }
     }
   } catch {
@@ -224,25 +266,26 @@ function cleanupSentinelsForThread(pid: number, tid: number): void {
   }
 }
 
-// Track child worker_threads spawned by this thread so abrupt `worker.terminate()` immediately clears their sentinels.
+// Proactive cleanup when child workers spawned after module load exit or are terminated.
 process.on("worker", (worker: { readonly threadId: number; once: (event: "exit", cb: () => void) => void }) => {
   const childTid = worker.threadId;
   if (Number.isInteger(childTid) && childTid > 0) {
     worker.once("exit", () => {
-      cleanupSentinelsForThread(process.pid, childTid);
+      cleanupLocksForThread(process.pid, childTid);
     });
   }
 });
 
 process.once("exit", () => {
-  for (const filePath of THREAD_SENTINEL_FILES.values()) {
+  for (const entry of THREAD_RUN_LOCKS.values()) {
     try {
-      rmSync(filePath, { force: true });
+      entry.db.close();
     } catch {
-      // Ignore exit cleanup errors.
+      // Ignore exit close errors.
     }
+    removeLockFiles(entry.path);
   }
-  THREAD_SENTINEL_FILES.clear();
+  THREAD_RUN_LOCKS.clear();
 });
 
 function resolveDatabaseIdentity(db: DatabaseSync): string {
@@ -309,46 +352,117 @@ function parseRunOwner(raw: string | null): {
   return { pid: null, threadId: null, bootId: raw };
 }
 
+const MAX_RETRY_CAUSE_MESSAGE_CHARS = 420;
+
 function hashExternalAccountKey(connectorId: number, externalKey: string): string {
-  // Encode 64 bits of SHA-256 as dot-grouped lowercase letters [a-p] (zero digits, zero long token runs)
+  // Encode 32 bits of SHA-256 as dot-grouped lowercase letters [a-p] (9 chars, zero digits, zero long token runs)
   // so generic account-number / secret-token sanitizers never corrupt the non-PII retry fingerprint.
   const digest = createHash("sha256").update(`${connectorId}\0${externalKey}`).digest();
   let chars = "";
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const byte = digest[i] ?? 0;
     chars += String.fromCharCode(97 + ((byte >> 4) & 0x0f));
     chars += String.fromCharCode(97 + (byte & 0x0f));
   }
-  return `${chars.slice(0, 4)}.${chars.slice(4, 8)}.${chars.slice(8, 12)}.${chars.slice(12, 16)}`;
+  return `${chars.slice(0, 4)}.${chars.slice(4, 8)}`;
+}
+
+interface UnpersistedSourceRetryRecord {
+  readonly totalCount: number;
+  readonly hashes: ReadonlySet<string>;
 }
 
 function encodeRetryFailureCause(
   failedSourceIds: ReadonlySet<number>,
-  unpersistedHashes: ReadonlyMap<number, ReadonlySet<string>>,
+  unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>,
 ): SafeError {
-  const parts: string[] = [];
-  if (failedSourceIds.size > 0) {
-    const sorted = [...failedSourceIds].sort((a, b) => a - b).map((id) => `s${id}`);
-    parts.push(`failedSourceIds=${sorted.join(",")}`);
-  } else {
-    parts.push("failedSourceIds=none");
+  const headerPart =
+    failedSourceIds.size > 0
+      ? `failedSourceIds=${[...failedSourceIds]
+          .sort((a, b) => a - b)
+          .map((id) => `s${id}`)
+          .join(",")}`
+      : "failedSourceIds=none";
+
+  const activeSources = [...unpersistedBySource.entries()]
+    .filter(([, rec]) => rec.totalCount > 0 || rec.hashes.size > 0)
+    .sort((a, b) => a[0] - b[0]);
+
+  if (activeSources.length === 0) {
+    return { code: "connector-error", message: headerPart };
   }
-  if (unpersistedHashes.size > 0) {
-    const entries = [...unpersistedHashes.entries()]
-      .filter(([, hashes]) => hashes.size > 0)
-      .sort((a, b) => a[0] - b[0])
-      .map(([id, hashes]) => `s${id}:${[...hashes].sort().join("|")}`);
-    if (entries.length > 0) {
-      parts.push(`failedAccountHashes=${entries.join(",")}`);
+
+  // Always preserve exact totalCount per source first (`failedAccountCounts=s<id>:<count>,...`),
+  // then pack as many exact fingerprints as fit cleanly below sanitizeError's 500-char limit across up to 3 cause frames.
+  const countPart = `failedAccountCounts=${activeSources
+    .map(([id, rec]) => `s${id}:${Math.max(rec.totalCount, rec.hashes.size)}`)
+    .join(",")}`;
+
+  const hashTokens: { readonly sourceId: number; readonly hash: string }[] = [];
+  for (const [id, rec] of activeSources) {
+    for (const h of [...rec.hashes].sort()) {
+      hashTokens.push({ sourceId: id, hash: h });
     }
   }
-  return { code: "connector-error", message: parts.join(";") };
+
+  // Pack hash chunks across up to 3 cause messages (root retryCause + 2 nested causes, total depth <= 3 < MAX_CAUSE_DEPTH=4).
+  const chunks: string[] = [];
+  const firstFramePrefix = `${headerPart};${countPart}`;
+  let currentFramePrefix = firstFramePrefix;
+  let tokenIdx = 0;
+
+  for (let frame = 0; frame < 3; frame += 1) {
+    const budget = MAX_RETRY_CAUSE_MESSAGE_CHARS - currentFramePrefix.length - ";failedAccountHashes=".length;
+    const perSourcePacked = new Map<number, string[]>();
+    let used = 0;
+
+    while (tokenIdx < hashTokens.length) {
+      const item = hashTokens[tokenIdx];
+      if (!item) break;
+      const existing = perSourcePacked.get(item.sourceId);
+      const addedLen = existing
+        ? 1 + item.hash.length
+        : (perSourcePacked.size > 0 ? 1 : 0) + `s${item.sourceId}:`.length + item.hash.length;
+      if (used + addedLen > budget) break;
+      if (existing) {
+        existing.push(item.hash);
+      } else {
+        perSourcePacked.set(item.sourceId, [item.hash]);
+      }
+      used += addedLen;
+      tokenIdx += 1;
+    }
+
+    if (perSourcePacked.size > 0) {
+      const hashSegment = [...perSourcePacked.entries()].map(([id, list]) => `s${id}:${list.join("|")}`).join(",");
+      chunks.push(
+        currentFramePrefix.length > 0
+          ? `${currentFramePrefix};failedAccountHashes=${hashSegment}`
+          : `failedAccountHashes=${hashSegment}`,
+      );
+    } else if (frame === 0) {
+      chunks.push(currentFramePrefix);
+    }
+
+    if (tokenIdx >= hashTokens.length) break;
+    currentFramePrefix = "";
+  }
+
+  let causeChain: SafeError | undefined;
+  for (let i = chunks.length - 1; i >= 0; i -= 1) {
+    const msg = chunks[i] ?? "";
+    causeChain = causeChain
+      ? { code: "connector-error", message: msg, cause: causeChain }
+      : { code: "connector-error", message: msg };
+  }
+  return causeChain ?? { code: "connector-error", message: firstFramePrefix };
 }
 
 function parseRetryFailureText(
   text: string,
   failedSourceIds: Set<number>,
   unpersistedHashes: Map<number, Set<string>>,
+  unpersistedCounts: Map<number, number>,
 ): { readonly foundMarker: boolean; readonly redactedMarker: boolean } {
   let foundMarker = false;
   let redactedMarker = false;
@@ -369,6 +483,27 @@ function parseRetryFailureText(
     }
   }
 
+  const countMatch = /failedAccountCounts=([^;\s]+)/.exec(text);
+  if (countMatch?.[1]) {
+    foundMarker = true;
+    const rawList = countMatch[1];
+    if (rawList.includes("[redacted]")) {
+      redactedMarker = true;
+    } else {
+      for (const token of rawList.split(",")) {
+        const m = /^s(\d+):(\d+)$/.exec(token.trim());
+        if (m?.[1] && m[2]) {
+          const sourceId = Number(m[1]);
+          const count = Number(m[2]);
+          if (count > 0) {
+            failedSourceIds.add(sourceId);
+            unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, count));
+          }
+        }
+      }
+    }
+  }
+
   const hashMatch = /failedAccountHashes=([^;\s]+)/.exec(text);
   if (hashMatch?.[1]) {
     foundMarker = true;
@@ -376,17 +511,23 @@ function parseRetryFailureText(
     if (rawList.includes("[redacted]")) {
       redactedMarker = true;
     } else {
-      for (const token of rawList.split(",")) {
+      // Tolerate any trailing truncation ellipsis ("…" or "...") by parsing every complete hash prefix
+      // instead of discarding the whole group.
+      const cleaned = rawList.replace(/[….]+$/u, "");
+      for (const token of cleaned.split(",")) {
         const m = /^s(\d+):([a-p.|]+)$/.exec(token.trim());
         if (m?.[1] && m[2]) {
           const sourceId = Number(m[1]);
           const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
           for (const h of m[2].split("|")) {
-            if (h.length > 0) set.add(h);
+            if (/^[a-p]{4}\.[a-p]{4}(?:\.[a-p]{4}\.[a-p]{4})?$/.test(h)) {
+              set.add(h);
+            }
           }
           if (set.size > 0) {
             failedSourceIds.add(sourceId);
             unpersistedHashes.set(sourceId, set);
+            unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, set.size));
           }
         }
       }
@@ -408,6 +549,7 @@ function parseRetryFailureText(
           const count = Number(m[2]);
           if (count > 0) {
             failedSourceIds.add(sourceId);
+            unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, count));
           }
         }
       }
@@ -575,9 +717,9 @@ export class SyncEngine {
         const effectiveTid = parsed.threadId ?? CURRENT_THREAD_ID;
         const runKey = makeRunRegistryKey(this.#dbKey, parsed.pid, effectiveTid, parsed.bootId, runId);
         if (parsed.threadId !== null && parsed.threadId !== CURRENT_THREAD_ID) {
-          // Same OS PID in a different worker_threads isolate: check the per-run sentinel file which exists
-          // ONLY while the sibling worker is actively running this run and is removed on `finally` or worker exit/terminate.
-          return hasLiveRunSentinel(runKey, parsed.pid, parsed.threadId);
+          // Same OS PID in a different worker_threads isolate: probe the per-run exclusive SQLite lock
+          // which is held from BEFORE transaction COMMIT until `finally` or Worker exit/terminate.
+          return hasLiveRunLock(runKey, parsed.pid, parsed.threadId);
         }
         return THREAD_ACTIVE_RUNS.has(runKey);
       }
@@ -702,31 +844,44 @@ export class SyncEngine {
 
     type ManualClaim = { readonly kind: "claimed"; readonly runId: RunId } | { readonly kind: "running"; readonly runId: RunId };
 
-    // Phase 2: atomically check for live manual runs and insert the new run.
-    const claim: ManualClaim = this.#withWriteTransaction((): ManualClaim => {
-      const runningRows = this.#db
-        .prepare("SELECT id, boot_id FROM run WHERE trigger_kind = 'manual' AND state = 'running' ORDER BY id DESC")
-        .all() as { readonly id: number; readonly boot_id: string | null }[];
+    // Phase 2: atomically check for live manual runs, insert the new run, AND acquire the per-run
+    // liveness lock BEFORE COMMIT so no sibling worker can ever observe the committed `running` row
+    // before its lock exists.
+    let preRegisteredRunKey: string | null = null;
+    let claim: ManualClaim;
+    try {
+      claim = this.#withWriteTransaction((): ManualClaim => {
+        const runningRows = this.#db
+          .prepare("SELECT id, boot_id FROM run WHERE trigger_kind = 'manual' AND state = 'running' ORDER BY id DESC")
+          .all() as { readonly id: number; readonly boot_id: string | null }[];
 
-      const now = this.#clock.now();
-      for (const row of runningRows) {
-        if (this.#isOwnerAlive(row.boot_id, row.id)) {
-          return { kind: "running", runId: row.id };
+        const now = this.#clock.now();
+        for (const row of runningRows) {
+          if (this.#isOwnerAlive(row.boot_id, row.id)) {
+            return { kind: "running", runId: row.id };
+          }
+          this.#tryAbandonRun(row.id, now, "前序手动同步进程已退出，已自动标记为中止");
         }
-        this.#tryAbandonRun(row.id, now, "前序手动同步进程已退出，已自动标记为中止");
-      }
 
-      const runRecord = this.#repo.insertRun({
-        scheduleId: null,
-        slot: null,
-        attempt: 1,
-        triggerKind: "manual",
-        state: "running",
-        startedAt: now,
-        bootId: this.#ownerTag,
+        const runRecord = this.#repo.insertRun({
+          scheduleId: null,
+          slot: null,
+          attempt: 1,
+          triggerKind: "manual",
+          state: "running",
+          startedAt: now,
+          bootId: this.#ownerTag,
+        });
+        preRegisteredRunKey = makeRunRegistryKey(this.#dbKey, this.#ownerPid, this.#ownerThreadId, this.#bootId, runRecord.id);
+        registerActiveRun(preRegisteredRunKey, this.#ownerPid, this.#ownerThreadId);
+        return { kind: "claimed", runId: runRecord.id };
       });
-      return { kind: "claimed", runId: runRecord.id };
-    });
+    } catch (err) {
+      if (preRegisteredRunKey !== null) {
+        deregisterActiveRun(preRegisteredRunKey);
+      }
+      throw err;
+    }
 
     if (claim.kind === "running") {
       return this.#makeExternalRunningHandle(claim.runId, "manual", null, 1, false);
@@ -811,112 +966,129 @@ export class SyncEngine {
       }
     }
 
-    const claim: SlotClaim = this.#withWriteTransaction((): SlotClaim => {
-      const existingRows = this.#db
-        .prepare(
-          "SELECT id, attempt, state, trigger_kind, boot_id FROM run WHERE schedule_id = ? AND slot = ? ORDER BY attempt ASC",
-        )
-        .all(scheduleId, slot) as {
-        readonly id: number;
-        readonly attempt: number;
-        readonly state: string;
-        readonly trigger_kind: RunTriggerKind;
-        readonly boot_id: string | null;
-      }[];
+    let preRegisteredScheduledRunKey: string | null = null;
+    let claim: SlotClaim;
+    try {
+      claim = this.#withWriteTransaction((): SlotClaim => {
+        const existingRows = this.#db
+          .prepare(
+            "SELECT id, attempt, state, trigger_kind, boot_id FROM run WHERE schedule_id = ? AND slot = ? ORDER BY attempt ASC",
+          )
+          .all(scheduleId, slot) as {
+          readonly id: number;
+          readonly attempt: number;
+          readonly state: string;
+          readonly trigger_kind: RunTriggerKind;
+          readonly boot_id: string | null;
+        }[];
 
-      const succeeded = existingRows.find((r) => r.state === "succeeded");
-      if (succeeded) {
-        return {
-          kind: "skipped",
-          runId: succeeded.id,
-          attempt: succeeded.attempt,
-          triggerKind: succeeded.trigger_kind,
-          skipReason: "already-succeeded",
-        };
-      }
-
-      const now = this.#clock.now();
-      for (const row of existingRows) {
-        if (row.state !== "running") continue;
-        if (this.#isOwnerAlive(row.boot_id, row.id)) {
-          return {
-            kind: "running",
-            runId: row.id,
-            attempt: row.attempt,
-            triggerKind: row.trigger_kind,
-            backfill: row.trigger_kind === "catch-up",
-          };
-        }
-        this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止");
-      }
-
-      const missed = existingRows.find((r) => r.state === "missed");
-      if (missed) {
-        if (!options?.allowMissedBackfill) {
+        const succeeded = existingRows.find((r) => r.state === "succeeded");
+        if (succeeded) {
           return {
             kind: "skipped",
-            runId: missed.id,
-            attempt: missed.attempt,
-            triggerKind: missed.trigger_kind,
-            skipReason: "already-missed",
+            runId: succeeded.id,
+            attempt: succeeded.attempt,
+            triggerKind: succeeded.trigger_kind,
+            skipReason: "already-succeeded",
           };
         }
+
+        const now = this.#clock.now();
+        for (const row of existingRows) {
+          if (row.state !== "running") continue;
+          if (this.#isOwnerAlive(row.boot_id, row.id)) {
+            return {
+              kind: "running",
+              runId: row.id,
+              attempt: row.attempt,
+              triggerKind: row.trigger_kind,
+              backfill: row.trigger_kind === "catch-up",
+            };
+          }
+          this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止");
+        }
+
+        const missed = existingRows.find((r) => r.state === "missed");
+        if (missed) {
+          if (!options?.allowMissedBackfill) {
+            return {
+              kind: "skipped",
+              runId: missed.id,
+              attempt: missed.attempt,
+              triggerKind: missed.trigger_kind,
+              skipReason: "already-missed",
+            };
+          }
+          if (ageDays > maxBackfillDays) {
+            return {
+              kind: "skipped",
+              runId: missed.id,
+              attempt: missed.attempt,
+              triggerKind: missed.trigger_kind,
+              skipReason: "outside-backfill-window",
+            };
+          }
+        }
+
+        const nextAttempt = existingRows.length > 0 ? Math.max(...existingRows.map((r) => r.attempt)) + 1 : 1;
+
+        // Unified backfill window enforcement regardless of whether a `missed` row already exists:
+        // never attribute today's live holdings snapshot to an ancient slot older than `maxBackfillDays`.
         if (ageDays > maxBackfillDays) {
+          const missedRun = this.#repo.insertRun({
+            scheduleId,
+            slot,
+            attempt: nextAttempt,
+            triggerKind: "catch-up",
+            state: "missed",
+            startedAt: now,
+            endedAt: now,
+            bootId: this.#ownerTag,
+          });
           return {
             kind: "skipped",
-            runId: missed.id,
-            attempt: missed.attempt,
-            triggerKind: missed.trigger_kind,
+            runId: missedRun.id,
+            attempt: nextAttempt,
+            triggerKind: "catch-up",
             skipReason: "outside-backfill-window",
           };
         }
-      }
 
-      const nextAttempt = existingRows.length > 0 ? Math.max(...existingRows.map((r) => r.attempt)) + 1 : 1;
+        const backfill = options?.backfill === true || Boolean(missed && options?.allowMissedBackfill);
+        const triggerKind: RunTriggerKind = backfill ? "catch-up" : "scheduled";
 
-      // Unified backfill window enforcement regardless of whether a `missed` row already exists:
-      // never attribute today's live holdings snapshot to an ancient slot older than `maxBackfillDays`.
-      if (ageDays > maxBackfillDays) {
-        const missedRun = this.#repo.insertRun({
+        const runRecord = this.#repo.insertRun({
           scheduleId,
           slot,
           attempt: nextAttempt,
-          triggerKind: "catch-up",
-          state: "missed",
+          triggerKind,
+          state: "running",
           startedAt: now,
-          endedAt: now,
           bootId: this.#ownerTag,
         });
+        preRegisteredScheduledRunKey = makeRunRegistryKey(
+          this.#dbKey,
+          this.#ownerPid,
+          this.#ownerThreadId,
+          this.#bootId,
+          runRecord.id,
+        );
+        registerActiveRun(preRegisteredScheduledRunKey, this.#ownerPid, this.#ownerThreadId);
+
         return {
-          kind: "skipped",
-          runId: missedRun.id,
+          kind: "claimed",
+          runId: runRecord.id,
           attempt: nextAttempt,
-          triggerKind: "catch-up",
-          skipReason: "outside-backfill-window",
+          triggerKind,
+          backfill,
         };
-      }
-
-      const backfill = options?.backfill === true || Boolean(missed && options?.allowMissedBackfill);
-      const triggerKind: RunTriggerKind = backfill ? "catch-up" : "scheduled";
-
-      const runRecord = this.#repo.insertRun({
-        scheduleId,
-        slot,
-        attempt: nextAttempt,
-        triggerKind,
-        state: "running",
-        startedAt: now,
-        bootId: this.#ownerTag,
       });
-
-      return {
-        kind: "claimed",
-        runId: runRecord.id,
-        attempt: nextAttempt,
-        triggerKind,
-        backfill,
-      };
-    });
+    } catch (err) {
+      if (preRegisteredScheduledRunKey !== null) {
+        deregisterActiveRun(preRegisteredScheduledRunKey);
+      }
+      throw err;
+    }
 
     if (claim.kind === "skipped") {
       const skippedResult: SyncRunResult = {
@@ -1346,6 +1518,7 @@ export class SyncEngine {
     readonly forceRerunAllSources: boolean;
     readonly failedSourceIds: ReadonlySet<number>;
     readonly unpersistedFailedAccountHashes: ReadonlyMap<number, ReadonlySet<string>>;
+    readonly unpersistedFailedAccountCounts: ReadonlyMap<number, number>;
   } {
     const rows = this.#db
       .prepare(
@@ -1360,8 +1533,14 @@ export class SyncEngine {
 
     const failedSourceIds = new Set<number>();
     const unpersistedFailedAccountHashes = new Map<number, Set<string>>();
+    const unpersistedFailedAccountCounts = new Map<number, number>();
     if (rows.length === 0) {
-      return { forceRerunAllSources: false, failedSourceIds, unpersistedFailedAccountHashes };
+      return {
+        forceRerunAllSources: false,
+        failedSourceIds,
+        unpersistedFailedAccountHashes,
+        unpersistedFailedAccountCounts,
+      };
     }
 
     const latest = rows[0];
@@ -1370,18 +1549,24 @@ export class SyncEngine {
     const extractFromErrorJson = (rawJson: string | null): { readonly found: boolean; readonly redacted: boolean } => {
       if (!rawJson) return { found: false, redacted: false };
       try {
-        const parsed = JSON.parse(rawJson) as { readonly message?: unknown; readonly cause?: { readonly message?: unknown } };
+        type ErrorNode = { readonly message?: unknown; readonly cause?: ErrorNode };
+        let node: ErrorNode | undefined = JSON.parse(rawJson) as ErrorNode;
         let found = false;
         let redacted = false;
-        if (typeof parsed.cause?.message === "string") {
-          const r = parseRetryFailureText(parsed.cause.message, failedSourceIds, unpersistedFailedAccountHashes);
-          found = found || r.foundMarker;
-          redacted = redacted || r.redactedMarker;
-        }
-        if (typeof parsed.message === "string") {
-          const r = parseRetryFailureText(parsed.message, failedSourceIds, unpersistedFailedAccountHashes);
-          found = found || r.foundMarker;
-          redacted = redacted || r.redactedMarker;
+        let depth = 0;
+        while (node && depth < 8) {
+          if (typeof node.message === "string") {
+            const r = parseRetryFailureText(
+              node.message,
+              failedSourceIds,
+              unpersistedFailedAccountHashes,
+              unpersistedFailedAccountCounts,
+            );
+            found = found || r.foundMarker;
+            redacted = redacted || r.redactedMarker;
+          }
+          node = node.cause;
+          depth += 1;
         }
         return { found, redacted };
       } catch {
@@ -1396,14 +1581,19 @@ export class SyncEngine {
       }
     } else {
       // Latest prior attempt was abandoned (crashed mid-flight); also check the most recent prior `failed`
-      // attempt so any previously recorded unpersisted account hashes remain enforced on retry.
+      // attempt so any previously recorded unpersisted account hashes/counts remain enforced on retry.
       const prevFailed = rows.find((r) => r.state === "failed" && r.error_json !== null);
       if (prevFailed) {
         extractFromErrorJson(prevFailed.error_json);
       }
     }
 
-    return { forceRerunAllSources, failedSourceIds, unpersistedFailedAccountHashes };
+    return {
+      forceRerunAllSources,
+      failedSourceIds,
+      unpersistedFailedAccountHashes,
+      unpersistedFailedAccountCounts,
+    };
   }
 
   #ensureAccount(connectorId: number, acc: ConnectorAccountHoldings, createdAt: Instant): AccountId {
@@ -1552,7 +1742,7 @@ export class SyncEngine {
     const capturedAccountIds = new Set<AccountId>();
     const failedSourceDetails: string[] = [];
     const failedHoldingsSourceIds = new Set<number>();
-    const unpersistedFailedAccountHashes = new Map<number, Set<string>>();
+    const unpersistedBySource = new Map<number, UnpersistedSourceRetryRecord>();
 
     let succeededSources = 0;
     let partialSources = 0;
@@ -1618,6 +1808,7 @@ export class SyncEngine {
               forceRerunAllSources: false,
               failedSourceIds: new Set<number>() as ReadonlySet<number>,
               unpersistedFailedAccountHashes: new Map<number, ReadonlySet<string>>() as ReadonlyMap<number, ReadonlySet<string>>,
+              unpersistedFailedAccountCounts: new Map<number, number>() as ReadonlyMap<number, number>,
             };
 
       // 1. Fetch holdings from every holdings-capable connector independently (per-source + per-account isolation)
@@ -1628,11 +1819,14 @@ export class SyncEngine {
         const knownAccounts = this.#db
           .prepare("SELECT id FROM account WHERE connector_id = ? ORDER BY id ASC")
           .all(connector.id) as { readonly id: number }[];
+        const knownAccountIdsBeforeFetch = new Set<AccountId>(knownAccounts.map((acc) => acc.id));
         const priorUnpersistedHashes = priorRetryMeta.unpersistedFailedAccountHashes.get(connector.id);
+        const priorUnpersistedTotal = Math.max(
+          priorRetryMeta.unpersistedFailedAccountCounts.get(connector.id) ?? 0,
+          priorUnpersistedHashes?.size ?? 0,
+        );
         const mustRetrySource =
-          priorRetryMeta.forceRerunAllSources ||
-          priorRetryMeta.failedSourceIds.has(connector.id) ||
-          (priorUnpersistedHashes !== undefined && priorUnpersistedHashes.size > 0);
+          priorRetryMeta.forceRerunAllSources || priorRetryMeta.failedSourceIds.has(connector.id) || priorUnpersistedTotal > 0;
 
         if (
           !mustRetrySource &&
@@ -1662,6 +1856,7 @@ export class SyncEngine {
           let sourceHasOk = false;
           const remainingPriorUnpersistedHashes = new Set<string>(priorUnpersistedHashes ?? []);
           const sourceUnpersistedFailedHashes = new Set<string>();
+          let newlyPersistedAccountCount = 0;
           let totalLines = 0;
           const missingBuckets: string[] = [];
           let firstError: SafeError | undefined;
@@ -1673,6 +1868,10 @@ export class SyncEngine {
             try {
               const recordedAt = this.#clock.now();
               accountId = this.#ensureAccount(connector.id, acc, recordedAt);
+              if (!knownAccountIdsBeforeFetch.has(accountId)) {
+                knownAccountIdsBeforeFetch.add(accountId);
+                newlyPersistedAccountCount += 1;
+              }
               pendingAccountIds.delete(accountId);
               remainingPriorUnpersistedHashes.delete(accExtHash);
 
@@ -1847,9 +2046,16 @@ export class SyncEngine {
           }
 
           // If any specific unpersisted failed account from a prior attempt (e.g. account B whose INSERT account failed)
-          // was still omitted in this retry response (even if a different new account C succeeded), keep the source marked
-          // failed and carry those exact hashes forward so the slot is NEVER sealed succeeded prematurely.
-          if (remainingPriorUnpersistedHashes.size > 0) {
+          // was still omitted in this retry response (even if a different new account C succeeded), OR if fewer total
+          // new accounts were persisted than the prior unpersisted total (e.g. 25 failed, only 20 recovered), keep
+          // the source marked failed and carry remaining hashes & shortfall forward so the slot is NEVER sealed succeeded.
+          const countShortfall = Math.max(0, priorUnpersistedTotal - newlyPersistedAccountCount);
+          const remainingUnpersistedTotal = Math.max(
+            sourceUnpersistedFailedHashes.size,
+            remainingPriorUnpersistedHashes.size,
+            countShortfall,
+          );
+          if (remainingPriorUnpersistedHashes.size > 0 || countShortfall > 0) {
             for (const missingHash of remainingPriorUnpersistedHashes) {
               sourceUnpersistedFailedHashes.add(missingHash);
             }
@@ -1900,8 +2106,11 @@ export class SyncEngine {
           if (sourceHasFailed || sourceHasPartial) {
             failedHoldingsSourceIds.add(connector.id);
           }
-          if (sourceUnpersistedFailedHashes.size > 0) {
-            unpersistedFailedAccountHashes.set(connector.id, sourceUnpersistedFailedHashes);
+          if (remainingUnpersistedTotal > 0 || sourceUnpersistedFailedHashes.size > 0) {
+            unpersistedBySource.set(connector.id, {
+              totalCount: Math.max(remainingUnpersistedTotal, sourceUnpersistedFailedHashes.size),
+              hashes: sourceUnpersistedFailedHashes,
+            });
           }
 
           if (sourceHasFailed && !sourceHasOk && !sourceHasPartial) {
@@ -1936,8 +2145,11 @@ export class SyncEngine {
         } catch (error) {
           failedSources += 1;
           failedHoldingsSourceIds.add(connector.id);
-          if (priorUnpersistedHashes && priorUnpersistedHashes.size > 0) {
-            unpersistedFailedAccountHashes.set(connector.id, new Set(priorUnpersistedHashes));
+          if (priorUnpersistedTotal > 0 || (priorUnpersistedHashes && priorUnpersistedHashes.size > 0)) {
+            unpersistedBySource.set(connector.id, {
+              totalCount: priorUnpersistedTotal,
+              hashes: new Set(priorUnpersistedHashes ?? []),
+            });
           }
           const safeError = extractSafeError(error, this.#redactor);
           const desc = describeConnectorError(safeError);
@@ -2137,7 +2349,7 @@ export class SyncEngine {
       // A `partial` run persists `state = 'failed'` with sanitized failure details & retry metadata in `error_json` so the slot remains retryable (§7).
       const persistedRunState: TerminalRunState = logicalState === "succeeded" ? "succeeded" : "failed";
       const detailText = failedSourceDetails.length > 0 ? `（异常项：${[...new Set(failedSourceDetails)].join(", ")}）` : "";
-      const retryCause = encodeRetryFailureCause(failedHoldingsSourceIds, unpersistedFailedAccountHashes);
+      const retryCause = encodeRetryFailureCause(failedHoldingsSourceIds, unpersistedBySource);
       const persistedError =
         logicalState === "succeeded"
           ? null

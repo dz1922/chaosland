@@ -2024,7 +2024,7 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       };
       expect(att1RunRow.state).toBe("failed");
       expect(att1RunRow.error_json).toContain("failedSourceIds=s205");
-      expect(att1RunRow.error_json).toMatch(/failedAccountHashes=s205:[a-p]{4}\.[a-p]{4}\.[a-p]{4}\.[a-p]{4}/);
+      expect(att1RunRow.error_json).toMatch(/failedAccountHashes=s205:[a-p]{4}\.[a-p]{4}/);
       // Verify §8-G purge discipline: no account-level PII (externalKey / label) in run.error_json
       expect(att1RunRow.error_json).not.toContain("ia-broker-B");
       expect(att1RunRow.error_json).not.toContain("首发账户 B");
@@ -2525,6 +2525,248 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       expect(freshResult.runPersisted).toBe(true);
     } finally {
       ledger.close();
+    }
+  });
+
+  it("handles 25+ unpersisted failed accounts without 500-char sanitizeError truncation sealing slot prematurely", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-round5-25-unpersisted-accounts.db"));
+    try {
+      const redactor = new SecretRedactor();
+      const clock = createFakeClock("2026-03-27T02:00:00.000Z");
+
+      // Block INSERT into account for all 25 B-accounts on attempt 1.
+      ledger.db.exec(`
+        CREATE TRIGGER block_many_b_inserts
+        BEFORE INSERT ON account
+        WHEN NEW.external_key LIKE 'acct-B%'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated batch account insert failure');
+        END;
+      `);
+
+      const makeAcc = (externalKey: string, label: string) => ({
+        externalKey,
+        label,
+        asOf: clock.now(),
+        sourceAsOf: clock.now(),
+        status: "ok" as const,
+        lines: [],
+      });
+
+      const accA = makeAcc("acct-A", "账户 A");
+      const accC = makeAcc("acct-C", "账户 C");
+      const accBs = Array.from({ length: 25 }, (_, i) => makeAcc(`acct-B${String(i + 1).padStart(2, "0")}`, `账户 B${i + 1}`));
+
+      let fetchCalls = 0;
+      const connector: ReadOnlyConnector = {
+        id: 213,
+        kind: "snaptrade",
+        name: "BatchAcctSource",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 213,
+          kind: "snaptrade",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => {
+          fetchCalls += 1;
+          if (fetchCalls === 1) return { accounts: [accA, ...accBs] };
+          if (fetchCalls === 2) return { accounts: [accA, accC] };
+          if (fetchCalls === 3) return { accounts: [accA, ...accBs.slice(0, 20), accC] };
+          return { accounts: [accA, ...accBs, accC] };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector }],
+        redactor,
+        clock,
+      });
+
+      // Attempt 1: A succeeds, 25 B-accounts fail INSERT account -> partial
+      const att1 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att1.state).toBe("partial");
+      const att1Row = ledger.db.prepare("SELECT error_json FROM run WHERE id = ?").get(att1.runId) as {
+        readonly error_json: string;
+      };
+      expect(att1Row.error_json).toContain("failedAccountCounts=s213:25");
+      expect(att1Row.error_json).not.toContain("acct-B");
+
+      ledger.db.exec("DROP TRIGGER block_many_b_inserts");
+
+      // Attempt 2: returns only A + C (all 25 B-accounts omitted) -> MUST stay partial (NOT succeeded!)
+      const att2 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att2.state).toBe("partial");
+      expect(att2.skipped).toBe(false);
+
+      // Attempt 3: recovers 20 of 25 B-accounts -> still missing 5 -> MUST stay partial!
+      const att3 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att3.state).toBe("partial");
+      expect(att3.skipped).toBe(false);
+
+      // Attempt 4: returns all 25 B-accounts -> recovers remaining 5 and seals succeeded!
+      const att4 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att4.state).toBe("succeeded");
+      expect(att4.skipped).toBe(false);
+      expect(fetchCalls).toBe(4);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("recovers terminated same-PID Worker even when Worker starts before main thread imports SyncEngine and leaves zero lock files", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v10-round5-worker-before-import.db");
+    const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+    const { execFileSync } = await import("node:child_process");
+    const { tmpdir } = await import("node:os");
+    const { existsSync: fsExistsSync, readdirSync: fsReaddirSync } = await import("node:fs");
+
+    const script = `
+      import { existsSync, readdirSync } from "node:fs";
+      import { registerHooks } from "node:module";
+      import { tmpdir } from "node:os";
+      import { join } from "node:path";
+      import { fileURLToPath, pathToFileURL } from "node:url";
+      import { Worker } from "node:worker_threads";
+
+      const repoRoot = process.env.REPO_ROOT;
+      const dbPath = process.env.DB_PATH;
+      const pkgMap = {
+        "@chaosland/kernel": pathToFileURL(repoRoot + "packages/kernel/src/index.ts").href,
+        "@chaosland/ledger": pathToFileURL(repoRoot + "packages/ledger/src/index.ts").href,
+        "@chaosland/connectors": pathToFileURL(repoRoot + "packages/connectors/src/index.ts").href,
+        "@chaosland/host/db": pathToFileURL(repoRoot + "packages/host/src/db.ts").href,
+      };
+      registerHooks({
+        resolve(specifier, context, nextResolve) {
+          if (Object.hasOwn(pkgMap, specifier)) return { url: pkgMap[specifier], shortCircuit: true };
+          if ((specifier.startsWith("./") || specifier.startsWith("../")) && specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {
+            const tsCandidate = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
+            if (existsSync(fileURLToPath(tsCandidate))) return { url: tsCandidate.href, shortCircuit: true };
+          }
+          return nextResolve(specifier, context);
+        },
+      });
+
+      // Spawn Worker BEFORE main thread ever imports @chaosland/connectors!
+      const workerCode = \`
+        import { existsSync } from "node:fs";
+        import { registerHooks } from "node:module";
+        import { fileURLToPath, pathToFileURL } from "node:url";
+        import { parentPort, threadId, workerData } from "node:worker_threads";
+        const pkgMap = {
+          "@chaosland/kernel": pathToFileURL(workerData.repoRoot + "packages/kernel/src/index.ts").href,
+          "@chaosland/ledger": pathToFileURL(workerData.repoRoot + "packages/ledger/src/index.ts").href,
+          "@chaosland/connectors": pathToFileURL(workerData.repoRoot + "packages/connectors/src/index.ts").href,
+          "@chaosland/host/db": pathToFileURL(workerData.repoRoot + "packages/host/src/db.ts").href,
+        };
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (Object.hasOwn(pkgMap, specifier)) return { url: pkgMap[specifier], shortCircuit: true };
+            if ((specifier.startsWith("./") || specifier.startsWith("../")) && specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {
+              const tsCandidate = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
+              if (existsSync(fileURLToPath(tsCandidate))) return { url: tsCandidate.href, shortCircuit: true };
+            }
+            return nextResolve(specifier, context);
+          },
+        });
+        const { openLedgerWriter } = await import("@chaosland/ledger");
+        const { SyncEngine } = await import("@chaosland/connectors");
+        const ledger = await openLedgerWriter(workerData.dbPath);
+        const conn = {
+          id: 214, kind: "okx", name: "EarlyWorker", readOnly: true, transportMode: "replay",
+          allowedOrigins: ["https://www.okx.com"], capabilities: ["holdings"],
+          probe: async () => ({ ok: true, connectorId: 214, kind: "okx", capabilities: ["holdings"], permissionAudit: { status: "verified_readonly", safe: true, grantedPermissions: ["read_only"], dangerousPermissions: [], warnings: [] }, checkedAt: "2026-03-27T02:00:00.000Z" }),
+          fetchHoldings: async () => {
+            const row = ledger.db.prepare("SELECT id FROM run WHERE state = 'running' ORDER BY id DESC LIMIT 1").get();
+            parentPort.postMessage({ runId: row.id, tid: threadId });
+            await new Promise((r) => setTimeout(r, 60000));
+            return { accounts: [] };
+          },
+        };
+        const eng = new SyncEngine({ db: ledger.db, repo: ledger.repo, sources: [{ connector: conn }], bootId: "early-worker" });
+        await eng.runManualSync().completion;
+      \`;
+
+      const worker = new Worker(workerCode, { eval: true, workerData: { dbPath, repoRoot } });
+      const started = await new Promise((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+      });
+
+      // ONLY NOW does main thread import @chaosland/connectors!
+      const { openLedgerWriter } = await import("@chaosland/ledger");
+      const { SyncEngine } = await import("@chaosland/connectors");
+      const mainLedger = await openLedgerWriter(dbPath);
+      const okConn = {
+        id: 214, kind: "okx", name: "MainRecovered", readOnly: true, transportMode: "replay",
+        allowedOrigins: ["https://www.okx.com"], capabilities: ["holdings"],
+        probe: async () => ({ ok: true, connectorId: 214, kind: "okx", capabilities: ["holdings"], permissionAudit: { status: "verified_readonly", safe: true, grantedPermissions: ["read_only"], dangerousPermissions: [], warnings: [] }, checkedAt: "2026-03-27T02:05:00.000Z" }),
+        fetchHoldings: async () => ({ accounts: [] }),
+      };
+      const mainEngine = new SyncEngine({ db: mainLedger.db, repo: mainLedger.repo, sources: [{ connector: okConn }], bootId: "late-main" });
+
+      const recoveredWhileAlive = mainEngine.recoverInterruptedRuns();
+      await worker.terminate();
+      const recoveredAfterTerminate = mainEngine.recoverInterruptedRuns();
+      const fresh = mainEngine.runManualSync();
+      const freshRes = await fresh.completion;
+      mainLedger.close();
+
+      const lockDir = join(tmpdir(), "chaosland-sync-runs");
+      const remaining = existsSync(lockDir) ? readdirSync(lockDir).filter((f) => f.startsWith(\`p\${process.pid}-\`)) : [];
+      console.log(JSON.stringify({
+        workerRunId: started.runId,
+        recoveredWhileAlive,
+        recoveredAfterTerminate,
+        freshRunId: fresh.runId,
+        freshState: freshRes.state,
+        remainingLocks: remaining,
+      }));
+    `;
+
+    const rawOut = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, REPO_ROOT: repoRoot, DB_PATH: dbPath },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    const lastLine = rawOut.trim().split("\n").pop() ?? "";
+    const parsed = JSON.parse(lastLine) as {
+      readonly workerRunId: number;
+      readonly recoveredWhileAlive: readonly number[];
+      readonly recoveredAfterTerminate: readonly number[];
+      readonly freshRunId: number;
+      readonly freshState: string;
+      readonly remainingLocks: readonly string[];
+    };
+
+    expect(parsed.recoveredWhileAlive).toEqual([]);
+    expect(parsed.recoveredAfterTerminate).toEqual([parsed.workerRunId]);
+    expect(parsed.freshRunId).not.toBe(parsed.workerRunId);
+    expect(parsed.freshState).toBe("succeeded");
+    expect(parsed.remainingLocks).toEqual([]);
+    // Also verify current test process left no stale lock files
+    const lockDir = join(tmpdir(), "chaosland-sync-runs");
+    if (fsExistsSync(lockDir)) {
+      expect(fsReaddirSync(lockDir).filter((f) => f.startsWith(`p${process.pid}-`))).toEqual([]);
     }
   });
 });
