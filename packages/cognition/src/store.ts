@@ -125,6 +125,7 @@ type SaveIntent = {
   readonly sha256: string;
   readonly source: SaveSource;
   readonly summary: string | null;
+  readonly backupFile: string | null;
 };
 
 /** Written before an archive move starts; replayed by the startup check if the move was interrupted. */
@@ -145,9 +146,18 @@ type ArchiveIntent = {
   readonly toExpectedRevision: number;
 };
 
-type PendingIntent = SaveIntent | ArchiveIntent;
+type RollbackIntent = {
+  readonly kind: "rollback";
+  readonly file: string;
+  readonly notePath: string;
+  readonly backupFile: string;
+  readonly proposalSha256: string;
+};
+
+type PendingIntent = SaveIntent | ArchiveIntent | RollbackIntent;
 
 const TEMP_FILE_PATTERN = /^\..+\.[0-9a-f]{16}\.tmp$/;
+const BACKUP_FILE_PATTERN = /^\..+\.[0-9a-f]{16}\.bak$/;
 const MAX_NOTE_BYTES = 5 * 1024 * 1024;
 const PENDING_DIR = "pending";
 const SAVE_SOURCES: readonly string[] = ["user", "proposal_accepted", "migration"];
@@ -207,6 +217,10 @@ function writeFileDurably(path: string, content: string, onWritten?: () => void)
 
 function tempNameFor(target: string): string {
   return join(dirname(target), `.${basename(target)}.${randomBytes(8).toString("hex")}.tmp`);
+}
+
+function backupLinkFor(target: string): string {
+  return join(dirname(target), `.${basename(target)}.${randomBytes(8).toString("hex")}.bak`);
 }
 
 function assertContent(content: unknown): string {
@@ -401,6 +415,22 @@ export class NoteStore {
   private parseIntentFile(file: string, rawFile: string): PendingIntent | null {
     try {
       const parsed = JSON.parse(readFileSync(rawFile, "utf8")) as Record<string, unknown>;
+      if (
+        parsed.kind === "rollback" &&
+        typeof parsed.notePath === "string" &&
+        typeof parsed.backupFile === "string" &&
+        typeof parsed.proposalSha256 === "string" &&
+        !parsed.backupFile.includes("/") &&
+        BACKUP_FILE_PATTERN.test(parsed.backupFile)
+      ) {
+        return {
+          kind: "rollback",
+          file,
+          notePath: normalizeNotePath(parsed.notePath),
+          backupFile: parsed.backupFile,
+          proposalSha256: parsed.proposalSha256,
+        };
+      }
       const source = parsed.source;
       const summary = typeof parsed.summary === "string" ? parsed.summary : null;
       if (typeof source === "string" && SAVE_SOURCES.includes(source)) {
@@ -435,6 +465,12 @@ export class NoteStore {
           typeof parsed.notePath === "string" &&
           typeof parsed.sha256 === "string"
         ) {
+          const backupFile =
+            typeof parsed.backupFile === "string" &&
+            !parsed.backupFile.includes("/") &&
+            BACKUP_FILE_PATTERN.test(parsed.backupFile)
+              ? parsed.backupFile
+              : null;
           return {
             kind: "save",
             file,
@@ -442,6 +478,7 @@ export class NoteStore {
             sha256: parsed.sha256,
             source: source as SaveSource,
             summary,
+            backupFile,
           };
         }
       }
@@ -585,7 +622,7 @@ export class NoteStore {
       const absolute = join(dir, name);
       const relPath = rel === "" ? name : `${rel}/${name}`;
       if (name.startsWith(".")) {
-        if (entry.isFile() && TEMP_FILE_PATTERN.test(name)) onTemp(absolute);
+        if (entry.isFile() && (TEMP_FILE_PATTERN.test(name) || BACKUP_FILE_PATTERN.test(name))) onTemp(absolute);
         if (entry.isDirectory() && rel === "" && name === STATE_DIR_NAME) this.walkTempOnly(absolute, onTemp);
         continue;
       }
@@ -677,12 +714,55 @@ export class NoteStore {
   startupCheck(): StartupCheckReport {
     const { fixes: caseFixes, conflicts: caseConflicts } = this.fixCaseVariants();
 
+    const preIntents = this.loadIntents();
+    const protectedBackups = new Set<string>();
+    const pendingRollback = (notePath: string, backupFile: string, proposalSha256: string, intentFile: string) => {
+      const target = resolveNoteFile(this.notesDir, notePath);
+      const backup = join(dirname(target), backupFile);
+      if (!existsSync(backup)) {
+        this.dropIntent(intentFile);
+        return;
+      }
+      // Restore the preserved original inode whenever the target still holds the unverified proposal (or is missing).
+      let currentSha: string | null = null;
+      try {
+        currentSha = existsSync(target) ? sha256File(target) : null;
+      } catch {
+        protectedBackups.add(backup);
+        return;
+      }
+      if (currentSha === null || currentSha === proposalSha256) {
+        try {
+          renameSync(backup, target);
+          fsyncDirBestEffort(dirname(target));
+          this.dropIntent(intentFile);
+        } catch {
+          // Keep both the backup hardlink and the marker for the next recovery attempt.
+          protectedBackups.add(backup);
+        }
+      } else {
+        this.dropIntent(intentFile);
+      }
+    };
+    for (const intent of preIntents) {
+      if (intent.kind === "rollback") {
+        pendingRollback(intent.notePath, intent.backupFile, intent.proposalSha256, intent.file);
+      } else if (intent.kind === "save" && intent.backupFile !== null) {
+        const target = resolveNoteFile(this.notesDir, intent.notePath);
+        const backup = join(dirname(target), intent.backupFile);
+        if (existsSync(backup)) {
+          pendingRollback(intent.notePath, intent.backupFile, intent.sha256, intent.file);
+        }
+      }
+    }
+
     const removedTempFiles: string[] = [];
     this.walk(
       this.notesDir,
       "",
       () => {},
       (absolute) => {
+        if (protectedBackups.has(absolute)) return;
         rmSync(absolute, { force: true });
         removedTempFiles.push(absolute);
       },
@@ -813,15 +893,49 @@ export class NoteStore {
 
     const temp = tempNameFor(absolute);
     let prevLink: string | null = null;
+    let preservePrevLink = false;
     let intentFile: string | null = null;
     let renamed = false;
+    const restorePrevLink = (): boolean => {
+      if (prevLink === null) return false;
+      const linkPath = prevLink;
+      try {
+        renameSync(linkPath, absolute);
+        prevLink = null;
+        fsyncDirBestEffort(dir);
+        if (intentFile) {
+          this.dropIntent(intentFile);
+          intentFile = null;
+        }
+        return true;
+      } catch {
+        // Rollback rename itself failed: never unlink the preserved original hardlink; record a rollback marker so
+        // startupCheck() atomically restores it, and only drop the save marker once the rollback marker is durable
+        // (the save marker itself also carries backupFile as a fallback rollback pointer).
+        preservePrevLink = true;
+        let rollbackRecorded = false;
+        try {
+          this.writeIntent({ kind: "rollback", notePath, backupFile: basename(linkPath), proposalSha256: sha }, true);
+          rollbackRecorded = true;
+        } catch {
+          // Keep the save marker (which already records backupFile) so startupCheck() still rolls back.
+        }
+        if (rollbackRecorded && intentFile) {
+          try {
+            this.dropIntent(intentFile);
+            intentFile = null;
+          } catch {
+            // Best effort.
+          }
+        }
+        return false;
+      }
+    };
     try {
       writeFileDurably(temp, content, () => this.step("after-temp-write", notePath));
       this.step("after-temp-fsync", notePath);
-      intentFile = this.writeIntent({ kind: "save", notePath, sha256: sha, source: input.source, summary });
-      this.step("after-intent", notePath);
       if (guardConcurrentOverwrite) {
-        const candidateLink = tempNameFor(absolute);
+        const candidateLink = backupLinkFor(absolute);
         try {
           linkSync(absolute, candidateLink);
           prevLink = candidateLink;
@@ -832,6 +946,15 @@ export class NoteStore {
           throw error;
         }
       }
+      intentFile = this.writeIntent({
+        kind: "save",
+        notePath,
+        sha256: sha,
+        source: input.source,
+        summary,
+        ...(prevLink !== null ? { backupFile: basename(prevLink) } : {}),
+      });
+      this.step("after-intent", notePath);
       // Write boundary: the file must still be exactly what history says. Otherwise keep the outside edit.
       if (this.diskFingerprint(notePath) !== expectedOnDisk) {
         rmSync(temp, { force: true });
@@ -852,32 +975,24 @@ export class NoteStore {
         try {
           replacedSha = sha256File(prevLink);
         } catch (err) {
-          renameSync(prevLink, absolute);
-          prevLink = null;
-          fsyncDirBestEffort(dir);
-          if (intentFile) {
-            this.dropIntent(intentFile);
-            intentFile = null;
-          }
+          restorePrevLink();
           throw err;
         }
         if (replacedSha !== expectedOnDisk) {
-          renameSync(prevLink, absolute);
-          prevLink = null;
-          fsyncDirBestEffort(dir);
-          if (intentFile) {
-            this.dropIntent(intentFile);
-            intentFile = null;
+          const restored = restorePrevLink();
+          if (restored) {
+            try {
+              const kept = this.inTransaction(() => this.reconcilePath(notePath, intents));
+              if (kept) preserved.push(kept);
+            } catch {
+              // Outside edit may exceed MAX_NOTE_BYTES; the original file is already safely restored on disk.
+            }
+            this.refreshSearchIndexQuietly();
           }
-          try {
-            const kept = this.inTransaction(() => this.reconcilePath(notePath, intents));
-            if (kept) preserved.push(kept);
-          } catch {
-            // Outside edit may exceed MAX_NOTE_BYTES; the original file is already safely restored on disk.
-          }
-          this.refreshSearchIndexQuietly();
           throw staleError();
         }
+        rmSync(prevLink, { force: true });
+        prevLink = null;
       }
       this.step("after-rename", notePath);
       fsyncDirBestEffort(dir);
@@ -887,7 +1002,7 @@ export class NoteStore {
       if (!renamed && intentFile) this.dropIntent(intentFile);
       throw error;
     } finally {
-      if (prevLink !== null) rmSync(prevLink, { force: true });
+      if (!preservePrevLink && prevLink !== null) rmSync(prevLink, { force: true });
     }
 
     const revision = this.append(notePath, content, input.source, summary, "upsert", commitAt);
