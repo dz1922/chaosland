@@ -534,6 +534,8 @@ body {
 
 .group-card {
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 480px;
 }
 
 .group-head {
@@ -682,6 +684,8 @@ body {
 
 .changes-card {
   overflow: hidden;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 640px;
 }
 
 .changes-list {
@@ -696,6 +700,8 @@ body {
   gap: 14px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }
 
 .change-row:last-child {

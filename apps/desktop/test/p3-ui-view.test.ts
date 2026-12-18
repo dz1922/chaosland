@@ -1591,7 +1591,66 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(r3New?.reason).toContain("已保留上次有效记录");
     expect(r3New?.reason).not.toContain("当前暂无历史有效记录");
 
-    const allText = history.runs
+    // Verify auth-expired, rate-limited, and network-error branches ALSO distinguish prior valid capture vs none.
+    const authOnlyAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "auth-only-acc" },
+      label: "授权首败账户",
+      createdAt: t1,
+    });
+    const run4 = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-06-19T12:00:00.000Z") });
+    repo.insertCapture({
+      accountId: authOnlyAcc.id,
+      asOf: inst("2026-06-19T12:00:00.000Z"),
+      recordedAt: inst("2026-06-19T12:00:00.000Z"),
+      origin: { kind: "run", runId: run4.id },
+      outcome: { status: "failed", error: { code: "auth-expired", message: "401" } },
+    });
+    repo.insertCapture({
+      accountId: establishedAcc.id,
+      asOf: inst("2026-06-19T12:00:00.000Z"),
+      recordedAt: inst("2026-06-19T12:00:00.000Z"),
+      origin: { kind: "run", runId: run4.id },
+      outcome: { status: "failed", error: { code: "auth-expired", message: "401" } },
+    });
+    repo.insertCapture({
+      accountId: partialAcc.id,
+      asOf: inst("2026-06-19T12:00:00.000Z"),
+      recordedAt: inst("2026-06-19T12:00:00.000Z"),
+      origin: { kind: "run", runId: run4.id },
+      outcome: { status: "failed", error: { code: "rate-limited", message: "429" } },
+    });
+    repo.insertCapture({
+      accountId: brandNewAcc.id,
+      asOf: inst("2026-06-19T12:00:00.000Z"),
+      recordedAt: inst("2026-06-19T12:00:00.000Z"),
+      origin: { kind: "run", runId: run4.id },
+      outcome: { status: "failed", error: { code: "network-error", message: "ECONNRESET" } },
+    });
+    repo.finishRun({ id: run4.id, state: "failed", endedAt: inst("2026-06-19T12:00:00.000Z") });
+
+    const historyAfterRun4 = reader.getSyncHistory();
+    const r4View = historyAfterRun4.runs.find((r) => r.runId === run4.id);
+    if (!r4View) throw new Error("expected run4");
+
+    const r4AuthNew = r4View.sources.find((s) => s.sourceName === "授权首败账户");
+    expect(r4AuthNew?.reason).toContain("访问授权已过期");
+    expect(r4AuthNew?.reason).toContain("当前暂无历史有效记录");
+    expect(r4AuthNew?.reason).not.toContain("已保留上次有效记录");
+
+    const r4AuthEst = r4View.sources.find((s) => s.sourceName === "已有快照账户");
+    expect(r4AuthEst?.reason).toContain("访问授权已过期");
+    expect(r4AuthEst?.reason).toContain("已保留上次有效记录");
+    expect(r4AuthEst?.reason).not.toContain("当前暂无历史有效记录");
+
+    const r4RateEst = r4View.sources.find((s) => s.sourceName === "部分快照账户");
+    expect(r4RateEst?.reason).toContain("暂时限流");
+    expect(r4RateEst?.reason).toContain("已保留上次有效记录");
+
+    const r4NetEst = r4View.sources.find((s) => s.sourceName === "全新首败账户");
+    expect(r4NetEst?.reason).toContain("网络连接不稳定");
+    expect(r4NetEst?.reason).toContain("已保留上次有效记录");
+
+    const allText = historyAfterRun4.runs
       .flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)])
       .join("\n");
     expect(findForbiddenTechnicalTerms(allText)).toEqual([]);

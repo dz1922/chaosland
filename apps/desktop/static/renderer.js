@@ -14,7 +14,18 @@ const state = {
   lineageRequestSeq: 0,
   syncHistoryRequestSeq: 0,
   settingsRequestSeq: 0,
+  renderedDatesSig: "",
+  renderedCurrenciesSig: "",
 };
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
 
 function el(id) {
   return document.getElementById(id);
@@ -71,7 +82,7 @@ function updateModeChrome(ledgerMode) {
   if (banner) banner.hidden = !isDemo;
 
   const modeToggleBtn = el("ledger-mode-toggle-btn");
-  if (modeToggleBtn && !modeToggleBtn.disabled) {
+  if (modeToggleBtn) {
     modeToggleBtn.textContent = isDemo ? "返回我的账本" : "体验演示账本";
   }
 
@@ -94,32 +105,38 @@ function updateModeChrome(ledgerMode) {
 function renderTopControls(overview) {
   const dateSelect = el("date-select");
   if (dateSelect) {
-    clear(dateSelect);
-    if (overview.availableDates.length === 0) {
-      const opt = create("option", "", "暂无历史记录");
-      opt.value = "";
-      dateSelect.appendChild(opt);
-      dateSelect.disabled = true;
-    } else {
-      dateSelect.disabled = false;
-      for (const date of [...overview.availableDates].reverse()) {
-        const opt = create("option", "", date);
-        opt.value = date;
-        if (date === overview.selectedDate) opt.selected = true;
-        dateSelect.appendChild(opt);
+    const dates = overview.availableDates;
+    const datesSig = dates.length === 0 ? "empty" : `${dates.length}:${dates[0]}:${dates[dates.length - 1]}`;
+    if (datesSig !== state.renderedDatesSig) {
+      state.renderedDatesSig = datesSig;
+      if (dates.length === 0) {
+        dateSelect.innerHTML = '<option value="">暂无历史记录</option>';
+        dateSelect.disabled = true;
+      } else {
+        dateSelect.disabled = false;
+        const opts = new Array(dates.length);
+        for (let i = 0; i < dates.length; i += 1) {
+          const d = escapeHtml(dates[dates.length - 1 - i]);
+          opts[i] = `<option value="${d}">${d}</option>`;
+        }
+        dateSelect.innerHTML = opts.join("");
       }
+    }
+    if (dates.length > 0 && overview.selectedDate) {
+      dateSelect.value = overview.selectedDate;
     }
   }
 
   const currencySelect = el("currency-select");
   if (currencySelect) {
-    clear(currencySelect);
-    for (const c of overview.supportedCurrencies) {
-      const opt = create("option", "", c.label);
-      opt.value = c.code;
-      if (c.code === (state.displayCurrency ?? overview.displayCurrency)) opt.selected = true;
-      currencySelect.appendChild(opt);
+    const curSig = overview.supportedCurrencies.map((c) => `${c.code}:${c.label}`).join("|");
+    if (curSig !== state.renderedCurrenciesSig) {
+      state.renderedCurrenciesSig = curSig;
+      currencySelect.innerHTML = overview.supportedCurrencies
+        .map((c) => `<option value="${escapeHtml(c.code)}">${escapeHtml(c.label)}</option>`)
+        .join("");
     }
+    currencySelect.value = state.displayCurrency ?? overview.displayCurrency;
   }
 
   for (const btn of document.querySelectorAll(".seg-btn[data-group-by]")) {
@@ -200,136 +217,361 @@ function buildRowSnapshotContext(overview) {
   };
 }
 
-function createLineageButton(text, lineageKey, rowContext, extraClass, attrs) {
-  const btn = create("button", `num-btn tabular ${extraClass ?? ""}`.trim(), text);
-  btn.type = "button";
-  btn.dataset.lineageKey = lineageKey;
-  btn.dataset.snapshotDate = rowContext.date;
-  btn.dataset.snapshotCompareDate = rowContext.prevDate ?? "";
-  btn.dataset.snapshotCurrency = rowContext.displayCurrency;
-  btn.dataset.snapshotGroupBy = rowContext.groupBy;
-  btn.dataset.snapshotLedgerMode = rowContext.ledgerMode;
-  if (attrs) {
-    for (const [k, v] of Object.entries(attrs)) {
-      btn.dataset[k] = v;
-    }
+const renderedGroupPool = [];
+const renderedChangePool = [];
+
+function applySnapshotAttrs(btn, prev, ctx) {
+  if (prev.snapDate !== ctx.date) {
+    btn.setAttribute("data-snapshot-date", ctx.date);
+    prev.snapDate = ctx.date;
   }
-  btn.addEventListener("click", () => {
-    void openLineageByKey(lineageKey, rowContext);
-  });
-  return btn;
+  const cmp = ctx.prevDate ?? "";
+  if (prev.snapCompare !== cmp) {
+    btn.setAttribute("data-snapshot-compare-date", cmp);
+    prev.snapCompare = cmp;
+  }
+  if (prev.snapCurrency !== ctx.displayCurrency) {
+    btn.setAttribute("data-snapshot-currency", ctx.displayCurrency);
+    prev.snapCurrency = ctx.displayCurrency;
+  }
+  if (prev.snapGroupBy !== ctx.groupBy) {
+    btn.setAttribute("data-snapshot-group-by", ctx.groupBy);
+    prev.snapGroupBy = ctx.groupBy;
+  }
+  if (prev.snapMode !== ctx.ledgerMode) {
+    btn.setAttribute("data-snapshot-ledger-mode", ctx.ledgerMode);
+    prev.snapMode = ctx.ledgerMode;
+  }
+}
+
+function createHoldingRowNode() {
+  const tr = document.createElement("tr");
+
+  const tdName = document.createElement("td");
+  const nameCell = document.createElement("div");
+  nameCell.className = "holding-name-cell";
+  const nameWrap = document.createElement("div");
+  nameWrap.className = "holding-name";
+  const nameText = document.createTextNode("");
+  const splitEl = document.createElement("span");
+  splitEl.className = "split-pill";
+  splitEl.hidden = true;
+  const staleEl = document.createElement("span");
+  staleEl.className = "stale-pill";
+  staleEl.textContent = "行情偏旧";
+  staleEl.hidden = true;
+  nameWrap.append(nameText, splitEl, staleEl);
+  const symbolEl = document.createElement("div");
+  symbolEl.className = "holding-symbol";
+  nameCell.append(nameWrap, symbolEl);
+  tdName.appendChild(nameCell);
+
+  const tdAcc = document.createElement("td");
+  const accEl = document.createElement("div");
+  accEl.className = "cell-primary";
+  const mktEl = document.createElement("div");
+  mktEl.className = "cell-sub";
+  tdAcc.append(accEl, mktEl);
+
+  const tdQty = document.createElement("td");
+  tdQty.className = "align-right";
+  const qtyBtn = document.createElement("button");
+  qtyBtn.type = "button";
+  qtyBtn.className = "num-btn tabular qty-btn";
+  tdQty.appendChild(qtyBtn);
+
+  const tdPrice = document.createElement("td");
+  tdPrice.className = "align-right";
+  const priceEl = document.createElement("div");
+  priceEl.className = "cell-primary tabular";
+  const priceSubEl = document.createElement("div");
+  priceSubEl.className = "cell-sub tabular";
+  tdPrice.append(priceEl, priceSubEl);
+
+  const tdVal = document.createElement("td");
+  tdVal.className = "align-right";
+  const valBtn = document.createElement("button");
+  valBtn.type = "button";
+  valBtn.className = "num-btn tabular val-btn";
+  const unpricedEl = document.createElement("div");
+  unpricedEl.className = "unpriced-tag";
+  unpricedEl.hidden = true;
+  tdVal.append(valBtn, unpricedEl);
+
+  const tdWeight = document.createElement("td");
+  tdWeight.className = "align-right tabular";
+
+  tr.append(tdName, tdAcc, tdQty, tdPrice, tdVal, tdWeight);
+  return {
+    tr,
+    nameText,
+    splitEl,
+    staleEl,
+    symbolEl,
+    accEl,
+    mktEl,
+    qtyBtn,
+    priceEl,
+    priceSubEl,
+    valBtn,
+    unpricedEl,
+    tdWeight,
+    qtyPrev: {},
+    valPrev: {},
+    prev: {},
+  };
+}
+
+function updateHoldingRowNode(node, row, ctx) {
+  const p = node.prev;
+  if (p.unpriced !== row.unpriced) {
+    node.tr.className = row.unpriced ? "is-unpriced" : "";
+    node.valBtn.className = row.unpriced ? "num-btn tabular val-btn is-muted" : "num-btn tabular val-btn";
+    p.unpriced = row.unpriced;
+  }
+  if (p.name !== row.name) {
+    node.nameText.nodeValue = row.name;
+    p.name = row.name;
+  }
+  const split = row.splitBadge ?? "";
+  if (p.split !== split) {
+    node.splitEl.textContent = split;
+    node.splitEl.hidden = !split;
+    p.split = split;
+  }
+  if (p.stale !== row.stale) {
+    node.staleEl.hidden = !row.stale;
+    p.stale = row.stale;
+  }
+  const symLine = `${row.symbol} · ${row.assetClassLabel}`;
+  if (p.symLine !== symLine) {
+    node.symbolEl.textContent = symLine;
+    p.symLine = symLine;
+  }
+  if (p.acc !== row.accountLabel) {
+    node.accEl.textContent = row.accountLabel;
+    p.acc = row.accountLabel;
+  }
+  if (p.mkt !== row.marketLabel) {
+    node.mktEl.textContent = row.marketLabel;
+    p.mkt = row.marketLabel;
+  }
+  if (p.qty !== row.qty) {
+    node.qtyBtn.textContent = row.qty;
+    p.qty = row.qty;
+  }
+  if (p.qtyKey !== row.qtyLineageKey) {
+    node.qtyBtn.setAttribute("data-lineage-key", row.qtyLineageKey);
+    p.qtyKey = row.qtyLineageKey;
+  }
+  applySnapshotAttrs(node.qtyBtn, node.qtyPrev, ctx);
+
+  const unitPrice = row.unitPrice ?? "暂无报价";
+  if (p.unitPrice !== unitPrice) {
+    node.priceEl.textContent = unitPrice;
+    p.unitPrice = unitPrice;
+  }
+  const priceSub = `${row.priceSourceLabel} · ${row.dataTime}`;
+  if (p.priceSub !== priceSub) {
+    node.priceSubEl.textContent = priceSub;
+    p.priceSub = priceSub;
+  }
+  if (p.val !== row.valueDisplay) {
+    node.valBtn.textContent = row.valueDisplay;
+    p.val = row.valueDisplay;
+  }
+  if (p.valKey !== row.valueLineageKey) {
+    node.valBtn.setAttribute("data-lineage-key", row.valueLineageKey);
+    p.valKey = row.valueLineageKey;
+  }
+  const valDec = row.valueDisplayDecimal ?? null;
+  if (p.valDec !== valDec) {
+    if (valDec !== null) node.valBtn.setAttribute("data-decimal", valDec);
+    else node.valBtn.removeAttribute("data-decimal");
+    p.valDec = valDec;
+  }
+  applySnapshotAttrs(node.valBtn, node.valPrev, ctx);
+
+  const unpricedText = row.unpricedNote && !row.unpriced ? row.unpricedNote : "";
+  if (p.unpricedText !== unpricedText) {
+    node.unpricedEl.textContent = unpricedText;
+    node.unpricedEl.hidden = !unpricedText;
+    p.unpricedText = unpricedText;
+  }
+  if (p.weight !== row.weightPct) {
+    node.tdWeight.textContent = row.weightPct;
+    p.weight = row.weightPct;
+  }
+}
+
+function createGroupCardNode() {
+  const article = document.createElement("article");
+  article.className = "card group-card";
+  article.innerHTML =
+    '<div class="group-head">' +
+    '<div class="group-head-left"><h3 class="group-title"></h3><span class="group-subtitle"></span></div>' +
+    '<div class="group-head-right"><span class="group-weight tabular"></span><strong class="group-total tabular"></strong></div>' +
+    "</div>" +
+    '<div class="table-wrap"><table class="holdings-table"><thead><tr>' +
+    "<th>标的</th><th>账户 / 市场</th>" +
+    '<th class="align-right">持仓数量</th><th class="align-right">单价与时间</th>' +
+    '<th class="align-right">已估值金额</th><th class="align-right">占比</th>' +
+    "</tr></thead><tbody></tbody></table></div>";
+  return {
+    article,
+    titleEl: article.querySelector(".group-title"),
+    subEl: article.querySelector(".group-subtitle"),
+    weightEl: article.querySelector(".group-weight"),
+    totalEl: article.querySelector(".group-total"),
+    tbody: article.querySelector("tbody"),
+    rows: [],
+    prev: {},
+  };
 }
 
 function renderHoldingGroups(overview) {
   const container = el("holdings-groups");
-  clear(container);
   if (!overview.groups || overview.groups.length === 0) {
-    container.appendChild(create("div", "card empty-state", "该日期暂无可展示的持仓记录"));
+    renderedGroupPool.length = 0;
+    container.innerHTML = '<div class="card empty-state">该日期暂无可展示的持仓记录</div>';
     return;
   }
 
-  const rowContext = buildRowSnapshotContext(overview);
-
-  for (const group of overview.groups) {
-    const card = create("article", "card group-card");
-
-    const head = create("div", "group-head");
-    const left = create("div", "group-head-left");
-    left.appendChild(create("h3", "group-title", group.groupTitle));
-    const subParts = [group.subtitle, `${group.itemCount} 项`];
-    if (group.unpricedNote) subParts.push(group.unpricedNote);
-    left.appendChild(create("span", "group-subtitle", subParts.join(" · ")));
-
-    const right = create("div", "group-head-right");
-    right.appendChild(create("span", "group-weight tabular", `占比 ${group.weightPct}`));
-    const gTotal = create("strong", "group-total tabular", group.totalDisplay);
-    if (group.totalDisplayDecimal !== null) gTotal.dataset.decimal = group.totalDisplayDecimal;
-    right.appendChild(gTotal);
-
-    head.appendChild(left);
-    head.appendChild(right);
-    card.appendChild(head);
-
-    const tableWrap = create("div", "table-wrap");
-    const table = create("table", "holdings-table");
-    const thead = document.createElement("thead");
-    const hr = document.createElement("tr");
-    for (const col of ["标的", "账户 / 市场", "持仓数量", "单价与时间", "已估值金额", "占比"]) {
-      const th = create("th", "", col);
-      if (col === "持仓数量" || col === "单价与时间" || col === "已估值金额" || col === "占比") {
-        th.className = "align-right";
-      }
-      hr.appendChild(th);
-    }
-    thead.appendChild(hr);
-    table.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
-    for (const row of group.rows) {
-      const tr = document.createElement("tr");
-      tr.dataset.snapshotDate = rowContext.date;
-      tr.dataset.snapshotCompareDate = rowContext.prevDate ?? "";
-      tr.dataset.snapshotCurrency = rowContext.displayCurrency;
-      tr.dataset.snapshotGroupBy = rowContext.groupBy;
-      tr.dataset.snapshotLedgerMode = rowContext.ledgerMode;
-      if (row.unpriced) tr.classList.add("is-unpriced");
-
-      // Col 1: Name & symbol
-      const tdName = document.createElement("td");
-      const nameWrap = create("div", "holding-name-cell");
-      const titleLine = create("div", "holding-name", row.name);
-      if (row.splitBadge) titleLine.appendChild(create("span", "split-pill", row.splitBadge));
-      if (row.stale) titleLine.appendChild(create("span", "stale-pill", "行情偏旧"));
-      nameWrap.appendChild(titleLine);
-      nameWrap.appendChild(create("div", "holding-symbol", `${row.symbol} · ${row.assetClassLabel}`));
-      tdName.appendChild(nameWrap);
-      tr.appendChild(tdName);
-
-      // Col 2: Account / market
-      const tdAcc = document.createElement("td");
-      tdAcc.appendChild(create("div", "cell-primary", row.accountLabel));
-      tdAcc.appendChild(create("div", "cell-sub", row.marketLabel));
-      tr.appendChild(tdAcc);
-
-      // Col 3: Qty (clickable -> lazy lineage bound to rendered row snapshot)
-      const tdQty = create("td", "align-right");
-      tdQty.appendChild(createLineageButton(row.qty, row.qtyLineageKey, rowContext, "qty-btn"));
-      tr.appendChild(tdQty);
-
-      // Col 4: Price & data time
-      const tdPrice = create("td", "align-right");
-      tdPrice.appendChild(create("div", "cell-primary tabular", row.unitPrice ?? "暂无报价"));
-      tdPrice.appendChild(create("div", "cell-sub tabular", `${row.priceSourceLabel} · ${row.dataTime}`));
-      tr.appendChild(tdPrice);
-
-      // Col 5: Value (clickable -> lazy lineage bound to rendered row snapshot)
-      const tdVal = create("td", "align-right");
-      const valBtn = createLineageButton(
-        row.valueDisplay,
-        row.valueLineageKey,
-        rowContext,
-        row.unpriced ? "val-btn is-muted" : "val-btn",
-      );
-      if (row.valueDisplayDecimal !== null) valBtn.dataset.decimal = row.valueDisplayDecimal;
-      tdVal.appendChild(valBtn);
-      if (row.unpricedNote && !row.unpriced) {
-        tdVal.appendChild(create("div", "unpriced-tag", row.unpricedNote));
-      }
-      tr.appendChild(tdVal);
-
-      // Col 6: Weight
-      const tdWeight = create("td", "align-right tabular");
-      tdWeight.textContent = row.weightPct;
-      tr.appendChild(tdWeight);
-
-      tbody.appendChild(tr);
-    }
-
-    table.appendChild(tbody);
-    tableWrap.appendChild(table);
-    card.appendChild(tableWrap);
-    container.appendChild(card);
+  if (renderedGroupPool.length === 0) {
+    container.textContent = "";
   }
+
+  const rowContext = buildRowSnapshotContext(overview);
+  const groups = overview.groups;
+
+  while (renderedGroupPool.length > groups.length) {
+    renderedGroupPool.pop().article.remove();
+  }
+
+  const newCardsFrag = renderedGroupPool.length < groups.length ? document.createDocumentFragment() : null;
+  for (let gi = 0; gi < groups.length; gi += 1) {
+    const group = groups[gi];
+    let card = renderedGroupPool[gi];
+    if (!card) {
+      card = createGroupCardNode();
+      renderedGroupPool.push(card);
+      newCardsFrag.appendChild(card.article);
+    }
+
+    const gp = card.prev;
+    if (gp.title !== group.groupTitle) {
+      card.titleEl.textContent = group.groupTitle;
+      gp.title = group.groupTitle;
+    }
+    const subText = group.unpricedNote
+      ? `${group.subtitle} · ${group.itemCount} 项 · ${group.unpricedNote}`
+      : `${group.subtitle} · ${group.itemCount} 项`;
+    if (gp.sub !== subText) {
+      card.subEl.textContent = subText;
+      gp.sub = subText;
+    }
+    const wText = `占比 ${group.weightPct}`;
+    if (gp.weight !== wText) {
+      card.weightEl.textContent = wText;
+      gp.weight = wText;
+    }
+    if (gp.total !== group.totalDisplay) {
+      card.totalEl.textContent = group.totalDisplay;
+      gp.total = group.totalDisplay;
+    }
+    const totalDec = group.totalDisplayDecimal ?? null;
+    if (gp.totalDec !== totalDec) {
+      if (totalDec !== null) card.totalEl.setAttribute("data-decimal", totalDec);
+      else card.totalEl.removeAttribute("data-decimal");
+      gp.totalDec = totalDec;
+    }
+
+    const rows = group.rows;
+    while (card.rows.length > rows.length) {
+      card.rows.pop().tr.remove();
+    }
+    const newRowsFrag = card.rows.length < rows.length ? document.createDocumentFragment() : null;
+    for (let ri = 0; ri < rows.length; ri += 1) {
+      let rowNode = card.rows[ri];
+      if (!rowNode) {
+        rowNode = createHoldingRowNode();
+        card.rows.push(rowNode);
+        newRowsFrag.appendChild(rowNode.tr);
+      }
+      updateHoldingRowNode(rowNode, rows[ri], rowContext);
+    }
+    if (newRowsFrag) card.tbody.appendChild(newRowsFrag);
+  }
+  if (newCardsFrag) container.appendChild(newCardsFrag);
+}
+
+function createChangeRowNode() {
+  const rowEl = document.createElement("div");
+  rowEl.className = "change-row";
+
+  const infoWrap = document.createElement("div");
+  const titleEl = document.createElement("div");
+  titleEl.className = "change-title";
+  const accEl = document.createElement("div");
+  accEl.className = "change-account";
+  infoWrap.append(titleEl, accEl);
+
+  const reasonEl = document.createElement("span");
+  reasonEl.className = "reason-badge";
+
+  const detailEl = document.createElement("div");
+  detailEl.className = "change-detail";
+
+  const deltaWrap = document.createElement("div");
+  deltaWrap.className = "change-delta";
+  const deltaBtn = document.createElement("button");
+  deltaBtn.type = "button";
+  deltaWrap.appendChild(deltaBtn);
+
+  rowEl.append(infoWrap, reasonEl, detailEl, deltaWrap);
+  return { rowEl, titleEl, accEl, reasonEl, detailEl, deltaBtn, deltaPrev: {}, prev: {} };
+}
+
+function updateChangeRowNode(node, row, ctx) {
+  const p = node.prev;
+  if (p.title !== row.title) {
+    node.titleEl.textContent = row.title;
+    p.title = row.title;
+  }
+  if (p.acc !== row.accountLabel) {
+    node.accEl.textContent = row.accountLabel;
+    p.acc = row.accountLabel;
+  }
+  if (p.reasonCode !== row.reasonCode) {
+    node.reasonEl.setAttribute("data-reason", row.reasonCode);
+    p.reasonCode = row.reasonCode;
+  }
+  if (p.reasonLabel !== row.reasonLabel) {
+    node.reasonEl.textContent = row.reasonLabel;
+    p.reasonLabel = row.reasonLabel;
+  }
+  if (p.detail !== row.detail) {
+    node.detailEl.textContent = row.detail;
+    p.detail = row.detail;
+  }
+  if (p.direction !== row.direction) {
+    node.deltaBtn.className = `num-btn tabular delta-${row.direction}`;
+    node.deltaBtn.setAttribute("data-change-direction", row.direction);
+    p.direction = row.direction;
+  }
+  if (p.delta !== row.deltaDisplay) {
+    node.deltaBtn.textContent = row.deltaDisplay;
+    p.delta = row.deltaDisplay;
+  }
+  if (p.deltaDec !== row.deltaDisplayDecimal) {
+    node.deltaBtn.setAttribute("data-change-delta", row.deltaDisplayDecimal);
+    p.deltaDec = row.deltaDisplayDecimal;
+  }
+  if (p.key !== row.lineageKey) {
+    node.deltaBtn.setAttribute("data-lineage-key", row.lineageKey);
+    p.key = row.lineageKey;
+  }
+  applySnapshotAttrs(node.deltaBtn, node.deltaPrev, ctx);
 }
 
 function renderDailyChanges(overview) {
@@ -349,42 +591,32 @@ function renderDailyChanges(overview) {
   }
 
   const list = el("changes-list");
-  clear(list);
 
   if (dc.comparisonStatus === "not_applicable") {
-    list.appendChild(create("div", "empty-state", "当前日期之前尚无有效历史持仓快照，无法计算逐项每日变化。"));
+    renderedChangePool.length = 0;
+    list.innerHTML = '<div class="empty-state">当前日期之前尚无有效历史持仓快照，无法计算逐项每日变化。</div>';
   } else if (dc.rows.length === 0) {
-    list.appendChild(create("div", "empty-state", "对比上一记录日，各项持仓与汇率均无变化。"));
+    renderedChangePool.length = 0;
+    list.innerHTML = '<div class="empty-state">对比上一记录日，各项持仓与汇率均无变化。</div>';
   } else {
-    for (const row of dc.rows) {
-      const item = create("div", "change-row");
-      item.dataset.snapshotDate = rowContext.date;
-      item.dataset.snapshotCompareDate = rowContext.prevDate ?? "";
-      item.dataset.snapshotCurrency = rowContext.displayCurrency;
-      item.dataset.snapshotGroupBy = rowContext.groupBy;
-      item.dataset.snapshotLedgerMode = rowContext.ledgerMode;
-
-      const left = create("div");
-      left.appendChild(create("div", "change-title", row.title));
-      left.appendChild(create("div", "change-account", row.accountLabel));
-      item.appendChild(left);
-
-      const badge = create("span", "reason-badge", row.reasonLabel);
-      badge.dataset.reason = row.reasonCode;
-      item.appendChild(badge);
-
-      item.appendChild(create("div", "change-detail", row.detail));
-
-      const deltaWrap = create("div", "change-delta");
-      const deltaBtn = createLineageButton(row.deltaDisplay, row.lineageKey, rowContext, `delta-${row.direction}`, {
-        changeDelta: row.deltaDisplayDecimal,
-        changeDirection: row.direction,
-      });
-      deltaWrap.appendChild(deltaBtn);
-      item.appendChild(deltaWrap);
-
-      list.appendChild(item);
+    if (renderedChangePool.length === 0) {
+      list.textContent = "";
     }
+    const rows = dc.rows;
+    while (renderedChangePool.length > rows.length) {
+      renderedChangePool.pop().rowEl.remove();
+    }
+    const newFrag = renderedChangePool.length < rows.length ? document.createDocumentFragment() : null;
+    for (let i = 0; i < rows.length; i += 1) {
+      let node = renderedChangePool[i];
+      if (!node) {
+        node = createChangeRowNode();
+        renderedChangePool.push(node);
+        newFrag.appendChild(node.rowEl);
+      }
+      updateChangeRowNode(node, rows[i], rowContext);
+    }
+    if (newFrag) list.appendChild(newFrag);
   }
 
   // Render all 4 independent V2 figures separately — never reuse totalDelta into sum!
@@ -854,6 +1086,24 @@ function bindEvents() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeLineageDrawer();
   });
+
+  // Delegated click handler for all holding & daily-change lineage buttons (avoids binding 1,000+ closures per date switch).
+  const handleDelegatedLineageClick = (event) => {
+    const target = event.target instanceof Element ? event.target.closest("button[data-lineage-key]") : null;
+    if (!(target instanceof HTMLElement)) return;
+    const lineageKey = target.dataset.lineageKey;
+    if (!lineageKey) return;
+    const rowContext = {
+      date: target.dataset.snapshotDate || state.selectedDate,
+      prevDate: target.dataset.snapshotCompareDate || null,
+      displayCurrency: target.dataset.snapshotCurrency || state.displayCurrency || undefined,
+      groupBy: target.dataset.snapshotGroupBy || state.groupBy,
+      ledgerMode: target.dataset.snapshotLedgerMode || state.ledgerMode,
+    };
+    void openLineageByKey(lineageKey, rowContext);
+  };
+  el("holdings-groups").addEventListener("click", handleDelegatedLineageClick);
+  el("changes-list").addEventListener("click", handleDelegatedLineageClick);
 
   el("settings-use-recommended").addEventListener("click", () => {
     if (state.settings?.recommendedSnapshotTime) {

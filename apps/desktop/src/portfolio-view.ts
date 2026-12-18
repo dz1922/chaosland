@@ -249,26 +249,32 @@ function currencyScale(code: SupportedDisplayCurrency): number {
   return CURRENCY_META[code].scale;
 }
 
-function currencySymbol(code: string): string {
-  const upper = code.toUpperCase() as SupportedDisplayCurrency;
-  if (upper in CURRENCY_META) return CURRENCY_META[upper].symbol;
-  return `${upper} `;
-}
-
 function addGroupingCommas(intPart: string): string {
-  return intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  if (intPart.length <= 3) return intPart;
+  let out = "";
+  let first = intPart.length % 3;
+  if (first === 0) first = 3;
+  out = intPart.slice(0, first);
+  for (let i = first; i < intPart.length; i += 3) {
+    out += `,${intPart.slice(i, i + 3)}`;
+  }
+  return out;
 }
 
-export function formatMoney(amount: Decimal, currencyCode: string, signed = false): string {
+export function formatMoney(amount: Decimal, currencyCode: string, signed = false, alreadyRounded = false): string {
   const upper = currencyCode.toUpperCase() as SupportedDisplayCurrency;
-  const scale = upper in CURRENCY_META ? CURRENCY_META[upper].scale : 2;
-  const rounded = mustRound(amount, scale);
+  const meta = upper in CURRENCY_META ? CURRENCY_META[upper] : null;
+  const scale = meta ? meta.scale : 2;
+  const symbol = meta ? meta.symbol : `${upper} `;
+  const rounded = alreadyRounded ? amount : mustRound(amount, scale);
   const raw = String(rounded);
   const negative = raw.startsWith("-");
   const unsigned = negative ? raw.slice(1) : raw;
-  const [intPart = "0", fracPart = ""] = unsigned.split(".");
+  const dot = unsigned.indexOf(".");
+  const intPart = dot === -1 ? unsigned : unsigned.slice(0, dot);
+  const fracPart = dot === -1 ? "" : unsigned.slice(dot + 1);
   const paddedFrac = scale > 0 ? `.${fracPart.padEnd(scale, "0").slice(0, scale)}` : "";
-  const formattedAbs = `${currencySymbol(currencyCode)}${addGroupingCommas(intPart)}${paddedFrac}`;
+  const formattedAbs = `${symbol}${addGroupingCommas(intPart)}${paddedFrac}`;
   if (negative) return `-${formattedAbs}`;
   if (signed && compareDecimal(rounded, ZERO) > 0) return `+${formattedAbs}`;
   return formattedAbs;
@@ -351,8 +357,13 @@ function getWallClockFormatter(timeZone: string): Intl.DateTimeFormat {
   return fmt;
 }
 
+const localDateTimeFormatCache = new Map<string, string>();
+
 function formatLocalDateTime(instant: string | null | undefined, timeZone: string): string {
   if (!instant) return "暂无记录";
+  const cacheKey = `${timeZone}|${instant}`;
+  const cached = localDateTimeFormatCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const date = new Date(instant);
   if (Number.isNaN(date.getTime())) return "暂无记录";
   const parts = getDateTimeFormatter(timeZone).formatToParts(date);
@@ -368,7 +379,10 @@ function formatLocalDateTime(instant: string | null | undefined, timeZone: strin
     else if (p.type === "hour") hour = p.value;
     else if (p.type === "minute") minute = p.value;
   }
-  return `${year}-${month}-${day} ${hour}:${minute}`;
+  const formatted = `${year}-${month}-${day} ${hour}:${minute}`;
+  if (localDateTimeFormatCache.size >= 2048) localDateTimeFormatCache.clear();
+  localDateTimeFormatCache.set(cacheKey, formatted);
+  return formatted;
 }
 
 export function instantToLocalDate(instant: Instant, timeZone: string): string {
@@ -991,6 +1005,7 @@ type ReaderQueryCache = {
   hiddenByTag: Map<string, ViewPolicy["hidden"]>;
   holdingsByKey: Map<string, HoldingsView>;
   diffByKey: Map<string, HoldingsDiff>;
+  overviewByKey: Map<string, PortfolioOverviewResult>;
   maxIngestedAtLoaded: boolean;
   maxIngestedAt: Instant | null;
 };
@@ -1007,6 +1022,7 @@ function createReaderQueryCache(): ReaderQueryCache {
     hiddenByTag: new Map(),
     holdingsByKey: new Map(),
     diffByKey: new Map(),
+    overviewByKey: new Map(),
     maxIngestedAtLoaded: false,
     maxIngestedAt: null,
   };
@@ -1031,6 +1047,7 @@ function syncCacheRevision(db: DatabaseSync, cache: ReaderQueryCache): void {
     cache.hiddenByTag.clear();
     cache.holdingsByKey.clear();
     cache.diffByKey.clear();
+    cache.overviewByKey.clear();
     cache.maxIngestedAtLoaded = false;
     cache.maxIngestedAt = null;
   }
@@ -1856,19 +1873,44 @@ function buildDraftRows(
       for (const { holding, lines: accLines } of entries) {
         const firstAccLine = accLines[0];
         if (!firstAccLine) continue;
-        let pricedCount = 0;
-        let stale = false;
+        let pricedCount: number;
+        let stale: boolean;
         let lastSplit: PositionValuation["corporateActionAdjustments"][number] | undefined;
-        for (const l of accLines) {
-          if (l.usd !== null) pricedCount += 1;
-          if (!stale && lineIsStale(l)) stale = true;
-          if (l.corporateActionAdjustments.length > 0) {
-            lastSplit = l.corporateActionAdjustments[l.corporateActionAdjustments.length - 1];
+        let usdExact: Decimal | null;
+        let displayExact: Decimal | null;
+        let qty: Decimal;
+        let rawQty: Decimal;
+        if (accLines.length === 1) {
+          pricedCount = firstAccLine.usd !== null ? 1 : 0;
+          stale = lineIsStale(firstAccLine);
+          if (firstAccLine.corporateActionAdjustments.length > 0) {
+            lastSplit = firstAccLine.corporateActionAdjustments[firstAccLine.corporateActionAdjustments.length - 1];
           }
+          usdExact = firstAccLine.usd;
+          displayExact =
+            firstAccLine.usd === null
+              ? null
+              : effectiveCurrency === "USD" || firstAccLine.display === null
+                ? firstAccLine.usd
+                : firstAccLine.display.amount;
+          qty = firstAccLine.qty;
+          rawQty = firstAccLine.rawQty;
+        } else {
+          pricedCount = 0;
+          stale = false;
+          for (const l of accLines) {
+            if (l.usd !== null) pricedCount += 1;
+            if (!stale && lineIsStale(l)) stale = true;
+            if (l.corporateActionAdjustments.length > 0) {
+              lastSplit = l.corporateActionAdjustments[l.corporateActionAdjustments.length - 1];
+            }
+          }
+          usdExact = sumLinesUsd(accLines);
+          displayExact = sumLinesDisplay(accLines, effectiveCurrency);
+          qty = sumDecimals(accLines.map((l) => l.qty));
+          rawQty = sumDecimals(accLines.map((l) => l.rawQty));
         }
         const unpricedCount = accLines.length - pricedCount;
-        const usdExact = sumLinesUsd(accLines);
-        const displayExact = sumLinesDisplay(accLines, effectiveCurrency);
         const splitBadge = lastSplit ? `拆股 ${lastSplit.ratioNum}:${lastSplit.ratioDen}` : null;
         draftRows.push({
           groupKey: `account-${acc.accountId}`,
@@ -1879,8 +1921,8 @@ function buildDraftRows(
           lines: accLines,
           accountNames: [accLabel],
           accountLabel: accLabel,
-          qty: sumDecimals(accLines.map((l) => l.qty)),
-          rawQty: sumDecimals(accLines.map((l) => l.rawQty)),
+          qty,
+          rawQty,
           splitBadge,
           usdExact,
           displayExact,
@@ -2027,11 +2069,31 @@ function buildOverviewInternal(
 
   const selectedDate = params.date ?? latestDate;
   // Important I1: Only pick a default previous comparison date from dates with actual position snapshots (capture).
-  const autoPrevDate = captureDates.filter((d) => d < selectedDate).at(-1) ?? null;
+  let autoPrevDate: string | null = null;
+  for (let i = captureDates.length - 1; i >= 0; i -= 1) {
+    const d = captureDates[i];
+    if (d !== undefined && d < selectedDate) {
+      autoPrevDate = d;
+      break;
+    }
+  }
   const candidatePrevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
 
   const snapshotTime = getCachedSnapshotTime(db, "21:00", cache);
   const resolvedKnownAt = resolveQueryKnownAt(db, now, cache);
+
+  const overviewCacheKey = cache
+    ? `${cache.revision ?? ""}|${ledgerMode}|${timeZone}|${requestedCurrency}|${groupBy}|${selectedDate}|${candidatePrevDate ?? ""}|${resolvedKnownAt.cacheTag}`
+    : null;
+  if (cache && overviewCacheKey) {
+    const cachedOverview = cache.overviewByKey.get(overviewCacheKey);
+    if (cachedOverview) {
+      cache.overviewByKey.delete(overviewCacheKey);
+      cache.overviewByKey.set(overviewCacheKey, cachedOverview);
+      return cachedOverview;
+    }
+  }
+
   const hidden = getCachedHiddenAccounts(db, resolvedKnownAt.knownAt, resolvedKnownAt.cacheTag, cache);
   const policy = buildViewPolicy(db, requestedCurrency, timeZone, resolvedKnownAt.knownAt, hidden);
 
@@ -2085,7 +2147,7 @@ function buildOverviewInternal(
       groupKey: string;
       groupTitle: string;
       groupSubtitle: string;
-      rows: HoldingRowView[];
+      rows: Array<{ view: HoldingRowView; sortUsd: Decimal | null }>;
       valuedDisplays: Decimal[];
       valuedUsds: Decimal[];
       unpricedCount: number;
@@ -2101,8 +2163,9 @@ function buildOverviewInternal(
     const allocDisp = rowDisplayMap.get(i) ?? null;
     const allocUsd = rowUsdMap.get(i) ?? null;
 
-    const valueDisplayStr = allocDisp === null ? "暂无估值（未计入总额）" : formatMoney(allocDisp, effectiveCurrency);
-    const valueUsdStr = allocUsd === null ? "暂无估值（未计入总额）" : formatMoney(allocUsd, "USD");
+    const valueDisplayStr =
+      allocDisp === null ? "暂无估值（未计入总额）" : formatMoney(allocDisp, effectiveCurrency, false, true);
+    const valueUsdStr = allocUsd === null ? "暂无估值（未计入总额）" : formatMoney(allocUsd, "USD", false, true);
     const weightPct =
       allocUsd !== null && compareDecimal(totalUsdExact, ZERO) > 0
         ? formatPercent(mustDiv(allocUsd, totalUsdExact, 6))
@@ -2167,51 +2230,54 @@ function buildOverviewInternal(
       };
       groupBuckets.set(d.groupKey, bucket);
     }
-    bucket.rows.push(rowView);
+    bucket.rows.push({ view: rowView, sortUsd: allocUsd });
     if (allocDisp !== null) bucket.valuedDisplays.push(allocDisp);
     if (allocUsd !== null) bucket.valuedUsds.push(allocUsd);
     bucket.unpricedCount += d.unpricedCount;
   }
 
-  const groups: HoldingGroupView[] = Array.from(groupBuckets.values())
-    .map((bucket) => {
-      bucket.rows.sort((a, b) => {
-        if (a.valueUsdDecimal === null && b.valueUsdDecimal === null) return a.symbol.localeCompare(b.symbol);
-        if (a.valueUsdDecimal === null) return 1;
-        if (b.valueUsdDecimal === null) return -1;
-        return compareDecimal(mustDec(b.valueUsdDecimal), mustDec(a.valueUsdDecimal));
-      });
-      const hasValued = bucket.valuedDisplays.length > 0;
-      const gDisp = hasValued ? mustRound(sumDecimals(bucket.valuedDisplays), effectiveScale) : null;
-      const gUsd = hasValued ? mustRound(sumDecimals(bucket.valuedUsds), 2) : null;
-      const weightPct =
-        gUsd !== null && compareDecimal(totalUsdExact, ZERO) > 0
-          ? formatPercent(mustDiv(gUsd, totalUsdExact, 6))
-          : hasValued
-            ? "0.0%"
-            : "—";
-      return {
+  const groupsWithSort = Array.from(groupBuckets.values()).map((bucket) => {
+    bucket.rows.sort((a, b) => {
+      if (a.sortUsd === null && b.sortUsd === null) return a.view.symbol.localeCompare(b.view.symbol);
+      if (a.sortUsd === null) return 1;
+      if (b.sortUsd === null) return -1;
+      return compareDecimal(b.sortUsd, a.sortUsd);
+    });
+    const hasValued = bucket.valuedDisplays.length > 0;
+    const gDisp = hasValued ? mustRound(sumDecimals(bucket.valuedDisplays), effectiveScale) : null;
+    const gUsd = hasValued ? mustRound(sumDecimals(bucket.valuedUsds), 2) : null;
+    const weightPct =
+      gUsd !== null && compareDecimal(totalUsdExact, ZERO) > 0
+        ? formatPercent(mustDiv(gUsd, totalUsdExact, 6))
+        : hasValued
+          ? "0.0%"
+          : "—";
+    return {
+      sortUsd: gUsd,
+      view: {
         groupKey: bucket.groupKey,
         groupTitle: bucket.groupTitle,
         subtitle: bucket.groupSubtitle,
         itemCount: bucket.rows.length,
-        totalDisplay: gDisp === null ? "暂无估值（未计入总额）" : formatMoney(gDisp, effectiveCurrency),
+        totalDisplay: gDisp === null ? "暂无估值（未计入总额）" : formatMoney(gDisp, effectiveCurrency, false, true),
         totalDisplayDecimal: gDisp === null ? null : String(gDisp),
-        totalUsd: gUsd === null ? "暂无估值（未计入总额）" : formatMoney(gUsd, "USD"),
+        totalUsd: gUsd === null ? "暂无估值（未计入总额）" : formatMoney(gUsd, "USD", false, true),
         totalUsdDecimal: gUsd === null ? null : String(gUsd),
         weightPct,
         hasUnpricedPositions: bucket.unpricedCount > 0,
         unpricedCount: bucket.unpricedCount,
         unpricedNote: bucket.unpricedCount > 0 ? `含 ${bucket.unpricedCount} 笔暂无估值持仓（未计入小计）` : null,
-        rows: bucket.rows,
-      };
-    })
-    .sort((a, b) => {
-      if (a.totalUsdDecimal === null && b.totalUsdDecimal === null) return a.groupTitle.localeCompare(b.groupTitle);
-      if (a.totalUsdDecimal === null) return 1;
-      if (b.totalUsdDecimal === null) return -1;
-      return compareDecimal(mustDec(b.totalUsdDecimal), mustDec(a.totalUsdDecimal));
-    });
+        rows: bucket.rows.map((r) => r.view),
+      } satisfies HoldingGroupView,
+    };
+  });
+  groupsWithSort.sort((a, b) => {
+    if (a.sortUsd === null && b.sortUsd === null) return a.view.groupTitle.localeCompare(b.view.groupTitle);
+    if (a.sortUsd === null) return 1;
+    if (b.sortUsd === null) return -1;
+    return compareDecimal(b.sortUsd, a.sortUsd);
+  });
+  const groups: HoldingGroupView[] = groupsWithSort.map((g) => g.view);
 
   // Daily changes: Important I1 (not_applicable when no prior capture) + V2 independent 4-figure closure.
   let comparisonStatus: DailyComparisonStatus = "not_applicable";
@@ -2285,6 +2351,7 @@ function buildOverviewInternal(
     const allocCompDeltas = allocateLargestRemainderToTarget(exactCompDeltas, displayedTotalDeltaComp, compScale);
     const allocUsdDeltas = allocateLargestRemainderToTarget(exactUsdDeltas, displayedTotalDeltaUsd, 2);
 
+    const changeRowsWithSort: Array<{ row: DailyChangeRowView; compDelta: Decimal; usdDelta: Decimal; absComp: Decimal }> = [];
     for (let i = 0; i < rawChanges.length; i += 1) {
       const change = rawChanges[i];
       if (!change) continue;
@@ -2296,51 +2363,61 @@ function buildOverviewInternal(
       const direction: "up" | "down" | "flat" = cmp > 0 ? "up" : cmp < 0 ? "down" : "flat";
       const rowId = `chg-${i}-${change.reason}`;
       const lineageKey = `chg:${rowId}`;
-      const deltaDispFormatted = formatMoney(compDelta, comparisonCurrency, true);
-      const deltaUsdFormatted = formatMoney(usdDelta, "USD", true);
+      const deltaDispFormatted = formatMoney(compDelta, comparisonCurrency, true, true);
+      const deltaUsdFormatted = formatMoney(usdDelta, "USD", true, true);
 
-      dailyChangeRows.push({
-        rowId,
-        title: desc.title,
-        accountLabel: desc.accountLabel,
-        reasonCode: change.reason,
-        reasonLabel,
-        detail: desc.detail,
-        deltaDisplay: deltaDispFormatted,
-        deltaDisplayDecimal: String(compDelta),
-        deltaUsd: deltaUsdFormatted,
-        deltaUsdDecimal: String(usdDelta),
-        direction,
-        lineageKey,
+      changeRowsWithSort.push({
+        compDelta,
+        usdDelta,
+        absComp: absDecimal(compDelta),
+        row: {
+          rowId,
+          title: desc.title,
+          accountLabel: desc.accountLabel,
+          reasonCode: change.reason,
+          reasonLabel,
+          detail: desc.detail,
+          deltaDisplay: deltaDispFormatted,
+          deltaDisplayDecimal: String(compDelta),
+          deltaUsd: deltaUsdFormatted,
+          deltaUsdDecimal: String(usdDelta),
+          direction,
+          lineageKey,
+        },
       });
     }
 
-    if (dailyChangeRows.length === 0 && !isZeroDecimal(displayedTotalDeltaComp)) {
+    if (changeRowsWithSort.length === 0 && !isZeroDecimal(displayedTotalDeltaComp)) {
       const lineageKey = `chg:rounding-adjustment-${effectivePrevDate}-${selectedDate}`;
-      const deltaDispFormatted = formatMoney(displayedTotalDeltaComp, comparisonCurrency, true);
-      const deltaUsdFormatted = formatMoney(displayedTotalDeltaUsd, "USD", true);
+      const deltaDispFormatted = formatMoney(displayedTotalDeltaComp, comparisonCurrency, true, true);
+      const deltaUsdFormatted = formatMoney(displayedTotalDeltaUsd, "USD", true, true);
       const cmp = compareDecimal(displayedTotalDeltaComp, ZERO);
-      dailyChangeRows.push({
-        rowId: "chg-rounding-adjustment",
-        title: "显示舍入尾差调整",
-        accountLabel: "全部账户",
-        reasonCode: "rounding-adjustment",
-        reasonLabel: "显示舍入尾差",
-        detail: "两日展示金额按位数四舍五入产生的尾差",
-        deltaDisplay: deltaDispFormatted,
-        deltaDisplayDecimal: String(displayedTotalDeltaComp),
-        deltaUsd: deltaUsdFormatted,
-        deltaUsdDecimal: String(displayedTotalDeltaUsd),
-        direction: cmp > 0 ? "up" : cmp < 0 ? "down" : "flat",
-        lineageKey,
+      changeRowsWithSort.push({
+        compDelta: displayedTotalDeltaComp,
+        usdDelta: displayedTotalDeltaUsd,
+        absComp: absDecimal(displayedTotalDeltaComp),
+        row: {
+          rowId: "chg-rounding-adjustment",
+          title: "显示舍入尾差调整",
+          accountLabel: "全部账户",
+          reasonCode: "rounding-adjustment",
+          reasonLabel: "显示舍入尾差",
+          detail: "两日展示金额按位数四舍五入产生的尾差",
+          deltaDisplay: deltaDispFormatted,
+          deltaDisplayDecimal: String(displayedTotalDeltaComp),
+          deltaUsd: deltaUsdFormatted,
+          deltaUsdDecimal: String(displayedTotalDeltaUsd),
+          direction: cmp > 0 ? "up" : cmp < 0 ? "down" : "flat",
+          lineageKey,
+        },
       });
     }
 
     // Independently sum displayed row decimals — never copy displayedTotalDeltaComp into sumDisplay!
-    const independentSumComp = mustRound(sumDecimals(dailyChangeRows.map((r) => mustDec(r.deltaDisplayDecimal))), compScale);
-    const independentSumUsd = mustRound(sumDecimals(dailyChangeRows.map((r) => mustDec(r.deltaUsdDecimal))), 2);
+    const independentSumComp = mustRound(sumDecimals(changeRowsWithSort.map((r) => r.compDelta)), compScale);
+    const independentSumUsd = mustRound(sumDecimals(changeRowsWithSort.map((r) => r.usdDelta)), 2);
 
-    sumDisplay = formatMoney(independentSumComp, comparisonCurrency, true);
+    sumDisplay = formatMoney(independentSumComp, comparisonCurrency, true, true);
     sumDisplayDecimal = String(independentSumComp);
     sumUsdDecimal = String(independentSumUsd);
 
@@ -2361,18 +2438,19 @@ function buildOverviewInternal(
 
     summaryChangeDisplay = totalDeltaDisplay;
     summaryChangeDecimal = totalDeltaDisplayDecimal;
-    summaryChangeUsd = formatMoney(displayedTotalDeltaUsd, "USD", true);
+    summaryChangeUsd = formatMoney(displayedTotalDeltaUsd, "USD", true, true);
     summaryChangePct = formatSignedPercent(displayedTotalDeltaComp, displayedPrevComp);
     const cmpTotal = compareDecimal(displayedTotalDeltaComp, ZERO);
     summaryChangeDirection = cmpTotal > 0 ? "up" : cmpTotal < 0 ? "down" : "flat";
 
-    dailyChangeRows.sort((a, b) => {
-      const absA = absDecimal(mustDec(a.deltaDisplayDecimal));
-      const absB = absDecimal(mustDec(b.deltaDisplayDecimal));
-      const cmp = compareDecimal(absB, absA);
+    changeRowsWithSort.sort((a, b) => {
+      const cmp = compareDecimal(b.absComp, a.absComp);
       if (cmp !== 0) return cmp;
-      return a.title.localeCompare(b.title);
+      return a.row.title.localeCompare(b.row.title);
     });
+    for (const item of changeRowsWithSort) {
+      dailyChangeRows.push(item.row);
+    }
   }
 
   // Single-pass account position stats instead of O(A * P) nested filter.
@@ -2429,7 +2507,7 @@ function buildOverviewInternal(
       ? "已就绪（含偏旧数据提醒）"
       : "当日数据完整";
 
-  return {
+  const result: PortfolioOverviewResult = {
     ledgerMode,
     isEmpty: false,
     selectedDate,
@@ -2440,9 +2518,9 @@ function buildOverviewInternal(
     groupBy,
     timeZone,
     summary: {
-      totalDisplay: formatMoney(displayedCurrTotal, effectiveCurrency),
+      totalDisplay: formatMoney(displayedCurrTotal, effectiveCurrency, false, true),
       totalDisplayDecimal: String(displayedCurrTotal),
-      totalUsd: formatMoney(displayedCurrUsd, "USD"),
+      totalUsd: formatMoney(displayedCurrUsd, "USD", false, true),
       totalUsdDecimal: String(displayedCurrUsd),
       dailyChangeDisplay: summaryChangeDisplay,
       dailyChangeDisplayDecimal: summaryChangeDecimal,
@@ -2484,6 +2562,15 @@ function buildOverviewInternal(
     },
     accounts: accountViews,
   };
+
+  if (cache && overviewCacheKey) {
+    if (cache.overviewByKey.size >= 64) {
+      const oldest = cache.overviewByKey.keys().next().value;
+      if (oldest !== undefined) cache.overviewByKey.delete(oldest);
+    }
+    cache.overviewByKey.set(overviewCacheKey, result);
+  }
+  return result;
 }
 
 /**
@@ -2739,19 +2826,21 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     case "401":
     case "403":
       return scope === "source"
-        ? "该账户的访问授权已过期或无效，请重新验证授权后再试。"
+        ? `该账户的访问授权已过期或无效，${retentionPhrase}，请重新验证授权后再试。`
         : "部分数据源授权已过期或无效，请检查连接设置后重试。";
     case "rate-limited":
     case "rate-limit":
     case "429":
-      return scope === "source" ? "请求过于频繁，数据源暂时限流，请稍后再试。" : "数据源暂时限流，请稍后再试。";
+      return scope === "source"
+        ? `请求过于频繁，数据源暂时限流，${retentionPhrase}，请稍后再试。`
+        : "数据源暂时限流，请稍后再试。";
     case "network-error":
     case "network":
     case "econnreset":
     case "econnrefused":
     case "enotfound":
       return scope === "source"
-        ? "网络连接不稳定，暂时无法访问该数据源，请检查网络后重试。"
+        ? `网络连接不稳定，暂时无法访问该数据源，${retentionPhrase}，请检查网络后重试。`
         : "网络连接不稳定，未能完成本次同步，请检查网络后重试。";
     case "partial":
       return scope === "source"
