@@ -6,20 +6,23 @@ import {
   parseMonetaryUnit,
   type SessionFactRegistry,
 } from "@chaosland/ai";
+import { type Decimal, type Instant, mulDecimal } from "@chaosland/kernel";
 import {
-  absDecimal,
-  addDecimal,
-  compareDecimal,
-  type Decimal,
-  divDecimal,
-  type Instant,
-  isZeroDecimal,
-  mulDecimal,
-  roundDecimal,
-  subDecimal,
-} from "@chaosland/kernel";
-import { type ExactScore, exact, exDiv, exRound } from "./exact.js";
+  type ExactLike,
+  type ExactScore,
+  exAbs,
+  exAdd,
+  exact,
+  exCmp,
+  exDiv,
+  exFactValue,
+  exMul,
+  exSign,
+  exSub,
+  toExact,
+} from "./exact.js";
 import { defaultLynchManifest, type LynchManifest, type LynchMethodConstantKey, lynchMethodUri } from "./manifest.js";
+import { findNumericProse } from "./prose.js";
 import {
   BLOCK_A_ITEMS,
   BLOCK_K_ITEMS,
@@ -43,13 +46,13 @@ import {
 import { type NormalizedSymbol, normalizeSymbol, SymbolNormalizationError } from "./symbols.js";
 import type { FalsifierMetric, LynchMetricValue } from "./thesis.js";
 
-const SCALE = 8;
-const HUNDRED = "100" as Decimal;
-const ZERO = "0" as Decimal;
+const HUNDRED = exact("100" as Decimal);
+const EX_ZERO = exact("0" as Decimal);
+const EX_ONE = exact("1" as Decimal);
 
 export type LynchJudgment = {
   readonly mark: Mark;
-  /** Model / user reason. Must be digit free (numbers belong to facts, not prose). */
+  /** Model / user reason. Must be number free (no digits, no Chinese-numeral quantities): numbers belong to facts. */
   readonly reason: string;
 };
 
@@ -73,6 +76,7 @@ export type LynchJudgments = {
 export type EvaluateLynchOptions = {
   readonly instrumentId: number;
   readonly knownAt: Instant;
+  /** Effective-time cutoff for prices / filings. Must not be later than `knownAt` (bitemporal: never read the future). */
   readonly asOf?: Instant;
   readonly sessionId: string;
   readonly registry: SessionFactRegistry;
@@ -106,7 +110,10 @@ export type ValuationInputOrigin = "ledger" | "judgment" | "default";
 export type ValuationInputOutcome = {
   readonly name: keyof ValuationInputs;
   readonly label: string;
+  /** Registered value (display form). */
   readonly value: Decimal;
+  /** Exact value fed to the ruler. */
+  readonly exact: ExactScore;
   readonly origin: ValuationInputOrigin;
   /** Fact for ledger / judgment inputs; null for method defaults. */
   readonly fact: FactRecord | null;
@@ -122,7 +129,12 @@ export type ValuationOutcome = {
   readonly score: ExactScore;
   readonly inputs: readonly ValuationInputOutcome[];
   readonly constantKeys: readonly LynchMethodConstantKey[];
+  /** Digit free. */
   readonly missingReason: string | null;
+  /** Digit-free notes on the data basis (口径), e.g. the Fast Grower trailing fallback. */
+  readonly basisNotes: readonly string[];
+  /** Fast Grower: true when trailing P/E or trailing growth stood in for the forward (expected) basis. */
+  readonly trailingFallback: boolean;
 };
 
 export type CategoryCheck = {
@@ -143,6 +155,12 @@ export type ScoreFacts = {
   readonly composite: FactRecord;
 };
 
+export type LynchTurnBinding = {
+  readonly turnId?: string;
+  readonly turnIndex?: number;
+  readonly turnSeq?: number;
+};
+
 export type LynchEvaluation = {
   readonly instrument: {
     readonly id: number;
@@ -153,12 +171,16 @@ export type LynchEvaluation = {
   };
   readonly knownAt: Instant;
   readonly sessionId: string;
+  /** Turn this evaluation ran under; the report verifier binds citations to it. */
+  readonly turn: LynchTurnBinding;
+  /** Every fact registered by THIS evaluation (the report may cite only these, plus its own thesis quotes). */
+  readonly factIds: readonly string[];
   readonly category: LynchCategory;
   readonly categoryReason: string | null;
   readonly categoryCheck: CategoryCheck;
   readonly metrics: InstrumentMetricsResult;
   readonly priceFact: FactRecord | null;
-  /** Comparable current values for falsifier checks (percent metrics in percent units). */
+  /** Comparable current values for falsifier checks (percent metrics in percent units, with exact rationals). */
   readonly comparable: Readonly<Partial<Record<FalsifierMetric, LynchMetricValue>>>;
   readonly blockA: readonly ChecklistOutcome<BlockAItemId>[];
   readonly blockB: readonly BlockBOutcome[];
@@ -169,7 +191,8 @@ export type LynchEvaluation = {
   readonly missingData: readonly MissingDataItem[];
 };
 
-type FundamentalHistoryRow = {
+type LedgerRow = {
+  readonly metric: string;
   readonly period: string;
   readonly period_end: string;
   readonly as_of: string;
@@ -179,6 +202,8 @@ type FundamentalHistoryRow = {
   readonly unit: string;
 };
 
+type ExactFact = { readonly fact: FactRecord; readonly exact: ExactScore };
+
 class FactWriter {
   constructor(
     private readonly registry: SessionFactRegistry,
@@ -186,18 +211,17 @@ class FactWriter {
       readonly sessionId: string;
       readonly toolCallId: string;
       readonly knownAt: Instant;
-      readonly turnId?: string;
-      readonly turnIndex?: number;
-      readonly turnSeq?: number;
+      readonly turn: LynchTurnBinding;
     },
     private readonly manifest: LynchManifest,
   ) {}
 
   private turnMeta() {
+    const t = this.ctx.turn;
     return {
-      ...(this.ctx.turnId !== undefined ? { turnId: this.ctx.turnId } : {}),
-      ...(this.ctx.turnIndex !== undefined ? { turnIndex: this.ctx.turnIndex } : {}),
-      ...(this.ctx.turnSeq !== undefined ? { turnSeq: this.ctx.turnSeq } : {}),
+      ...(t.turnId !== undefined ? { turnId: t.turnId } : {}),
+      ...(t.turnIndex !== undefined ? { turnIndex: t.turnIndex } : {}),
+      ...(t.turnSeq !== undefined ? { turnSeq: t.turnSeq } : {}),
     };
   }
 
@@ -240,24 +264,41 @@ class FactWriter {
     });
   }
 
-  /** Registers an exact score; asserts its stored value rounds to the same display as the exact rational. */
-  score(
-    label: string,
-    x: ExactScore,
-    precision: number,
-    formula: string,
-    inputFactIds: readonly string[],
-    constantKeys: readonly LynchMethodConstantKey[],
-  ): FactRecord {
-    const stored = exRound(x, 12);
-    const viaStored = roundDecimal(stored, precision, "half-up");
-    if (!viaStored.ok || compareDecimal(viaStored.value, exRound(x, precision)) !== 0) {
-      throw new Error(`score fact ${label} would display inconsistently at precision ${precision}`);
-    }
-    return this.derived({ label, value: stored, unit: "ratio", precision, formula, inputFactIds, constantKeys });
+  /**
+   * Registers an exact rational. The stored value is the exact expansion when it terminates, otherwise the rational
+   * rounded ONCE to `precision` — so displaying it is always a single rounding of the true value (never 4.99499… → 4.995
+   * → 5.00), and nothing has to abort on a display inconsistency.
+   */
+  exactFact(input: {
+    readonly label: string;
+    readonly x: ExactScore;
+    readonly unit: string;
+    readonly precision: number;
+    readonly formula: string;
+    readonly inputFactIds: readonly string[];
+    readonly constantKeys?: readonly LynchMethodConstantKey[];
+    readonly toolName?: string;
+    readonly note?: string;
+  }): ExactFact {
+    const { value, exactStored } = exFactValue(input.x, input.precision);
+    const notes = [input.note, exactStored ? undefined : "精确值不是有限小数，已按显示精度四舍五入一次后登记"].filter(
+      (n): n is string => n !== undefined,
+    );
+    const fact = this.derived({
+      label: input.label,
+      value,
+      unit: input.unit,
+      precision: input.precision,
+      formula: input.formula,
+      inputFactIds: input.inputFactIds,
+      ...(input.constantKeys !== undefined ? { constantKeys: input.constantKeys } : {}),
+      ...(input.toolName !== undefined ? { toolName: input.toolName } : {}),
+      ...(notes.length > 0 ? { note: notes.join("；") } : {}),
+    });
+    return { fact, exact: input.x };
   }
 
-  ledgerRow(label: string, row: FundamentalHistoryRow, instrumentId: number, metric: string): FactRecord {
+  ledgerRow(label: string, row: LedgerRow, instrumentId: number): FactRecord {
     return this.registry.register({
       value: row.value,
       unit: row.unit,
@@ -274,7 +315,7 @@ class FactWriter {
         sourceTable: "fundamental_point",
         sourceIds: {
           instrument_id: instrumentId,
-          metric,
+          metric: row.metric,
           period: row.period,
           as_of: row.as_of,
           connector_id: row.connector_id,
@@ -285,46 +326,137 @@ class FactWriter {
   }
 }
 
-function div(a: Decimal, b: Decimal): Decimal {
-  const res = divDecimal(a, b, { scale: SCALE, rounding: "half-up" });
-  if (!res.ok) throw new Error(res.error.message);
-  return res.value;
-}
+// ---------------------------------------------------------------------------
+// Units
+// ---------------------------------------------------------------------------
 
 function isPercentUnit(rawUnit: string): boolean {
   const unit = rawUnit.trim().toLowerCase();
   return unit === "percent" || unit === "%" || unit === "pct";
 }
 
-function percentFromFact(fact: FactRecord): Decimal | null {
+function percentExact(fact: FactRecord): ExactScore | null {
   const unit = fact.unit.trim().toLowerCase();
-  if (isPercentUnit(unit)) return fact.value;
-  if (unit === "ratio" || unit === "decimal") return mulDecimal(fact.value, HUNDRED);
+  if (isPercentUnit(unit)) return exact(fact.value);
+  if (unit === "ratio" || unit === "decimal") return exMul(exact(fact.value), HUNDRED);
   return null;
 }
 
-type MoneyBase = { readonly value: Decimal; readonly currency: string; readonly fact: FactRecord };
+type Money = { readonly exact: ExactScore; readonly currency: string; readonly fact: FactRecord };
 
-function moneyTotal(fact: FactRecord | undefined): MoneyBase | null {
+/** A currency TOTAL (e.g. `USD_B`, `CNY`); per-share units are rejected. */
+function moneyTotal(fact: FactRecord | undefined): Money | null {
   if (!fact) return null;
   const parsed = parseMonetaryUnit(fact.unit);
   if (!parsed || parsed.isPerShare) return null;
-  return { value: mulDecimal(fact.value, parsed.multiplier), currency: parsed.currency, fact };
+  return { exact: exact(mulDecimal(fact.value, parsed.multiplier)), currency: parsed.currency, fact };
 }
 
-function perShare(fact: FactRecord | undefined): MoneyBase | null {
+/**
+ * A PER-SHARE amount (EPS / BVPS / NAV per share / DPS). Only explicit per-share units are accepted — `<CCY>/share`,
+ * `<CCY>/sh` and `<CCY>_PER_SHARE` (the forms `parseMonetaryUnit` flags as per-share). Totals such as `USD`, `USD_M`
+ * or `CNY_B` are refused so a company-wide amount can never be divided into a share price.
+ */
+function perShareStrict(fact: FactRecord | undefined): Money | null {
+  if (!fact) return null;
+  const parsed = parseMonetaryUnit(fact.unit);
+  if (!parsed?.isPerShare) return null;
+  return { exact: exact(mulDecimal(fact.value, parsed.multiplier)), currency: parsed.currency, fact };
+}
+
+/** The quote itself is a per-share price whose unit is the bare currency code. */
+function priceMoney(fact: FactRecord | null): Money | null {
   if (!fact) return null;
   const parsed = parseMonetaryUnit(fact.unit);
   if (!parsed) return null;
-  return { value: mulDecimal(fact.value, parsed.multiplier), currency: parsed.currency, fact };
+  return { exact: exact(mulDecimal(fact.value, parsed.multiplier)), currency: parsed.currency, fact };
 }
 
-function firstFact(facts: Readonly<Record<string, FactRecord>>, ...names: string[]): FactRecord | undefined {
-  for (const name of names) {
-    const f = facts[name];
-    if (f) return f;
-  }
-  return undefined;
+function isSharesUnit(unit: string): boolean {
+  const u = unit.trim().toLowerCase();
+  return u === "shares" || u === "share" || unit.trim() === "股";
+}
+
+// ---------------------------------------------------------------------------
+// Financial periods (同比 and cross-metric comparisons need strictly aligned periods)
+// ---------------------------------------------------------------------------
+
+type PeriodType = "annual" | "ttm" | "quarterly" | "semiannual" | "unknown";
+
+type PeriodInfo = {
+  readonly type: PeriodType;
+  /** `Q1`–`Q4` / `H1`–`H2` for quarterly / half-year periods. */
+  readonly sub: string | null;
+  readonly year: number | null;
+  readonly period: string;
+  /** `YYYY-MM-DD`. */
+  readonly periodEnd: string;
+  readonly asOf: string;
+};
+
+/** Same classification as packages/ai metrics (metric `_ttm` suffix or TTM/LTM label → ttm; FYyyyy → annual; Qn; Hn). */
+function classifyPeriod(metric: string, period: string): PeriodType {
+  const p = period.trim().toUpperCase();
+  if (/(?:SINGLE_Q|STANDALONE_Q|Q_ONLY|QUARTER_ONLY)/.test(p)) return "quarterly";
+  if (metric.toLowerCase().endsWith("_ttm") || /(?:^|[^A-Z0-9])(?:TTM|LTM|12M)(?:$|[^A-Z0-9])/.test(p)) return "ttm";
+  if (/^(?:FY\d{4}|\d{4}FY|\d{4})$/.test(p) || /(?:^|[^A-Z0-9])(?:ANNUAL|FULL_YEAR|FY)(?:$|[^A-Z0-9])/.test(p)) return "annual";
+  if (/(?:^|[^A-Z])Q[1-4](?:$|[^0-9A-Z])/.test(p) || p.includes("QUARTER")) return "quarterly";
+  if (/(?:^|[^A-Z])H[12](?:$|[^0-9A-Z])/.test(p) || p.includes("SEMI") || p.includes("HALF")) return "semiannual";
+  return "unknown";
+}
+
+function periodInfo(metricFamily: string, row: LedgerRow): PeriodInfo {
+  const p = row.period.trim().toUpperCase();
+  const type = classifyPeriod(metricFamily, row.period);
+  const sub =
+    type === "quarterly" ? (/Q[1-4]/.exec(p)?.[0] ?? null) : type === "semiannual" ? (/H[12]/.exec(p)?.[0] ?? null) : null;
+  const yearMatch = /(?:19|20|21)\d{2}/.exec(p);
+  return {
+    type,
+    sub,
+    year: yearMatch ? Number.parseInt(yearMatch[0], 10) : null,
+    period: row.period,
+    periodEnd: row.period_end.slice(0, 10),
+    asOf: row.as_of,
+  };
+}
+
+/** Same reporting period: same period type (FY/TTM/same quarter) ending on the same date. */
+function samePeriod(a: PeriodInfo, b: PeriodInfo): boolean {
+  return a.type !== "unknown" && a.type === b.type && a.sub === b.sub && a.periodEnd === b.periodEnd;
+}
+
+/** `prev` is exactly one year before `cur` with the same period type (FY↔FY, TTM↔TTM, Q3↔prior-year Q3). */
+function isPriorYear(cur: PeriodInfo, prev: PeriodInfo): boolean {
+  if (cur.type === "unknown" || cur.type !== prev.type || cur.sub !== prev.sub) return false;
+  if ((cur.type === "quarterly" || cur.type === "semiannual") && cur.sub === null) return false;
+  const days = (Date.parse(`${cur.periodEnd}T00:00:00Z`) - Date.parse(`${prev.periodEnd}T00:00:00Z`)) / 86_400_000;
+  if (!Number.isFinite(days) || days < 358 || days > 372) return false;
+  if (cur.year !== null && prev.year !== null && cur.year - prev.year !== 1) return false;
+  return true;
+}
+
+/** OCF and capex must share period label, period type, period end AND as-of. */
+function sameCashFlowPeriod(a: PeriodInfo, b: PeriodInfo): boolean {
+  return samePeriod(a, b) && a.period === b.period && a.asOf === b.asOf;
+}
+
+// ---------------------------------------------------------------------------
+// Ledger queries (same selection rule as packages/ai metrics: latest period_end, then latest as_of)
+// ---------------------------------------------------------------------------
+
+function queryLatestRows(db: DatabaseSync, instrumentId: number, knownAt: Instant, asOfCutoff: Instant): Map<string, LedgerRow> {
+  const rows = db
+    .prepare(
+      `SELECT metric, period, period_end, as_of, recorded_at, connector_id, value, unit
+       FROM fundamental_point
+       WHERE instrument_id = ? AND recorded_at <= ? AND as_of <= ?
+       ORDER BY metric ASC, period_end DESC, as_of DESC, recorded_at DESC, connector_id ASC`,
+    )
+    .all(instrumentId, knownAt, asOfCutoff) as LedgerRow[];
+  const latest = new Map<string, LedgerRow>();
+  for (const row of rows) if (!latest.has(row.metric)) latest.set(row.metric, row);
+  return latest;
 }
 
 function queryHistory(
@@ -333,16 +465,16 @@ function queryHistory(
   metric: string,
   knownAt: Instant,
   asOfCutoff: Instant,
-): FundamentalHistoryRow[] {
+): LedgerRow[] {
   const rows = db
     .prepare(
-      `SELECT period, period_end, as_of, recorded_at, connector_id, value, unit
+      `SELECT metric, period, period_end, as_of, recorded_at, connector_id, value, unit
        FROM fundamental_point
        WHERE instrument_id = ? AND metric = ? AND recorded_at <= ? AND as_of <= ?
        ORDER BY period_end ASC, period ASC, as_of DESC, recorded_at DESC, connector_id ASC`,
     )
-    .all(instrumentId, metric, knownAt, asOfCutoff) as FundamentalHistoryRow[];
-  const byPeriod = new Map<string, FundamentalHistoryRow>();
+    .all(instrumentId, metric, knownAt, asOfCutoff) as LedgerRow[];
+  const byPeriod = new Map<string, LedgerRow>();
   for (const row of rows) {
     if (!byPeriod.has(row.period)) byPeriod.set(row.period, row);
   }
@@ -371,242 +503,419 @@ export function findInstrumentIdBySymbol(db: DatabaseSync, rawSymbol: string): n
 const MIN_PE_HISTORY = 3;
 
 /**
- * §8-I: numbers in prose must come from tools. Judgment reasons are prose written by the model, so any digit in them
- * would be an unprovenanced number; reject them up front instead of letting the report fail verification later.
+ * §8-I: numbers in prose must come from tools. Judgment reasons are prose written by the model, so any number in them —
+ * Arabic digits or Chinese-numeral quantities such as 「百分之九十九」「十年」 — would be unprovenanced; reject up front.
+ * Valuation judgments that are fractions of one are range-checked here so a bad judgment fails loudly before scoring.
  */
-function assertDigitFreeJudgments(j: LynchJudgments): void {
+function assertValidJudgments(j: LynchJudgments): void {
   const texts: string[] = [];
   if (j.categoryReason !== undefined) texts.push(j.categoryReason);
   for (const item of Object.values(j.blockA ?? {})) if (item) texts.push(item.reason);
   for (const item of Object.values(j.blockK ?? {})) if (item) texts.push(item.reason);
   for (const text of texts) {
-    if (/[0-9０-９]/.test(text)) {
-      throw new LynchInputError(`判断理由不能包含数字（数字必须来自账本或工具）：「${text}」`);
+    const hit = findNumericProse(text);
+    if (hit !== null) {
+      throw new LynchInputError(`判断理由不能包含数字（数字必须来自账本或工具）：「${text}」里有「${hit}」`);
     }
   }
+  const v = j.valuation ?? {};
+  for (const [name, label] of [
+    ["cyclePos", "周期位置"],
+    ["payoutCover", "派息覆盖"],
+    ["survivability", "存活力"],
+  ] as const) {
+    const value = v[name];
+    if (value === undefined) continue;
+    const x = exact(value);
+    if (exCmp(x, EX_ZERO) < 0 || exCmp(x, EX_ONE) > 0) throw new LynchInputError(`${label}判断必须在零到一之间`);
+  }
+}
+
+function assertDigitFree(text: string, where: string): void {
+  if (/[0-9０-９]/.test(text)) throw new Error(`internal: ${where} must be digit free, got 「${text}」`);
 }
 
 export function evaluateInstrumentFromLedger(db: DatabaseSync, options: EvaluateLynchOptions): LynchEvaluation {
   const manifest = options.manifest ?? defaultLynchManifest();
   const category = parseLynchCategory(options.judgments.category);
-  assertDigitFreeJudgments(options.judgments);
-  const toolCallId = options.toolCallId ?? "lynch_advise";
+  assertValidJudgments(options.judgments);
   const knownAt = options.knownAt;
+  // Bitemporal hard rule: the effective-time cutoff may never be later than what we knew (§8 bitemporal reads).
+  if (options.asOf !== undefined && options.asOf > knownAt) {
+    throw new LynchInputError("数据生效时点（asOf）不能晚于数据截至时点（knownAt），不能读取尚未知道的价格或财报");
+  }
   const asOfCutoff = options.asOf ?? knownAt;
-  const writer = new FactWriter(
-    options.registry,
-    {
-      sessionId: options.sessionId,
-      toolCallId,
-      knownAt,
-      ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
-      ...(options.turnIndex !== undefined ? { turnIndex: options.turnIndex } : {}),
-      ...(options.turnSeq !== undefined ? { turnSeq: options.turnSeq } : {}),
-    },
-    manifest,
-  );
+  const sessionId = options.sessionId;
+  const registry = options.registry;
+  const factCountBefore = registry.listBySession(sessionId).length;
+  const toolCallId = options.toolCallId ?? "lynch_advise";
+  const turn: LynchTurnBinding = {
+    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
+    ...(options.turnIndex !== undefined ? { turnIndex: options.turnIndex } : {}),
+    ...(options.turnSeq !== undefined ? { turnSeq: options.turnSeq } : {}),
+  };
+  const writer = new FactWriter(registry, { sessionId, toolCallId, knownAt, turn }, manifest);
 
   const metrics = computeInstrumentMetrics({
     db,
     instrumentId: options.instrumentId,
-    sessionId: options.sessionId,
-    ...(options.turnId !== undefined ? { turnId: options.turnId } : {}),
-    ...(options.turnIndex !== undefined ? { turnIndex: options.turnIndex } : {}),
-    ...(options.turnSeq !== undefined ? { turnSeq: options.turnSeq } : {}),
+    sessionId,
+    ...turn,
     toolCallId,
     knownAt,
     asOf: asOfCutoff,
-    registry: options.registry,
+    registry,
   });
 
   const marketRow = db.prepare("SELECT market FROM instrument WHERE id = ?").get(options.instrumentId) as
     | { market: string }
     | undefined;
   const normalized = normalizeSymbol(metrics.symbol, marketRow?.market ?? null);
+  const sym = metrics.symbol;
+  const instrumentId = options.instrumentId;
 
   const ff = metrics.fundamentalFacts;
+  const rows = queryLatestRows(db, instrumentId, knownAt, asOfCutoff);
+  /** Ledger row + metrics fact for a metric, only when both agree on the selected record. */
+  const source = (metric: string): { fact: FactRecord; row: LedgerRow } | null => {
+    const fact = ff[metric];
+    const row = rows.get(metric);
+    if (!fact || !row) return null;
+    const ids = fact.lineage.sourceIds ?? {};
+    if (ids.period !== row.period || ids.as_of !== row.as_of) return null;
+    return { fact, row };
+  };
+  const firstSource = (...names: string[]) => {
+    for (const name of names) {
+      const s = source(name);
+      if (s) return { name, ...s };
+    }
+    return null;
+  };
+  const getFact = (factId: string) => registry.getForSession(sessionId, factId);
+
   const missing: MissingDataItem[] = [];
   const addMissing = (item: MissingDataItem) => {
     if (!missing.some((m) => m.key === item.key)) missing.push(item);
   };
   const comparable: Partial<Record<FalsifierMetric, LynchMetricValue>> = {};
-  const setComparable = (metric: FalsifierMetric, fact: FactRecord, value?: Decimal) => {
-    comparable[metric] = { value: value ?? fact.value, factId: fact.factId, precision: fact.precision };
+  const setComparable = (metric: FalsifierMetric, ef: ExactFact) => {
+    comparable[metric] = { value: ef.fact.value, factId: ef.fact.factId, precision: ef.fact.precision, exact: ef.exact };
   };
 
   const priceFact = metrics.priceFact;
-  const price = priceFact ? perShare(priceFact) : null;
+  const priceRaw = priceMoney(priceFact);
+  const price = priceRaw && exSign(priceRaw.exact) > 0 ? priceRaw : null;
   if (!priceFact) addMissing({ key: "price", label: "最新价格", affects: "所有随价格变化的估值输入" });
+  else if (!price)
+    addMissing({ key: "price", label: "可用的最新价格（价格不为正或单位无法识别）", affects: "所有随价格变化的估值输入" });
 
-  // --- metrics_get outputs ---------------------------------------------------
-  const metricFact = (entry: InstrumentMetricsResult["metrics"][keyof InstrumentMetricsResult["metrics"]]) =>
-    entry.status === "ok" ? options.registry.getForSession(options.sessionId, entry.factId) : undefined;
-  const peFact = metricFact(metrics.metrics.pe);
-  const pegFact = metricFact(metrics.metrics.peg);
-  const ndEbitdaFact = metricFact(metrics.metrics.net_debt_to_ebitda);
-  const epsGrowthFact = metricFact(metrics.metrics.earnings_growth);
-  if (peFact) setComparable("pe", peFact);
-  if (pegFact) setComparable("peg", pegFact);
-  if (ndEbitdaFact) setComparable("net_debt_to_ebitda", ndEbitdaFact);
+  // --- Growth rates (Block B, falsifiers, category check) --------------------------
+  type Growth = ExactFact & { readonly period: PeriodInfo };
+  type GrowthAttempt = {
+    readonly growth: Growth | null;
+    readonly misaligned: boolean;
+    readonly zeroBase: boolean;
+    readonly bothZero: boolean;
+  };
+  const NO_GROWTH: GrowthAttempt = { growth: null, misaligned: false, zeroBase: false, bothZero: false };
 
-  // --- Block B raw inputs ------------------------------------------------------
-  const asPercentFact = (raw: FactRecord | undefined, label: string, formula: string): FactRecord | undefined => {
-    if (!raw) return undefined;
-    const pct = percentFromFact(raw);
-    if (pct === null) return undefined;
-    if (isPercentUnit(raw.unit) && raw.precision === 2) return raw;
-    return writer.derived({
-      label: `${metrics.symbol} ${label}`,
-      value: pct,
+  const directGrowth = (metric: string, label: string): Growth | null => {
+    const s = source(metric);
+    if (!s) return null;
+    const pct = percentExact(s.fact);
+    if (pct === null) return null;
+    const period = periodInfo(metric, s.row);
+    if (isPercentUnit(s.fact.unit) && s.fact.precision === 2) return { fact: s.fact, exact: pct, period };
+    const ef = writer.exactFact({
+      label: `${sym} ${label}`,
+      x: pct,
       unit: "percent",
       precision: 2,
-      formula,
-      inputFactIds: [raw.factId],
+      formula: `${metric} (as percent)`,
+      inputFactIds: [s.fact.factId],
     });
+    return { ...ef, period };
   };
 
-  let revenueGrowthFact: FactRecord | undefined = asPercentFact(
-    firstFact(ff, "revenue_growth_yoy"),
-    "营收增速",
-    "revenue_growth_yoy (as percent)",
-  );
-  if (!revenueGrowthFact) {
-    const cur = moneyTotal(firstFact(ff, "revenue", "revenue_ttm"));
-    const prev = moneyTotal(firstFact(ff, "revenue_prev_year"));
-    if (cur && prev && cur.currency === prev.currency && !isZeroDecimal(prev.value)) {
-      revenueGrowthFact = writer.derived({
-        label: `${metrics.symbol} 营收增速`,
-        value: mulDecimal(div(subDecimal(cur.value, prev.value), absDecimal(prev.value)), HUNDRED),
-        unit: "percent",
-        precision: 2,
-        formula: "(revenue - revenue_prev_year) / abs(revenue_prev_year) * 100",
-        inputFactIds: [cur.fact.factId, prev.fact.factId],
-      });
+  /** Year-over-year growth from two levels; the prior row must be exactly one aligned year earlier. */
+  const levelGrowth = (curMetrics: readonly string[], prevMetric: string, label: string): GrowthAttempt => {
+    const cur = firstSource(...curMetrics);
+    if (!cur) return NO_GROWTH;
+    const curMoney = moneyTotal(cur.fact);
+    if (!curMoney) return NO_GROWTH;
+    const curInfo = periodInfo(cur.name, cur.row);
+    const candidates: { row: LedgerRow; fact: () => FactRecord }[] = [];
+    const prev = source(prevMetric);
+    if (prev) candidates.push({ row: prev.row, fact: () => prev.fact });
+    for (const row of queryHistory(db, instrumentId, cur.name, knownAt, asOfCutoff)) {
+      if (row.period === cur.row.period) continue;
+      candidates.push({ row, fact: () => writer.ledgerRow(`${sym} ${cur.name} ${row.period}`, row, instrumentId) });
     }
-  }
-  if (revenueGrowthFact) setComparable("revenue_growth", revenueGrowthFact);
-
-  let earningsGrowthFact: FactRecord | undefined;
-  let earningsBasis = "年度净利润同比";
-  earningsGrowthFact = asPercentFact(firstFact(ff, "net_income_growth_yoy"), "利润增速", "net_income_growth_yoy (as percent)");
-  if (!earningsGrowthFact) {
-    const cur = moneyTotal(firstFact(ff, "net_income", "net_income_ttm"));
-    const prev = moneyTotal(firstFact(ff, "net_income_prev_year"));
-    if (cur && prev && cur.currency === prev.currency && !isZeroDecimal(prev.value)) {
-      earningsGrowthFact = writer.derived({
-        label: `${metrics.symbol} 利润增速`,
-        value: mulDecimal(div(subDecimal(cur.value, prev.value), absDecimal(prev.value)), HUNDRED),
-        unit: "percent",
-        precision: 2,
-        formula: "(net_income - net_income_prev_year) / abs(net_income_prev_year) * 100",
-        inputFactIds: [cur.fact.factId, prev.fact.factId],
-      });
-    } else if (epsGrowthFact) {
-      earningsGrowthFact = epsGrowthFact;
-      earningsBasis = "口径：缺净利润两期数据，用每股收益同比代替";
-    }
-  }
-  if (earningsGrowthFact) setComparable("earnings_growth", earningsGrowthFact);
-
-  const roeRaw = asPercentFact(firstFact(ff, "roe"), "ROE", "roe (as percent)");
-  const roicRaw = asPercentFact(firstFact(ff, "roic"), "ROIC", "roic (as percent)");
-  const roePct = roeRaw?.value ?? null;
-  const roicPct = roicRaw?.value ?? null;
-  if (roeRaw) setComparable("roe", roeRaw);
-  if (roicRaw) setComparable("roic", roicRaw);
-
-  const ocf = moneyTotal(firstFact(ff, "operating_cash_flow_ttm", "operating_cash_flow"));
-  const capexRaw = moneyTotal(firstFact(ff, "capex_ttm", "capex"));
-  const capex = ocf && capexRaw && capexRaw.currency === ocf.currency ? capexRaw : null;
-
-  let inventoryGrowthFact: FactRecord | undefined;
-  let inventoryNotApplicable = false;
-  inventoryGrowthFact = asPercentFact(firstFact(ff, "inventory_growth_yoy"), "存货增速", "inventory_growth_yoy (as percent)");
-  if (!inventoryGrowthFact) {
-    const cur = moneyTotal(firstFact(ff, "inventory"));
-    const prev = moneyTotal(firstFact(ff, "inventory_prev_year"));
-    if (cur && prev && cur.currency === prev.currency) {
-      if (isZeroDecimal(prev.value) && isZeroDecimal(cur.value)) {
-        inventoryNotApplicable = true;
-      } else if (!isZeroDecimal(prev.value)) {
-        inventoryGrowthFact = writer.derived({
-          label: `${metrics.symbol} 存货增速`,
-          value: mulDecimal(div(subDecimal(cur.value, prev.value), absDecimal(prev.value)), HUNDRED),
-          unit: "percent",
-          precision: 2,
-          formula: "(inventory - inventory_prev_year) / abs(inventory_prev_year) * 100",
-          inputFactIds: [cur.fact.factId, prev.fact.factId],
-        });
+    for (const cand of candidates) {
+      // Classify the prior row as the same series as the current one (e.g. `revenue_prev_year` of `revenue_ttm` is TTM).
+      if (!isPriorYear(curInfo, periodInfo(cur.name, cand.row))) continue;
+      const prevFact = cand.fact();
+      const prevMoney = moneyTotal(prevFact);
+      if (!prevMoney || prevMoney.currency !== curMoney.currency) continue;
+      if (exSign(prevMoney.exact) === 0) {
+        return { growth: null, misaligned: false, zeroBase: true, bothZero: exSign(curMoney.exact) === 0 };
       }
+      const x = exMul(exDiv(exSub(curMoney.exact, prevMoney.exact), exAbs(prevMoney.exact)), HUNDRED);
+      const ef = writer.exactFact({
+        label: `${sym} ${label}`,
+        x,
+        unit: "percent",
+        precision: 2,
+        formula: `(${cur.name} - ${cur.name}@prior_year) / abs(${cur.name}@prior_year) * 100`,
+        inputFactIds: [cur.fact.factId, prevFact.factId],
+      });
+      return { growth: { ...ef, period: curInfo }, misaligned: false, zeroBase: false, bothZero: false };
+    }
+    return { growth: null, misaligned: candidates.length > 0, zeroBase: false, bothZero: false };
+  };
+
+  const revenueAttempt: GrowthAttempt = (() => {
+    const direct = directGrowth("revenue_growth_yoy", "营收增速");
+    return direct ? { ...NO_GROWTH, growth: direct } : levelGrowth(["revenue", "revenue_ttm"], "revenue_prev_year", "营收增速");
+  })();
+  const revenueGrowth = revenueAttempt.growth;
+  if (revenueAttempt.misaligned) {
+    addMissing({
+      key: "revenue_growth",
+      label: "上年同期营收（现有两期营收的期间不对齐，不能做同比）",
+      affects: "营收增速、利润增速对比、存货对比",
+    });
+  }
+  if (revenueGrowth) setComparable("revenue_growth", revenueGrowth);
+
+  let earningsBasis = "同一财报期间的净利润同比对比营收同比";
+  let earningsGrowth: Growth | null = directGrowth("net_income_growth_yoy", "利润增速");
+  let earningsMisaligned = false;
+  if (!earningsGrowth) {
+    const att = levelGrowth(["net_income", "net_income_ttm"], "net_income_prev_year", "利润增速");
+    earningsGrowth = att.growth;
+    earningsMisaligned = att.misaligned;
+  }
+  // EPS growth from metrics_get stands in only when its own period is known and (for levels) one aligned year apart.
+  const epsGrowthEntry = metrics.metrics.earnings_growth;
+  const epsGrowth: Growth | null = (() => {
+    if (epsGrowthEntry.status !== "ok") return null;
+    const fact = getFact(epsGrowthEntry.factId);
+    if (!fact) return null;
+    const direct = firstSource("eps_growth_yoy", "earnings_growth_yoy");
+    if (direct) return { fact, exact: exact(fact.value), period: periodInfo(direct.name, direct.row) };
+    const cur = firstSource("eps_ttm", "eps");
+    const prev = source("eps_prev_year");
+    if (!cur || !prev) return null;
+    const curInfo = periodInfo(cur.name, cur.row);
+    if (!isPriorYear(curInfo, periodInfo(cur.name, prev.row))) return null;
+    return { fact, exact: exact(fact.value), period: curInfo };
+  })();
+  if (!earningsGrowth && epsGrowth) {
+    earningsGrowth = epsGrowth;
+    earningsBasis = "口径：缺净利润两期数据，用同一期间的每股收益同比代替";
+  }
+  if (!earningsGrowth && earningsMisaligned) {
+    addMissing({
+      key: "earnings_growth",
+      label: "上年同期利润（现有两期利润的期间不对齐，不能做同比）",
+      affects: "利润增速对比",
+    });
+  }
+  if (earningsGrowth) setComparable("earnings_growth", earningsGrowth);
+
+  const asPercent = (metric: string, label: string): ExactFact | null => {
+    const s = source(metric);
+    if (!s) return null;
+    const pct = percentExact(s.fact);
+    if (pct === null) return null;
+    if (isPercentUnit(s.fact.unit) && s.fact.precision === 2) return { fact: s.fact, exact: pct };
+    return writer.exactFact({
+      label: `${sym} ${label}`,
+      x: pct,
+      unit: "percent",
+      precision: 2,
+      formula: `${metric} (as percent)`,
+      inputFactIds: [s.fact.factId],
+    });
+  };
+  const roe = asPercent("roe", "ROE");
+  const roic = asPercent("roic", "ROIC");
+  if (roe) setComparable("roe", roe);
+  if (roic) setComparable("roic", roic);
+
+  // B4: OCF and capex only combine when they come from the very same period AND as-of.
+  const ocfSrc = firstSource("operating_cash_flow_ttm", "operating_cash_flow");
+  const capexSrc = firstSource("capex_ttm", "capex");
+  const ocf = ocfSrc ? moneyTotal(ocfSrc.fact) : null;
+  const capex = capexSrc ? moneyTotal(capexSrc.fact) : null;
+  const capexAligned =
+    ocf !== null &&
+    capex !== null &&
+    ocfSrc !== null &&
+    capexSrc !== null &&
+    capex.currency === ocf.currency &&
+    sameCashFlowPeriod(periodInfo(ocfSrc.name, ocfSrc.row), periodInfo(capexSrc.name, capexSrc.row));
+
+  let inventoryNotApplicable = false;
+  let inventoryGrowth: Growth | null = directGrowth("inventory_growth_yoy", "存货增速");
+  if (!inventoryGrowth) {
+    const att = levelGrowth(["inventory"], "inventory_prev_year", "存货增速");
+    inventoryGrowth = att.growth;
+    if (att.bothZero) inventoryNotApplicable = true;
+    if (att.misaligned) {
+      addMissing({ key: "inventory_growth", label: "上年同期存货（现有两期存货的期间不对齐）", affects: "存货健康" });
     }
   }
 
   const bInputs: BlockBFundamentals = {
-    revenueGrowthPct: revenueGrowthFact?.value ?? null,
-    earningsGrowthPct: earningsGrowthFact?.value ?? null,
-    roePct,
-    roicPct,
-    operatingCashFlow: ocf?.value ?? null,
-    capex: capex?.value ?? null,
-    inventoryGrowthPct: inventoryGrowthFact?.value ?? null,
+    revenueGrowthPct: revenueGrowth?.exact ?? null,
+    earningsGrowthPct: earningsGrowth?.exact ?? null,
+    earningsRevenueAligned: revenueGrowth && earningsGrowth ? samePeriod(revenueGrowth.period, earningsGrowth.period) : true,
+    roePct: roe?.exact ?? null,
+    roicPct: roic?.exact ?? null,
+    operatingCashFlow: ocf?.exact ?? null,
+    capex: capex?.exact ?? null,
+    capexAligned: capex === null ? true : capexAligned,
+    inventoryGrowthPct: inventoryGrowth?.exact ?? null,
+    inventoryRevenueAligned: revenueGrowth && inventoryGrowth ? samePeriod(revenueGrowth.period, inventoryGrowth.period) : true,
     inventoryNotApplicable,
   };
   const blockBRaw = computeBlockBFromFundamentals(bInputs, manifest);
   for (const item of blockBRaw.missing) addMissing(item);
 
-  const moneyFact = (label: string, value: Decimal, currency: string, formula: string, inputs: readonly string[]) =>
-    writer.derived({ label, value, unit: currency, precision: 2, formula, inputFactIds: inputs });
-
   const blockB: BlockBOutcome[] = blockBRaw.items.map((item) => {
     const valueFacts: Record<string, FactRecord> = {};
-    if (item.values.revenueGrowthPct !== undefined && revenueGrowthFact) valueFacts.revenueGrowthPct = revenueGrowthFact;
-    if (item.values.earningsGrowthPct !== undefined && earningsGrowthFact) valueFacts.earningsGrowthPct = earningsGrowthFact;
-    if (item.values.inventoryGrowthPct !== undefined && inventoryGrowthFact) valueFacts.inventoryGrowthPct = inventoryGrowthFact;
+    if (item.values.revenueGrowthPct !== undefined && revenueGrowth) valueFacts.revenueGrowthPct = revenueGrowth.fact;
+    if (item.values.earningsGrowthPct !== undefined && earningsGrowth) valueFacts.earningsGrowthPct = earningsGrowth.fact;
+    if (item.values.inventoryGrowthPct !== undefined && inventoryGrowth) valueFacts.inventoryGrowthPct = inventoryGrowth.fact;
     if (item.values.returnPct !== undefined) {
-      const inputs = [roeRaw, roicRaw].filter((f): f is FactRecord => f !== undefined).map((f) => f.factId);
-      valueFacts.returnPct = writer.derived({
-        label: `${metrics.symbol} 资本回报（ROE/ROIC）`,
-        value: item.values.returnPct,
+      const inputs = [roe, roic].filter((f): f is ExactFact => f !== null).map((f) => f.fact.factId);
+      valueFacts.returnPct = writer.exactFact({
+        label: `${sym} 资本回报（ROE/ROIC）`,
+        x: item.values.returnPct,
         unit: "percent",
         precision: 2,
-        formula: inputs.length === 2 ? "(roe + roic) / 2" : inputs.length === 1 && roeRaw ? "roe" : "roic",
+        formula: inputs.length === 2 ? "(roe + roic) / 2" : roe ? "roe" : "roic",
         inputFactIds: inputs,
-      });
+      }).fact;
     }
     if (item.values.freeCashFlow !== undefined && ocf && capex) {
-      valueFacts.freeCashFlow = moneyFact(
-        `${metrics.symbol} 自由现金流`,
-        item.values.freeCashFlow,
-        ocf.currency,
-        "operating_cash_flow_ttm - abs(capex_ttm)",
-        [ocf.fact.factId, capex.fact.factId],
-      );
+      valueFacts.freeCashFlow = writer.exactFact({
+        label: `${sym} 自由现金流`,
+        x: item.values.freeCashFlow,
+        unit: ocf.currency,
+        precision: 2,
+        formula: "operating_cash_flow - abs(capex)（同一期间）",
+        inputFactIds: [ocf.fact.factId, capex.fact.factId],
+      }).fact;
     }
     if (item.values.operatingCashFlow !== undefined && ocf) {
-      valueFacts.operatingCashFlow = moneyFact(
-        `${metrics.symbol} 经营现金流`,
-        ocf.value,
-        ocf.currency,
-        "operating_cash_flow_ttm",
-        [ocf.fact.factId],
-      );
+      valueFacts.operatingCashFlow = writer.exactFact({
+        label: `${sym} 经营现金流`,
+        x: ocf.exact,
+        unit: ocf.currency,
+        precision: 2,
+        formula: "operating_cash_flow",
+        inputFactIds: [ocf.fact.factId],
+      }).fact;
     }
     const basis = item.id === "B2_earn_ge_rev" && item.rule === "compare_growth" ? earningsBasis : item.basis;
     return { ...item, basis, valueFacts };
   });
 
+  // --- A1: Net Debt / EBITDA recomputed exactly from metrics_get inputs ----------------
+  const ndEntry = metrics.metrics.net_debt_to_ebitda;
+  let ndEbitda: ExactFact | null = null;
+  if (ndEntry.status === "ok") {
+    const [ndId, ebId] = ndEntry.inputFactIds;
+    const nd = moneyTotal(ndId ? getFact(ndId) : undefined);
+    const eb = moneyTotal(ebId ? getFact(ebId) : undefined);
+    const x = nd && eb && nd.currency === eb.currency && exSign(eb.exact) > 0 ? exDiv(nd.exact, eb.exact) : exact(ndEntry.value);
+    ndEbitda = writer.exactFact({
+      label: `${sym} 净负债/EBITDA`,
+      x,
+      unit: "ratio",
+      precision: 2,
+      formula: ndEntry.formula,
+      inputFactIds: [ndEntry.factId],
+    });
+    setComparable("net_debt_to_ebitda", ndEbitda);
+  }
+
+  // --- P/E (trailing) with strict per-share EPS ------------------------------------------
+  const peEntry = metrics.metrics.pe;
+  let trailingPe: ExactFact | null = null;
+  let peMissingReason: string | null = null;
+  if (peEntry.status === "ok") {
+    if (peEntry.formula.startsWith("price /")) {
+      const epsSrc = firstSource("eps_ttm", "eps");
+      const eps = perShareStrict(epsSrc?.fact);
+      if (!eps) {
+        peMissingReason = "每股收益的单位不是每股口径（可能写成了公司总额），无法计算市盈率";
+        addMissing({
+          key: "eps_per_share_unit",
+          label: "按每股口径记录的每股收益（现有记录的单位不是每股）",
+          affects: "市盈率、PEG 和相关估值",
+        });
+      } else {
+        const x = peEntry.formula === "price / eps_ttm" && price ? exDiv(price.exact, eps.exact) : exact(peEntry.value);
+        trailingPe = writer.exactFact({
+          label: `${sym} 市盈率（历史滚动）`,
+          x,
+          unit: "ratio",
+          precision: 2,
+          formula: peEntry.formula,
+          inputFactIds: [peEntry.factId],
+        });
+      }
+    } else {
+      trailingPe = writer.exactFact({
+        label: `${sym} 市盈率（历史滚动）`,
+        x: exact(peEntry.value),
+        unit: "ratio",
+        precision: 2,
+        formula: peEntry.formula,
+        inputFactIds: [peEntry.factId],
+      });
+    }
+  } else {
+    peMissingReason =
+      peEntry.status === "not_applicable"
+        ? "盈利为负或为零，无法计算市盈率"
+        : peEntry.status === "incompatible_unit"
+          ? "价格和每股收益的币种、单位或期间口径不一致，无法计算市盈率"
+          : "缺价格或每股收益，无法计算市盈率";
+  }
+  if (trailingPe) setComparable("pe", trailingPe);
+
+  const positive = (x: ExactFact | null): x is ExactFact => x !== null && exSign(x.exact) > 0;
+  const trailingGrowth: ExactFact | null = epsGrowth;
+  const pegOf = (pe: ExactFact, growth: ExactFact, label: string): ExactFact =>
+    writer.exactFact({
+      label: `${sym} ${label}`,
+      x: exDiv(pe.exact, growth.exact),
+      unit: "ratio",
+      precision: 2,
+      formula: "pe / earnings_growth_pct",
+      inputFactIds: [pe.fact.factId, growth.fact.factId],
+    });
+  const trailingPeg =
+    positive(trailingPe) && positive(trailingGrowth) ? pegOf(trailingPe, trailingGrowth, "PEG（历史滚动口径）") : null;
+
   // --- Block A ------------------------------------------------------------------
   const judgedA = options.judgments.blockA ?? {};
   const blockA: ChecklistOutcome<BlockAItemId>[] = BLOCK_A_ITEMS.map(({ id, label }) => {
     if (id === "A1_net_cash_low_lev") {
-      if (ndEbitdaFact) {
+      if (ndEbitda) {
         return {
           id,
           label,
-          mark: markA1FromNetDebtToEbitda(ndEbitdaFact.value, manifest),
+          mark: markA1FromNetDebtToEbitda(ndEbitda.exact, manifest),
           reason: "按账本净负债/EBITDA 自动判定",
           source: "ledger" as const,
-          factIds: [ndEbitdaFact.factId],
+          factIds: [ndEbitda.fact.factId],
         };
       }
       addMissing({
@@ -636,8 +945,11 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
   // --- Block C: recompute price-dependent valuation inputs from the ledger --------
   const vj = options.judgments.valuation ?? {};
   const inputs: ValuationInputOutcome[] = [];
-  const valInputs: { -readonly [K in keyof ValuationInputs]?: Decimal } = {};
+  const valInputs: { -readonly [K in keyof ValuationInputs]?: ExactScore } = {};
+  const basisNotes: string[] = [];
+  let trailingFallback = false;
   let valuationMissing: string | null = null;
+  const categoryLabel = LYNCH_CATEGORY_LABELS[category];
   const judgmentFact = (label: string, value: Decimal) =>
     writer.derived({
       label,
@@ -656,15 +968,26 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
     defaultKey: LynchMethodConstantKey,
   ) => {
     if (judged !== undefined) {
-      const fact = judgmentFact(`${metrics.symbol} ${label}（判断）`, judged);
-      valInputs[name] = judged;
-      inputs.push({ name, label, value: judged, origin: "judgment", fact, methodKey: null, unitKind: "ratio" });
-    } else {
-      valInputs[name] = manifest.constants[defaultKey].value;
+      const fact = judgmentFact(`${sym} ${label}（判断）`, judged);
+      valInputs[name] = exact(judged);
       inputs.push({
         name,
         label,
-        value: manifest.constants[defaultKey].value,
+        value: judged,
+        exact: exact(judged),
+        origin: "judgment",
+        fact,
+        methodKey: null,
+        unitKind: "ratio",
+      });
+    } else {
+      const value = manifest.constants[defaultKey].value;
+      valInputs[name] = exact(value);
+      inputs.push({
+        name,
+        label,
+        value,
+        exact: exact(value),
         origin: "default",
         fact: null,
         methodKey: defaultKey,
@@ -672,29 +995,41 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
       });
     }
   };
-  const ledgerInput = (name: keyof ValuationInputs, label: string, fact: FactRecord, unitKind: "ratio" | "percent") => {
-    valInputs[name] = fact.value;
-    inputs.push({ name, label, value: fact.value, origin: "ledger", fact, methodKey: null, unitKind });
+  const ledgerInput = (name: keyof ValuationInputs, label: string, ef: ExactFact, unitKind: "ratio" | "percent") => {
+    valInputs[name] = ef.exact;
+    inputs.push({
+      name,
+      label,
+      value: ef.fact.value,
+      exact: ef.exact,
+      origin: "ledger",
+      fact: ef.fact,
+      methodKey: null,
+      unitKind,
+    });
   };
+  /** price / per-share denominator; every failure reason is digit free. */
   const priceRatio = (
     metricNames: readonly string[],
     label: string,
+    denomLabel: string,
     formula: string,
-  ): { fact: FactRecord | null; reason: string | null } => {
-    const denomFact = firstFact(ff, ...metricNames);
-    const denom = perShare(denomFact);
-    if (!price || !priceFact) return { fact: null, reason: "缺最新价格" };
-    if (!denom || !denomFact) return { fact: null, reason: `缺${label}所需的每股数据` };
-    if (denom.currency !== price.currency) return { fact: null, reason: `${label}所需的每股数据与价格币种不一致` };
-    if (compareDecimal(denom.value, ZERO) <= 0) return { fact: null, reason: `${label}所需的每股数据不为正` };
+  ): { ef: ExactFact | null; reason: string | null } => {
+    if (!price || !priceFact) return { ef: null, reason: "缺可用的最新价格" };
+    const src = firstSource(...metricNames);
+    if (!src) return { ef: null, reason: `缺${denomLabel}` };
+    const denom = perShareStrict(src.fact);
+    if (!denom) return { ef: null, reason: `${denomLabel}的单位不是每股口径，不能直接和股价相除` };
+    if (denom.currency !== price.currency) return { ef: null, reason: `${denomLabel}和价格的币种不一致` };
+    if (exSign(denom.exact) <= 0) return { ef: null, reason: `${denomLabel}为负或为零，无法计算${label}` };
     return {
-      fact: writer.derived({
-        label: `${metrics.symbol} ${label}`,
-        value: div(price.value, denom.value),
+      ef: writer.exactFact({
+        label: `${sym} ${label}`,
+        x: exDiv(price.exact, denom.exact),
         unit: "ratio",
         precision: 2,
         formula,
-        inputFactIds: [priceFact.factId, denomFact.factId],
+        inputFactIds: [priceFact.factId, src.fact.factId],
       }),
       reason: null,
     };
@@ -702,94 +1037,157 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
 
   switch (category) {
     case "fast_grower": {
-      if (pegFact) {
-        ledgerInput("peg", "PEG", pegFact, "ratio");
+      // lynch-source.md §3: PEG on forward (NTM) P/E and expected growth; trailing figures only as a labelled fallback.
+      let forwardPe: ExactFact | null = null;
+      const fwdEpsSrc = firstSource("forward_eps", "forward_eps_ntm");
+      if (fwdEpsSrc && price && priceFact) {
+        const fwdEps = perShareStrict(fwdEpsSrc.fact);
+        if (fwdEps && fwdEps.currency === price.currency && exSign(fwdEps.exact) > 0) {
+          forwardPe = writer.exactFact({
+            label: `${sym} 预期市盈率`,
+            x: exDiv(price.exact, fwdEps.exact),
+            unit: "ratio",
+            precision: 2,
+            formula: `price / ${fwdEpsSrc.name}`,
+            inputFactIds: [priceFact.factId, fwdEpsSrc.fact.factId],
+          });
+        } else {
+          basisNotes.push("账本里的预期每股收益单位不是每股口径、币种不一致或不为正，没有采用");
+        }
+      }
+      let forwardGrowth: ExactFact | null = null;
+      let forwardGrowthLabel = "预期盈利增速";
+      for (const [metric, label] of [
+        ["forward_eps_growth_pct", "预期盈利增速"],
+        ["eps_growth_3y_cagr_pct", "三年盈利复合增速"],
+      ] as const) {
+        const g = asPercent(metric, label);
+        if (g) {
+          forwardGrowth = g;
+          forwardGrowthLabel = label;
+          break;
+        }
+      }
+      const peLeg = forwardPe ?? trailingPe;
+      const growthLeg = forwardGrowth ?? trailingGrowth;
+      const fallbackParts: string[] = [];
+      if (!forwardPe && peLeg) fallbackParts.push("市盈率用历史滚动市盈率");
+      if (!forwardGrowth && growthLeg) fallbackParts.push("盈利增速用历史同比增速");
+      if (!forwardPe || !forwardGrowth) {
+        addMissing({
+          key: "forward_estimates",
+          label: "分析师预期数据（预期每股收益、预期盈利增速）：本次使用历史滚动口径替代预期口径",
+          affects: "估值（快速成长估值标准）",
+        });
+      }
+      if (fallbackParts.length > 0) {
+        trailingFallback = true;
+        basisNotes.push(`使用历史滚动口径替代预期口径（${fallbackParts.join("，")}）`);
+      }
+      if (forwardPe) basisNotes.push("市盈率用预期市盈率");
+      if (forwardGrowth) basisNotes.push(`盈利增速用${forwardGrowthLabel}`);
+      if (!peLeg) {
+        valuationMissing = peMissingReason ?? "缺市盈率";
+      } else if (!growthLeg) {
+        valuationMissing = "缺盈利增速";
+      } else if (!positive(peLeg) || !positive(growthLeg)) {
+        valuationMissing = "市盈率或盈利增速不为正，PEG 不适用";
+      }
+      if (valuationMissing === null && peLeg && growthLeg) {
+        const peg =
+          peLeg === trailingPe && growthLeg === trailingGrowth && trailingPeg
+            ? trailingPeg
+            : pegOf(peLeg, growthLeg, trailingFallback ? "PEG（含历史滚动口径）" : "PEG（预期口径）");
+        ledgerInput("peg", "PEG", peg, "ratio");
+        setComparable("peg", peg);
       } else {
-        const entry = metrics.metrics.peg;
-        valuationMissing = entry.status === "ok" ? "PEG 不可用" : entry.reason;
-        addMissing({ key: "peg", label: "PEG（需要价格、滚动每股收益与盈利增速）", affects: "估值（快速成长尺子）" });
+        addMissing({ key: "peg", label: "PEG（需要价格、每股收益与盈利增速）", affects: "估值（快速成长估值标准）" });
       }
       break;
     }
     case "stalwart": {
-      const history = queryHistory(db, options.instrumentId, "pe_history", knownAt, asOfCutoff);
-      if (!peFact) {
-        valuationMissing = "缺当前市盈率";
-        addMissing({ key: "pe", label: "当前市盈率（需要价格与滚动每股收益）", affects: "估值（稳健股尺子）" });
+      const history = queryHistory(db, instrumentId, "pe_history", knownAt, asOfCutoff);
+      if (!trailingPe) {
+        valuationMissing = peMissingReason ?? "缺当前市盈率";
+        addMissing({ key: "pe", label: "当前市盈率（需要价格与每股口径的滚动每股收益）", affects: "估值（稳健股估值标准）" });
       } else if (history.length < MIN_PE_HISTORY) {
         valuationMissing = "市盈率历史序列不足";
-        addMissing({ key: "pe_history", label: "多年市盈率历史序列", affects: "估值（稳健股尺子）" });
+        addMissing({ key: "pe_history", label: "多年市盈率历史序列", affects: "估值（稳健股估值标准）" });
       } else {
-        const histFacts = history.map((row) =>
-          writer.ledgerRow(`${metrics.symbol} 历史市盈率 ${row.period}`, row, options.instrumentId, "pe_history"),
-        );
-        const below = histFacts.filter((f) => compareDecimal(f.value, peFact.value) < 0).length;
-        const pctileExact = exDiv(exact(String(below) as Decimal), exact(String(histFacts.length) as Decimal));
-        const pctile = exRound(pctileExact, SCALE);
-        const fact = writer.derived({
-          label: `${metrics.symbol} 市盈率历史分位`,
-          value: pctile,
+        const currentPe = trailingPe;
+        const histFacts = history.map((row) => writer.ledgerRow(`${sym} 历史市盈率 ${row.period}`, row, instrumentId));
+        const below = histFacts.filter((f) => exCmp(exact(f.value), currentPe.exact) < 0).length;
+        const ef = writer.exactFact({
+          label: `${sym} 市盈率历史分位`,
+          x: exDiv(exact(String(below) as Decimal), exact(String(histFacts.length) as Decimal)),
           unit: "ratio",
           precision: 2,
           formula: "count(pe_history < pe) / count(pe_history)",
-          inputFactIds: [peFact.factId, ...histFacts.map((f) => f.factId)],
+          inputFactIds: [currentPe.fact.factId, ...histFacts.map((f) => f.factId)],
         });
-        ledgerInput("pePctile", "市盈率历史分位", fact, "ratio");
+        ledgerInput("pePctile", "市盈率历史分位", ef, "ratio");
       }
       break;
     }
     case "cyclical": {
-      const r = priceRatio(["book_value_per_share", "bvps"], "市净率", "price / book_value_per_share");
-      if (r.fact) {
-        ledgerInput("pb", "市净率", r.fact, "ratio");
-        setComparable("pb", r.fact);
+      const r = priceRatio(["book_value_per_share", "bvps"], "市净率", "每股净资产", "price / book_value_per_share");
+      if (r.ef) {
+        ledgerInput("pb", "市净率", r.ef, "ratio");
+        setComparable("pb", r.ef);
       } else {
         valuationMissing = r.reason;
-        addMissing({ key: "book_value_per_share", label: "每股净资产", affects: "估值（周期股尺子）" });
+        addMissing({ key: "book_value_per_share", label: `每股净资产（${r.reason}）`, affects: "估值（周期股估值标准）" });
       }
       useJudgmentOrDefault("cyclePos", "周期位置", vj.cyclePos, "c_cyclical_cycle_pos_default");
       break;
     }
     case "asset_play": {
-      const r = priceRatio(["nav_per_share"], "P/NAV", "price / nav_per_share");
-      if (r.fact) {
-        ledgerInput("pNav", "P/NAV", r.fact, "ratio");
-        setComparable("p_nav", r.fact);
+      const r = priceRatio(["nav_per_share"], "P/NAV", "每股资产价值（NAV）", "price / nav_per_share");
+      if (r.ef) {
+        ledgerInput("pNav", "P/NAV", r.ef, "ratio");
+        setComparable("p_nav", r.ef);
       } else {
         valuationMissing = r.reason;
-        addMissing({ key: "nav_per_share", label: "每股净资产价值（NAV）估算", affects: "估值（资产隐藏尺子）" });
+        addMissing({ key: "nav_per_share", label: `每股资产价值估算（${r.reason}）`, affects: "估值（资产隐藏估值标准）" });
       }
       break;
     }
     case "slow_grower": {
-      const dpsFact = firstFact(ff, "dividend_per_share_ttm", "dividend_per_share");
-      const dps = perShare(dpsFact);
-      if (price && priceFact && dps && dpsFact && dps.currency === price.currency && compareDecimal(price.value, ZERO) > 0) {
-        const fact = writer.derived({
-          label: `${metrics.symbol} 股息率`,
-          value: mulDecimal(div(dps.value, price.value), HUNDRED),
+      const dpsSrc = firstSource("dividend_per_share_ttm", "dividend_per_share");
+      const dps = perShareStrict(dpsSrc?.fact);
+      let reason: string | null = null;
+      if (!price || !priceFact) reason = "缺可用的最新价格";
+      else if (!dpsSrc) reason = "缺每股股息";
+      else if (!dps) reason = "每股股息的单位不是每股口径，不能直接和股价相除";
+      else if (dps.currency !== price.currency) reason = "每股股息和价格的币种不一致";
+      else if (exSign(dps.exact) < 0) reason = "每股股息为负，数据无效";
+      if (reason === null && dps && dpsSrc && price && priceFact) {
+        const ef = writer.exactFact({
+          label: `${sym} 股息率`,
+          x: exMul(exDiv(dps.exact, price.exact), HUNDRED),
           unit: "percent",
           precision: 2,
-          formula: "dividend_per_share_ttm / price * 100",
-          inputFactIds: [dpsFact.factId, priceFact.factId],
+          formula: `${dpsSrc.name} / price * 100`,
+          inputFactIds: [dpsSrc.fact.factId, priceFact.factId],
         });
-        ledgerInput("divYieldPct", "股息率", fact, "percent");
-        setComparable("div_yield", fact);
+        ledgerInput("divYieldPct", "股息率", ef, "percent");
+        setComparable("div_yield", ef);
       } else {
-        valuationMissing = !priceFact ? "缺最新价格" : "缺每股股息或币种不一致";
-        addMissing({ key: "dividend_per_share_ttm", label: "每股股息（滚动）", affects: "估值（慢成长尺子）" });
+        valuationMissing = reason;
+        addMissing({ key: "dividend_per_share_ttm", label: `每股股息（${reason}）`, affects: "估值（慢成长估值标准）" });
       }
       useJudgmentOrDefault("payoutCover", "派息覆盖", vj.payoutCover, "c_slow_cover_default");
       break;
     }
     case "turnaround": {
       if (vj.survivability !== undefined) {
-        const fact = judgmentFact(`${metrics.symbol} 存活力（判断）`, vj.survivability);
-        valInputs.survivability = vj.survivability;
+        const fact = judgmentFact(`${sym} 存活力（判断）`, vj.survivability);
+        valInputs.survivability = exact(vj.survivability);
         inputs.push({
           name: "survivability",
           label: "存活力",
           value: vj.survivability,
+          exact: exact(vj.survivability),
           origin: "judgment",
           fact,
           methodKey: null,
@@ -797,22 +1195,28 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
         });
       } else {
         valuationMissing = "缺存活力判断";
-        addMissing({ key: "survivability", label: "存活力判断（现金、债务到期、烧钱速度）", affects: "估值（困境反转尺子）" });
+        addMissing({
+          key: "survivability",
+          label: "存活力判断（现金、债务到期、烧钱速度）",
+          affects: "估值（困境反转估值标准）",
+        });
       }
       const ev = computeEvToNormalizedEarnings();
-      if (ev.fact) {
-        ledgerInput("evNormEarn", "EV/正常化盈利", ev.fact, "ratio");
+      if (ev.ef) {
+        ledgerInput("evNormEarn", "EV/正常化盈利", ev.ef, "ratio");
       } else {
         addMissing({
           key: "ev_norm_earn",
           label: `EV/正常化盈利（${ev.reason}）`,
-          affects: "估值（困境反转尺子，暂用默认倍数）",
+          affects: "估值（困境反转估值标准，暂用默认倍数）",
         });
-        valInputs.evNormEarn = manifest.constants.c_turn_ev_default.value;
+        const value = manifest.constants.c_turn_ev_default.value;
+        valInputs.evNormEarn = exact(value);
         inputs.push({
           name: "evNormEarn",
           label: "EV/正常化盈利",
-          value: manifest.constants.c_turn_ev_default.value,
+          value,
+          exact: exact(value),
           origin: "default",
           fact: null,
           methodKey: "c_turn_ev_default",
@@ -823,35 +1227,45 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
     }
   }
 
-  function computeEvToNormalizedEarnings(): { fact: FactRecord | null; reason: string } {
-    const sharesFact = firstFact(ff, "shares_outstanding");
-    if (!price || !priceFact) return { fact: null, reason: "缺最新价格" };
-    if (!sharesFact) return { fact: null, reason: "缺总股本" };
-    const mcValue = mulDecimal(price.value, sharesFact.value);
-    let netDebt: MoneyBase | null = moneyTotal(firstFact(ff, "net_debt"));
-    let netDebtInputs: string[] = netDebt ? [netDebt.fact.factId] : [];
-    if (!netDebt) {
-      const debt = moneyTotal(firstFact(ff, "total_debt"));
-      const cash = moneyTotal(firstFact(ff, "cash_and_equivalents", "cash"));
+  function computeEvToNormalizedEarnings(): { ef: ExactFact | null; reason: string } {
+    if (!price || !priceFact) return { ef: null, reason: "缺可用的最新价格" };
+    const sharesSrc = source("shares_outstanding");
+    if (!sharesSrc) return { ef: null, reason: "缺总股本" };
+    if (!isSharesUnit(sharesSrc.fact.unit)) return { ef: null, reason: "总股本的单位不是股数" };
+    const marketCap = exMul(price.exact, exact(sharesSrc.fact.value));
+    let netDebt: ExactScore | null = null;
+    let netDebtCurrency: string | null = null;
+    let netDebtInputs: string[] = [];
+    const nd = moneyTotal(source("net_debt")?.fact);
+    if (nd) {
+      netDebt = nd.exact;
+      netDebtCurrency = nd.currency;
+      netDebtInputs = [nd.fact.factId];
+    } else {
+      const debt = moneyTotal(source("total_debt")?.fact);
+      const cash = moneyTotal(firstSource("cash_and_equivalents", "cash")?.fact);
       if (debt && cash && debt.currency === cash.currency) {
-        netDebt = { value: subDecimal(debt.value, cash.value), currency: debt.currency, fact: debt.fact };
+        netDebt = exSub(debt.exact, cash.exact);
+        netDebtCurrency = debt.currency;
         netDebtInputs = [debt.fact.factId, cash.fact.factId];
       }
     }
-    if (!netDebt) return { fact: null, reason: "缺净负债" };
-    if (netDebt.currency !== price.currency) return { fact: null, reason: "净负债与价格币种不一致" };
+    if (netDebt === null || netDebtCurrency === null) return { ef: null, reason: "缺净负债" };
+    if (netDebtCurrency !== price.currency) return { ef: null, reason: "净负债与价格币种不一致" };
+    let norm: ExactScore;
+    let normCurrency: string;
     let normInputs: string[];
-    let norm: { value: Decimal; currency: string } | null = null;
-    const normLedger = moneyTotal(firstFact(ff, "normalized_earnings"));
+    const normLedger = moneyTotal(source("normalized_earnings")?.fact);
     if (normLedger) {
-      norm = normLedger;
+      norm = normLedger.exact;
+      normCurrency = normLedger.currency;
       normInputs = [normLedger.fact.factId];
     } else if (vj.normalizedEarnings) {
       const parsed = parseMonetaryUnit(vj.normalizedEarnings.unit);
-      if (!parsed || parsed.isPerShare) return { fact: null, reason: "正常化盈利单位无法识别" };
+      if (!parsed || parsed.isPerShare) return { ef: null, reason: "正常化盈利单位无法识别" };
       const base = mulDecimal(vj.normalizedEarnings.amount, parsed.multiplier);
       const jf = writer.derived({
-        label: `${metrics.symbol} 正常化盈利（判断）`,
+        label: `${sym} 正常化盈利（判断）`,
         value: base,
         unit: parsed.currency,
         precision: 2,
@@ -860,58 +1274,78 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
         toolName: "lynch_judgment",
         note: "模型判断输入（非账本数据）",
       });
-      norm = { value: base, currency: parsed.currency };
+      norm = exact(base);
+      normCurrency = parsed.currency;
       normInputs = [jf.factId];
     } else {
-      return { fact: null, reason: "缺正常化盈利" };
+      return { ef: null, reason: "缺正常化盈利" };
     }
-    if (norm.currency !== price.currency) return { fact: null, reason: "正常化盈利与价格币种不一致" };
-    if (compareDecimal(norm.value, ZERO) <= 0) return { fact: null, reason: "正常化盈利不为正" };
-    const evValue = addDecimal(mcValue, netDebt.value);
-    const evFact = writer.derived({
-      label: `${metrics.symbol} 企业价值（EV）`,
-      value: evValue,
+    if (normCurrency !== price.currency) return { ef: null, reason: "正常化盈利与价格币种不一致" };
+    if (exSign(norm) <= 0) return { ef: null, reason: "正常化盈利不为正" };
+    const evExact = exAdd(marketCap, netDebt);
+    const evFact = writer.exactFact({
+      label: `${sym} 企业价值（EV）`,
+      x: evExact,
       unit: price.currency,
       precision: 2,
       formula: "price * shares_outstanding + net_debt",
-      inputFactIds: [priceFact.factId, sharesFact.factId, ...netDebtInputs],
+      inputFactIds: [priceFact.factId, sharesSrc.fact.factId, ...netDebtInputs],
     });
     return {
-      fact: writer.derived({
-        label: `${metrics.symbol} EV/正常化盈利`,
-        value: div(evValue, norm.value),
+      ef: writer.exactFact({
+        label: `${sym} EV/正常化盈利`,
+        x: exDiv(evExact, norm),
         unit: "ratio",
         precision: 2,
         formula: "enterprise_value / normalized_earnings",
-        inputFactIds: [evFact.factId, ...normInputs],
+        inputFactIds: [evFact.fact.factId, ...normInputs],
       }),
       reason: "",
     };
   }
 
-  let valuation: ValuationOutcome;
+  let valuation: ValuationOutcome | null = null;
   if (valuationMissing === null) {
-    const v = computeValuationScore(category, valInputs, manifest);
-    valuation = {
-      status: "ok",
-      category,
-      ruler: v.ruler,
-      score: v.score,
-      inputs,
-      constantKeys: v.constantKeys,
-      missingReason: null,
-    };
-  } else {
+    try {
+      const v = computeValuationScore(category, valInputs, manifest);
+      valuation = {
+        status: "ok",
+        category,
+        ruler: v.ruler,
+        score: v.score,
+        inputs,
+        constantKeys: v.constantKeys,
+        missingReason: null,
+        basisNotes,
+        trailingFallback,
+      };
+    } catch (error) {
+      // Ledger-derived inputs outside the method's domain (e.g. a negative yield) degrade to missing data, never a crash.
+      if (!(error instanceof LynchInputError)) throw error;
+      valuationMissing = "估值输入超出方法允许的范围，按缺数据处理";
+      addMissing({
+        key: "valuation_input_range",
+        label: "处在方法允许范围内的估值输入",
+        affects: `估值（${categoryLabel}估值标准）`,
+      });
+    }
+  }
+  if (valuation === null) {
     valuation = {
       status: "missing",
       category,
-      ruler: LYNCH_CATEGORY_LABELS[category],
+      ruler: categoryLabel,
       score: exact(manifest.constants.c_missing_score.value),
       inputs,
       constantKeys: ["c_missing_score"],
       missingReason: valuationMissing,
+      basisNotes,
+      trailingFallback,
     };
   }
+
+  // Comparable PEG for falsifiers on non-Fast-Grower categories: trailing basis.
+  if (!comparable.peg && trailingPeg) setComparable("peg", trailingPeg);
 
   // --- Composite ------------------------------------------------------------------
   const marksA = Object.fromEntries(blockA.map((i) => [i.id, i.mark])) as Record<BlockAItemId, Mark>;
@@ -919,61 +1353,60 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
   const marksK = Object.fromEntries(blockK.map((i) => [i.id, i.mark])) as Record<BlockKItemId, Mark>;
   const score = computeLynchScore({ blockA: marksA, blockB: marksB, blockK: marksK, valuationScore: valuation.score }, manifest);
 
-  const sym = metrics.symbol;
   const markKeys: LynchMethodConstantKey[] = ["mark_yes", "mark_partial", "mark_no"];
-  const aSumFact = writer.score(
-    `${sym} 质量/业务合计`,
+  const scoreFact = (
+    label: string,
+    x: ExactScore,
+    formula: string,
+    inputFactIds: readonly string[],
+    constantKeys: readonly LynchMethodConstantKey[],
+  ) => writer.exactFact({ label: `${sym} ${label}`, x, unit: "ratio", precision: 2, formula, inputFactIds, constantKeys }).fact;
+  const aSumFact = scoreFact(
+    "质量/业务合计",
     score.aSum,
-    2,
     "sum(mark(A))",
     blockA.flatMap((i) => i.factIds),
     markKeys,
   );
-  const aSubFact = writer.score(
-    `${sym} 质量/业务子分`,
+  const aSubFact = scoreFact(
+    "质量/业务子分",
     score.aSub,
-    2,
     "sum(A) / count(A) * 10",
     [aSumFact.factId],
     ["block_a_item_count", "block_scale"],
   );
-  const bSumFact = writer.score(
-    `${sym} 量化指标合计`,
+  const bSumFact = scoreFact(
+    "量化指标合计",
     score.bSum,
-    2,
     "sum(mark(B))",
     blockB.flatMap((i) => Object.values(i.valueFacts).map((f) => f.factId)),
     markKeys,
   );
-  const bSubFact = writer.score(
-    `${sym} 量化指标子分`,
+  const bSubFact = scoreFact(
+    "量化指标子分",
     score.bSub,
-    2,
     "sum(B) / count(B) * 10",
     [bSumFact.factId],
     ["block_b_item_count", "block_scale"],
   );
-  const cFact = writer.score(
-    `${sym} 估值分`,
+  const cFact = scoreFact(
+    "估值分",
     score.c,
-    2,
     valuation.status === "ok" ? `valuation_score(${category})` : "c_missing_score",
     valuation.inputs.flatMap((i) => (i.fact ? [i.fact.factId] : [])),
     [...valuation.constantKeys, ...valuation.inputs.flatMap((i) => (i.methodKey ? [i.methodKey] : []))],
   );
-  const kSumFact = writer.score(`${sym} 特征合计`, score.kSum, 2, "sum(mark(K))", [], markKeys);
-  const kSubFact = writer.score(
-    `${sym} 特征分`,
+  const kSumFact = scoreFact("特征合计", score.kSum, "sum(mark(K))", [], markKeys);
+  const kSubFact = scoreFact(
+    "特征分",
     score.kSub,
-    2,
     "sum(K) / count(K) * 10",
     [kSumFact.factId],
     ["block_k_item_count", "block_scale"],
   );
-  const financialFact = writer.score(
-    `${sym} 财务得分`,
+  const financialFact = scoreFact(
+    "财务得分",
     score.financial,
-    2,
     "clamp(0.40*A_sub + 0.30*B_sub + 0.30*C, 0, 10)",
     [aSubFact.factId, bSubFact.factId, cFact.factId],
     ["w_fin_a", "w_fin_b", "w_fin_c", "score_min", "score_max"],
@@ -987,7 +1420,36 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
     inputFactIds: [financialFact.factId, kSubFact.factId],
     constantKeys: ["w_comp_fin", "w_comp_k", "score_min", "score_max"],
   });
-  comparable.composite = { value: compositeFact.value, factId: compositeFact.factId, precision: 1 };
+  comparable.composite = {
+    value: compositeFact.value,
+    factId: compositeFact.factId,
+    precision: 1,
+    exact: exact(compositeFact.value),
+  };
+
+  const categoryCheck = checkCategory(category, {
+    revenueGrowthPct: revenueGrowth?.exact ?? null,
+    earningsGrowthPct: earningsGrowth?.exact ?? null,
+    hasDividend: source("dividend_per_share_ttm") !== null || source("dividend_per_share") !== null,
+    hasBookValue: source("book_value_per_share") !== null || source("bvps") !== null,
+    hasNav: source("nav_per_share") !== null,
+    hasSurvivability: vj.survivability !== undefined,
+    manifest,
+  });
+
+  // Report prose built from these strings must stay number free (V8: no unprovenanced number, not even a bare zero).
+  for (const item of missing) {
+    assertDigitFree(item.label, "missing label");
+    assertDigitFree(item.affects, "missing affects");
+  }
+  if (valuation.missingReason !== null) assertDigitFree(valuation.missingReason, "valuation missing reason");
+  for (const note of valuation.basisNotes) assertDigitFree(note, "valuation basis note");
+  assertDigitFree(categoryCheck.reason, "category check reason");
+
+  const factIds = registry
+    .listBySession(sessionId)
+    .slice(factCountBefore)
+    .map((f) => f.factId);
 
   return {
     instrument: {
@@ -998,18 +1460,12 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
       normalized,
     },
     knownAt,
-    sessionId: options.sessionId,
+    sessionId,
+    turn,
+    factIds,
     category,
     categoryReason: options.judgments.categoryReason ?? null,
-    categoryCheck: checkCategory(category, {
-      revenueGrowthPct: revenueGrowthFact?.value ?? null,
-      earningsGrowthPct: earningsGrowthFact?.value ?? null,
-      hasDividend: firstFact(ff, "dividend_per_share_ttm", "dividend_per_share") !== undefined,
-      hasBookValue: firstFact(ff, "book_value_per_share", "bvps") !== undefined,
-      hasNav: firstFact(ff, "nav_per_share") !== undefined,
-      hasSurvivability: vj.survivability !== undefined,
-      manifest,
-    }),
+    categoryCheck,
     metrics,
     priceFact,
     comparable,
@@ -1033,12 +1489,12 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
   };
 }
 
-/** Sanity check that the judged category is consistent with ledger data (V9 「分类合理」). */
+/** Sanity check that the judged category is consistent with ledger data (V9 「分类合理」). Exact comparisons. */
 export function checkCategory(
   category: LynchCategory,
   data: {
-    readonly revenueGrowthPct: Decimal | null;
-    readonly earningsGrowthPct: Decimal | null;
+    readonly revenueGrowthPct: ExactLike | null;
+    readonly earningsGrowthPct: ExactLike | null;
     readonly hasDividend: boolean;
     readonly hasBookValue: boolean;
     readonly hasNav: boolean;
@@ -1047,11 +1503,11 @@ export function checkCategory(
   },
 ): CategoryCheck {
   const manifest = data.manifest ?? defaultLynchManifest();
-  const fastMin = manifest.constants.b1_rev_growth_yes_min.value;
-  const slowMax = manifest.constants.b1_rev_growth_partial_min.value;
-  const growths = [data.revenueGrowthPct, data.earningsGrowthPct].filter((g): g is Decimal => g !== null);
-  const anyAtLeast = (t: Decimal) => growths.some((g) => compareDecimal(g, t) >= 0);
-  const allBelow = (t: Decimal) => growths.length > 0 && growths.every((g) => compareDecimal(g, t) < 0);
+  const fastMin = exact(manifest.constants.b1_rev_growth_yes_min.value);
+  const slowMax = exact(manifest.constants.b1_rev_growth_partial_min.value);
+  const growths = [data.revenueGrowthPct, data.earningsGrowthPct].filter((g): g is ExactLike => g !== null).map(toExact);
+  const anyAtLeast = (t: ExactScore) => growths.some((g) => exCmp(g, t) >= 0);
+  const allBelow = (t: ExactScore) => growths.length > 0 && growths.every((g) => exCmp(g, t) < 0);
   switch (category) {
     case "fast_grower":
       if (growths.length === 0) return { status: "unverifiable", reason: "缺营收和利润增速，无法核对是否属于快速成长" };
@@ -1068,15 +1524,15 @@ export function checkCategory(
       if (anyAtLeast(fastMin)) return { status: "questionable", reason: "增速达到快速成长门槛，不像慢成长" };
       return data.hasDividend
         ? { status: "plausible", reason: "增速不高且有分红记录" }
-        : { status: "questionable", reason: "没有分红记录，慢成长的股息尺子无法使用" };
+        : { status: "questionable", reason: "没有分红记录，慢成长的股息估值标准无法使用" };
     case "cyclical":
       return data.hasBookValue
         ? { status: "plausible", reason: "有每股净资产，可用市净率衡量周期位置" }
-        : { status: "unverifiable", reason: "缺每股净资产，无法用周期股尺子核对" };
+        : { status: "unverifiable", reason: "缺每股净资产，无法用周期股估值标准核对" };
     case "asset_play":
       return data.hasNav
         ? { status: "plausible", reason: "有资产价值估算，可用 P/NAV 衡量" }
-        : { status: "unverifiable", reason: "缺资产价值估算，无法用资产隐藏尺子核对" };
+        : { status: "unverifiable", reason: "缺资产价值估算，无法用资产隐藏估值标准核对" };
     case "turnaround":
       return data.hasSurvivability
         ? { status: "plausible", reason: "已对存活力做出判断，可按困境反转衡量" }

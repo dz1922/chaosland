@@ -34,18 +34,41 @@ function hk(raw: string, digits: string): NormalizedSymbol {
   return { raw, market: "HK", code, exchange: null, canonical: `${code}.HK`, futu: `HK.${stripped.padStart(5, "0")}` };
 }
 
+const EXCHANGE_NAMES: Readonly<Record<CnExchange, string>> = { SS: "上交所", SZ: "深交所", BJ: "北交所" };
+
+/**
+ * Six-digit A-share code segments. Beijing Stock Exchange (`920xxx` new codes, legacy `83`/`87`/`88`/`43`) is checked
+ * first so `920xxx` is never mistaken for a Shanghai `9xxxxx` B share.
+ */
+function inferCnExchange(code: string): CnExchange | null {
+  if (/^(?:920|83|87|88|43)/.test(code)) return "BJ";
+  if (/^(?:60|68|90|5|11)/.test(code)) return "SS";
+  if (/^(?:00|30|20|12|15|16|18)/.test(code)) return "SZ";
+  return null;
+}
+
 function cnExchangeFromCode(code: string): CnExchange {
-  const head = code[0];
-  if (head === "6" || head === "9" || code.startsWith("5")) return "SS";
-  if (head === "0" || head === "3" || head === "2" || code.startsWith("1")) return "SZ";
-  if (head === "4" || head === "8") return "BJ";
-  throw new SymbolNormalizationError(`无法从代码「${code}」判断 A 股交易所`);
+  const exchange = inferCnExchange(code);
+  if (exchange === null) throw new SymbolNormalizationError(`无法从代码「${code}」判断 A 股交易所`);
+  return exchange;
 }
 
 function cn(raw: string, code: string, exchange: CnExchange): NormalizedSymbol {
   if (!/^\d{6}$/.test(code)) throw new SymbolNormalizationError(`A 股代码「${raw}」必须是六位数字`);
   const futuPrefix = exchange === "SS" ? "SH" : exchange;
   return { raw, market: "CN", code, exchange, canonical: `${code}.${exchange}`, futu: `${futuPrefix}.${code}` };
+}
+
+/** Explicit exchange (suffix or Futu prefix): rejected when it contradicts the code's own segment (e.g. `600519.SZ`). */
+function cnExplicit(raw: string, code: string, explicit: CnExchange): NormalizedSymbol {
+  if (!/^\d{6}$/.test(code)) throw new SymbolNormalizationError(`A 股代码「${raw}」必须是六位数字`);
+  const inferred = inferCnExchange(code);
+  if (inferred !== null && inferred !== explicit) {
+    throw new SymbolNormalizationError(
+      `代码「${raw}」的号段属于${EXCHANGE_NAMES[inferred]}，和标注的${EXCHANGE_NAMES[explicit]}不一致，请核对代码`,
+    );
+  }
+  return cn(raw, code, explicit);
 }
 
 function us(raw: string, code: string): NormalizedSymbol {
@@ -71,7 +94,7 @@ export function normalizeSymbol(rawInput: string, marketHint?: LynchMarket | str
     }
     if (prefix === "US") return us(raw, rest);
     const exchange: CnExchange = prefix === "SH" || prefix === "SS" ? "SS" : prefix === "SZ" ? "SZ" : "BJ";
-    return cn(raw, rest, exchange);
+    return cnExplicit(raw, rest, exchange);
   }
 
   // Suffix forms: 0700.HK, 2318.hk, 600519.SS, 600519.SH, 300308.SZ, 830799.BJ
@@ -80,7 +103,7 @@ export function normalizeSymbol(rawInput: string, marketHint?: LynchMarket | str
     const [, digits = "", suffix = ""] = suffixed;
     if (suffix === "HK") return hk(raw, digits);
     const exchange: CnExchange = suffix === "SH" || suffix === "SS" ? "SS" : suffix === "SZ" ? "SZ" : "BJ";
-    return cn(raw, digits, exchange);
+    return cnExplicit(raw, digits, exchange);
   }
 
   // Bare digits: six digits are A-shares; one to five digits are HK.

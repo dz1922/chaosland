@@ -1,5 +1,19 @@
 import { compareDecimal, type Decimal } from "@chaosland/kernel";
-import { type ExactScore, exAdd, exact, exClamp, exCmp, exDiv, exMin, exMul, exRound, exSub } from "./exact.js";
+import {
+  type ExactLike,
+  type ExactScore,
+  exAdd,
+  exact,
+  exClamp,
+  exCmp,
+  exDiv,
+  exMin,
+  exMul,
+  exRound,
+  exSign,
+  exSub,
+  toExact,
+} from "./exact.js";
 import { defaultLynchManifest, type LynchManifest, type LynchMethodConstantKey } from "./manifest.js";
 
 // ---------------------------------------------------------------------------
@@ -133,16 +147,16 @@ function piecewiseLinear(x: ExactScore, points: readonly Breakpoint[]): ExactSco
 
 /** `_ratio_band(x, cheap, mid, rich)`: x ≤ cheap → 10, x = mid → 5, x ≥ rich → 0, piecewise linear between. */
 export function ratioBand(
-  x: Decimal,
+  x: ExactLike,
   cheap: Decimal,
   mid: Decimal,
   rich: Decimal,
   manifest: LynchManifest = defaultLynchManifest(),
 ): ExactScore {
   if (!(compareDecimal(cheap, mid) < 0 && compareDecimal(mid, rich) < 0)) {
-    throw new LynchInputError("区间尺子要求 便宜端 < 中位 < 昂贵端");
+    throw new LynchInputError("区间估值标准要求 便宜端 < 中位 < 昂贵端");
   }
-  return piecewiseLinear(exact(x), [
+  return piecewiseLinear(toExact(x), [
     { x: exact(cheap), y: m("c_band_cheap_score", manifest) },
     { x: exact(mid), y: m("c_band_mid_score", manifest) },
     { x: exact(rich), y: m("c_band_rich_score", manifest) },
@@ -150,11 +164,12 @@ export function ratioBand(
 }
 
 /** Fast Grower PEG ruler: ≤0.5→10; 0.5–1: 10→6; 1–1.5: 6→3; 1.5–2: 3→1; 2–3: 1→0; ≥3 → 0. PEG must be > 0. */
-export function pegScore(peg: Decimal, manifest: LynchManifest = defaultLynchManifest()): ExactScore {
-  if (compareDecimal(peg, "0" as Decimal) <= 0) {
+export function pegScore(pegInput: ExactLike, manifest: LynchManifest = defaultLynchManifest()): ExactScore {
+  const peg = toExact(pegInput);
+  if (exSign(peg) <= 0) {
     throw new LynchInputError("PEG 必须为正数（盈利不增长时 PEG 不适用）");
   }
-  return piecewiseLinear(exact(peg), [
+  return piecewiseLinear(peg, [
     { x: m("c_fast_peg_bp1", manifest), y: m("c_fast_score_bp1", manifest) },
     { x: m("c_fast_peg_bp2", manifest), y: m("c_fast_score_bp2", manifest) },
     { x: m("c_fast_peg_bp3", manifest), y: m("c_fast_score_bp3", manifest) },
@@ -163,22 +178,23 @@ export function pegScore(peg: Decimal, manifest: LynchManifest = defaultLynchMan
   ]);
 }
 
+/** Valuation inputs; exact rationals are accepted so price ratios are never rounded before the ruler. */
 export type ValuationInputs = {
-  readonly peg?: Decimal;
+  readonly peg?: ExactLike;
   /** Stalwart: current P/E percentile within its own history, 0–1. */
-  readonly pePctile?: Decimal;
-  readonly pb?: Decimal;
+  readonly pePctile?: ExactLike;
+  readonly pb?: ExactLike;
   /** Cyclical: 0 = trough, 1 = peak. Defaults to method constant. */
-  readonly cyclePos?: Decimal;
-  readonly pNav?: Decimal;
+  readonly cyclePos?: ExactLike;
+  readonly pNav?: ExactLike;
   /** Slow Grower: dividend yield in percent units (4.5 means 4.5%). */
-  readonly divYieldPct?: Decimal;
+  readonly divYieldPct?: ExactLike;
   /** Slow Grower: payout coverage 0–1. Defaults to method constant. */
-  readonly payoutCover?: Decimal;
+  readonly payoutCover?: ExactLike;
   /** Turnaround: survivability 0–1. */
-  readonly survivability?: Decimal;
+  readonly survivability?: ExactLike;
   /** Turnaround: EV / normalized earnings. Defaults to method constant. */
-  readonly evNormEarn?: Decimal;
+  readonly evNormEarn?: ExactLike;
 };
 
 export type ValuationScore = {
@@ -194,21 +210,24 @@ export type ValuationScore = {
   readonly constantKeys: readonly LynchMethodConstantKey[];
 };
 
-function requireInput(value: Decimal | undefined, name: string, category: LynchCategory): Decimal {
+function requireInput(value: ExactLike | undefined, name: string, category: LynchCategory): ExactScore {
   if (value === undefined) {
     throw new LynchInputError(`${LYNCH_CATEGORY_LABELS[category]}估值缺少必需输入 ${name}`);
   }
-  return value;
+  return toExact(value);
 }
 
-function requireUnitInterval(value: Decimal, name: string): void {
-  if (compareDecimal(value, "0" as Decimal) < 0 || compareDecimal(value, "1" as Decimal) > 0) {
-    throw new LynchInputError(`${name} 必须在 0 到 1 之间`);
+const EX_ZERO = exact("0" as Decimal);
+const EX_ONE = exact("1" as Decimal);
+
+function requireUnitInterval(value: ExactScore, name: string): void {
+  if (exCmp(value, EX_ZERO) < 0 || exCmp(value, EX_ONE) > 0) {
+    throw new LynchInputError(`${name} 必须在零到一之间`);
   }
 }
 
-function requirePositive(value: Decimal, name: string): void {
-  if (compareDecimal(value, "0" as Decimal) <= 0) throw new LynchInputError(`${name} 必须为正数`);
+function requirePositive(value: ExactScore, name: string): void {
+  if (exSign(value) <= 0) throw new LynchInputError(`${name} 必须为正数`);
 }
 
 export const VALUATION_RULER_CONSTANTS: Readonly<Record<LynchCategory, readonly LynchMethodConstantKey[]>> = {
@@ -282,20 +301,21 @@ export function computeValuationScore(
       const pePctile = requireInput(inputs.pePctile, "市盈率历史分位", category);
       requireUnitInterval(pePctile, "市盈率历史分位");
       const scale = m("c_stalwart_scale", manifest);
-      const score = exClamp(exSub(scale, exMul(exact(pePctile), scale)), lo, hi);
+      const score = exClamp(exSub(scale, exMul(pePctile, scale)), lo, hi);
       return { category, score, ruler: "满分减去市盈率历史分位乘满分", used: { pePctile }, defaultsUsed, constantKeys };
     }
     case "cyclical": {
       const pb = requireInput(inputs.pb, "市净率", category);
       requirePositive(pb, "市净率");
-      let cyclePos = inputs.cyclePos;
-      if (cyclePos === undefined) {
-        cyclePos = c("c_cyclical_cycle_pos_default");
+      let cyclePosIn = inputs.cyclePos;
+      if (cyclePosIn === undefined) {
+        cyclePosIn = c("c_cyclical_cycle_pos_default");
         defaultsUsed.push("c_cyclical_cycle_pos_default");
       }
+      const cyclePos = toExact(cyclePosIn);
       requireUnitInterval(cyclePos, "周期位置");
       const band = ratioBand(pb, c("c_cyclical_pb_cheap"), c("c_cyclical_pb_mid"), c("c_cyclical_pb_rich"), manifest);
-      const cycle = exSub(ten, exMul(exact(cyclePos), ten));
+      const cycle = exSub(ten, exMul(cyclePos, ten));
       const score = exAdd(exMul(m("c_cyclical_w_pb", manifest), band), exMul(m("c_cyclical_w_cycle", manifest), cycle));
       return {
         category,
@@ -314,17 +334,18 @@ export function computeValuationScore(
     }
     case "slow_grower": {
       const divYieldPct = requireInput(inputs.divYieldPct, "股息率", category);
-      if (compareDecimal(divYieldPct, "0" as Decimal) < 0) throw new LynchInputError("股息率不能为负");
-      let payoutCover = inputs.payoutCover;
-      if (payoutCover === undefined) {
-        payoutCover = c("c_slow_cover_default");
+      if (exSign(divYieldPct) < 0) throw new LynchInputError("股息率不能为负");
+      let payoutCoverIn = inputs.payoutCover;
+      if (payoutCoverIn === undefined) {
+        payoutCoverIn = c("c_slow_cover_default");
         defaultsUsed.push("c_slow_cover_default");
       }
+      const payoutCover = toExact(payoutCoverIn);
       requireUnitInterval(payoutCover, "派息覆盖");
-      const yieldPart = exMin(exMul(exDiv(exact(divYieldPct), m("c_slow_div_yield_cap", manifest)), ten), ten);
+      const yieldPart = exMin(exMul(exDiv(divYieldPct, m("c_slow_div_yield_cap", manifest)), ten), ten);
       const score = exAdd(
         exMul(m("c_slow_w_div", manifest), yieldPart),
-        exMul(m("c_slow_w_cover", manifest), exMul(exact(payoutCover), ten)),
+        exMul(m("c_slow_w_cover", manifest), exMul(payoutCover, ten)),
       );
       return {
         category,
@@ -338,15 +359,16 @@ export function computeValuationScore(
     case "turnaround": {
       const survivability = requireInput(inputs.survivability, "存活力", category);
       requireUnitInterval(survivability, "存活力");
-      let evNormEarn = inputs.evNormEarn;
-      if (evNormEarn === undefined) {
-        evNormEarn = c("c_turn_ev_default");
+      let evNormEarnIn = inputs.evNormEarn;
+      if (evNormEarnIn === undefined) {
+        evNormEarnIn = c("c_turn_ev_default");
         defaultsUsed.push("c_turn_ev_default");
       }
+      const evNormEarn = toExact(evNormEarnIn);
       requirePositive(evNormEarn, "EV/正常化盈利");
       const band = ratioBand(evNormEarn, c("c_turn_ev_cheap"), c("c_turn_ev_mid"), c("c_turn_ev_rich"), manifest);
       const score = exAdd(
-        exMul(m("c_turn_w_surv", manifest), exMul(exact(survivability), ten)),
+        exMul(m("c_turn_w_surv", manifest), exMul(survivability, ten)),
         exMul(m("c_turn_w_ev", manifest), band),
       );
       return {
@@ -366,18 +388,24 @@ export function computeValuationScore(
 // ---------------------------------------------------------------------------
 
 export type BlockBFundamentals = {
-  /** Annual revenue growth, percent units. */
-  readonly revenueGrowthPct?: Decimal | null;
-  /** Annual net-income (or EPS) growth, percent units. */
-  readonly earningsGrowthPct?: Decimal | null;
-  readonly roePct?: Decimal | null;
-  readonly roicPct?: Decimal | null;
-  /** Operating cash flow TTM, base currency units (already scaled). */
-  readonly operatingCashFlow?: Decimal | null;
-  /** Capital expenditure TTM as a positive outflow magnitude, same currency/scale as OCF. */
-  readonly capex?: Decimal | null;
+  /** Annual (or TTM / same-quarter) revenue growth, percent units. Exact rationals are accepted so no rounding happens before a threshold. */
+  readonly revenueGrowthPct?: ExactLike | null;
+  /** Net-income (or EPS) growth for the SAME financial period as revenue growth, percent units. */
+  readonly earningsGrowthPct?: ExactLike | null;
+  /** `false` when earnings and revenue growth come from different periods (B2 is then marked missing, never compared). */
+  readonly earningsRevenueAligned?: boolean;
+  readonly roePct?: ExactLike | null;
+  readonly roicPct?: ExactLike | null;
+  /** Operating cash flow, base currency units (already scaled). */
+  readonly operatingCashFlow?: ExactLike | null;
+  /** Capital expenditure as a positive outflow magnitude, same currency/scale/period as OCF. */
+  readonly capex?: ExactLike | null;
+  /** `false` when capex is present but not from the same period / as-of as OCF: B4 falls back to OCF with an explicit note. */
+  readonly capexAligned?: boolean;
   /** Inventory growth, percent units. `null` with `inventoryNotApplicable` for companies without inventory. */
-  readonly inventoryGrowthPct?: Decimal | null;
+  readonly inventoryGrowthPct?: ExactLike | null;
+  /** `false` when inventory growth and revenue growth come from different periods. */
+  readonly inventoryRevenueAligned?: boolean;
   readonly inventoryNotApplicable?: boolean;
 };
 
@@ -397,8 +425,8 @@ export type BlockBItemResult = {
   readonly basis: string;
   /** Which comparison decided the mark. */
   readonly rule: "threshold" | "compare_growth" | "fcf" | "ocf_fallback" | "inventory_vs_revenue" | "not_applicable" | "missing";
-  /** Derived values used (percent units for rates). */
-  readonly values: Readonly<Record<string, Decimal>>;
+  /** Exact values used (percent units for rates). Never pre-rounded. */
+  readonly values: Readonly<Record<string, ExactScore>>;
   readonly constantKeys: readonly LynchMethodConstantKey[];
 };
 
@@ -407,95 +435,87 @@ export type BlockBResult = {
   readonly missing: readonly MissingDataItem[];
 };
 
-function present(value: Decimal | null | undefined): value is Decimal {
+function present(value: ExactLike | null | undefined): value is ExactLike {
   return value !== undefined && value !== null;
 }
 
+function missingItem(id: BlockBItemId, label: string, basis = "缺数据，按部分符合计"): BlockBItemResult {
+  return { id, label, mark: "partial", basis, rule: "missing", values: {}, constantKeys: [] };
+}
+
+/**
+ * Block B from ledger fundamentals (lynch-source.md §2 Block B). Every threshold is compared on the exact rational
+ * value, so `15.000000001%` is above the B3 line and a `0.0000001` free cash flow is positive.
+ */
 export function computeBlockBFromFundamentals(
   f: BlockBFundamentals,
   manifest: LynchManifest = defaultLynchManifest(),
 ): BlockBResult {
-  const c = (k: LynchMethodConstantKey) => manifest.constants[k].value;
+  const c = (k: LynchMethodConstantKey) => m(k, manifest);
   const missing: MissingDataItem[] = [];
   const items: BlockBItemResult[] = [];
-  const zero = "0" as Decimal;
+  const rev = present(f.revenueGrowthPct) ? toExact(f.revenueGrowthPct) : null;
+  const earn = present(f.earningsGrowthPct) ? toExact(f.earningsGrowthPct) : null;
 
   // B1 revenue growth: ≥15 yes, 5–15 partial, <5 no; missing → partial.
-  if (present(f.revenueGrowthPct)) {
-    const g = f.revenueGrowthPct;
+  if (rev !== null) {
     const mark: Mark =
-      compareDecimal(g, c("b1_rev_growth_yes_min")) >= 0
-        ? "yes"
-        : compareDecimal(g, c("b1_rev_growth_partial_min")) >= 0
-          ? "partial"
-          : "no";
+      exCmp(rev, c("b1_rev_growth_yes_min")) >= 0 ? "yes" : exCmp(rev, c("b1_rev_growth_partial_min")) >= 0 ? "partial" : "no";
     items.push({
       id: "B1_rev_growth",
       label: "营收增速",
       mark,
-      basis: "年度营收同比",
+      basis: "营收同比",
       rule: "threshold",
-      values: { revenueGrowthPct: g },
+      values: { revenueGrowthPct: rev },
       constantKeys: ["b1_rev_growth_yes_min", "b1_rev_growth_partial_min"],
     });
   } else {
-    missing.push({ key: "revenue_growth", label: "年度营收增速（或两期营收）", affects: "营收增速、利润增速对比、存货对比" });
-    items.push({
-      id: "B1_rev_growth",
-      label: "营收增速",
-      mark: "partial",
-      basis: "缺数据，按部分符合计",
-      rule: "missing",
-      values: {},
-      constantKeys: [],
-    });
+    missing.push({ key: "revenue_growth", label: "营收增速（或上年同期营收）", affects: "营收增速、利润增速对比、存货对比" });
+    items.push(missingItem("B1_rev_growth", "营收增速"));
   }
 
-  // B2 earnings growth ≥ revenue growth: yes; positive but lower: partial; ≤ 0: no.
-  if (present(f.earningsGrowthPct) && present(f.revenueGrowthPct)) {
-    const e = f.earningsGrowthPct;
-    const mark: Mark =
-      compareDecimal(e, f.revenueGrowthPct) >= 0 ? "yes" : compareDecimal(e, c("b2_earn_growth_floor")) > 0 ? "partial" : "no";
+  // B2 (lynch-source.md §2): earnings growth not positive → no (checked FIRST, so −1% vs −2% is never a "yes");
+  // otherwise ≥ revenue growth → yes; positive but lower → partial. Only same-period figures are compared.
+  if (earn !== null && rev !== null && f.earningsRevenueAligned !== false) {
+    const mark: Mark = exCmp(earn, c("b2_earn_growth_floor")) <= 0 ? "no" : exCmp(earn, rev) >= 0 ? "yes" : "partial";
     items.push({
       id: "B2_earn_ge_rev",
       label: "利润增速不低于营收增速",
       mark,
-      basis: "年度利润同比对比营收同比",
+      basis: "同一财报期间的利润同比对比营收同比",
       rule: "compare_growth",
-      values: { earningsGrowthPct: e, revenueGrowthPct: f.revenueGrowthPct },
+      values: { earningsGrowthPct: earn, revenueGrowthPct: rev },
       constantKeys: ["b2_earn_growth_floor"],
     });
   } else {
-    if (!present(f.earningsGrowthPct)) {
-      missing.push({ key: "earnings_growth", label: "年度利润增速（或两期利润）", affects: "利润增速对比" });
+    if (earn === null) {
+      missing.push({ key: "earnings_growth", label: "利润增速（或上年同期利润）", affects: "利润增速对比" });
+    } else if (rev !== null) {
+      missing.push({
+        key: "earnings_revenue_period",
+        label: "同一财报期间的利润增速和营收增速（两者期间不一致，不能直接比较）",
+        affects: "利润增速对比",
+      });
     }
-    items.push({
-      id: "B2_earn_ge_rev",
-      label: "利润增速不低于营收增速",
-      mark: "partial",
-      basis: "缺数据，按部分符合计",
-      rule: "missing",
-      values: {},
-      constantKeys: [],
-    });
+    items.push(
+      missingItem(
+        "B2_earn_ge_rev",
+        "利润增速不低于营收增速",
+        earn !== null && rev !== null ? "利润和营收的财报期间不一致，按部分符合计" : "缺数据，按部分符合计",
+      ),
+    );
   }
 
-  // B3 ROIC/ROE: average of available; >15 yes, 8–15 partial, <8 no.
+  // B3 ROIC/ROE: exact average of available; >15 yes, 8–15 partial, <8 no.
   if (present(f.roePct) || present(f.roicPct)) {
-    const parts = [f.roePct, f.roicPct].filter(present);
-    const avg = exRound(
-      exDiv(
-        parts.reduce((acc, v) => exAdd(acc, exact(v)), exact(zero)),
-        exact(String(parts.length) as Decimal),
-      ),
-      8,
+    const parts = [f.roePct, f.roicPct].filter(present).map(toExact);
+    const avg = exDiv(
+      parts.reduce((acc, v) => exAdd(acc, v), exact("0" as Decimal)),
+      exact(String(parts.length) as Decimal),
     );
     const mark: Mark =
-      compareDecimal(avg, c("b3_return_yes_above")) > 0
-        ? "yes"
-        : compareDecimal(avg, c("b3_return_partial_min")) >= 0
-          ? "partial"
-          : "no";
+      exCmp(avg, c("b3_return_yes_above")) > 0 ? "yes" : exCmp(avg, c("b3_return_partial_min")) >= 0 ? "partial" : "no";
     const basis = parts.length === 2 ? "ROE 与 ROIC 取平均" : present(f.roePct) ? "只有 ROE" : "只有 ROIC";
     items.push({
       id: "B3_roic",
@@ -508,56 +528,53 @@ export function computeBlockBFromFundamentals(
     });
   } else {
     missing.push({ key: "roe_roic", label: "ROE 或 ROIC", affects: "资本回报" });
-    items.push({
-      id: "B3_roic",
-      label: "资本回报（ROIC/ROE）",
-      mark: "partial",
-      basis: "缺数据，按部分符合计",
-      rule: "missing",
-      values: {},
-      constantKeys: [],
-    });
+    items.push(missingItem("B3_roic", "资本回报（ROIC/ROE）"));
   }
 
-  // B4 free cash flow = OCF − capex > 0; falls back to OCF (labelled) when capex is missing.
-  if (present(f.operatingCashFlow) && present(f.capex)) {
-    const capexAbs = compareDecimal(f.capex, zero) < 0 ? (f.capex.slice(1) as Decimal) : f.capex;
-    const fcf = exRound(exSub(exact(f.operatingCashFlow), exact(capexAbs)), 8);
+  // B4 free cash flow = OCF − |capex| > 0 (same period only); falls back to OCF (labelled) when capex is missing or misaligned.
+  if (present(f.operatingCashFlow) && present(f.capex) && f.capexAligned !== false) {
+    const capex = toExact(f.capex);
+    const capexAbs = exSign(capex) < 0 ? exSub(exact("0" as Decimal), capex) : capex;
+    const fcf = exSub(toExact(f.operatingCashFlow), capexAbs);
     items.push({
       id: "B4_fcf",
       label: "现金流",
-      mark: compareDecimal(fcf, c("b4_cash_flow_floor")) > 0 ? "yes" : "no",
-      basis: "经营现金流减资本开支",
+      mark: exCmp(fcf, c("b4_cash_flow_floor")) > 0 ? "yes" : "no",
+      basis: "同期经营现金流减资本开支",
       rule: "fcf",
       values: { freeCashFlow: fcf },
       constantKeys: ["b4_cash_flow_floor"],
     });
   } else if (present(f.operatingCashFlow)) {
-    missing.push({ key: "capex_ttm", label: "资本开支", affects: "现金流（只能用经营现金流代替自由现金流）" });
+    const misaligned = present(f.capex) && f.capexAligned === false;
+    missing.push(
+      misaligned
+        ? {
+            key: "capex_ttm",
+            label: "与经营现金流同一期间的资本开支（现有资本开支期间不一致）",
+            affects: "现金流（只能用经营现金流代替自由现金流）",
+          }
+        : { key: "capex_ttm", label: "资本开支", affects: "现金流（只能用经营现金流代替自由现金流）" },
+    );
+    const ocf = toExact(f.operatingCashFlow);
     items.push({
       id: "B4_fcf",
       label: "现金流",
-      mark: compareDecimal(f.operatingCashFlow, c("b4_cash_flow_floor")) > 0 ? "yes" : "no",
-      basis: "口径回退：缺资本开支，暂用经营现金流代替自由现金流",
+      mark: exCmp(ocf, c("b4_cash_flow_floor")) > 0 ? "yes" : "no",
+      basis: misaligned
+        ? "口径回退：资本开支和经营现金流不是同一期间，暂用经营现金流代替自由现金流"
+        : "口径回退：缺资本开支，暂用经营现金流代替自由现金流",
       rule: "ocf_fallback",
-      values: { operatingCashFlow: f.operatingCashFlow },
+      values: { operatingCashFlow: ocf },
       constantKeys: ["b4_cash_flow_floor"],
     });
   } else {
     missing.push({ key: "operating_cash_flow_ttm", label: "经营现金流", affects: "现金流" });
     if (!present(f.capex)) missing.push({ key: "capex_ttm", label: "资本开支", affects: "现金流" });
-    items.push({
-      id: "B4_fcf",
-      label: "现金流",
-      mark: "partial",
-      basis: "缺数据，按部分符合计",
-      rule: "missing",
-      values: {},
-      constantKeys: [],
-    });
+    items.push(missingItem("B4_fcf", "现金流"));
   }
 
-  // B5 inventory growth ≤ revenue growth → yes, else no; missing → partial.
+  // B5 inventory growth ≤ revenue growth (same period) → yes, else no; missing / misaligned → partial.
   if (f.inventoryNotApplicable === true) {
     items.push({
       id: "B5_inventory",
@@ -568,38 +585,41 @@ export function computeBlockBFromFundamentals(
       values: {},
       constantKeys: [],
     });
-  } else if (present(f.inventoryGrowthPct) && present(f.revenueGrowthPct)) {
+  } else if (present(f.inventoryGrowthPct) && rev !== null && f.inventoryRevenueAligned !== false) {
+    const inv = toExact(f.inventoryGrowthPct);
     items.push({
       id: "B5_inventory",
       label: "存货健康",
-      mark: compareDecimal(f.inventoryGrowthPct, f.revenueGrowthPct) <= 0 ? "yes" : "no",
-      basis: "存货增速对比营收增速",
+      mark: exCmp(inv, rev) <= 0 ? "yes" : "no",
+      basis: "同一期间的存货增速对比营收增速",
       rule: "inventory_vs_revenue",
-      values: { inventoryGrowthPct: f.inventoryGrowthPct, revenueGrowthPct: f.revenueGrowthPct },
+      values: { inventoryGrowthPct: inv, revenueGrowthPct: rev },
       constantKeys: [],
     });
   } else {
+    const misaligned = present(f.inventoryGrowthPct) && rev !== null;
     if (!present(f.inventoryGrowthPct)) {
       missing.push({ key: "inventory_growth", label: "两期存货", affects: "存货健康" });
+    } else if (misaligned) {
+      missing.push({
+        key: "inventory_revenue_period",
+        label: "同一期间的存货增速和营收增速（两者期间不一致，不能直接比较）",
+        affects: "存货健康",
+      });
     }
-    items.push({
-      id: "B5_inventory",
-      label: "存货健康",
-      mark: "partial",
-      basis: "缺数据，按部分符合计",
-      rule: "missing",
-      values: {},
-      constantKeys: [],
-    });
+    items.push(
+      missingItem("B5_inventory", "存货健康", misaligned ? "存货和营收的期间不一致，按部分符合计" : "缺数据，按部分符合计"),
+    );
   }
 
   return { items, missing };
 }
 
-/** A1 from Net Debt / EBITDA: <1 yes, 1–2.5 partial, >2.5 no. */
-export function markA1FromNetDebtToEbitda(ratio: Decimal, manifest: LynchManifest = defaultLynchManifest()): Mark {
-  if (compareDecimal(ratio, manifest.constants.a1_nd_ebitda_yes_below.value) < 0) return "yes";
-  if (compareDecimal(ratio, manifest.constants.a1_nd_ebitda_no_above.value) > 0) return "no";
+/** A1 from Net Debt / EBITDA (exact comparison): <1 yes, 1–2.5 partial, >2.5 no. */
+export function markA1FromNetDebtToEbitda(ratio: ExactLike, manifest: LynchManifest = defaultLynchManifest()): Mark {
+  const x = toExact(ratio);
+  if (exCmp(x, m("a1_nd_ebitda_yes_below", manifest)) < 0) return "yes";
+  if (exCmp(x, m("a1_nd_ebitda_no_above", manifest)) > 0) return "no";
   return "partial";
 }
 

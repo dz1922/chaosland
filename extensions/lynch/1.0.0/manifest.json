@@ -193,8 +193,8 @@
       "key": "c_fast_peg_bp5",
       "value": "3.0",
       "unit": "method_threshold",
-      "description": "快速成长 PEG 归零点（断点四之后线性降到 0；取 3 与 §6「PEG 超过 3，C 变成 0」一致）",
-      "source": "lynch-source.md §3 Fast Grower、§6"
+      "description": "快速成长 PEG 归零点：断点四之后线性降到 0，PEG 达到 3 及以上估值分为 0",
+      "source": "lynch-source.md §6 明确表述「PEG 会超过 3，C 变成 0」（刷新时分数冻结一行）；§3 Fast Grower 只写「>2 从 1 降到 0」，归零点取 §6 的 3"
     },
     {
       "key": "c_fast_score_bp5",
@@ -214,21 +214,21 @@
       "key": "c_band_cheap_score",
       "value": "10",
       "unit": "method_threshold",
-      "description": "区间尺子：便宜端得分",
+      "description": "区间估值标准：便宜端得分",
       "source": "lynch-source.md §3 _ratio_band"
     },
     {
       "key": "c_band_mid_score",
       "value": "5",
       "unit": "method_threshold",
-      "description": "区间尺子：中位得分",
+      "description": "区间估值标准：中位得分",
       "source": "lynch-source.md §3 _ratio_band"
     },
     {
       "key": "c_band_rich_score",
       "value": "0",
       "unit": "method_threshold",
-      "description": "区间尺子：昂贵端得分",
+      "description": "区间估值标准：昂贵端得分",
       "source": "lynch-source.md §3 _ratio_band"
     },
     {

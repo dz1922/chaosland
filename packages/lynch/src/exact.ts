@@ -102,3 +102,36 @@ export function padDecimal(value: Decimal, digits: number): string {
 export function formatExact(x: ExactScore, digits: number): string {
   return padDecimal(exRound(x, digits), digits);
 }
+
+/** A plain Decimal or an exact rational; Decimals are lifted with `exact()`. */
+export type ExactLike = Decimal | ExactScore;
+
+export function toExact(value: ExactLike): ExactScore {
+  return typeof value === "string" ? exact(value) : value;
+}
+
+export function exAbs(x: ExactScore): ExactScore {
+  return compareDecimal(x.num, ZERO) < 0 ? { num: negateDecimal(x.num), den: x.den } : x;
+}
+
+/** Sign of an exact rational (denominator is always positive). */
+export function exSign(x: ExactScore): -1 | 0 | 1 {
+  return compareDecimal(x.num, ZERO);
+}
+
+/** The exact decimal expansion when it terminates within `maxScale` digits; `null` for repeating fractions such as 55/6. */
+export function exToDecimal(x: ExactScore, maxScale = 30): Decimal | null {
+  const res = divDecimal(x.num, x.den, { scale: maxScale, rounding: "half-up", trapInexact: true });
+  return res.ok ? res.value : null;
+}
+
+/**
+ * The value to register for a derived fact: the exact expansion when it terminates, otherwise the rational rounded ONCE
+ * (ROUND_HALF_UP) to the display precision. Either way, displaying the registered value at `precision` equals rounding the
+ * exact rational once — never a double rounding such as 4.99499… → 4.995 → 5.00.
+ */
+export function exFactValue(x: ExactScore, precision: number): { readonly value: Decimal; readonly exactStored: boolean } {
+  const terminating = exToDecimal(x);
+  if (terminating !== null) return { value: terminating, exactStored: true };
+  return { value: exRound(x, precision), exactStored: false };
+}

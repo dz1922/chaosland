@@ -50,6 +50,9 @@ const V9_REQUIRED_TESTS = [
   "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > recomputes valuation inputs and composite score from live ledger prices instead of freezing them",
   "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > parses and compares thesis falsifiers into triggered/clear/missing_data/qualitative_review with note line citations",
   "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > evaluates 10 sample companies from a SQLite ledger into six-section advice with cited falsifiers, explicit missing data, and zero provenance violations",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > rejects method-constant laundering, hollow or smuggled sections, foreign or altered thesis quotes, thesis numbers used as evidence, and facts outside the report's own evaluation",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > refuses asOf after knownAt, requires per-share EPS/BVPS/DPS, degrades negative dividends, aligns financial periods, and labels the Fast Grower trailing fallback",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > compares thresholds on exact rationals, rounds once for display, and keeps ambiguous percents and Chinese-numeral quantities out of automatic judgments",
 ] as const;
 
 const V10_REQUIRED_TESTS = [

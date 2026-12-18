@@ -21,16 +21,20 @@ import {
   exact,
   exCmp,
   exDiv,
+  exFactValue,
   type FalsifierStatus,
   findInstrumentIdBySymbol,
+  findNumericProse,
   formatExact,
   LYNCH_METHOD_CONSTANT_KEYS,
   LYNCH_REPORT_SECTIONS,
   type LynchCategory,
+  type LynchEvaluation,
   LynchInputError,
   type LynchJudgments,
   LynchManifestError,
   type LynchThesisInput,
+  lynchMethodRules,
   type Mark,
   markA1FromNetDebtToEbitda,
   normalizeSymbol,
@@ -41,6 +45,7 @@ import {
   pegScore,
   ratioBand,
   SymbolNormalizationError,
+  ThesisInputError,
   toMethodConstantDeclarations,
   verdictFor,
   verifyLynchReport,
@@ -68,8 +73,10 @@ const T_FUND = inst("2026-12-15T21:00:00.000Z");
 const T_PRICE = inst("2026-12-17T21:00:00.000Z");
 const KNOWN_AT = inst("2026-12-18T07:00:00.000Z");
 const PERIOD_END = inst("2026-09-30T00:00:00.000Z");
+/** Fiscal year one year before PERIOD_END: prior-year rows must be exactly one aligned year earlier. */
+const PRIOR_PERIOD_END = "2025-09-30T00:00:00.000Z";
 
-type FundamentalSpec = readonly [metric: string, value: string, unit: string, period?: string];
+type FundamentalSpec = readonly [metric: string, value: string, unit: string, period?: string, periodEnd?: string];
 
 type CompanySpec = {
   readonly key: string;
@@ -143,7 +150,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XNAS",
     price: "95",
     fundamentals: [
-      ["eps_ttm", "2.5", "USD"],
+      ["eps_ttm", "2.5", "USD/share"],
       ["eps_growth_yoy", "20", "percent"],
       ["net_debt", "2", "USD_B"],
       ["ebitda_ttm", "5", "USD_B"],
@@ -154,7 +161,7 @@ const COMPANIES: readonly CompanySpec[] = [
       ["operating_cash_flow_ttm", "3", "USD_B"],
       ["capex_ttm", "1.2", "USD_B"],
       ["inventory", "1.1", "USD_B"],
-      ["inventory_prev_year", "1", "USD_B"],
+      ["inventory_prev_year", "1", "USD_B", "FY2025", PRIOR_PERIOD_END],
     ],
     judgments: {
       category: "fast_grower",
@@ -168,7 +175,8 @@ const COMPANIES: readonly CompanySpec[] = [
     expected: {
       category: "fast_grower",
       falsifiers: ["clear", "clear", "qualitative_review"],
-      missingKeys: [],
+      // No analyst estimates in the ledger: the PEG falls back to the trailing basis and says so.
+      missingKeys: ["forward_estimates"],
       valuationStatus: "ok",
     },
   },
@@ -181,7 +189,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XNAS",
     price: "200",
     fundamentals: [
-      ["eps_ttm", "10", "USD"],
+      ["eps_ttm", "10", "USD/share"],
       ["eps_growth_yoy", "8", "percent"],
       ["net_debt", "1.5", "USD_B"],
       ["ebitda_ttm", "1", "USD_B"],
@@ -211,7 +219,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XHKG",
     price: "9.6",
     fundamentals: [
-      ["eps_ttm", "1.2", "HKD"],
+      ["eps_ttm", "1.2", "HKD/share"],
       ["eps_growth_yoy", "-15", "percent"],
       ["book_value_per_share", "12", "HKD/share"],
       ["total_debt", "30", "HKD_B"],
@@ -247,7 +255,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XHKG",
     price: "4",
     fundamentals: [
-      ["eps_ttm", "0.2", "HKD"],
+      ["eps_ttm", "0.2", "HKD/share"],
       ["eps_growth_yoy", "2", "percent"],
       ["nav_per_share", "8", "HKD/share"],
       ["net_debt", "5", "HKD_B"],
@@ -259,7 +267,7 @@ const COMPANIES: readonly CompanySpec[] = [
       ["operating_cash_flow_ttm", "1.5", "HKD_B"],
       ["capex_ttm", "0.5", "HKD_B"],
       ["inventory", "0", "HKD"],
-      ["inventory_prev_year", "0", "HKD"],
+      ["inventory_prev_year", "0", "HKD", "FY2025", PRIOR_PERIOD_END],
     ],
     judgments: {
       category: "asset_play",
@@ -279,21 +287,21 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XSHG",
     price: "10",
     fundamentals: [
-      ["eps_ttm", "0.6", "CNY"],
+      ["eps_ttm", "0.6", "CNY/share"],
       ["eps_growth_yoy", "3", "percent"],
       ["dividend_per_share_ttm", "0.45", "CNY/share"],
       ["net_debt", "40", "CNY_B"],
       ["ebitda_ttm", "20", "CNY_B"],
       ["revenue", "52", "CNY_B"],
-      ["revenue_prev_year", "50", "CNY_B"],
+      ["revenue_prev_year", "50", "CNY_B", "FY2025", PRIOR_PERIOD_END],
       ["net_income", "10.3", "CNY_B"],
-      ["net_income_prev_year", "10", "CNY_B"],
+      ["net_income_prev_year", "10", "CNY_B", "FY2025", PRIOR_PERIOD_END],
       ["roe", "11", "percent"],
       ["roic", "7", "percent"],
       ["operating_cash_flow_ttm", "25", "CNY_B"],
       ["capex_ttm", "18", "CNY_B"],
       ["inventory", "2", "CNY_B"],
-      ["inventory_prev_year", "2", "CNY_B"],
+      ["inventory_prev_year", "2", "CNY_B", "FY2025", PRIOR_PERIOD_END],
     ],
     judgments: {
       category: "slow_grower",
@@ -314,7 +322,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XSHE",
     price: "5",
     fundamentals: [
-      ["eps_ttm", "-0.3", "CNY"],
+      ["eps_ttm", "-0.3", "CNY/share"],
       ["shares_outstanding", "1000000000", "shares"],
       ["total_debt", "6", "CNY_B"],
       ["cash_and_equivalents", "2", "CNY_B"],
@@ -351,7 +359,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XNYS",
     price: "50",
     fundamentals: [
-      ["eps_ttm", "1", "USD"],
+      ["eps_ttm", "1", "USD/share"],
       ["eps_growth_yoy", "25", "percent"],
       ["revenue_growth_yoy", "30", "percent"],
       ["operating_cash_flow_ttm", "400", "USD_M"],
@@ -366,7 +374,7 @@ const COMPANIES: readonly CompanySpec[] = [
     expected: {
       category: "fast_grower",
       falsifiers: ["missing_data", "triggered", "qualitative_review"],
-      missingKeys: ["net_debt_to_ebitda", "roe_roic", "capex_ttm", "inventory_growth"],
+      missingKeys: ["net_debt_to_ebitda", "roe_roic", "capex_ttm", "inventory_growth", "forward_estimates"],
       valuationStatus: "ok",
     },
   },
@@ -379,7 +387,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XHKG",
     price: "36",
     fundamentals: [
-      ["eps_ttm", "3", "HKD"],
+      ["eps_ttm", "3", "HKD/share"],
       ["eps_growth_yoy", "9", "percent"],
       ["revenue_growth_yoy", "8", "percent"],
       ["net_income_growth_yoy", "9", "percent"],
@@ -413,8 +421,11 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XSHE",
     price: "60",
     fundamentals: [
-      ["eps_ttm", "1.5", "CNY"],
+      ["eps_ttm", "1.5", "CNY/share"],
       ["eps_growth_yoy", "30", "percent"],
+      // Forward (expected) basis for the Fast Grower PEG: forward P/E 60 / 2 = 30, expected growth 30% -> PEG 1.0
+      ["forward_eps", "2", "CNY_PER_SHARE"],
+      ["forward_eps_growth_pct", "30", "percent"],
       ["net_debt", "-3", "CNY_B"],
       ["ebitda_ttm", "4", "CNY_B"],
       ["revenue_growth_yoy", "26", "percent"],
@@ -424,7 +435,7 @@ const COMPANIES: readonly CompanySpec[] = [
       ["operating_cash_flow_ttm", "3.5", "CNY_B"],
       ["capex_ttm", "1", "CNY_B"],
       ["inventory", "1.5", "CNY_B"],
-      ["inventory_prev_year", "1", "CNY_B"],
+      ["inventory_prev_year", "1", "CNY_B", "FY2025", PRIOR_PERIOD_END],
     ],
     judgments: {
       category: "fast_grower",
@@ -444,7 +455,7 @@ const COMPANIES: readonly CompanySpec[] = [
     venue: "XNYS",
     price: "42",
     fundamentals: [
-      ["eps_ttm", "6", "USD"],
+      ["eps_ttm", "6", "USD/share"],
       ["revenue_growth_yoy", "40", "percent"],
       ["net_income_growth_yoy", "70", "percent"],
       ["roe", "22", "percent"],
@@ -489,12 +500,12 @@ async function seedLedger(companies: readonly CompanySpec[]): Promise<{ dbPath: 
         recordedAt: T_PRICE,
         price: { amount: d(c.price), currency: ccy(c.currency) },
       });
-      for (const [metric, value, unit, period] of c.fundamentals) {
+      for (const [metric, value, unit, period, periodEnd] of c.fundamentals) {
         repo.insertFundamentalPoint({
           instrumentId: rec.id,
           metric,
           period: period ?? "FY2026",
-          periodEnd: PERIOD_END,
+          periodEnd: periodEnd ? inst(periodEnd) : PERIOD_END,
           asOf: T_FUND,
           connectorId: 20,
           recordedAt: T_FUND,
@@ -618,7 +629,9 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
     expect(b({ revenueGrowthPct: d("10"), earningsGrowthPct: d("10") }).marks.B2_earn_ge_rev).toBe("yes");
     expect(b({ revenueGrowthPct: d("10"), earningsGrowthPct: d("5") }).marks.B2_earn_ge_rev).toBe("partial");
     expect(b({ revenueGrowthPct: d("10"), earningsGrowthPct: d("0") }).marks.B2_earn_ge_rev).toBe("no");
-    expect(b({ revenueGrowthPct: d("-10"), earningsGrowthPct: d("-3") }).marks.B2_earn_ge_rev).toBe("yes");
+    // lynch-source.md §2 B2: earnings growth that is not positive is always "no", even when revenue fell harder.
+    expect(b({ revenueGrowthPct: d("-10"), earningsGrowthPct: d("-3") }).marks.B2_earn_ge_rev).toBe("no");
+    expect(b({ revenueGrowthPct: d("-2"), earningsGrowthPct: d("-1") }).marks.B2_earn_ge_rev).toBe("no");
     expect(b({ revenueGrowthPct: d("10"), earningsGrowthPct: d("-3") }).marks.B2_earn_ge_rev).toBe("no");
     expect(b({ roePct: d("15") }).marks.B3_roic).toBe("partial");
     expect(b({ roePct: d("15.01") }).marks.B3_roic).toBe("yes");
@@ -630,9 +643,9 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
     const fcfNeg = b({ operatingCashFlow: d("100"), capex: d("120") });
     expect(fcfNeg.marks.B4_fcf).toBe("no");
     expect(fcfNeg.res.items.find((i) => i.id === "B4_fcf")?.rule).toBe("fcf");
-    expect(b({ operatingCashFlow: d("100"), capex: d("-30") }).res.items.find((i) => i.id === "B4_fcf")?.values).toEqual({
-      freeCashFlow: "70",
-    });
+    const fcf70 = b({ operatingCashFlow: d("100"), capex: d("-30") }).res.items.find((i) => i.id === "B4_fcf")?.values
+      .freeCashFlow;
+    expect(fcf70 && exCmp(fcf70, exact(d("70")))).toBe(0);
     const ocfOnly = b({ operatingCashFlow: d("100") });
     expect(ocfOnly.marks.B4_fcf).toBe("yes");
     expect(ocfOnly.res.items.find((i) => i.id === "B4_fcf")?.rule).toBe("ocf_fallback");
@@ -854,6 +867,18 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
     expect(n("000001")).toEqual(["CN", "000001.SZ", "SZ.000001"]);
     expect(n("688981")).toEqual(["CN", "688981.SS", "SH.688981"]);
     expect(n("830799")).toEqual(["CN", "830799.BJ", "BJ.830799"]);
+    // 北交所：920 新号段与 83/87/88/43 老号段都归 .BJ，不会被当成上交所或深交所。
+    expect(n("920001")).toEqual(["CN", "920001.BJ", "BJ.920001"]);
+    expect(n("870001")).toEqual(["CN", "870001.BJ", "BJ.870001"]);
+    expect(n("889001")).toEqual(["CN", "889001.BJ", "BJ.889001"]);
+    expect(n("430001")).toEqual(["CN", "430001.BJ", "BJ.430001"]);
+    expect(n("920001.BJ")).toEqual(["CN", "920001.BJ", "BJ.920001"]);
+    expect(n("BJ.830799")).toEqual(["CN", "830799.BJ", "BJ.830799"]);
+    // 后缀/前缀和号段冲突时拒绝（中文说明），绝不静默改写成另一只股票。
+    for (const conflict of ["600519.SZ", "300308.SS", "920001.SS", "920001.SZ", "000001.SH", "SZ.600519", "SH.830799"]) {
+      expect(() => normalizeSymbol(conflict), conflict).toThrow(SymbolNormalizationError);
+      expect(() => normalizeSymbol(conflict), conflict).toThrow(/号段属于.*不一致/);
+    }
     // Regression for lynch-source.md §6: none of the repo's HK / A-share spellings may come out as US.
     for (const raw of ["1810.HK", "HK.09896", "300308.SZ", "300866", "0700.HK", "2318.HK", "600519.SS"]) {
       expect(normalizeSymbol(raw).market, raw).not.toBe("US");
@@ -983,7 +1008,9 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
     expect(parseFalsifier("净负债/EBITDA > 2.5")).toMatchObject({ metric: "net_debt_to_ebitda", threshold: "2.5" });
     expect(parseFalsifier("营收增速 < 5%")).toMatchObject({ metric: "revenue_growth", operator: "lt", threshold: "5" });
     expect(parseFalsifier("ROE < 8%")).toMatchObject({ metric: "roe", operator: "lt", threshold: "8" });
-    expect(parseFalsifier("ROIC ≤ 8")).toMatchObject({ metric: "roic", operator: "lte", threshold: "8" });
+    expect(parseFalsifier("ROIC ≤ 8%")).toMatchObject({ metric: "roic", operator: "lte", threshold: "8" });
+    // A percent metric without an explicit percent sign is ambiguous (0.4% or 40%?) and is never auto-decided.
+    expect(parseFalsifier("ROIC ≤ 8")).toMatchObject({ kind: "qualitative" });
     expect(parseFalsifier("营收增速跌破 －３％")).toMatchObject({ metric: "revenue_growth", operator: "lt", threshold: "-3" });
     expect(parseFalsifier("数据中心营收连续两季同比下滑").kind).toBe("qualitative");
     expect(parseFalsifier("PEG > 2%").kind).toBe("qualitative");
@@ -1007,6 +1034,8 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
     expect(() => checkFalsifiers({ ...t, revision: 0 }, {})).toThrow();
   });
 
+  // 离线确定性回归集：10 家虚构/脱敏公司的完整流水线（账本 → 打分 → 六段建议 → 出处校验）。不联网、不调模型，每次输出完全相同；
+  // 这里的「0 违规」只说明确定性代码路径自洽，不代表真实模型输出的效果评测。
   it("evaluates 10 sample companies from a SQLite ledger into six-section advice with cited falsifiers, explicit missing data, and zero provenance violations", async () => {
     expect(COMPANIES).toHaveLength(10);
     expect(new Set(COMPANIES.map((c) => c.expected.category))).toEqual(
@@ -1116,7 +1145,7 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
             sessionId,
             knownAt: KNOWN_AT,
             theses: company.thesis ? [company.thesis] : [],
-            knownTickers: report.knownTickers,
+            binding: report.binding,
           });
           if (!res.valid) tamperedCaught += 1;
         }
@@ -1128,7 +1157,444 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
     expect(tamperedCaught).toBe(tamperedTotal);
     expect(tamperedTotal).toBeGreaterThanOrEqual(29);
   });
+
+  it("rejects method-constant laundering, hollow or smuggled sections, foreign or altered thesis quotes, thesis numbers used as evidence, and facts outside the report's own evaluation", async () => {
+    const cn = companyByKey("fast-cn-triggered");
+    const us = companyByKey("fast-full-us");
+    const { dbPath, ids } = await seedLedger([cn, us]);
+    const db = openLedgerReader(dbPath);
+    try {
+      // One session, several turns: every evaluation registers into the same registry and knownAt.
+      const registry = new SessionFactRegistry();
+      const sessionId = "v9-adversarial";
+      const evalAt = (c: CompanySpec, turnIndex: number): LynchEvaluation =>
+        evaluateInstrumentFromLedger(db, {
+          instrumentId: ids.get(c.key) as number,
+          knownAt: KNOWN_AT,
+          sessionId,
+          registry,
+          judgments: c.judgments,
+          turnId: `turn-${turnIndex}`,
+          turnIndex,
+        });
+      const evCn = evalAt(cn, 1);
+      const reportCn = buildLynchReport(evCn, { thesis: cn.thesis, registry });
+      const cnOpts = { sessionId, knownAt: KNOWN_AT, theses: [cn.thesis as LynchThesisInput] };
+      const baseline = verifyLynchReport(reportCn, registry, cnOpts);
+      expect(baseline.provenance.errors).toEqual([]);
+      expect(baseline.valid, JSON.stringify(baseline)).toBe(true);
+      expect(reportCn.binding.turn).toEqual({ turnId: "turn-1", turnIndex: 1 });
+
+      const check = (text: string) => verifyLynchReport(text, registry, { ...cnOpts, binding: reportCn.binding });
+      const injectInto = (text: string, beforeHeading: string, line: string) => {
+        const at = text.indexOf(beforeHeading);
+        expect(at, beforeHeading).toBeGreaterThan(0);
+        return `${text.slice(0, at)}${line}\n\n${text.slice(at)}`;
+      };
+      const injectEvidence = (line: string) => injectInto(reportCn.text, "## 四、风险", line);
+
+      // --- 1. Method constants only back their own rule sentence (anti-laundering). ---
+      const rules = lynchMethodRules();
+      const laundering = [
+        "- 过去 10[method:lynch/score_max] 年亏损。",
+        "- 实际利润率 15%[method:lynch/b1_rev_growth_yes_min]，好于同行。",
+        "- 管理层承诺 6[method:lynch/block_a_item_count] 个季度内扭亏。",
+        // The exact B1 rule sentence, but hung on a different metric line.
+        `  - 毛利率 40%：符合${rules.b1Rule.snippet}`,
+        // The exact formula sentence, but inside free prose.
+        `- 分析师认为${rules.formula.snippet}`,
+      ];
+      for (const line of laundering) {
+        const res = check(injectEvidence(line));
+        expect(res.valid, line).toBe(false);
+        expect(res.methodContextErrors.length, line).toBeGreaterThan(0);
+      }
+      // Every constant the honest report cites sits inside a declared rule.
+      expect(baseline.methodContextErrors).toEqual([]);
+
+      // --- 1. Six sections with real body text; no hollow sections, smuggled headings or extra sections. ---
+      const riskAt = reportCn.text.indexOf("## 四、风险");
+      const falsifiersAt = reportCn.text.indexOf("## 五、证伪条件");
+      const cite = `${formatExact(exact(evCn.scoreFacts.kSub.value), 2)}[fact:${evCn.scoreFacts.kSub.factId}]`;
+      for (const body of ["", "- \n", `- ${cite}\n`, "- 无\n"]) {
+        const hollow = `${reportCn.text.slice(0, riskAt)}## 四、风险\n\n${body}\n${reportCn.text.slice(falsifiersAt)}`;
+        const res = check(hollow);
+        expect(res.valid, JSON.stringify(body)).toBe(false);
+        expect(
+          res.structureErrors.some((e) => e.ref === "四、风险" && e.reason.includes("实质正文")),
+          JSON.stringify(body),
+        ).toBe(true);
+      }
+      const smuggled = check(injectEvidence("### 补充结论\n建议立即全部卖出，这一段不受任何校验。"));
+      expect(smuggled.valid).toBe(false);
+      expect(smuggled.structureErrors.some((e) => e.reason.includes("不能再出现标题"))).toBe(true);
+      const extra = check(`${reportCn.text}\n## 七、补充\n这里是没有出处的额外说明。\n`);
+      expect(extra.valid).toBe(false);
+      expect(extra.structureOk).toBe(false);
+
+      // --- 2. A thesis belongs to exactly one instrument. ---
+      const foreign: LynchThesisInput = { ...(cn.thesis as LynchThesisInput), instrument: "600519.SS" };
+      expect(() => buildLynchReport(evCn, { thesis: foreign, registry })).toThrow(ThesisInputError);
+      const foreignRes = verifyLynchReport(reportCn, registry, { ...cnOpts, theses: [foreign] });
+      expect(foreignRes.valid).toBe(false);
+      expect(foreignRes.noteRefErrors.some((e) => e.reason.includes("另一只标的"))).toBe(true);
+
+      // A later turn in the same session evaluates another instrument with its own thesis.
+      const evUs = evalAt(us, 2);
+      const reportUs = buildLynchReport(evUs, { thesis: us.thesis, registry });
+      const usOpts = { sessionId, knownAt: KNOWN_AT, theses: [us.thesis as LynchThesisInput] };
+      const usOk = verifyLynchReport(reportUs, registry, usOpts);
+      expect(usOk.valid, JSON.stringify(usOk)).toBe(true);
+      const checkUs = (text: string) => verifyLynchReport(text, registry, { ...usOpts, binding: reportUs.binding });
+
+      // --- 2. Quotes are verbatim: rewording the user's line into a "financial fact" is rejected. ---
+      const original = "「数据中心需求每年增长超过 ";
+      expect(reportUs.text).toContain(original);
+      const reworded = checkUs(reportUs.text.replace(original, "「财报确认营收增长 "));
+      expect(reworded.valid).toBe(false);
+      expect(reworded.noteRefErrors.some((e) => e.reason.includes("原话"))).toBe(true);
+      expect(reworded.bindingErrors.some((e) => e.reason.includes("不能当作财报证据"))).toBe(true);
+
+      // --- 2. Thesis numbers are quotes, never evidence. ---
+      const thesisCite = /超过 (25%\[fact:[A-Za-z0-9_]+\])/.exec(reportUs.text)?.[1];
+      expect(thesisCite).toBeDefined();
+      const asEvidence = checkUs(injectInto(reportUs.text, "## 四、风险", `- 财报显示需求增长 ${thesisCite}。`));
+      expect(asEvidence.valid).toBe(false);
+      expect(asEvidence.bindingErrors.some((e) => e.reason.includes("不能当作财报证据"))).toBe(true);
+      // A thesis number moved into a quote of a DIFFERENT line is not bound to that line either.
+      const otherLine = "「估值明显透支时减仓」";
+      expect(reportUs.text).toContain(otherLine);
+      const moved = checkUs(reportUs.text.replace(otherLine, `「估值明显透支时减仓 ${thesisCite}」`));
+      expect(moved.valid).toBe(false);
+      expect(moved.noteRefErrors.length + moved.bindingErrors.length).toBeGreaterThan(0);
+
+      // --- 2. Facts are bound to their own evaluation, even in the same session and knownAt. ---
+      const evCnAgain = evalAt(cn, 3); // same instrument, same knownAt, same session — later turn
+      for (const borrowed of [evUs.scoreFacts.composite, evCnAgain.scoreFacts.composite]) {
+        const line = `- 参考综合得分 ${formatExact(exact(borrowed.value), 1)}[fact:${borrowed.factId}]，可以对比。`;
+        const res = check(injectEvidence(line));
+        expect(res.valid, line).toBe(false);
+        expect(
+          res.bindingErrors.some((e) => e.reason.includes("不属于本次评估")),
+          line,
+        ).toBe(true);
+      }
+      // A bare string without its binding cannot be verified; neither can a mismatched session or knownAt.
+      const unbound = verifyLynchReport(reportCn.text, registry, cnOpts);
+      expect(unbound.valid).toBe(false);
+      expect(unbound.bindingErrors.some((e) => e.reason.includes("缺少评估绑定"))).toBe(true);
+      expect(verifyLynchReport(reportCn, registry, { ...cnOpts, knownAt: inst("2026-12-19T07:00:00.000Z") }).valid).toBe(false);
+      expect(verifyLynchReport(reportCn, registry, { ...cnOpts, sessionId: "v9-other" }).valid).toBe(false);
+      // Later evaluations do not invalidate the original honest report.
+      expect(verifyLynchReport(reportCn, registry, cnOpts).valid).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("refuses asOf after knownAt, requires per-share EPS/BVPS/DPS, degrades negative dividends, aligns financial periods, and labels the Fast Grower trailing fallback", async () => {
+    const stalwart = companyByKey("stalwart-us");
+    const cyclical = companyByKey("cyclical-hk");
+    const slow = companyByKey("slow-cn");
+    const withFundamentals = (
+      base: CompanySpec,
+      key: string,
+      symbol: string,
+      edit: (rows: FundamentalSpec[]) => FundamentalSpec[],
+    ): CompanySpec => ({ ...base, key, symbol, fundamentals: edit([...base.fundamentals]), thesis: null });
+    const replace = (metric: string, row: FundamentalSpec | null) => (rows: FundamentalSpec[]) => [
+      ...rows.filter((r) => r[0] !== metric),
+      ...(row ? [row] : []),
+    ];
+    const specs: CompanySpec[] = [
+      withFundamentals(stalwart, "eps-bare", "XU01", replace("eps_ttm", ["eps_ttm", "10", "USD"])),
+      withFundamentals(stalwart, "eps-total", "XU02", replace("eps_ttm", ["eps_ttm", "500", "USD_M"])),
+      withFundamentals(stalwart, "eps-negative", "XU03", replace("eps_ttm", ["eps_ttm", "-2", "USD/share"])),
+      withFundamentals(
+        cyclical,
+        "bvps-total",
+        "8511.HK",
+        replace("book_value_per_share", ["book_value_per_share", "12", "HKD_B"]),
+      ),
+      withFundamentals(
+        slow,
+        "dps-negative",
+        "601998.SS",
+        replace("dividend_per_share_ttm", ["dividend_per_share_ttm", "-0.45", "CNY/share"]),
+      ),
+      withFundamentals(
+        slow,
+        "dps-total",
+        "601997.SS",
+        replace("dividend_per_share_ttm", ["dividend_per_share_ttm", "3", "CNY_B"]),
+      ),
+      withFundamentals(stalwart, "periods", "XU04", (rows) =>
+        replace("inventory_growth_yoy", ["inventory_growth_yoy", "12", "percent", "2026Q3"])(
+          replace("capex_ttm", ["capex", "-150", "USD_M", "2026Q3"])(
+            replace("net_income_growth_yoy", ["net_income_growth_yoy", "9", "percent", "TTM"])(rows),
+          ),
+        ),
+      ),
+      withFundamentals(stalwart, "prior-year", "XU05", (rows) => [
+        ...rows.filter((r) => r[0] !== "revenue_growth_yoy"),
+        ["revenue", "10", "USD_B"],
+        // Two years back, not one: never used as the year-ago comparison.
+        ["revenue_prev_year", "8", "USD_B", "FY2024", "2024-09-30T00:00:00.000Z"],
+      ]),
+    ];
+    const { dbPath, ids } = await seedLedger([...specs, companyByKey("fast-full-us"), companyByKey("fast-cn-triggered")]);
+    const db = openLedgerReader(dbPath);
+    try {
+      const run = (key: string, extra: { asOf?: Instant } = {}) => {
+        const spec = [...specs, ...COMPANIES].find((c) => c.key === key) as CompanySpec;
+        const registry = new SessionFactRegistry();
+        const sessionId = `v9-units-${key}`;
+        const ev = evaluateInstrumentFromLedger(db, {
+          instrumentId: ids.get(key) as number,
+          knownAt: KNOWN_AT,
+          sessionId,
+          registry,
+          judgments: spec.judgments,
+          ...extra,
+        });
+        const report = buildLynchReport(ev, { thesis: spec.thesis, registry });
+        const verdict = verifyLynchReport(report, registry, {
+          sessionId,
+          knownAt: KNOWN_AT,
+          theses: spec.thesis ? [spec.thesis] : [],
+        });
+        expect(verdict.provenance.errors, `${key}\n${report.text}`).toEqual([]);
+        expect(verdict.valid, `${key}: ${JSON.stringify(verdict)}`).toBe(true);
+        // Every missing-data label / reason / basis note stays digit free (numbers belong to facts).
+        for (const m of ev.missingData) {
+          expect(findNumericProse(`${m.label}${m.affects}`), `${key}: ${m.label}`).toBeNull();
+        }
+        for (const note of ev.valuation.basisNotes) expect(findNumericProse(note), note).toBeNull();
+        if (ev.valuation.missingReason) expect(findNumericProse(ev.valuation.missingReason)).toBeNull();
+        return { ev, report, missingKeys: ev.missingData.map((m) => m.key) };
+      };
+
+      // --- 3. Never read the future: asOf after knownAt is refused. ---
+      expect(() => run("eps-bare", { asOf: inst("2026-12-19T00:00:00.000Z") })).toThrow(LynchInputError);
+      expect(() => run("eps-bare", { asOf: inst("2026-12-19T00:00:00.000Z") })).toThrow(/不能晚于/);
+      expect(run("eps-bare", { asOf: T_PRICE }).ev.priceFact?.value).toBe("200");
+
+      // --- 4. Per-share units are explicit: bare currency or totals never become a P/E. ---
+      for (const key of ["eps-bare", "eps-total"]) {
+        const { ev, missingKeys } = run(key);
+        expect(ev.comparable.pe, key).toBeUndefined();
+        expect(missingKeys, key).toContain("eps_per_share_unit");
+        expect(ev.valuation.status, key).toBe("missing");
+      }
+      const negEps = run("eps-negative");
+      expect(negEps.ev.comparable.pe).toBeUndefined();
+      expect(negEps.ev.valuation.status).toBe("missing");
+      const bvps = run("bvps-total");
+      expect(bvps.missingKeys).toContain("book_value_per_share");
+      expect(bvps.ev.valuation.status).toBe("missing");
+      expect(bvps.ev.missingData.find((m) => m.key === "book_value_per_share")?.label).toContain("每股");
+      const dpsNeg = run("dps-negative");
+      expect(dpsNeg.ev.valuation.status).toBe("missing");
+      expect(dpsNeg.ev.missingData.find((m) => m.key === "dividend_per_share_ttm")?.label).toContain("每股股息为负");
+      expect(dpsNeg.ev.comparable.div_yield).toBeUndefined();
+      const dpsTotal = run("dps-total");
+      expect(dpsTotal.ev.missingData.find((m) => m.key === "dividend_per_share_ttm")?.label).toContain("不是每股口径");
+
+      // --- 5. Financial periods line up before they are compared. ---
+      const periods = run("periods");
+      const bItem = (id: string) => periods.ev.blockB.find((i) => i.id === id);
+      expect(bItem("B2_earn_ge_rev")?.rule).toBe("missing");
+      expect(periods.missingKeys).toContain("earnings_revenue_period");
+      expect(bItem("B4_fcf")?.rule).toBe("ocf_fallback");
+      expect(bItem("B4_fcf")?.basis).toContain("口径回退");
+      expect(periods.missingKeys).toContain("capex_ttm");
+      expect(bItem("B5_inventory")?.rule).toBe("missing");
+      expect(periods.missingKeys).toContain("inventory_revenue_period");
+      expect(periods.report.text).toContain("口径回退");
+      const prior = run("prior-year");
+      expect(prior.ev.comparable.revenue_growth).toBeUndefined();
+      expect(prior.missingKeys).toContain("revenue_growth");
+      expect(prior.ev.missingData.find((m) => m.key === "revenue_growth")?.label).toContain("不对齐");
+
+      // --- 5. Fast Grower PEG prefers forward estimates; the trailing stand-in is labeled in evidence AND missing data. ---
+      const FALLBACK = "使用历史滚动口径替代预期口径";
+      const trailing = run("fast-full-us");
+      expect(trailing.ev.valuation.trailingFallback).toBe(true);
+      expect(trailing.missingKeys).toContain("forward_estimates");
+      const sec = (r: typeof trailing, key: string) => r.report.sections.find((s) => s.key === key)?.body ?? "";
+      expect(sec(trailing, "evidence")).toContain(FALLBACK);
+      expect(sec(trailing, "missing")).toContain(FALLBACK);
+      const forward = run("fast-cn-triggered");
+      expect(forward.ev.valuation.trailingFallback).toBe(false);
+      expect(forward.missingKeys).not.toContain("forward_estimates");
+      expect(forward.ev.valuation.basisNotes).toContain("市盈率用预期市盈率");
+      expect(forward.report.text).not.toContain(FALLBACK);
+      // Forward P/E 60 / 2 = 30 and forward growth 30% give PEG 1 (trailing would give 40 / 31).
+      expect(forward.ev.comparable.peg?.value).toBe("1");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("compares thresholds on exact rationals, rounds once for display, and keeps ambiguous percents and Chinese-numeral quantities out of automatic judgments", async () => {
+    // --- 6. Exact threshold comparisons (no pre-rounding). ---
+    const b = (f: Parameters<typeof computeBlockBFromFundamentals>[0]) =>
+      Object.fromEntries(computeBlockBFromFundamentals(f).items.map((i) => [i.id, i.mark]));
+    expect(b({ roePct: d("15.000000001"), roicPct: d("15.000000001") }).B3_roic).toBe("yes");
+    expect(b({ roePct: d("15.000000001"), roicPct: d("15") }).B3_roic).toBe("yes");
+    expect(b({ roePct: d("15"), roicPct: d("15") }).B3_roic).toBe("partial");
+    expect(b({ operatingCashFlow: d("0.0000001"), capex: d("0") }).B4_fcf).toBe("yes");
+    expect(b({ operatingCashFlow: d("0"), capex: d("0") }).B4_fcf).not.toBe("yes");
+    // 44.9999999999 / 3 = 14.99999999996…%: shows as 15.00 but is BELOW the 15% line.
+    const almost15 = exDiv(exact(d("44.9999999999")), exact(d("3")));
+    expect(formatExact(almost15, 2)).toBe("15.00");
+    expect(b({ revenueGrowthPct: almost15 }).B1_rev_growth).toBe("partial");
+    expect(b({ revenueGrowthPct: exDiv(exact(d("45")), exact(d("3"))) }).B1_rev_growth).toBe("yes");
+    expect(b({ revenueGrowthPct: d("-2"), earningsGrowthPct: d("-1") }).B2_earn_ge_rev).toBe("no");
+    expect(b({ revenueGrowthPct: d("10"), earningsGrowthPct: d("0") }).B2_earn_ge_rev).toBe("no");
+    expect(markA1FromNetDebtToEbitda(d("0.9999999999"))).toBe("yes");
+    expect(markA1FromNetDebtToEbitda(d("1.0000000001"))).toBe("partial");
+    expect(markA1FromNetDebtToEbitda(exDiv(exact(d("25000000001")), exact(d("10000000000"))))).toBe("no");
+    // Falsifiers compare the exact value, not the 2-decimal display.
+    const pegThesis = thesis("DEMO", 1, ["PEG > 2"]);
+    const pegJustAbove = exDiv(exact(d("20000000001")), exact(d("10000000000")));
+    expect(
+      checkFalsifiers(pegThesis, { peg: { value: d("2"), factId: "f_peg", precision: 2, exact: pegJustAbove } })[0]?.status,
+    ).toBe("triggered");
+    expect(
+      checkFalsifiers(pegThesis, { peg: { value: d("2"), factId: "f_peg", precision: 2, exact: exact(d("2")) } })[0]?.status,
+    ).toBe("clear");
+    // Single rounding: 4.9949999999999 shows 4.99 (double rounding would give 5.00), and is stored exactly.
+    expect(formatExact(exact(d("4.9949999999999")), 2)).toBe("4.99");
+    expect(exFactValue(exact(d("4.9949999999999")), 2)).toEqual({ value: "4.9949999999999", exactStored: true });
+    expect(exFactValue(exDiv(exact(d("1")), exact(d("3"))), 2)).toEqual({ value: "0.33", exactStored: false });
+
+    // Same thing end to end through the ledger: borderline inputs score on exact values and still pass V8.
+    const base = companyByKey("stalwart-us");
+    const borderline: CompanySpec = {
+      ...base,
+      key: "borderline",
+      symbol: "XU06",
+      thesis: null,
+      fundamentals: [
+        ...base.fundamentals.filter((r) => !["roe", "operating_cash_flow_ttm", "capex_ttm"].includes(r[0])),
+        ["roe", "15.000000001", "percent"],
+        ["operating_cash_flow_ttm", "0.0000001", "USD"],
+        ["capex_ttm", "0", "USD"],
+      ],
+    };
+    // --- 7. Note numbers written as 「百分之40」 and 「1e6」 are cited as single tokens. ---
+    const cn = companyByKey("fast-cn-triggered");
+    const noteThesis = thesis("300999.SZ", 9, ["营收增速低于 0.4", "营收增速 < 百分之40"], {
+      buy: ["营收增长百分之40，回购上限 1e6 股"],
+    });
+    const { dbPath, ids } = await seedLedger([borderline, cn]);
+    const db = openLedgerReader(dbPath);
+    try {
+      const registry = new SessionFactRegistry();
+      const ev = evaluateInstrumentFromLedger(db, {
+        instrumentId: ids.get("borderline") as number,
+        knownAt: KNOWN_AT,
+        sessionId: "v9-exact",
+        registry,
+        judgments: borderline.judgments,
+      });
+      const marksById = Object.fromEntries(ev.blockB.map((i) => [i.id, i.mark]));
+      expect(marksById.B3_roic).toBe("yes");
+      expect(marksById.B4_fcf).toBe("yes");
+      const report = buildLynchReport(ev, { thesis: null, registry });
+      const verdict = verifyLynchReport(report, registry, { sessionId: "v9-exact", knownAt: KNOWN_AT });
+      expect(verdict.provenance.errors, report.text).toEqual([]);
+      expect(verdict.valid).toBe(true);
+
+      const reg2 = new SessionFactRegistry();
+      const ev2 = evaluateInstrumentFromLedger(db, {
+        instrumentId: ids.get(cn.key) as number,
+        knownAt: KNOWN_AT,
+        sessionId: "v9-note-numbers",
+        registry: reg2,
+        judgments: cn.judgments,
+      });
+      const report2 = buildLynchReport(ev2, { thesis: noteThesis, registry: reg2 });
+      const verdict2 = verifyLynchReport(report2, reg2, {
+        sessionId: "v9-note-numbers",
+        knownAt: KNOWN_AT,
+        theses: [noteThesis],
+      });
+      expect(verdict2.provenance.errors, report2.text).toEqual([]);
+      expect(verdict2.valid, JSON.stringify(verdict2)).toBe(true);
+      const thesisFacts = reg2.listBySession("v9-note-numbers").filter((f) => f.lineage.sourceTable === "note_revision");
+      const byToken = new Map(thesisFacts.map((f) => [String(f.lineage.sourceIds?.token), f.value]));
+      expect(Object.fromEntries(byToken)).toEqual({ 百分之40: "40", "1e6 股": "1000000", "0.4": "0.4" });
+      expect(report2.text).toMatch(/百分之40\[fact:[A-Za-z0-9_]+\]/);
+      // Tampering with the cited note number is caught.
+      const tampered = report2.text.replace(/1e6( ?股)?\[fact:/, (m) => m.replace("1e6", "1e7"));
+      expect(tampered).not.toBe(report2.text);
+      expect(
+        verifyLynchReport(tampered, reg2, {
+          sessionId: "v9-note-numbers",
+          knownAt: KNOWN_AT,
+          theses: [noteThesis],
+          binding: report2.binding,
+        }).valid,
+      ).toBe(false);
+      // A percent metric with no percent sign is ambiguous and never auto-decided; 百分之 counts as an explicit percent
+      // (revenue growth 26% is below 40%, so that falsifier triggers).
+      expect(report2.falsifierChecks.map((c) => c.status)).toEqual(["qualitative_review", "triggered"]);
+    } finally {
+      db.close();
+    }
+
+    // --- 7. Unit-less percent thresholds are qualitative; Chinese percent words parse. ---
+    const q = parseFalsifier("营收增速低于 0.4");
+    expect(q.kind).toBe("qualitative");
+    if (q.kind === "qualitative") expect(q.reason).toContain("百分号");
+    expect(parseFalsifier("营收增速低于百分之40")).toMatchObject({
+      kind: "quantitative",
+      metric: "revenue_growth",
+      threshold: "40",
+    });
+    expect(parseFalsifier("ROE < 8 个百分点")).toMatchObject({ kind: "quantitative", metric: "roe", threshold: "8" });
+
+    // --- 7. Judgment reasons carry no quantities, including Chinese numerals. ---
+    for (const prose of [
+      "百分之九十九的客户续约",
+      "利润翻了三倍",
+      "过去五年都在扩张",
+      "二十多家门店",
+      "十二个月内回本",
+      "毛利率 40%",
+    ]) {
+      expect(findNumericProse(prose), prose).not.toBeNull();
+    }
+    for (const prose of ["成本可控", "一成不变的生意", "年报披露充分", "管理层稳定", "利润质量按公开披露判断"]) {
+      expect(findNumericProse(prose), prose).toBeNull();
+    }
+    const db2Seed = await seedLedger([base]);
+    const db2 = openLedgerReader(db2Seed.dbPath);
+    try {
+      for (const reason of ["百分之九十九的客户续约", "利润翻了三倍"]) {
+        expect(() =>
+          evaluateInstrumentFromLedger(db2, {
+            instrumentId: db2Seed.ids.get(base.key) as number,
+            knownAt: KNOWN_AT,
+            sessionId: "v9-prose",
+            registry: new SessionFactRegistry(),
+            judgments: { ...base.judgments, blockA: { ...base.judgments.blockA, A2_earnings_quality: { mark: "yes", reason } } },
+          }),
+        ).toThrow(LynchInputError);
+      }
+    } finally {
+      db2.close();
+    }
+  });
 });
+
+function companyByKey(key: string): CompanySpec {
+  const c = COMPANIES.find((x) => x.key === key);
+  if (!c) throw new Error(`unknown company ${key}`);
+  return c;
+}
 
 function rawManifest(): {
   grants: string[];

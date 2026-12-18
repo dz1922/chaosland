@@ -1,4 +1,5 @@
-import { compareDecimal, type Decimal, mulDecimal, parseDecimal } from "@chaosland/kernel";
+import { type Decimal, mulDecimal, parseDecimal } from "@chaosland/kernel";
+import { type ExactScore, exact, exCmp } from "./exact.js";
 
 /** One line of the user's 持仓逻辑 file, with its 1-based line number in that revision. */
 export type ThesisLine = {
@@ -38,7 +39,13 @@ export class ThesisInputError extends Error {
   }
 }
 
+/** Substrings that would let user text impersonate report citations or note references. */
+const FORBIDDEN_LINE_MARKERS = ["[fact:", "[method:", "note://"] as const;
+
 export function validateThesisInput(thesis: LynchThesisInput): void {
+  if (typeof thesis.instrument !== "string" || thesis.instrument.trim().length === 0) {
+    throw new ThesisInputError("持仓逻辑必须写明对应的标的代码");
+  }
   if (!/^theses\/[^\s@#]+\.md$/.test(thesis.notePath)) {
     throw new ThesisInputError(`持仓逻辑路径「${thesis.notePath}」必须形如 theses/<代码>.md`);
   }
@@ -50,6 +57,11 @@ export function validateThesisInput(thesis: LynchThesisInput): void {
     if (!Number.isSafeInteger(line.lineNo) || line.lineNo < 1) throw new ThesisInputError("持仓逻辑行号必须是正整数");
     if (seen.has(line.lineNo)) throw new ThesisInputError(`持仓逻辑行号 ${line.lineNo} 重复`);
     seen.add(line.lineNo);
+    if (/[\r\n]/.test(line.text)) throw new ThesisInputError(`持仓逻辑第 ${line.lineNo} 行不能包含换行`);
+    const lower = line.text.toLowerCase();
+    if (FORBIDDEN_LINE_MARKERS.some((marker) => lower.includes(marker))) {
+      throw new ThesisInputError(`持仓逻辑第 ${line.lineNo} 行包含保留的引用标记，不能直接引用`);
+    }
   }
 }
 
@@ -141,7 +153,7 @@ const OPERATOR_WORDS: Readonly<Record<string, FalsifierOperator>> = {
 };
 
 const FALSIFIER_RE =
-  /^\s*(.+?)\s*(>=|<=|≥|≤|>|<|＞|＜|高于|低于|超过|跌破|大于|小于|不足)\s*(-?\d+(?:\.\d+)?)\s*(%|％|倍|x|X)?\s*[。.]?\s*$/;
+  /^\s*(.+?)\s*(>=|<=|≥|≤|>|<|＞|＜|高于|低于|超过|跌破|大于|小于|不足)\s*(百分之)?\s*(-?\d+(?:\.\d+)?)\s*(%|％|个百分点|百分点|百分比|倍|x|X)?\s*[。.]?\s*$/;
 
 export type ParsedFalsifier =
   | {
@@ -153,6 +165,11 @@ export type ParsedFalsifier =
       readonly thresholdIsPercent: boolean;
     }
   | { readonly kind: "qualitative"; readonly reason: string };
+
+/** Full-width digits / dot / percent / signs → ASCII; the report quotes thesis lines in this normalized form. */
+export function normalizeThesisText(text: string): string {
+  return normalizeFullWidth(text);
+}
 
 function normalizeFullWidth(text: string): string {
   return text.replace(/[０-９．％＋－]/g, (ch) => {
@@ -169,25 +186,39 @@ export function parseFalsifier(rawText: string): ParsedFalsifier {
   const text = normalizeFullWidth(rawText);
   const match = FALSIFIER_RE.exec(text);
   if (!match) return { kind: "qualitative", reason: "不是可自动比较的「指标 比较符 数值」写法" };
-  const [, metricRaw = "", opRaw = "", numRaw = "", unitRaw] = match;
+  const [, metricRaw = "", opRaw = "", percentWord, numRaw = "", unitRaw] = match;
   const metric = METRIC_ALIASES.find(([re]) => re.test(metricRaw.trim()))?.[1];
   if (!metric) return { kind: "qualitative", reason: "指标不在可自动核对的范围内" };
   const operator = OPERATOR_WORDS[opRaw];
   if (!operator) return { kind: "qualitative", reason: "比较符无法识别" };
   const parsed = parseDecimal(numRaw);
   if (!parsed.ok) return { kind: "qualitative", reason: "阈值无法识别" };
-  const hasPercent = unitRaw === "%" || unitRaw === "％";
+  const hasPercent =
+    percentWord !== undefined ||
+    unitRaw === "%" ||
+    unitRaw === "％" ||
+    unitRaw === "个百分点" ||
+    unitRaw === "百分点" ||
+    unitRaw === "百分比";
+  if (percentWord !== undefined && unitRaw !== undefined) return { kind: "qualitative", reason: "阈值的单位写法重复，无法确定" };
   const hasMultiple = unitRaw === "倍" || unitRaw === "x" || unitRaw === "X";
   if (isPercentMetric(metric) && hasMultiple) return { kind: "qualitative", reason: "百分比指标不能用倍数阈值" };
   if (!isPercentMetric(metric) && hasPercent) return { kind: "qualitative", reason: "倍数指标不能用百分比阈值" };
+  if (isPercentMetric(metric) && !hasPercent) {
+    // 「营收增速低于 0.4」 could mean 0.4% or 40%: never guess, hand it back to the user.
+    return { kind: "qualitative", reason: "百分比指标的阈值没有写明百分号，单位不明确（可能是百分之几，也可能是小数写法）" };
+  }
   return { kind: "quantitative", metric, operator, threshold: parsed.value, thresholdIsPercent: isPercentMetric(metric) };
 }
 
 /** A current ledger-derived metric value with its session fact. Percent metrics are in percent units. */
 export type LynchMetricValue = {
+  /** Registered (display) value of the fact. */
   readonly value: Decimal;
   readonly factId: string;
   readonly precision: number;
+  /** Exact rational behind the fact; comparisons use it so nothing is rounded before a threshold. */
+  readonly exact?: ExactScore;
 };
 
 export type FalsifierStatus = "triggered" | "clear" | "missing_data" | "qualitative_review";
@@ -208,8 +239,8 @@ export type FalsifierCheck = {
   readonly actual: LynchMetricValue | null;
 };
 
-function compareWith(op: FalsifierOperator, actual: Decimal, threshold: Decimal): boolean {
-  const cmp = compareDecimal(actual, threshold);
+function compareWith(op: FalsifierOperator, actual: ExactScore, threshold: Decimal): boolean {
+  const cmp = exCmp(actual, exact(threshold));
   switch (op) {
     case "gt":
       return cmp > 0;
@@ -237,7 +268,7 @@ export function checkFalsifiers(
     if (actual === null) {
       return { lineNo: line.lineNo, text: line.text, ref, status: "missing_data", parsed, actual: null };
     }
-    const triggered = compareWith(parsed.operator, actual.value, parsed.threshold);
+    const triggered = compareWith(parsed.operator, actual.exact ?? exact(actual.value), parsed.threshold);
     return { lineNo: line.lineNo, text: line.text, ref, status: triggered ? "triggered" : "clear", parsed, actual };
   });
 }
@@ -262,8 +293,15 @@ const DATE_LIKE_PATTERNS: readonly RegExp[] = [
   /(?<![A-Za-z0-9])(?:FY\s*(?:19|20)\d{2}|(?:19|20)\d{2}\s*(?:FY|Q[1-4]|H[12]|财年)|Q[1-4]\s*(?:19|20)\d{2}|H[12]\s*(?:19|20)\d{2}|Q[1-4])(?![A-Za-z0-9])/g,
 ];
 
+/**
+ * Mirrors the V8 verifier's numeric token grammar (packages/ai provenance-verifier `scanNumericTokens`): optional
+ * 「百分之 / 千分之」 prefix, sign, currency prefix, thousands separators, fraction, scientific exponent (`1e6`),
+ * Chinese magnitude and unit suffix — so every token the verifier will scan is cited as ONE token.
+ */
 const USER_NUMBER_RE =
-  /((?<![0-9A-Za-z])-)?(US\$|HK\$|[$¥￥])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:[ \t]*(千(?!分之)|万|亿))?(?:[ \t]*(%|‰|倍|(?<![A-Za-z])[xX](?![A-Za-z])|美元|港元|港币|人民币|元(?!素)|股(?![价市权息东票本])))?/g;
+  /(?:(百分之|千分之)[ \t]*)?((?<![0-9A-Za-z])-)?(US\$|HK\$|[$¥￥])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?(?:[ \t]*(千(?!分之)|万|亿))?(?:[ \t]*(%|‰|倍|(?<![A-Za-z])[xX](?![A-Za-z])|美元|港元|港币|人民币|元(?!素)|股(?![价市权息东票本])))?/g;
+
+const MAX_USER_EXPONENT = 30;
 
 const MAGNITUDE_SHIFT: Readonly<Record<string, Decimal>> = {
   千: "1000" as Decimal,
@@ -318,24 +356,36 @@ export function citeUserNumbers(
     const start = m.index ?? 0;
     const end = start + m[0].length;
     if (overlaps(start, end)) continue;
-    const [, sign, ccyPrefix, intRaw = "", fracRaw = "", mag, unitRaw] = m;
+    const [, ratioWord, sign, ccyPrefix, intRaw = "", fracRaw = "", expRaw, mag, unitRaw] = m;
     const literal = `${sign ? "-" : ""}${intRaw.replaceAll(",", "")}${fracRaw ? `.${fracRaw}` : ""}`;
     const parsed = parseDecimal(literal);
     if (!parsed.ok) continue;
     let value = parsed.value;
     let precision = fracRaw.length;
+    if (expRaw !== undefined) {
+      const exp = Number.parseInt(expRaw, 10);
+      // Out-of-range exponents cannot be bound to any fact; leave them uncited so verification rejects them.
+      if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_USER_EXPONENT) continue;
+      value = exp >= 0 ? shiftRight(value, exp) : shiftLeft(value, -exp);
+      precision = Math.max(0, fracRaw.length - exp);
+    }
     let unit = "count";
     const ccy = currencyOf(ccyPrefix, unitRaw);
-    if (ccy !== null) {
+    if (ratioWord !== undefined && (unitRaw !== undefined || ccy !== null)) continue;
+    if (ratioWord === "百分之") {
+      unit = "percent";
+    } else if (ratioWord === "千分之") {
+      unit = "ratio";
+      value = shiftLeft(value, 3);
+      precision += 3;
+    } else if (ccy !== null) {
       unit = ccy;
     } else if (unitRaw === "%") {
       unit = "percent";
     } else if (unitRaw === "‰") {
-      const res = parseDecimal(literal);
-      if (!res.ok) continue;
       unit = "ratio";
-      value = shiftLeft(res.value, 3);
-      precision = fracRaw.length + 3;
+      value = shiftLeft(value, 3);
+      precision += 3;
     } else if (unitRaw === "倍" || unitRaw === "x" || unitRaw === "X") {
       unit = "ratio";
     } else if (unitRaw === "股") {
@@ -352,6 +402,11 @@ export function citeUserNumbers(
     cursor = end;
   }
   return out + text.slice(cursor);
+}
+
+function shiftRight(value: Decimal, places: number): Decimal {
+  const res = mulDecimal(value, `1${"0".repeat(places)}` as Decimal);
+  return res;
 }
 
 function shiftLeft(value: Decimal, places: number): Decimal {
