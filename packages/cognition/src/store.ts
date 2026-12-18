@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   type Dirent,
@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -166,6 +167,26 @@ function fsyncDirBestEffort(dir: string): void {
         // ignore
       }
     }
+  }
+}
+
+function sha256File(path: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+    return hash.digest("hex");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  } finally {
+    if (fd !== null) closeSync(fd);
   }
 }
 
@@ -759,6 +780,8 @@ export class NoteStore {
     if (!SAVE_SOURCES.includes(input.source as string)) {
       throw new CognitionError("INVALID_PATCH", "保存来源不正确");
     }
+    // Check wall clock BEFORE any disk rename or ledger reconciliation so a backwards clock causes zero side effects.
+    const commitAt = this.assertNotBeforeLatest([notePath]);
     if (this.fixCase(notePath) === "conflict") throw nameConflict();
     const absolute = resolveNoteFile(this.notesDir, notePath);
     const dir = dirname(absolute);
@@ -782,7 +805,7 @@ export class NoteStore {
     if (latest && !isNoteTombstone(latest) && latest.contentSha256 === sha) {
       return { revision: latest, unchanged: true, preserved };
     }
-    const commitAt = this.assertNotBeforeLatest([notePath]);
+    this.assertNotBeforeLatest([notePath], commitAt);
     const expectedOnDisk = liveContentSha(latest);
     const guardConcurrentOverwrite =
       (input.expectedBaseRevision !== undefined || input.expectedBaseSha256 !== undefined) && expectedOnDisk !== null;
@@ -801,8 +824,11 @@ export class NoteStore {
         try {
           linkSync(absolute, candidateLink);
           prevLink = candidateLink;
-        } catch {
-          prevLink = null;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            throw staleError();
+          }
+          throw error;
         }
       }
       // Write boundary: the file must still be exactly what history says. Otherwise keep the outside edit.
@@ -818,17 +844,24 @@ export class NoteStore {
       }
       renameSync(temp, absolute);
       renamed = true;
-      // Check whether the replaced inode was modified in place right before renameSync; if so, restore and keep it.
+      // Check whether the replaced inode was modified in place right before renameSync; if so, atomically restore it
+      // regardless of file size (no 5 MiB read limit) so the outside edit is never lost.
       if (prevLink !== null) {
-        const replaced = this.readDiskFile(prevLink);
-        if (replaced !== null && sha256Hex(replaced) !== expectedOnDisk) {
-          this.writeNoteAtomically(notePath, replaced);
+        const replacedSha = sha256File(prevLink);
+        if (replacedSha !== null && replacedSha !== expectedOnDisk) {
+          renameSync(prevLink, absolute);
+          prevLink = null;
+          fsyncDirBestEffort(dir);
           if (intentFile) {
             this.dropIntent(intentFile);
             intentFile = null;
           }
-          const kept = this.inTransaction(() => this.reconcilePath(notePath, intents));
-          if (kept) preserved.push(kept);
+          try {
+            const kept = this.inTransaction(() => this.reconcilePath(notePath, intents));
+            if (kept) preserved.push(kept);
+          } catch {
+            // Outside edit may exceed MAX_NOTE_BYTES; the original file is already safely restored on disk.
+          }
           this.refreshSearchIndexQuietly();
           throw staleError();
         }
@@ -858,19 +891,22 @@ export class NoteStore {
     readonly fromLatest: NoteRevisionRecord | null;
   } {
     const toLatest = this.repo.getLatestNoteRevision(intent.toPath);
-    const fromLatest = this.repo.getLatestNoteRevision(intent.fromPath);
+    const fromHistory = this.repo.listNoteRevisions(intent.fromPath);
+    const fromArchivedMeta =
+      [...fromHistory]
+        .reverse()
+        .find(
+          (r) => r.revision > intent.fromExpectedRevision && r.eventKind === "archived" && r.recordedAt >= intent.recordedAt,
+        ) ?? null;
+    const fromArchived = fromArchivedMeta ? this.repo.getNoteRevision(intent.fromPath, fromArchivedMeta.revision) : null;
     const toDone =
       toLatest !== null &&
       toLatest.revision > intent.toExpectedRevision &&
-      toLatest.recordedAt === intent.recordedAt &&
+      toLatest.recordedAt >= intent.recordedAt &&
       toLatest.contentSha256 === intent.contentSha256 &&
       !isNoteTombstone(toLatest);
-    const fromDone =
-      fromLatest !== null &&
-      fromLatest.revision > intent.fromExpectedRevision &&
-      fromLatest.recordedAt === intent.recordedAt &&
-      fromLatest.eventKind === "archived";
-    return { toDone, fromDone, toLatest, fromLatest };
+    const fromDone = fromArchived !== null && (!toDone || fromArchived.recordedAt === toLatest.recordedAt);
+    return { toDone, fromDone, toLatest, fromLatest: fromArchived };
   }
 
   /**
@@ -961,6 +997,8 @@ export class NoteStore {
   ): { readonly archived: NoteRevisionRecord; readonly removed: NoteRevisionRecord } {
     const from = thesisPath(instrument);
     const to = archivedThesisPath(instrument);
+    // Reject backwards clock before any case rename or outside-edit ledger reconciliation.
+    const recordedAt = this.assertNotBeforeLatest([from, to]);
     const current = this.readCurrent(from);
     if (!current) throw new CognitionError("NOTE_NOT_FOUND", "找不到这份持仓逻辑");
     // Keep any outside edit of an existing archived copy before it is replaced.
@@ -979,7 +1017,7 @@ export class NoteStore {
     if (Buffer.byteLength(content, "utf8") > MAX_NOTE_BYTES) throw new CognitionError("INVALID_THESIS", "持仓逻辑太长了");
     const fromLatest = this.repo.getLatestNoteRevision(from);
     const toLatest = this.repo.getLatestNoteRevision(to);
-    const recordedAt = this.assertNotBeforeLatest([from, to]);
+    this.assertNotBeforeLatest([from, to], recordedAt);
     const payload = {
       kind: "archive",
       fromPath: from,

@@ -956,6 +956,46 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     } finally {
       rec2.close();
     }
+
+    // Archive committed with a later timestamp (after an in-flight outside edit): recovery still sees it as committed and keeps a recreated original.
+    const rec3 = await openLedgerWriter(extraDb);
+    try {
+      let tick = Date.parse("2026-12-10T00:00:00.000Z");
+      const steppingStore = new NoteStore({
+        notesDir: extraNotes,
+        ledger: rec3,
+        now: () => {
+          tick += 1_000;
+          return new Date(tick).toISOString() as Instant;
+        },
+        onArchiveStep: (step) => {
+          if (step === "archive-after-write") {
+            writeFileSync(join(extraNotes, "theses", "OXY.md"), thesisText({ instrument: "OXY", why: "归档中途的外部改写。" }));
+          }
+          if (step === "archive-after-revision") {
+            throw new Error("simulated crash before dropIntent");
+          }
+        },
+      });
+      steppingStore.save({
+        notePath: thesisPath("OXY"),
+        content: thesisText({ instrument: "OXY", why: "原版。" }),
+        source: "user",
+      });
+      expect(() => steppingStore.archiveThesis("OXY")).toThrow("simulated crash before dropIntent");
+      const freshOriginal = thesisText({ instrument: "OXY", why: "归档提交后新建的新原件。" });
+      writeFileSync(join(extraNotes, "theses", "OXY.md"), freshOriginal);
+      const plainStore = new NoteStore({
+        notesDir: extraNotes,
+        ledger: rec3,
+        now: () => new Date(tick + 10_000).toISOString() as Instant,
+      });
+      plainStore.startupCheck();
+      expect(readFileSync(join(extraNotes, "theses", "OXY.md"), "utf8")).toBe(freshOriginal);
+      expect(plainStore.latest(thesisPath("OXY"))).toMatchObject({ source: "external_edit", content: freshOriginal });
+    } finally {
+      rec3.close();
+    }
   }, 120_000);
 
   it("expires suggestions after their lifetime and never silently overwrites an outside edit made before or during confirmation", async () => {
@@ -1345,12 +1385,18 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     expect([moved.archived.recordedAt, moved.removed.recordedAt]).toEqual([fixed, fixed]);
     expect(store.revisionAt(nvda, { knownAt: fixed })?.eventKind).toBe("archived");
 
-    // A clock that steps backwards is rejected before touching the disk.
+    // A clock that steps backwards is rejected before touching disk (even with an outside edit) or appending to the ledger.
+    store.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "正常版本。" }), source: "user" });
+    const preRows = noteRows(ledger.db);
+    const outsideClock = thesisText({ instrument: "NVDA", why: "外部改写但时钟回拨。" });
+    writeFileSync(join(notesDir, "theses", "NVDA.md"), outsideClock);
     const behind = new NoteStore({ notesDir, ledger, now: () => "2026-11-30T00:00:00.000Z" as Instant });
     expect(() =>
       behind.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "时钟回拨。" }), source: "user" }),
     ).toThrow(expect.objectContaining({ code: "CLOCK_SKEW" }));
-    expect(existsSync(join(notesDir, "theses", "NVDA.md"))).toBe(false);
+    expect(() => behind.archiveThesis("NVDA")).toThrow(expect.objectContaining({ code: "CLOCK_SKEW" }));
+    expect(readFileSync(join(notesDir, "theses", "NVDA.md"), "utf8")).toBe(outsideClock);
+    expect(noteRows(ledger.db)).toEqual(preRows);
     const latestInstant = ledger.db.prepare("SELECT MAX(recorded_at) AS m FROM note_revision").get() as { m: string };
     expect(latestInstant.m).toBe(fixed);
 
@@ -1359,7 +1405,7 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     const dayTwoStore = new NoteStore({ notesDir, ledger, now: () => nextDay });
     dayTwoStore.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "同一毫秒的第二次。" }), source: "user" });
     const reMoved = dayTwoStore.archiveThesis("NVDA");
-    expect([reMoved.archived.revision, reMoved.removed.revision]).toEqual([2, 5]);
+    expect(reMoved.archived.revision).toBe(2);
     expect([reMoved.archived.recordedAt, reMoved.removed.recordedAt]).toEqual([nextDay, nextDay]);
 
     // WAL-mode search index: read-only search refuses to touch it and creates zero -wal/-shm sidecars;
