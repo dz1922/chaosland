@@ -435,17 +435,62 @@ export function recommendSnapshotTime(
     };
   }
 
-  // Fallback when no candidate has all markets closed: pick the time closest after anchor market final close (§8-J).
+  // Fallback when no candidate has all markets closed (§8-J):
+  // rank by most markets already past final close first, then closest to the latest still-open market's final close.
   const fallbackTarget = (Math.ceil((latestAnchorClose + 60) / 60) * 60) % 1440;
   let fallbackTime = formatMinuteOfDay(fallbackTarget);
 
   if (options?.candidateTimes && options.candidateTimes.length > 0) {
-    let bestForward = Number.POSITIVE_INFINITY;
+    let bestStrictClosedCount = -1;
+    let bestTotalClosedPairs = -1;
+    let bestMaxRemainingToCloseMs = Number.POSITIVE_INFINITY;
+    let bestAnchorForward = Number.POSITIVE_INFINITY;
+
     for (const candidate of candidates) {
-      const minute = parseHHMMToMinutes(candidate);
-      const forward = (minute - latestAnchorClose + 1440) % 1440;
-      if (forward < bestForward) {
-        bestForward = forward;
+      let strictClosedCount = 0;
+      let totalClosedPairs = 0;
+      let maxRemainingToCloseMs = 0;
+
+      for (const market of exchangeMarkets) {
+        const marketTz = getMarketTimeZone(market);
+        let closedOnAllRefs = true;
+        for (const refDate of refDates) {
+          const snapshotInstant = localWallTimeToInstant(refDate, candidate, timeZone);
+          const progress = inspectMarketDayProgress(market, snapshotInstant);
+          if (!progress.beforeFinalClose) {
+            totalClosedPairs += 1;
+          } else {
+            closedOnAllRefs = false;
+            const marketLocalDate = instantToLocalDate(snapshotInstant, marketTz);
+            const bounds = getTradingSessionBounds(market, marketLocalDate);
+            const remainingMs = Math.max(0, Date.parse(bounds.closeAt) - Date.parse(snapshotInstant));
+            if (remainingMs > maxRemainingToCloseMs) {
+              maxRemainingToCloseMs = remainingMs;
+            }
+          }
+        }
+        if (closedOnAllRefs) {
+          strictClosedCount += 1;
+        }
+      }
+
+      const anchorForward = (parseHHMMToMinutes(candidate) - latestAnchorClose + 1440) % 1440;
+      const isBetter =
+        strictClosedCount > bestStrictClosedCount ||
+        (strictClosedCount === bestStrictClosedCount && totalClosedPairs > bestTotalClosedPairs) ||
+        (strictClosedCount === bestStrictClosedCount &&
+          totalClosedPairs === bestTotalClosedPairs &&
+          maxRemainingToCloseMs < bestMaxRemainingToCloseMs) ||
+        (strictClosedCount === bestStrictClosedCount &&
+          totalClosedPairs === bestTotalClosedPairs &&
+          maxRemainingToCloseMs === bestMaxRemainingToCloseMs &&
+          anchorForward < bestAnchorForward);
+
+      if (isBetter) {
+        bestStrictClosedCount = strictClosedCount;
+        bestTotalClosedPairs = totalClosedPairs;
+        bestMaxRemainingToCloseMs = maxRemainingToCloseMs;
+        bestAnchorForward = anchorForward;
         fallbackTime = candidate;
       }
     }

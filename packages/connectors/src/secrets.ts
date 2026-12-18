@@ -3,6 +3,7 @@ import { type SafeError, sanitizeError } from "@chaosland/kernel";
 import type { ConnectorKind, PermissionAuditResult, PermissionAuditStatus, PermissionAuditWarning } from "./types.js";
 
 const REDACTED = "[redacted]";
+const ALREADY_REDACTED_CODE = /^(?:[a-z0-9-]|\[redacted\]){1,64}$/;
 const MAX_EPHEMERAL_SECRETS = 512;
 const MAX_ERROR_CAUSE_DEPTH = 4;
 const MAX_SECURITY_INTERACTIVE_LINE_BYTES = 4096;
@@ -180,10 +181,21 @@ export class SecretRedactor {
     return input.replace(this.#variantRegex, () => REDACTED);
   }
 
-  redactSafeError(error: SafeError): SafeError {
-    const redactedMessage = this.redactText(error.message);
-    const redactedCause = error.cause ? this.redactSafeError(error.cause) : undefined;
-    return sanitizeError(error.code, redactedMessage, redactedCause);
+  redactSafeError(error: SafeError, depth = 0): SafeError {
+    const redactedInputMessage = this.redactText(error.message);
+    const sanitized = sanitizeError(error.code, redactedInputMessage);
+    let redactedCode: string;
+    if (error.code.includes(REDACTED)) {
+      const lowered = error.code.trim().toLowerCase();
+      redactedCode = ALREADY_REDACTED_CODE.test(lowered) ? this.redactText(lowered) : this.redactText(sanitized.code);
+    } else {
+      redactedCode = this.redactText(sanitized.code);
+    }
+    const redactedMessage = this.redactText(sanitized.message);
+    const redactedCause = depth < MAX_ERROR_CAUSE_DEPTH && error.cause ? this.redactSafeError(error.cause, depth + 1) : undefined;
+    return redactedCause !== undefined
+      ? { code: redactedCode, message: redactedMessage, cause: redactedCause }
+      : { code: redactedCode, message: redactedMessage };
   }
 
   /**
@@ -201,7 +213,8 @@ export class SecretRedactor {
       if (depth < MAX_ERROR_CAUSE_DEPTH && "cause" in error && (error as { cause?: unknown }).cause !== undefined) {
         redactedCause = this.redactError((error as { cause?: unknown }).cause, "internal-error", depth + 1);
       }
-      return this.redactSafeError(sanitizeError(code, redactedMsg, redactedCause));
+      const base = this.redactSafeError(sanitizeError(code, redactedMsg), depth);
+      return redactedCause !== undefined ? { ...base, cause: redactedCause } : base;
     }
     if (typeof error === "object" && error !== null && "code" in error && "message" in error) {
       const rec = error as { code?: unknown; message?: unknown; cause?: unknown };
@@ -211,9 +224,10 @@ export class SecretRedactor {
         depth < MAX_ERROR_CAUSE_DEPTH && rec.cause !== undefined
           ? this.redactError(rec.cause, "internal-error", depth + 1)
           : undefined;
-      return this.redactSafeError(sanitizeError(code, msg, cause));
+      const base = this.redactSafeError(sanitizeError(code, msg), depth);
+      return cause !== undefined ? { ...base, cause } : base;
     }
-    return this.redactSafeError(sanitizeError(fallbackCode, this.redactText(String(error))));
+    return this.redactSafeError(sanitizeError(fallbackCode, this.redactText(String(error))), depth);
   }
 
   redactValue<T>(value: T): T {

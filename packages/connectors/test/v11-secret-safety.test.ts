@@ -757,4 +757,207 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
       ledger.close();
     }
   });
+
+  it("redacts err.code in redactSafeError/redactError so a secret like '503' leaves zero remnants in capture.error_json.code (Round-3 Blocker 1)", async () => {
+    const redactor = new SecretRedactor();
+    const secrets = new InMemorySecretStore({ redactor });
+    const numericSecret = "503";
+    const numericSecretB64 = Buffer.from(numericSecret, "utf8").toString("base64");
+    await secrets.set("numeric:code", numericSecret);
+
+    // 1) Direct unit check: before persistence, connector-http-503 becomes connector-http-[redacted]
+    const directSafe = redactor.redactSafeError({
+      code: "connector-http-503",
+      message: "HTTP 503 upstream unavailable",
+    });
+    expect(directSafe.code).toBe("connector-http-[redacted]");
+    expect(directSafe.message).not.toContain(numericSecret);
+
+    const errWithCode = Object.assign(new Error("Upstream returned 503"), {
+      code: "connector-http-503",
+      cause: Object.assign(new Error("inner 503"), { code: "http-503" }),
+    });
+    const directFromError = redactor.redactError(errWithCode);
+    expect(directFromError.code).toBe("connector-http-[redacted]");
+    expect(directFromError.message).not.toContain(numericSecret);
+    expect(directFromError.cause?.code).toBe("http-[redacted]");
+    expect(directFromError.cause?.message).not.toContain(numericSecret);
+
+    // 2) End-to-end SyncEngine + SQLite persistence check: capture.error_json.code has zero '503' remnants
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v11-code-redaction.db");
+    const ledger = await openLedgerWriter(dbPath);
+
+    try {
+      ledger.repo.insertAccount({
+        source: { kind: "connector", connectorId: 78, externalKey: "code-redact-acc" },
+        label: "错误码脱敏测试账户",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+
+      const http503Connector = {
+        id: 78,
+        kind: "snaptrade" as const,
+        name: "HttpCodeSource",
+        readOnly: true as const,
+        transportMode: "replay" as const,
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings" as const],
+        probe: async () => ({
+          ok: true,
+          connectorId: 78,
+          kind: "snaptrade" as const,
+          capabilities: ["holdings" as const],
+          permissionAudit: auditKeyPermissions("snaptrade", ["read"]),
+          checkedAt: "2026-03-20T00:00:00.000Z" as Instant,
+        }),
+        fetchHoldings: async () => ({
+          accounts: [
+            {
+              externalKey: "code-redact-acc",
+              label: "错误码脱敏测试账户",
+              asOf: "2026-03-20T00:00:01.000Z" as Instant,
+              sourceAsOf: null,
+              status: "failed" as const,
+              lines: [],
+              error: { code: "connector-http-503", message: "HTTP 503 service unavailable" },
+            },
+          ],
+        }),
+      };
+
+      const progressEvents: SyncProgressEvent[] = [];
+      const notifications: SyncNotificationPayload[] = [];
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: http503Connector }],
+        redactor,
+        clock: { now: () => "2026-03-20T00:00:01.000Z" as Instant },
+        onProgress: (ev) => progressEvents.push(ev),
+        onComplete: (n) => notifications.push(n),
+      });
+
+      const runRes = await engine.runManualSync().completion;
+      expect(runRes.state).toBe("failed");
+
+      const capRow = ledger.db.prepare("SELECT error_json FROM capture WHERE run_id = ?").get(runRes.runId) as
+        | { readonly error_json: string | null }
+        | undefined;
+      expect(capRow?.error_json).toBeTruthy();
+      const parsedCapErr = JSON.parse(capRow?.error_json ?? "{}") as { readonly code?: string; readonly message?: string };
+      expect(parsedCapErr.code).toBeTruthy();
+      expect(parsedCapErr.code).not.toContain(numericSecret);
+      expect(parsedCapErr.message).not.toContain(numericSecret);
+
+      const failedEvent = progressEvents.find((ev) => ev.status === "failed");
+      expect(failedEvent?.error?.code).toBe("connector-http-[redacted]");
+
+      const combined = JSON.stringify({
+        capErrorJson: capRow?.error_json,
+        progressEvents,
+        notifications,
+        runRes,
+      });
+      expect(combined).not.toContain(numericSecret);
+      expect(combined).not.toContain(numericSecretB64);
+
+      const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].filter((f) => existsSync(f));
+      const scan = scanFilesForSensitiveNeedles(dbFiles, [numericSecret, numericSecretB64]);
+      expect(scan.matches).toEqual([]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("preserves fixed protocol property names (such as runId) on progress events and notifications even when 'run' is registered as a secret (Round-3 Important 1)", async () => {
+    const redactor = new SecretRedactor();
+    const secrets = new InMemorySecretStore({ redactor });
+    const keywordSecret = "run";
+    await secrets.set("kw:run", keywordSecret);
+
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v11-protocol-keys.db");
+    const ledger = await openLedgerWriter(dbPath);
+
+    try {
+      ledger.repo.insertAccount({
+        source: { kind: "connector", connectorId: 79, externalKey: "proto-key-acc" },
+        label: "协议字段保留测试账户",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+
+      const connectorWithKeyword = {
+        id: 79,
+        kind: "snaptrade" as const,
+        name: "Source_run_alpha",
+        readOnly: true as const,
+        transportMode: "replay" as const,
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings" as const],
+        probe: async () => ({
+          ok: true,
+          connectorId: 79,
+          kind: "snaptrade" as const,
+          capabilities: ["holdings" as const],
+          permissionAudit: auditKeyPermissions("snaptrade", ["read"]),
+          checkedAt: "2026-03-20T00:00:00.000Z" as Instant,
+        }),
+        fetchHoldings: async () => {
+          throw new Error("remote run endpoint rejected token=run");
+        },
+      };
+
+      const progressEvents: SyncProgressEvent[] = [];
+      const notifications: SyncNotificationPayload[] = [];
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: connectorWithKeyword }],
+        redactor,
+        clock: { now: () => "2026-03-20T00:00:01.000Z" as Instant },
+        onProgress: (ev) => progressEvents.push(ev),
+        onComplete: (n) => notifications.push(n),
+      });
+
+      const runRes = await engine.runManualSync().completion;
+      expect(runRes.state).toBe("failed");
+      expect(progressEvents.length).toBeGreaterThanOrEqual(3);
+      expect(notifications).toHaveLength(1);
+
+      // Fixed protocol property names must remain intact (never renamed to `[redacted]Id`)
+      for (const ev of progressEvents) {
+        expect("runId" in ev).toBe(true);
+        expect("[redacted]Id" in (ev as Record<string, unknown>)).toBe(false);
+        expect(ev.runId).toBe(runRes.runId);
+        expect(ev.connectorName).toBe("Source_[redacted]_alpha");
+        expect(ev.connectorName).not.toContain(keywordSecret);
+        expect(ev.message).not.toContain(keywordSecret);
+        if (ev.remediation) expect(ev.remediation).not.toContain(keywordSecret);
+        if (ev.error) {
+          expect(ev.error.code).not.toContain(keywordSecret);
+          expect(ev.error.message).not.toContain(keywordSecret);
+        }
+      }
+
+      const notif = notifications[0];
+      expect(notif).toBeDefined();
+      expect("runId" in (notif as Record<string, unknown>)).toBe(true);
+      expect("[redacted]Id" in (notif as Record<string, unknown>)).toBe(false);
+      expect(notif?.runId).toBe(runRes.runId);
+      expect(notif?.state).toBe("failed");
+      expect(notif?.summaryText).not.toContain(keywordSecret);
+
+      // Persisted capture.error_json must also have zero secret value remnants
+      const capRow = ledger.db.prepare("SELECT error_json FROM capture WHERE run_id = ?").get(runRes.runId) as
+        | { readonly error_json: string | null }
+        | undefined;
+      expect(capRow?.error_json).toBeTruthy();
+      expect(capRow?.error_json).not.toContain(keywordSecret);
+    } finally {
+      ledger.close();
+    }
+  });
 });
