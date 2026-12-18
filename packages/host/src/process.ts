@@ -1,8 +1,7 @@
 import { join } from "node:path";
 import type { MessagePortMain } from "electron";
-import { openReader, openWriter, pragma } from "./db.js";
+import { openWriter, pragma } from "./db.js";
 import { createSessionCoordinator, type HostToMain, type MainToHost, type McpToHost } from "./mcp-link.js";
-import { createHostPortfolioService } from "./portfolio-view.js";
 import type { Health } from "./protocol.js";
 import { ensurePrivateDir, startHostServer } from "./server.js";
 
@@ -15,12 +14,9 @@ ensurePrivateDir(dataDir);
 const runtimeDir = join(dataDir, "run");
 ensurePrivateDir(runtimeDir);
 
-const dbPath = join(dataDir, "chaosland.db");
-const db = openWriter(dbPath);
-const readerDb = openReader(dbPath);
+const db = openWriter(join(dataDir, "chaosland.db"));
 const sqliteVersion = String(db.prepare("SELECT sqlite_version() AS v").get()?.v);
 
-const portfolioService = await createHostPortfolioService(db, readerDb);
 const sessions = createSessionCoordinator();
 
 function replyToMain(message: HostToMain): void {
@@ -80,12 +76,5 @@ function health(): Health {
 }
 
 const socketPath = join(runtimeDir, "host.sock");
-await startHostServer(socketPath, {
-  health,
-  "portfolio.overview": (params) => portfolioService.getPortfolioOverview(params),
-  "sync.history": () => portfolioService.getSyncHistory(),
-  "sync.trigger": () => portfolioService.triggerSync(),
-  "settings.get": () => portfolioService.getSettings(),
-  "settings.update": (params) => portfolioService.updateSettings(params),
-});
+await startHostServer(socketPath, { health });
 replyToMain({ type: "ready", socketPath });

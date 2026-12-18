@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -58,6 +58,14 @@ const utilityProcesses = () =>
       .filter((metric) => metric.type === "Utility")
       .map(({ pid, name, serviceName }) => ({ pid, name, serviceName })),
   );
+
+const killHostProcess = () =>
+  app.evaluate(() => {
+    const proc = (globalThis as Record<symbol, unknown>)[Symbol.for("chaosland.desktop.hostProc")] as
+      | { kill(): boolean }
+      | undefined;
+    return proc ? proc.kill() : false;
+  });
 
 const openMcpSession = (ttlMs?: number) =>
   app.evaluate(async (_electronApi, requestedTtl) => {
@@ -125,10 +133,10 @@ describe("desktop shell", () => {
     }
   });
 
-  it("runs host and mcp as live utility processes", async () => {
+  it("runs host, independent reader, and mcp as live utility processes", async () => {
     await expect
       .poll(async () => (await utilityProcesses()).map((p) => p.name).sort(), { timeout: 15_000 })
-      .toEqual(expect.arrayContaining(["chaosland-host", "chaosland-mcp"]));
+      .toEqual(expect.arrayContaining(["chaosland-host", "chaosland-mcp", "chaosland-reader"]));
     for (const { name, pid } of await utilityProcesses()) {
       if (name?.startsWith("chaosland-")) expect(() => process.kill(pid, 0)).not.toThrow();
     }
@@ -179,7 +187,6 @@ describe("desktop shell", () => {
     expect((await post(sessionB.url, { authorization: `Bearer ${sessionB.token}` })).status).toBe(200);
     await closeMcpSession(sessionB.sessionId);
 
-    // Invalid TTL must be rejected without crashing the mcp utilityProcess.
     await expect(openMcpSession(-1)).rejects.toThrow(/positive finite integer/);
 
     const shortLived = await openMcpSession(120);
@@ -188,22 +195,39 @@ describe("desktop shell", () => {
     expect((await post(shortLived.url, { authorization: `Bearer ${shortLived.token}` })).status).toBe(401);
   });
 
-  it("renders P3-a main UI with 4-way grouping, currency/date switching (<100ms), V2 display conservation, lineage drawer, sync & settings", async () => {
+  it("starts with empty real ledger, switches to isolated demo ledger, verifies 4-way grouping/V2/lineage/sync/settings, and keeps reading history after host crash", async () => {
     const page = await app.firstWindow();
 
-    // Wait for initial seeded portfolio overview to load
+    // Blocker 1: Fresh live ledger starts empty, demo-ledger.db does not exist yet
+    await expect.poll(async () => await page.locator("#empty-live-state").isVisible(), { timeout: 15_000 }).toBe(true);
+    expect(await page.locator("#empty-live-state").textContent()).toContain("尚未连接任何账户");
+    expect(existsSync(join(dataDir, "demo-ledger.db"))).toBe(false);
+
+    // Triggering sync in live mode does NOT fabricate fake snapshots
+    await page.locator('button[data-tab="sync"]').click();
+    await page.locator("#sync-trigger-btn").click();
+    await expect
+      .poll(async () => (await page.locator("#sync-feedback").textContent()) ?? "", { timeout: 5_000 })
+      .toContain("尚未连接真实");
+    expect(await page.locator("#sync-runs-list .sync-run-card").count()).toBe(0);
+
+    // Switch back to portfolio tab and enter isolated demo mode explicitly
+    await page.locator('button[data-tab="portfolio"]').click();
+    await page.locator("#enter-demo-btn").click();
+
+    await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 15_000 }).toBe(true);
+    expect(existsSync(join(dataDir, "demo-ledger.db"))).toBe(true);
+
     const totalEl = page.locator("#summary-total-display");
     await expect.poll(async () => (await totalEl.textContent()) ?? "", { timeout: 15_000 }).toMatch(/^\$/);
 
-    // Gap banner should be visible on latest date 2026-06-18 (A-share timeout carried forward, never zeroed)
+    // Gap banner visible on latest demo date 2026-06-18 (A-share account failed & carried forward)
     expect(await page.locator("#gaps-section").isVisible()).toBe(true);
-    expect(await page.locator("#gaps-list").textContent()).toContain("A 股证券账户");
-    expect(await page.locator("#summary-completeness").getAttribute("data-incomplete")).toBe("true");
+    expect(await page.locator("#gaps-list").textContent()).toContain("演示 A 股账户");
 
-    // Verify 4 grouping modes work and preserve exact total display value
+    // Verify 4 grouping modes preserve exact total display value
     const initialTotalDecimal = await totalEl.getAttribute("data-decimal");
     expect(initialTotalDecimal).toBeTruthy();
-
     for (const mode of ["account", "market", "assetClass", "instrument"] as const) {
       await page.locator(`button[data-group-by="${mode}"]`).click();
       await expect
@@ -211,20 +235,22 @@ describe("desktop shell", () => {
           timeout: 5_000,
         })
         .toBe("true");
-      const groupCount = await page.locator("#holdings-groups .group-card").count();
-      expect(groupCount).toBeGreaterThan(0);
+      expect(await page.locator("#holdings-groups .group-card").count()).toBeGreaterThan(0);
       expect(await totalEl.getAttribute("data-decimal")).toBe(initialTotalDecimal);
     }
 
-    // Switch display currency USD -> CNY and verify display-layer V2 conservation (sum of row deltas === total delta)
+    // Switch display currency USD -> CNY and verify independent 4-figure V2 closure
     await page.locator("#currency-select").selectOption("CNY");
     await expect.poll(async () => (await totalEl.textContent()) ?? "", { timeout: 10_000 }).toMatch(/^¥/);
 
     const verifyDisplayedDailyChangesConservation = async () => {
-      const { rowDeltas, totalDelta, matchFlag } = await page.evaluate(() => {
+      const { prevTotal, currTotal, rowDeltas, sumDisplay, totalDelta, matchFlag } = await page.evaluate(() => {
         const btns = Array.from(document.querySelectorAll<HTMLButtonElement>("#changes-list button[data-change-delta]"));
         return {
+          prevTotal: document.getElementById("changes-prev-total")?.dataset.decimal ?? "0",
+          currTotal: document.getElementById("changes-curr-total")?.dataset.decimal ?? "0",
           rowDeltas: btns.map((b) => b.dataset.changeDelta ?? "0"),
+          sumDisplay: document.getElementById("changes-sum")?.dataset.decimal ?? "0",
           totalDelta: document.getElementById("changes-total")?.dataset.decimal ?? "0",
           matchFlag: document.getElementById("changes-match-pill")?.dataset.matched ?? "false",
         };
@@ -233,13 +259,14 @@ describe("desktop shell", () => {
       expect(matchFlag).toBe("true");
       const toCents = (s: string) => Math.round(Number(s) * 100);
       const sumCents = rowDeltas.reduce((acc, v) => acc + toCents(v), 0);
+      expect(toCents(currTotal) - toCents(prevTotal)).toBe(toCents(totalDelta));
+      expect(sumCents).toBe(toCents(sumDisplay));
       expect(sumCents).toBe(toCents(totalDelta));
     };
 
     await verifyDisplayedDailyChangesConservation();
 
     // Historical date switching + hot-read UI response latency (< 100ms)
-    // Warm up one switch first, then measure switching across historical dates
     await page.locator("#date-select").selectOption("2026-06-17");
     await expect
       .poll(async () => (await page.locator("#summary-date-caption").textContent()) ?? "", { timeout: 5_000 })
@@ -268,18 +295,15 @@ describe("desktop shell", () => {
     expect(await page.locator("#gaps-section").isVisible()).toBe(false);
     await verifyDisplayedDailyChangesConservation();
 
-    // Click a displayed number to open the lineage drawer and verify full provenance fields
-    await page.locator("#holdings-groups button[data-lineage-id]").first().click();
+    // Lazy lineage drawer with per-account entries
+    await page.locator("#holdings-groups button[data-lineage-key]").first().click();
     await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(true);
-    expect((await page.locator("#lineage-title").textContent())?.length).toBeGreaterThan(0);
-    expect(await page.locator("#lineage-ref").textContent()).toContain("快照");
-    expect(await page.locator("#lineage-breakdown li").count()).toBeGreaterThan(0);
+    expect(await page.locator("#lineage-accounts .lineage-account-card").count()).toBeGreaterThan(0);
     await page.locator("#lineage-close").click();
     await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(false);
 
-    // Navigate to Sync tab and trigger a manual sync
+    // Demo sync tab
     await page.locator('button[data-tab="sync"]').click();
-    expect(await page.locator("#page-sync").isVisible()).toBe(true);
     await expect
       .poll(async () => await page.locator("#sync-runs-list .sync-run-card").count(), { timeout: 5_000 })
       .toBeGreaterThan(0);
@@ -289,9 +313,8 @@ describe("desktop shell", () => {
       .poll(async () => await page.locator("#sync-runs-list .sync-run-card").count(), { timeout: 10_000 })
       .toBe(runsBefore + 1);
 
-    // Navigate to Settings tab, save default display currency & snapshot time, and verify persistence
+    // Settings tab persistence in demo ledger
     await page.locator('button[data-tab="settings"]').click();
-    expect(await page.locator("#page-settings").isVisible()).toBe(true);
     await expect.poll(async () => await page.locator("#settings-currency").inputValue(), { timeout: 5_000 }).toBeTruthy();
     await page.locator("#settings-currency").selectOption("HKD");
     await page.locator("#settings-snapshot-time").fill("06:00");
@@ -300,5 +323,34 @@ describe("desktop shell", () => {
       .poll(async () => (await page.locator("#settings-feedback").textContent()) ?? "", { timeout: 5_000 })
       .toContain("已保存");
     expect(await page.locator("#currency-select").inputValue()).toBe("HKD");
+
+    // Exit demo mode -> real ledger is still completely untouched and empty!
+    await page.locator('button[data-tab="portfolio"]').click();
+    await page.locator("#exit-demo-btn").click();
+    await expect.poll(async () => await page.locator("#empty-live-state").isVisible(), { timeout: 10_000 }).toBe(true);
+
+    // Re-enter demo mode, then KILL chaosland-host and prove independent chaosland-reader keeps serving history & lineage!
+    await page.locator("#enter-demo-btn").click();
+    await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 10_000 }).toBe(true);
+
+    expect(await killHostProcess()).toBe(true);
+    await expect
+      .poll(async () => (await utilityProcesses()).some((p) => p.name === "chaosland-host"), { timeout: 10_000 })
+      .toBe(false);
+
+    // Even with chaosland-host dead, date switching, currency switching, grouping, and lineage drawer work via chaosland-reader!
+    await page.locator("#date-select").selectOption("2026-06-17");
+    await expect
+      .poll(async () => (await page.locator("#summary-date-caption").textContent()) ?? "", { timeout: 5_000 })
+      .toContain("2026-06-17");
+    await page.locator("#currency-select").selectOption("USD");
+    await expect.poll(async () => (await totalEl.textContent()) ?? "", { timeout: 5_000 }).toMatch(/^\$/);
+    await page.locator('button[data-group-by="account"]').click();
+    await expect
+      .poll(async () => await page.locator('button[data-group-by="account"]').getAttribute("aria-pressed"), { timeout: 5_000 })
+      .toBe("true");
+    await page.locator("#holdings-groups button[data-lineage-key]").first().click();
+    await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(true);
+    expect(await page.locator("#lineage-accounts .lineage-account-card").count()).toBeGreaterThan(0);
   });
 });

@@ -1,25 +1,23 @@
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
-import {
-  type HostCommand,
-  type HostCommandParams,
-  type HostCommands,
-  type HostResponse,
-  isHostCommand,
-  MAX_FRAME_BYTES,
-} from "./protocol.js";
+import { type Health, HostCommandError, type HostResponse, MAX_FRAME_BYTES } from "./protocol.js";
 
-export type HostHandlerMap = {
-  [C in HostCommand]: (params: HostCommandParams[C]) => HostCommands[C] | Promise<HostCommands[C]>;
+export type SocketCommandHandler = (params: Record<string, unknown> | undefined) => unknown | Promise<unknown>;
+
+export type HostHandlers = {
+  readonly health: (params?: Record<string, unknown>) => Health | Promise<Health>;
+  readonly [cmd: string]: SocketCommandHandler | undefined;
 };
 
-export type HostHandlers = Pick<HostHandlerMap, "health"> & Partial<Omit<HostHandlerMap, "health">>;
+export type SocketHandlers = Readonly<Record<string, SocketCommandHandler | undefined>>;
 
 export type HostServerOptions = {
   readonly maxFrameBytes?: number;
   readonly readTimeoutMs?: number;
 };
+
+const ALLOWED_REQUEST_KEYS = new Set(["id", "cmd", "params"]);
 
 /** Ensures a private runtime directory exists, is not a symlink, belongs to the current user, and is 0700. */
 export function ensurePrivateDir(dirPath: string): void {
@@ -50,6 +48,15 @@ function removeStaleSocket(socketPath: string): void {
 
 /** Listens on a Unix socket inside a verified private directory that only this user can open. */
 export async function startHostServer(socketPath: string, handlers: HostHandlers, options?: HostServerOptions): Promise<Server> {
+  return startSocketServer(socketPath, handlers, options);
+}
+
+/** Generic private Unix socket server used by host and dedicated read-only reader processes. */
+export async function startSocketServer(
+  socketPath: string,
+  handlers: SocketHandlers,
+  options?: HostServerOptions,
+): Promise<Server> {
   const maxFrameBytes = options?.maxFrameBytes ?? MAX_FRAME_BYTES;
   const readTimeoutMs = options?.readTimeoutMs ?? 5000;
 
@@ -71,7 +78,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, readTimeoutMs: number): void {
+function serve(socket: Socket, handlers: SocketHandlers, maxFrameBytes: number, readTimeoutMs: number): void {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   let handled = false;
@@ -167,7 +174,7 @@ function serve(socket: Socket, handlers: HostHandlers, maxFrameBytes: number, re
   });
 }
 
-async function handle(line: string, handlers: HostHandlers): Promise<HostResponse> {
+async function handle(line: string, handlers: SocketHandlers): Promise<HostResponse> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -184,19 +191,34 @@ async function handle(line: string, handlers: HostHandlers): Promise<HostRespons
   if (typeof parsed.cmd !== "string") {
     return { id, ok: false, error: { code: "bad-request", message: "request cmd must be a string" } };
   }
-  if ("params" in parsed && parsed.params !== undefined && !isPlainObject(parsed.params)) {
-    return { id, ok: false, error: { code: "bad-request", message: "request params must be a JSON object" } };
+  for (const key of Object.keys(parsed)) {
+    if (!ALLOWED_REQUEST_KEYS.has(key)) {
+      return { id, ok: false, error: { code: "bad-request", message: `unexpected request field: ${key}` } };
+    }
   }
-  if (!isHostCommand(parsed.cmd)) {
+  let params: Record<string, unknown> | undefined;
+  if ("params" in parsed && parsed.params !== undefined) {
+    if (!isPlainObject(parsed.params)) {
+      return { id, ok: false, error: { code: "bad-request", message: "request params must be a JSON object" } };
+    }
+    params = parsed.params;
+  }
+  if (!Object.hasOwn(handlers, parsed.cmd)) {
     return { id, ok: false, error: { code: "unknown-command", message: parsed.cmd } };
   }
-  const handler = handlers[parsed.cmd] as ((params: unknown) => unknown | Promise<unknown>) | undefined;
+  const handler = handlers[parsed.cmd];
   if (!handler) {
     return { id, ok: false, error: { code: "unknown-command", message: parsed.cmd } };
   }
+  if (parsed.cmd === "health" && params !== undefined && Object.keys(params).length > 0) {
+    return { id, ok: false, error: { code: "bad-request", message: "health does not accept parameters" } };
+  }
   try {
-    return { id, ok: true, result: await handler(parsed.params) };
+    return { id, ok: true, result: await handler(params) };
   } catch (error) {
+    if (error instanceof HostCommandError) {
+      return { id, ok: false, error: { code: error.code, message: error.message } };
+    }
     return { id, ok: false, error: { code: "failed", message: error instanceof Error ? error.message : String(error) } };
   }
 }

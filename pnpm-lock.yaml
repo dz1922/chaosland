@@ -187,6 +187,12 @@ importers:
       '@chaosland/host':
         specifier: workspace:*
         version: link:../../packages/host
+      '@chaosland/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@chaosland/ledger':
+        specifier: workspace:*
+        version: link:../../packages/ledger
       '@chaosland/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
@@ -220,13 +226,6 @@ importers:
         version: 1.32.2(zod@4.6.7)
 
   packages/host:
-    dependencies:
-      '@chaosland/kernel':
-        specifier: workspace:*
-        version: link:../kernel
-      '@chaosland/ledger':
-        specifier: workspace:*
-        version: link:../ledger
     devDependencies:
       electron:
         specifier: 45.7.0

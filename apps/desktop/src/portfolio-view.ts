@@ -1,0 +1,2743 @@
+import type { DatabaseSync } from "node:sqlite";
+import { HostCommandError } from "@chaosland/host/protocol";
+import {
+  absDecimal,
+  addDecimal,
+  allocateLargestRemainder,
+  asUntrusted,
+  type Currency,
+  compareDecimal,
+  type Decimal,
+  divDecimal,
+  type Instant,
+  instantFromDate,
+  isZeroDecimal,
+  mulDecimal,
+  parseCurrency,
+  parseDecimal,
+  parseInstant,
+  roundDecimal,
+  subDecimal,
+  sumDecimals,
+} from "@chaosland/kernel";
+import {
+  createLedgerRepository,
+  diffHoldings,
+  type ExchangeMarket,
+  type Gap,
+  getMarketTimeZone,
+  getTradingSessionBounds,
+  type HoldingChange,
+  type HoldingSummary,
+  type HoldingsDiff,
+  type HoldingsView,
+  holdingsAt,
+  isMarketTradingDay,
+  instantToLocalDate as ledgerInstantToLocalDate,
+  type PositionValuation,
+  resolveHiddenAccountsAt,
+  type ViewKey,
+  type ViewPolicy,
+} from "@chaosland/ledger";
+import {
+  type DailyChangeRowView,
+  type DailyComparisonStatus,
+  type GapView,
+  type HoldingGroupView,
+  type HoldingRowView,
+  type LedgerMode,
+  type LineageAccountEntry,
+  type LineageBreakdownItem,
+  type LineageDetail,
+  type PortfolioAccountStatusView,
+  type PortfolioGroupBy,
+  type PortfolioLineageParams,
+  type PortfolioOverviewParams,
+  type PortfolioOverviewResult,
+  type SettingsResult,
+  type SettingsUpdateParams,
+  SUPPORTED_CURRENCIES,
+  type SupportedDisplayCurrency,
+  type SyncHistoryResult,
+  type SyncRunView,
+  type SyncSourceItemView,
+  type SyncTriggerResult,
+} from "./desktop-protocol.js";
+import {
+  parseStrictCurrency,
+  parseStrictSnapshotTime,
+  validatePortfolioLineageParams,
+  validatePortfolioOverviewParams,
+  validateSettingsUpdateParams,
+} from "./validation.js";
+
+function mustDec(value: string): Decimal {
+  const r = parseDecimal(value);
+  if (!r.ok) throw new Error(`invalid decimal literal: ${value}`);
+  return r.value;
+}
+
+function mustCcy(value: string): Currency {
+  const r = parseCurrency(value);
+  if (!r.ok) throw new Error(`invalid currency literal: ${value}`);
+  return r.value;
+}
+
+function mustInstant(value: string): Instant {
+  const r = parseInstant(value);
+  if (!r.ok) throw new Error(`invalid instant literal: ${value}`);
+  return r.value;
+}
+
+function mustRound(value: Decimal, scale: number): Decimal {
+  const r = roundDecimal(value, scale, "half-even");
+  if (!r.ok) throw new Error(`round failed: ${r.error.message}`);
+  return r.value;
+}
+
+function mustDiv(a: Decimal, b: Decimal, scale: number): Decimal {
+  const r = divDecimal(a, b, { scale, rounding: "half-even" });
+  if (!r.ok) throw new Error(`div failed: ${r.error.message}`);
+  return r.value;
+}
+
+const ZERO = mustDec("0");
+const ONE = mustDec("1");
+const HUNDRED = mustDec("100");
+const SETTING_DISPLAY_CURRENCY = "ui.display_currency";
+const SETTING_SNAPSHOT_TIME = "ui.daily_snapshot_time";
+const DEMO_SEED_MARKER_KEY = "demo.seed_version";
+const DEMO_SEED_VERSION = "v1-isolated-demo";
+
+const DEMO_CONNECTOR_BROKER = 9001;
+const DEMO_CONNECTOR_EXCHANGE = 9002;
+const DEMO_CONNECTOR_MARKET = 9003;
+
+const CURRENCY_META: Readonly<Record<SupportedDisplayCurrency, { symbol: string; scale: number; label: string }>> = {
+  USD: { symbol: "$", scale: 2, label: "美元 (USD)" },
+  CNY: { symbol: "¥", scale: 2, label: "人民币 (CNY)" },
+  HKD: { symbol: "HK$", scale: 2, label: "港币 (HKD)" },
+  EUR: { symbol: "€", scale: 2, label: "欧元 (EUR)" },
+  JPY: { symbol: "JP¥", scale: 0, label: "日元 (JPY)" },
+};
+
+const MARKET_LABELS: Readonly<Record<string, string>> = {
+  US: "美股市场",
+  HK: "港股市场",
+  CN: "A股市场",
+  CRYPTO: "数字资产",
+  OTHER: "其他市场",
+};
+
+const ASSET_CLASS_LABELS: Readonly<Record<string, string>> = {
+  equity: "股票",
+  etf: "指数基金",
+  fund: "基金",
+  crypto: "数字资产",
+  cash: "现金",
+  other: "其他资产",
+};
+
+const REASON_LABELS: Readonly<Record<string, string>> = {
+  price: "行情涨跌",
+  quantity: "持仓变动",
+  mixed: "仓位与价格共同影响",
+  opened: "新增持仓",
+  closed: "清仓退出",
+  "tracking-started": "首次记录",
+  "source-missing": "数据源缺失",
+  "visibility-changed": "账户显隐调整",
+  priced: "恢复报价",
+  unpriced: "暂时缺价",
+  "instrument-changed": "标的归类调整",
+  "valuation-source-changed": "估值口径切换",
+  "currency-changed": "计价币种变更",
+  "suspected-corporate-action": "疑似拆合股",
+  "display-fx": "折算汇率波动",
+  "rounding-adjustment": "显示舍入尾差",
+};
+
+const EXCHANGE_MARKETS: readonly ExchangeMarket[] = ["US", "HK", "CN"];
+
+/** Terms forbidden anywhere in user-facing desktop UI copy (checked by automated tests). */
+export const FORBIDDEN_UI_TERMS: readonly string[] = [
+  "SQLite",
+  "WAL",
+  "JSON-RPC",
+  "Unix socket",
+  "utilityProcess",
+  "MCP",
+  "capture_id",
+  "ViewKey",
+  "ViewPolicy",
+  "source_as_of",
+  "recorded_at",
+  "slot",
+  "git",
+  "GitHub",
+  "Markdown",
+  "CLI",
+  "stdout",
+  "stderr",
+  "IPC",
+  "持久化",
+  "套接字",
+  "句柄",
+];
+
+export type SyncExecutionOutcome = {
+  readonly runId: number;
+  readonly state: "ok" | "partial" | "failed";
+  readonly succeededCount: number;
+  readonly failedCount: number;
+  readonly startedAt: Instant;
+  readonly endedAt: Instant;
+  readonly summary: string;
+};
+
+export type SyncExecutor = (db: DatabaseSync, now: Instant) => Promise<SyncExecutionOutcome> | SyncExecutionOutcome;
+
+export type PortfolioReaderOptions = {
+  readonly ledgerMode?: LedgerMode;
+  readonly defaultTimeZone?: string;
+  readonly now?: () => Instant;
+};
+
+export type PortfolioWriterOptions = {
+  readonly ledgerMode?: LedgerMode;
+  readonly defaultTimeZone?: string;
+  readonly now?: () => Instant;
+  readonly syncExecutor?: SyncExecutor;
+};
+
+export type PortfolioReaderService = {
+  readonly getPortfolioOverview: (rawParams?: unknown) => PortfolioOverviewResult;
+  readonly getPortfolioLineage: (rawParams: unknown) => LineageDetail;
+  readonly getSyncHistory: () => SyncHistoryResult;
+  readonly getSettings: (timeZone?: string) => SettingsResult;
+};
+
+export type PortfolioWriterService = {
+  readonly updateSettings: (rawParams: unknown, timeZone?: string) => SettingsResult;
+  readonly triggerSync: () => Promise<SyncTriggerResult>;
+  readonly getActiveRunId: () => number | null;
+};
+
+function defaultSystemTimeZone(): string {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (typeof tz === "string" && tz.length > 0) return tz;
+  } catch {
+    // Fallback below.
+  }
+  return "UTC";
+}
+
+function nowInstant(): Instant {
+  return instantFromDate(new Date());
+}
+
+function toSupportedCurrency(value: string | null | undefined): SupportedDisplayCurrency {
+  if (!value) return "USD";
+  const upper = value.trim().toUpperCase();
+  if (upper in CURRENCY_META) return upper as SupportedDisplayCurrency;
+  return "USD";
+}
+
+function currencyScale(code: SupportedDisplayCurrency): number {
+  return CURRENCY_META[code].scale;
+}
+
+function currencySymbol(code: string): string {
+  const upper = code.toUpperCase() as SupportedDisplayCurrency;
+  if (upper in CURRENCY_META) return CURRENCY_META[upper].symbol;
+  return `${upper} `;
+}
+
+function addGroupingCommas(intPart: string): string {
+  return intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+export function formatMoney(amount: Decimal, currencyCode: string, signed = false): string {
+  const upper = currencyCode.toUpperCase() as SupportedDisplayCurrency;
+  const scale = upper in CURRENCY_META ? CURRENCY_META[upper].scale : 2;
+  const rounded = mustRound(amount, scale);
+  const raw = String(rounded);
+  const negative = raw.startsWith("-");
+  const unsigned = negative ? raw.slice(1) : raw;
+  const [intPart = "0", fracPart = ""] = unsigned.split(".");
+  const paddedFrac = scale > 0 ? `.${fracPart.padEnd(scale, "0").slice(0, scale)}` : "";
+  const formattedAbs = `${currencySymbol(currencyCode)}${addGroupingCommas(intPart)}${paddedFrac}`;
+  if (negative) return `-${formattedAbs}`;
+  if (signed && compareDecimal(rounded, ZERO) > 0) return `+${formattedAbs}`;
+  return formattedAbs;
+}
+
+function formatQty(amount: Decimal): string {
+  const raw = String(amount);
+  const negative = raw.startsWith("-");
+  const unsigned = negative ? raw.slice(1) : raw;
+  const [intPart = "0", fracPart] = unsigned.split(".");
+  const cleanFrac = fracPart ? fracPart.replace(/0+$/, "") : "";
+  const joined = cleanFrac ? `${addGroupingCommas(intPart)}.${cleanFrac}` : addGroupingCommas(intPart);
+  return negative ? `-${joined}` : joined;
+}
+
+function formatPercent(ratio: Decimal): string {
+  const pct = mustRound(mulDecimal(ratio, HUNDRED), 1);
+  return `${String(pct)}%`;
+}
+
+function formatSignedPercent(delta: Decimal, base: Decimal): string | null {
+  if (compareDecimal(base, ZERO) <= 0) return null;
+  const ratio = mustDiv(delta, base, 6);
+  const pct = mustRound(mulDecimal(ratio, HUNDRED), 2);
+  const cmp = compareDecimal(pct, ZERO);
+  if (cmp > 0) return `+${String(pct)}%`;
+  return `${String(pct)}%`;
+}
+
+function formatLocalDateTime(instant: string | null | undefined, timeZone: string): string {
+  if (!instant) return "暂无记录";
+  const date = new Date(instant);
+  if (Number.isNaN(date.getTime())) return "暂无记录";
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
+}
+
+export function instantToLocalDate(instant: Instant, timeZone: string): string {
+  return ledgerInstantToLocalDate(instant, timeZone);
+}
+
+function instantToLocalHHMM(instant: string, timeZone: string, addMinutes = 0): string {
+  const ms = Date.parse(instant) + addMinutes * 60_000;
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date(ms));
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
+  return `${get("hour")}:${get("minute")}`;
+}
+
+function localDateTimeToInstant(date: string, hhmm: string, timeZone: string, seconds = 59, ms = 999): Instant {
+  const [yStr, mStr, dStr] = date.split("-");
+  const [hStr, minStr] = hhmm.split(":");
+  const year = Number(yStr);
+  const month = Number(mStr);
+  const day = Number(dStr);
+  const hour = Number(hStr);
+  const minute = Number(minStr);
+  const desiredWallMs = Date.UTC(year, month - 1, day, hour, minute, seconds, ms);
+
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  });
+
+  const wallMsAt = (utcMs: number): number => {
+    const parts = fmt.formatToParts(new Date(utcMs));
+    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
+    return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"), utcMs % 1000);
+  };
+
+  let utcMs = desiredWallMs;
+  for (let i = 0; i < 2; i += 1) {
+    const actualWall = wallMsAt(utcMs);
+    utcMs += desiredWallMs - actualWall;
+  }
+  return instantFromDate(new Date(utcMs));
+}
+
+function addDaysCalendar(date: string, deltaDays: number): string {
+  const [yStr, mStr, dStr] = date.split("-");
+  const d = new Date(Date.UTC(Number(yStr), Number(mStr) - 1, Number(dStr) + deltaDays));
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function unitStepDecimal(scale: number): Decimal {
+  if (scale <= 0) return ONE;
+  return mustDec(`0.${"0".repeat(scale - 1)}1`);
+}
+
+/**
+ * Largest-remainder allocation that guarantees sum(result) === target (exact zero residual),
+ * even when target is computed independently as round(curr) - round(prev).
+ */
+export function allocateLargestRemainderToTarget(items: readonly Decimal[], target: Decimal, scale: number): Decimal[] {
+  if (items.length === 0) return [];
+  const roundedTarget = mustRound(target, scale);
+  const allocRes = allocateLargestRemainder(items, scale);
+  if (!allocRes.ok) throw new Error(`allocateLargestRemainder failed: ${allocRes.error.message}`);
+  const allocated = [...allocRes.value];
+  let currentSum = sumDecimals(allocated);
+  let residual = subDecimal(roundedTarget, currentSum);
+  if (isZeroDecimal(residual)) return allocated;
+
+  const step = unitStepDecimal(scale);
+  const direction = compareDecimal(residual, ZERO) > 0 ? 1 : -1;
+  const signedStep = direction > 0 ? step : subDecimal(ZERO, step);
+
+  let guard = 0;
+  while (!isZeroDecimal(residual) && guard < 10_000) {
+    guard += 1;
+    let bestIndex = 0;
+    let bestGap: Decimal | null = null;
+    for (let i = 0; i < allocated.length; i += 1) {
+      const exact = items[i] ?? ZERO;
+      const cur = allocated[i] ?? ZERO;
+      const gap = direction > 0 ? subDecimal(exact, cur) : subDecimal(cur, exact);
+      if (bestGap === null || compareDecimal(gap, bestGap) > 0) {
+        bestGap = gap;
+        bestIndex = i;
+      }
+    }
+    const existing = allocated[bestIndex] ?? ZERO;
+    allocated[bestIndex] = mustRound(addDecimal(existing, signedStep), scale);
+    currentSum = sumDecimals(allocated);
+    residual = subDecimal(roundedTarget, currentSum);
+  }
+  return allocated;
+}
+
+function getSetting(db: DatabaseSync, key: string): string | null {
+  const row = db.prepare("SELECT value FROM setting WHERE key = ?").get(key) as { value: string } | undefined;
+  return row ? row.value : null;
+}
+
+function setSettingRaw(db: DatabaseSync, key: string, value: string): void {
+  db.prepare("INSERT INTO setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(
+    key,
+    value,
+  );
+}
+
+function readDisplayCurrency(db: DatabaseSync): SupportedDisplayCurrency {
+  return toSupportedCurrency(getSetting(db, SETTING_DISPLAY_CURRENCY));
+}
+
+function readDailySnapshotTime(db: DatabaseSync, fallback: string): string {
+  const saved = getSetting(db, SETTING_SNAPSHOT_TIME);
+  if (saved && /^([01]\d|2[0-3]):[0-5]\d$/.test(saved)) return saved;
+  return fallback;
+}
+
+/** Collects all meaningful historical dates in local timezone (slots + manual/unslotted captures + price points). */
+export function collectAvailableDates(db: DatabaseSync, timeZone: string): string[] {
+  const dates = new Set<string>();
+
+  const runSlots = db.prepare("SELECT DISTINCT slot FROM run WHERE slot IS NOT NULL").all() as Array<{ slot: string }>;
+  for (const row of runSlots) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(row.slot)) dates.add(row.slot);
+  }
+
+  const capRows = db.prepare("SELECT slot, as_of FROM capture").all() as Array<{ slot: string | null; as_of: string }>;
+  for (const row of capRows) {
+    if (row.slot && /^\d{4}-\d{2}-\d{2}$/.test(row.slot)) {
+      dates.add(row.slot);
+    } else if (row.as_of) {
+      dates.add(ledgerInstantToLocalDate(mustInstant(row.as_of), timeZone));
+    }
+  }
+
+  const priceRows = db.prepare("SELECT as_of FROM price_point").all() as Array<{ as_of: string }>;
+  for (const row of priceRows) {
+    if (row.as_of) {
+      dates.add(ledgerInstantToLocalDate(mustInstant(row.as_of), timeZone));
+    }
+  }
+
+  return Array.from(dates).sort();
+}
+
+/**
+ * Resolves the ViewKey cutoff for a local calendar date `date` in `timeZone`.
+ * Honors the configured daily snapshot time while also covering captures/prices explicitly recorded
+ * on that local calendar date (including manual snapshots or slot-tagged runs) without leaking later dates.
+ */
+function resolveCutoffForDate(db: DatabaseSync, date: string, timeZone: string, snapshotTime: string): Instant {
+  const scheduled = localDateTimeToInstant(date, snapshotTime, timeZone, 59, 999);
+  const startOfLocalDay = localDateTimeToInstant(date, "00:00", timeZone, 0, 0);
+  const endOfLocalDay = localDateTimeToInstant(date, "23:59", timeZone, 59, 999);
+
+  let latestMs = Date.parse(scheduled);
+
+  const slotCapture = db.prepare("SELECT MAX(as_of) AS max_as_of FROM capture WHERE slot = ?").get(date) as
+    | { max_as_of: string | null }
+    | undefined;
+  if (slotCapture?.max_as_of) {
+    const ms = Date.parse(slotCapture.max_as_of);
+    if (!Number.isNaN(ms) && ms > latestMs && ms <= Date.parse(endOfLocalDay)) latestMs = ms;
+  }
+
+  const sameDayCapture = db
+    .prepare("SELECT MAX(as_of) AS max_as_of FROM capture WHERE as_of >= ? AND as_of <= ?")
+    .get(startOfLocalDay, endOfLocalDay) as { max_as_of: string | null } | undefined;
+  if (sameDayCapture?.max_as_of) {
+    const ms = Date.parse(sameDayCapture.max_as_of);
+    if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
+  }
+
+  const sameDayPrice = db
+    .prepare("SELECT MAX(as_of) AS max_as_of FROM price_point WHERE as_of >= ? AND as_of <= ?")
+    .get(startOfLocalDay, endOfLocalDay) as { max_as_of: string | null } | undefined;
+  if (sameDayPrice?.max_as_of) {
+    const ms = Date.parse(sameDayPrice.max_as_of);
+    if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
+  }
+
+  return instantFromDate(new Date(latestMs));
+}
+
+function buildViewPolicy(
+  db: DatabaseSync,
+  displayCurrency: SupportedDisplayCurrency,
+  timeZone: string,
+  knownAt: Instant,
+): ViewPolicy {
+  return {
+    staleRule: "market-calendar",
+    manualMaxAgeDays: 7,
+    captureMaxAgeHours: 36,
+    hidden: resolveHiddenAccountsAt(db, knownAt),
+    display: mustCcy(displayCurrency),
+    dayTz: timeZone,
+  };
+}
+
+function findLatestRecordedAt(db: DatabaseSync, now: Instant): Instant {
+  const queries = [
+    "SELECT MAX(recorded_at) AS ts FROM capture",
+    "SELECT MAX(recorded_at) AS ts FROM price_point",
+    "SELECT MAX(recorded_at) AS ts FROM corporate_action",
+  ];
+  let best: string = now;
+  for (const sql of queries) {
+    const row = db.prepare(sql).get() as { ts: string | null } | undefined;
+    if (row?.ts && row.ts > best) best = row.ts;
+  }
+  return mustInstant(best);
+}
+
+function detectCurrentlyHeldMarkets(db: DatabaseSync, timeZone: string, now: Instant): string[] {
+  const accountCount = Number((db.prepare("SELECT COUNT(*) AS c FROM account").get() as { c: number } | undefined)?.c ?? 0);
+  if (accountCount === 0) return [];
+
+  const dates = collectAvailableDates(db, timeZone);
+  const latestDate = dates[dates.length - 1];
+  if (!latestDate) return [];
+
+  const snapshotTime = readDailySnapshotTime(db, "21:00");
+  const cutoff = resolveCutoffForDate(db, latestDate, timeZone, snapshotTime);
+  const knownAt = findLatestRecordedAt(db, now);
+  const view = holdingsAt(db, {
+    cutoff,
+    knownAt,
+    mode: "day",
+    policy: buildViewPolicy(db, "USD", timeZone, knownAt),
+  });
+
+  const markets = new Set<string>();
+  for (const holding of view.holdings) {
+    if (holding.instrumentClass === "cash") continue;
+    if (compareDecimal(holding.qty, ZERO) <= 0) continue;
+    if (holding.market) markets.add(holding.market);
+  }
+  return Array.from(markets).sort();
+}
+
+function nearestTradingDay(market: ExchangeMarket, refDate: string): string {
+  for (let offset = 0; offset < 10; offset += 1) {
+    const candidate = addDaysCalendar(refDate, -offset);
+    if (isMarketTradingDay(market, candidate)) return candidate;
+  }
+  return refDate;
+}
+
+/** §8-J: Recommend local daily snapshot time from currently held markets using the ledger trading calendar. */
+export function recommendSnapshotSchedule(
+  db: DatabaseSync,
+  timeZone: string,
+  refDate?: string,
+  now: Instant = nowInstant(),
+): {
+  readonly recommendedTime: string;
+  readonly reason: string;
+  readonly detectedMarketsLabel: string;
+  readonly markets: readonly string[];
+} {
+  const markets = detectCurrentlyHeldMarkets(db, timeZone, now);
+  const effectiveRefDate = refDate ?? collectAvailableDates(db, timeZone).at(-1) ?? ledgerInstantToLocalDate(now, timeZone);
+
+  if (markets.length === 0) {
+    return {
+      recommendedTime: "21:00",
+      reason: "当前尚未检测到非现金持仓，默认建议每晚 21:00；接入账户后将按实际持仓市场的收盘时间自动推荐。",
+      detectedMarketsLabel: "暂无持仓市场",
+      markets: [],
+    };
+  }
+
+  const labelList = markets.map((m) => MARKET_LABELS[m] ?? m);
+  const detectedMarketsLabel = labelList.join("、");
+
+  const heldExchangeMarkets = EXCHANGE_MARKETS.filter((m) => markets.includes(m));
+  if (heldExchangeMarkets.length === 0) {
+    return {
+      recommendedTime: "21:00",
+      reason: `当前持仓仅包含${detectedMarketsLabel}（全天候运行），建议按日常习惯固定在 21:00 记录每日快照。`,
+      detectedMarketsLabel,
+      markets,
+    };
+  }
+
+  const firstMarket = heldExchangeMarkets[0];
+  if (!firstMarket) {
+    return {
+      recommendedTime: "21:00",
+      reason: "暂未识别到具体交易所市场，默认建议在 21:00 记录每日快照。",
+      detectedMarketsLabel,
+      markets,
+    };
+  }
+  let latestMarket: ExchangeMarket = firstMarket;
+  let latestRelCloseMs = -1;
+  let latestCloseInstant: Instant | null = null;
+
+  for (const market of heldExchangeMarkets) {
+    const tradingDay = nearestTradingDay(market, effectiveRefDate);
+    const bounds = getTradingSessionBounds(market, tradingDay);
+    const dayAnchorMs = Date.parse(`${tradingDay}T00:00:00.000Z`);
+    const relativeCloseMs = Date.parse(bounds.closeAt) - dayAnchorMs;
+    if (relativeCloseMs > latestRelCloseMs) {
+      latestRelCloseMs = relativeCloseMs;
+      latestMarket = market;
+      latestCloseInstant = bounds.closeAt;
+    }
+  }
+
+  const closeAt = latestCloseInstant ?? getTradingSessionBounds(latestMarket, effectiveRefDate).closeAt;
+  const localClose = instantToLocalHHMM(closeAt, timeZone, 0);
+  const recommendedTime = instantToLocalHHMM(closeAt, timeZone, 30);
+  const latestLabel = MARKET_LABELS[latestMarket] ?? latestMarket;
+  const marketTz = getMarketTimeZone(latestMarket);
+  const closeInMarketTz = instantToLocalHHMM(closeAt, marketTz, 0);
+
+  return {
+    recommendedTime,
+    reason: `当前持仓覆盖${detectedMarketsLabel}，其中最晚收盘的${latestLabel}在当地 ${closeInMarketTz}（您当前时区 ${localClose}）收盘；建议在收盘后 30 分钟（${recommendedTime}）记录每日快照。`,
+    detectedMarketsLabel,
+    markets,
+  };
+}
+
+function connectorLabel(connectorId: number | null): string {
+  if (connectorId === null) return "手动记账";
+  if (connectorId === DEMO_CONNECTOR_BROKER) return "演示券商数据";
+  if (connectorId === DEMO_CONNECTOR_EXCHANGE) return "演示数字资产数据";
+  if (connectorId === DEMO_CONNECTOR_MARKET) return "演示行情数据";
+  return `数据源 #${connectorId}`;
+}
+
+function translateGap(
+  gap: Gap,
+  accountLabels: ReadonlyMap<number, string>,
+  instNames: ReadonlyMap<number, string>,
+  timeZone: string,
+): GapView {
+  const accName = (id: number) => accountLabels.get(id) ?? `账户 #${id}`;
+  const instName = (id: number | null) => (id !== null ? (instNames.get(id) ?? "相关标的") : "部分标的");
+
+  switch (gap.kind) {
+    case "missing-price":
+      return {
+        id: `gap-missing-price-${gap.accountId}-${gap.instrumentId}-${gap.lineNo}`,
+        severity: "error",
+        tag: "缺少行情",
+        title: `${instName(gap.instrumentId)} 暂无最新价格`,
+        reason: `${accName(gap.accountId)} 中的 ${instName(gap.instrumentId)} 未找到有效报价，该笔持仓未计入总资产，也不会被误算为 0。`,
+        suggestion: "建议稍后刷新行情，或补充当日收盘价后重新查看。",
+      };
+    case "stale-price":
+      return {
+        id: `gap-stale-price-${gap.instrumentId}`,
+        severity: "warning",
+        tag: "行情偏旧",
+        title: `${instName(gap.instrumentId)} 正在沿用较早报价`,
+        reason: `${instName(gap.instrumentId)} 的最新报价时间为 ${formatLocalDateTime(gap.lastAsOf, timeZone)}，已超过常规更新窗口。`,
+        suggestion: "请确认市场是否开盘，或点击右上角同步按钮尝试更新。",
+      };
+    case "missing-fx":
+      return {
+        id: `gap-missing-fx-${gap.currency}-${gap.reason}`,
+        severity: "error",
+        tag: "缺少汇率",
+        title: `缺少 ${gap.currency} 换算汇率`,
+        reason: `当日没有可用的 ${gap.currency} 汇率记录，无法按该币种完成折算。`,
+        suggestion: "可先切换为美元查看基准估值，或补充当日汇率后再切换。",
+      };
+    case "source-failed":
+      return {
+        id: `gap-source-failed-${gap.accountId}-${gap.captureId}`,
+        severity: "error",
+        tag: "同步失败",
+        title: `${accName(gap.accountId)} 本次同步失败`,
+        reason:
+          gap.carriedForwardCaptureId !== null
+            ? `${accName(gap.accountId)} 当日拉取失败，系统已沿用上一份有效记录展示，未将其误算为 0。`
+            : `${accName(gap.accountId)} 当日拉取失败且暂无历史记录，总资产标记为不完整。`,
+        suggestion: "请前往「同步状态」查看失败原因，确认授权或网络正常后重试。",
+      };
+    case "source-partial":
+      return {
+        id: `gap-source-partial-${gap.accountId}-${gap.captureId}-${gap.bucket}`,
+        severity: "warning",
+        tag: "部分同步",
+        title: `${accName(gap.accountId)} 本次仅同步到部分持仓`,
+        reason: `${accName(gap.accountId)} 部分仓位未能返回，系统已自动沿用上一份有效记录，避免误判为清仓。`,
+        suggestion: "建议稍后再次同步该账户，确认全部仓位均已更新。",
+      };
+    case "never-captured":
+      return {
+        id: `gap-never-captured-${gap.accountId}`,
+        severity: "info",
+        tag: "尚未同步",
+        title: `${accName(gap.accountId)} 尚无持仓记录`,
+        reason: `${accName(gap.accountId)} 已添加但尚未完成首次持仓同步。`,
+        suggestion: "请在完成数据源配置后执行同步，或手动补录当前持仓。",
+      };
+    case "capture-old":
+      return {
+        id: `gap-capture-old-${gap.accountId}-${gap.captureId}`,
+        severity: "warning",
+        tag: "持仓偏旧",
+        title: `${accName(gap.accountId)} 持仓记录已较久未更新`,
+        reason: `${accName(gap.accountId)} 最近一次持仓时间为 ${formatLocalDateTime(gap.lastAsOf, timeZone)}，可能与当前持仓有差异。`,
+        suggestion: "请及时更新该账户持仓或补录最新余额。",
+      };
+    case "source-old":
+      return {
+        id: `gap-source-old-${gap.accountId}-${gap.captureId}-${gap.lineNo}`,
+        severity: "warning",
+        tag: "数据源偏旧",
+        title: `${accName(gap.accountId)} · ${instName(gap.instrumentId)} 估值时间偏早`,
+        reason: `券商返回的上报估值时间停留在 ${formatLocalDateTime(gap.sourceAsOf ?? gap.captureAsOf, timeZone)}，可能落后于最新收盘。`,
+        suggestion: "建议稍后重新同步该账户以刷新最新估值。",
+      };
+    case "missed-slot":
+      return {
+        id: `gap-missed-slot-${gap.accountId}-${gap.slot}`,
+        severity: "warning",
+        tag: "当日漏跑",
+        title: `${accName(gap.accountId)} 在 ${gap.slot} 缺少当日同步记录`,
+        reason: `当日未能按计划完成该账户同步，目前展示已自动沿用最近一次有效记录。`,
+        suggestion: "可点击右上角同步按钮手动补录或重新同步。",
+      };
+    case "unbound-alias":
+      return {
+        id: `gap-unbound-alias-${gap.accountId}-${gap.aliasId}`,
+        severity: "warning",
+        tag: "待识别标的",
+        title: `${accName(gap.accountId)} 有未归类的持仓条目`,
+        reason: "该账户中有一条新标的尚未完成归类匹配，暂未计入总资产。",
+        suggestion: "请在账户核对完成后补充标的名称与归类。",
+      };
+    case "price-fetch-failed":
+      return {
+        id: `gap-price-fetch-${gap.instrumentId}-${gap.priceFetchId}`,
+        severity: "warning",
+        tag: "行情拉取失败",
+        title: `${instName(gap.instrumentId)} 行情更新失败`,
+        reason: `${formatLocalDateTime(gap.at, timeZone)} 拉取该标的行情失败，目前暂保留已有报价。`,
+        suggestion: "请稍后重试刷新行情。",
+      };
+    case "suspected-corporate-action":
+      return {
+        id: `gap-suspected-ca-${gap.instrumentId}`,
+        severity: "warning",
+        tag: "疑似拆合股",
+        title: `${instName(gap.instrumentId)} 价格出现 ${gap.suspectedRatio[0]}:${gap.suspectedRatio[1]} 跳变`,
+        reason: "相邻两日价格出现近似整数倍变动，可能是发生了拆股或合股。",
+        suggestion: "请核对公司公告并在必要时确认拆股比例。",
+      };
+  }
+}
+
+type AccountMeta = {
+  readonly id: number;
+  readonly label: string;
+  readonly sourceKind: "connector" | "manual";
+  readonly connectorId: number | null;
+};
+
+type InstrumentMeta = {
+  readonly id: number;
+  readonly name: string;
+  readonly symbol: string;
+  readonly market: string;
+  readonly instrumentClass: string;
+  readonly currency: string;
+};
+
+type CaptureMeta = {
+  readonly id: number;
+  readonly accountId: number;
+  readonly originKind: "run" | "import" | "correction";
+  readonly runId: number | null;
+  readonly draftId: string | null;
+  readonly asOf: string;
+  readonly recordedAt: string;
+  readonly status: "ok" | "partial" | "failed";
+};
+
+function loadMetadataMaps(db: DatabaseSync): {
+  accounts: Map<number, AccountMeta>;
+  accountLabels: Map<number, string>;
+  instruments: Map<number, InstrumentMeta>;
+  instrumentNames: Map<number, string>;
+  captures: Map<number, CaptureMeta>;
+} {
+  const accountRows = db
+    .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId FROM account ORDER BY id ASC")
+    .all() as AccountMeta[];
+  const accounts = new Map<number, AccountMeta>();
+  const accountLabels = new Map<number, string>();
+  for (const row of accountRows) {
+    accounts.set(row.id, row);
+    accountLabels.set(row.id, row.label);
+  }
+
+  const instRows = db
+    .prepare("SELECT id, name, symbol, market, class AS instrumentClass, currency FROM instrument ORDER BY id ASC")
+    .all() as InstrumentMeta[];
+  const instruments = new Map<number, InstrumentMeta>();
+  const instrumentNames = new Map<number, string>();
+  for (const row of instRows) {
+    instruments.set(row.id, row);
+    instrumentNames.set(row.id, `${row.name} (${row.symbol})`);
+  }
+
+  const capRows = db
+    .prepare(
+      "SELECT id, account_id AS accountId, origin_kind AS originKind, run_id AS runId, draft_id AS draftId, as_of AS asOf, recorded_at AS recordedAt, status FROM capture",
+    )
+    .all() as CaptureMeta[];
+  const captures = new Map<number, CaptureMeta>();
+  for (const row of capRows) captures.set(row.id, row);
+
+  return { accounts, accountLabels, instruments, instrumentNames, captures };
+}
+
+function accountKindLabel(meta: AccountMeta | undefined): string {
+  if (!meta) return "账户";
+  if (meta.sourceKind === "manual") return "手动记账";
+  if (meta.connectorId === DEMO_CONNECTOR_EXCHANGE) return "数字资产平台";
+  return "券商账户";
+}
+
+function formatFxLabel(
+  holdingCurrency: string,
+  line: PositionValuation,
+  displayCurrency: SupportedDisplayCurrency,
+  displayFx: HoldingsView["total"]["displayFx"],
+  timeZone: string,
+): string {
+  const parts: string[] = [];
+  if (line.valuation.kind !== "unpriced" && line.valuation.fx !== "base" && holdingCurrency !== "USD") {
+    const rate = mustRound(line.valuation.fx.price.amount, 5);
+    parts.push(`1 ${holdingCurrency} = ${String(rate)} USD（${formatLocalDateTime(line.valuation.fx.asOf, timeZone)}）`);
+  }
+  if (displayCurrency !== "USD" && displayFx && displayFx !== "base") {
+    const perUsd = mustDiv(ONE, displayFx.price.amount, 4);
+    parts.push(`1 USD = ${String(perUsd)} ${displayCurrency}（${formatLocalDateTime(displayFx.asOf, timeZone)}）`);
+  }
+  return parts.length > 0 ? parts.join("；") : "基准美元，无需换算";
+}
+
+function buildAccountLineageEntry(
+  line: PositionValuation,
+  holdingCurrency: string,
+  displayCurrency: SupportedDisplayCurrency,
+  displayFx: HoldingsView["total"]["displayFx"],
+  accounts: ReadonlyMap<number, AccountMeta>,
+  captures: ReadonlyMap<number, CaptureMeta>,
+  timeZone: string,
+): LineageAccountEntry {
+  const accMeta = accounts.get(line.accountId);
+  const accName = accMeta?.label ?? `账户 #${line.accountId}`;
+  const cap = captures.get(line.captureId);
+  const snapshotRef =
+    cap?.originKind === "run" && cap.runId !== null
+      ? `快照 #${line.captureId}（第 ${cap.runId} 次同步）`
+      : cap?.originKind === "import"
+        ? `补录快照 #${line.captureId}`
+        : cap?.originKind === "correction"
+          ? `更正快照 #${line.captureId}`
+          : `快照 #${line.captureId}`;
+  const srcLabel = connectorLabel(accMeta?.connectorId ?? null);
+  const recordedTime = formatLocalDateTime(line.captureRecordedAt, timeZone);
+
+  const hasSplit = line.corporateActionAdjustments.length > 0;
+  const splitNote = hasSplit
+    ? line.corporateActionAdjustments
+        .map(
+          (a) =>
+            `${a.effectiveDate} 按 ${a.ratioNum}:${a.ratioDen} 拆股调整（券商原始 ${formatQty(line.rawQty)} → 调整后 ${formatQty(line.qty)}）`,
+        )
+        .join("；")
+    : null;
+
+  let rawUnitPriceLabel: string | null = null;
+  let rawUnitPrice: string | null = null;
+  let adjustedUnitPriceLabel: string | null = null;
+  let adjustedUnitPrice: string | null = null;
+  let pricingLabel: string;
+  let actualDataTime = formatLocalDateTime(line.sourceAsOf ?? line.captureAsOf, timeZone);
+
+  if (line.valuation.kind === "unpriced" || line.usd === null) {
+    pricingLabel =
+      line.valuation.kind === "unpriced" && line.valuation.why === "no-fx"
+        ? "缺少有效汇率（未计入总资产）"
+        : line.valuation.kind === "unpriced" && line.valuation.why === "unbound-alias"
+          ? "标的尚未归类（未计入总资产）"
+          : "缺少有效价格（未计入总资产）";
+  } else if (line.valuation.kind === "quoted") {
+    if (line.valuation.price === "cash-par") {
+      pricingLabel = "现金按面值 1:1 估值";
+      rawUnitPriceLabel = "现金面值";
+      rawUnitPrice = formatMoney(ONE, holdingCurrency);
+      actualDataTime = formatLocalDateTime(line.captureAsOf, timeZone);
+    } else {
+      actualDataTime = formatLocalDateTime(line.valuation.price.asOf, timeZone);
+      const quoteSrc = connectorLabel(line.valuation.price.connectorId);
+      pricingLabel = `行情报价（${quoteSrc}，报价时间 ${actualDataTime}）`;
+      if (hasSplit && line.valuation.priceRebasedForCorporateAction) {
+        rawUnitPriceLabel = "拆股前行情原价";
+        rawUnitPrice = formatMoney(line.valuation.price.price.amount, line.valuation.price.price.currency);
+        if (compareDecimal(line.qty, ZERO) > 0) {
+          adjustedUnitPriceLabel = "按拆股比例折算后单价";
+          adjustedUnitPrice = formatMoney(
+            mustDiv(line.valuation.localValue.amount, line.qty, 4),
+            line.valuation.localValue.currency,
+          );
+        }
+      } else {
+        rawUnitPriceLabel = hasSplit ? "拆股后行情单价" : "行情单价";
+        rawUnitPrice = formatMoney(line.valuation.price.price.amount, line.valuation.price.price.currency);
+      }
+    }
+  } else {
+    // Reported valuation: explicitly distinguish raw broker unit price vs split-adjusted unit price!
+    actualDataTime = formatLocalDateTime(line.valuation.sourceAsOf, timeZone);
+    pricingLabel = `沿用券商上报市值（估值时间 ${actualDataTime}）`;
+    if (compareDecimal(line.rawQty, ZERO) > 0) {
+      rawUnitPriceLabel = "券商原始单价（按原始数量）";
+      rawUnitPrice = formatMoney(mustDiv(line.valuation.localValue.amount, line.rawQty, 4), line.valuation.localValue.currency);
+    }
+    if (hasSplit && compareDecimal(line.qty, ZERO) > 0) {
+      adjustedUnitPriceLabel = "拆股折算单价（按拆股后数量）";
+      adjustedUnitPrice = formatMoney(mustDiv(line.valuation.localValue.amount, line.qty, 4), line.valuation.localValue.currency);
+    }
+  }
+
+  const fxLabel = formatFxLabel(holdingCurrency, line, displayCurrency, displayFx, timeZone);
+  const valuedDisplay =
+    line.usd === null
+      ? "暂无估值（未计入总额）"
+      : displayCurrency === "USD" || line.display === null
+        ? formatMoney(line.usd, "USD")
+        : formatMoney(line.display.amount, displayCurrency);
+
+  return {
+    accountId: line.accountId,
+    accountName: accName,
+    snapshotRef,
+    sourceLabel: srcLabel,
+    recordedTime,
+    dataTime: actualDataTime,
+    rawQty: formatQty(line.rawQty),
+    adjustedQty: formatQty(line.qty),
+    splitNote,
+    rawUnitPriceLabel,
+    rawUnitPrice,
+    adjustedUnitPriceLabel,
+    adjustedUnitPrice,
+    pricingLabel,
+    fxLabel,
+    valuedDisplay,
+    unpriced: line.usd === null,
+  };
+}
+
+function buildHoldingLineageDetail(
+  lineageKey: string,
+  kind: "qty" | "value",
+  holding: HoldingSummary,
+  lines: readonly PositionValuation[],
+  displayCurrency: SupportedDisplayCurrency,
+  displayFx: HoldingsView["total"]["displayFx"],
+  rowValueDisplay: string,
+  rowValueUsd: string,
+  accounts: ReadonlyMap<number, AccountMeta>,
+  captures: ReadonlyMap<number, CaptureMeta>,
+  timeZone: string,
+): LineageDetail {
+  const currency = holding.currency ?? "USD";
+  const name = holding.name ?? holding.symbol ?? "未归类标的";
+  const symbol = holding.symbol ?? "—";
+  const accountEntries = lines.map((line) =>
+    buildAccountLineageEntry(line, currency, displayCurrency, displayFx, accounts, captures, timeZone),
+  );
+  const firstEntry = accountEntries[0];
+  const unpricedEntries = accountEntries.filter((e) => e.unpriced);
+  const totalRawQty = sumDecimals(lines.map((l) => l.rawQty));
+  const totalAdjQty = sumDecimals(lines.map((l) => l.qty));
+  const hasAnySplit = lines.some((l) => l.corporateActionAdjustments.length > 0);
+
+  const breakdown: LineageBreakdownItem[] = [
+    { label: "标的名称", value: `${name} (${symbol})` },
+    { label: "涉及账户数", value: `${accountEntries.length} 个账户` },
+    { label: "券商原始数量合计", value: formatQty(totalRawQty) },
+    ...(hasAnySplit ? [{ label: "拆股调整后数量合计", value: formatQty(totalAdjQty) }] : []),
+    { label: "已估值金额（基准美元）", value: rowValueUsd },
+    { label: `已估值金额（${displayCurrency}）`, value: rowValueDisplay },
+  ];
+
+  if (unpricedEntries.length > 0) {
+    breakdown.push({
+      label: "缺价提醒",
+      value: `${unpricedEntries.length} 个账户暂无有效估值，已标为「暂无估值（未计入总额）」`,
+    });
+  }
+
+  const noteParts: string[] = [];
+  if (hasAnySplit) {
+    noteParts.push("拆股调整用于对齐跨日持仓数量；下方逐账户明细已分别标明券商原始单价与拆股折算单价。");
+  }
+  if (unpricedEntries.length > 0) {
+    noteParts.push("缺少报价的账户不会被当成 0 元，已估值账户的金额仍完整保留在总资产中。");
+  }
+
+  const accountSummaryLabel =
+    accountEntries.length === 1 ? (firstEntry?.accountName ?? "未知账户") : `${accountEntries.length} 个账户合并`;
+  const refSummary =
+    accountEntries.length === 1
+      ? (firstEntry?.snapshotRef ?? "暂无快照")
+      : accountEntries.map((e) => `${e.accountName}：${e.snapshotRef}`).join("；");
+
+  return {
+    id: lineageKey,
+    title: kind === "qty" ? `${name} · 持仓数量出处` : `${name} · 持仓估值出处`,
+    summary:
+      kind === "qty"
+        ? `当前展示数量 ${formatQty(totalAdjQty)}（涉及 ${accountEntries.length} 个账户）`
+        : `当前已估值金额 ${rowValueDisplay}（涉及 ${accountEntries.length} 个账户${unpricedEntries.length > 0 ? `，其中 ${unpricedEntries.length} 个账户暂无估值` : ""}）`,
+    refLabel: refSummary,
+    sourceLabel: accountEntries.length === 1 ? (firstEntry?.sourceLabel ?? "账户记录") : "多账户汇总（详见下方逐账户明细）",
+    accountName: accountSummaryLabel,
+    recordedTime: firstEntry?.recordedTime ?? "暂无记录",
+    dataTime: firstEntry?.dataTime ?? "暂无记录",
+    pricingLabel: accountEntries.length === 1 ? (firstEntry?.pricingLabel ?? "暂无估值") : "各账户估值口径详见下方明细",
+    fxLabel: firstEntry?.fxLabel ?? null,
+    breakdown,
+    accounts: accountEntries,
+    note: noteParts.length > 0 ? noteParts.join(" ") : null,
+  };
+}
+
+function computeRowUnitPriceDisplay(
+  lines: readonly PositionValuation[],
+  holdingCurrency: string,
+  timeZone: string,
+): { unitPrice: string | null; priceSourceLabel: string; dataTime: string } {
+  const pricedLines = lines.filter((l) => l.usd !== null && l.valuation.kind !== "unpriced");
+  const firstPriced = pricedLines[0];
+
+  const candidateInstants: string[] = [];
+  for (const l of lines) {
+    if (l.valuation.kind === "quoted" && l.valuation.price !== "cash-par") {
+      candidateInstants.push(l.valuation.price.asOf);
+    } else if (l.valuation.kind === "reported") {
+      candidateInstants.push(l.valuation.sourceAsOf);
+    } else {
+      candidateInstants.push(l.sourceAsOf ?? l.captureAsOf);
+    }
+  }
+  const latestInstant = candidateInstants.sort().at(-1) ?? null;
+  const formattedTime = latestInstant ? formatLocalDateTime(latestInstant, timeZone) : "暂无记录";
+
+  if (!firstPriced || firstPriced.valuation.kind === "unpriced") {
+    return { unitPrice: null, priceSourceLabel: "暂无估值", dataTime: formattedTime };
+  }
+  if (firstPriced.valuation.kind === "quoted") {
+    if (firstPriced.valuation.price === "cash-par") {
+      return { unitPrice: formatMoney(ONE, holdingCurrency), priceSourceLabel: "现金面值", dataTime: formattedTime };
+    }
+    const hasSplit = firstPriced.corporateActionAdjustments.length > 0;
+    if (hasSplit && firstPriced.valuation.priceRebasedForCorporateAction && compareDecimal(firstPriced.qty, ZERO) > 0) {
+      return {
+        unitPrice: formatMoney(
+          mustDiv(firstPriced.valuation.localValue.amount, firstPriced.qty, 4),
+          firstPriced.valuation.localValue.currency,
+        ),
+        priceSourceLabel: "拆股折算单价",
+        dataTime: formattedTime,
+      };
+    }
+    return {
+      unitPrice: formatMoney(firstPriced.valuation.price.price.amount, firstPriced.valuation.price.price.currency),
+      priceSourceLabel: connectorLabel(firstPriced.valuation.price.connectorId),
+      dataTime: formattedTime,
+    };
+  }
+  // Reported valuation: distinguish raw broker price vs split-adjusted price explicitly!
+  const hasSplit = firstPriced.corporateActionAdjustments.length > 0;
+  if (hasSplit && compareDecimal(firstPriced.qty, ZERO) > 0) {
+    return {
+      unitPrice: formatMoney(
+        mustDiv(firstPriced.valuation.localValue.amount, firstPriced.qty, 4),
+        firstPriced.valuation.localValue.currency,
+      ),
+      priceSourceLabel: "拆股折算单价（按上报市值）",
+      dataTime: formattedTime,
+    };
+  }
+  if (compareDecimal(firstPriced.rawQty, ZERO) > 0) {
+    return {
+      unitPrice: formatMoney(
+        mustDiv(firstPriced.valuation.localValue.amount, firstPriced.rawQty, 4),
+        firstPriced.valuation.localValue.currency,
+      ),
+      priceSourceLabel: "券商原始单价",
+      dataTime: formattedTime,
+    };
+  }
+  return { unitPrice: null, priceSourceLabel: "券商上报市值", dataTime: formattedTime };
+}
+
+type BuiltOverviewInternal = {
+  readonly result: PortfolioOverviewResult;
+  readonly lineageMap: ReadonlyMap<string, LineageDetail>;
+};
+
+function buildEmptyOverview(
+  ledgerMode: LedgerMode,
+  displayCurrency: SupportedDisplayCurrency,
+  groupBy: PortfolioGroupBy,
+  timeZone: string,
+  now: Instant,
+): BuiltOverviewInternal {
+  const today = ledgerInstantToLocalDate(now, timeZone);
+  const zeroDisplay = formatMoney(ZERO, displayCurrency);
+  const zeroUsd = formatMoney(ZERO, "USD");
+  return {
+    lineageMap: new Map(),
+    result: {
+      ledgerMode,
+      isEmpty: true,
+      selectedDate: today,
+      prevDate: null,
+      availableDates: [],
+      displayCurrency,
+      supportedCurrencies: SUPPORTED_CURRENCIES,
+      groupBy,
+      timeZone,
+      summary: {
+        totalDisplay: zeroDisplay,
+        totalDisplayDecimal: "0",
+        totalUsd: zeroUsd,
+        totalUsdDecimal: "0",
+        dailyChangeDisplay: null,
+        dailyChangeDisplayDecimal: null,
+        dailyChangeCurrency: displayCurrency,
+        dailyChangeCurrencyNote: null,
+        dailyChangeUsd: null,
+        dailyChangePct: null,
+        dailyChangeDirection: "flat",
+        incomplete: false,
+        completenessLabel: "尚未连接任何账户",
+        accountCount: 0,
+        holdingCount: 0,
+        unpricedPositionCount: 0,
+        displayFxNote: null,
+      },
+      gaps: [],
+      groups: [],
+      dailyChanges: {
+        comparisonStatus: "no_previous_date",
+        comparisonCurrency: displayCurrency,
+        comparisonWarning: null,
+        prevDate: null,
+        currDate: today,
+        prevTotalDisplay: null,
+        prevTotalDecimal: null,
+        currTotalDisplay: zeroDisplay,
+        currTotalDecimal: "0",
+        rows: [],
+        sumDisplay: null,
+        sumDisplayDecimal: null,
+        totalDeltaDisplay: null,
+        totalDeltaDisplayDecimal: null,
+        sumMatchesTotal: false,
+        usdSumMatchesTotal: false,
+        sumUsdDecimal: null,
+        totalDeltaUsdDecimal: null,
+        verificationBadge: "不适用（暂无更早历史记录）",
+        roundingNote: "接入账户并记录至少两个日期后，此处将展示逐项每日变化与精确核对结果。",
+      },
+      accounts: [],
+    },
+  };
+}
+
+function describeChangeItem(
+  change: HoldingChange,
+  meta: ReturnType<typeof loadMetadataMaps>,
+  comparisonCurrency: SupportedDisplayCurrency,
+  prevDate: string,
+  currDate: string,
+): { title: string; accountLabel: string; detail: string } {
+  const accName = (id: number) => meta.accountLabels.get(id) ?? `账户 #${id}`;
+  const instName = (id: number | null, fallbackSymbol: string | null) => {
+    if (id !== null) {
+      const m = meta.instruments.get(id);
+      if (m) return `${m.name} (${m.symbol})`;
+    }
+    return fallbackSymbol ?? "未归类标的";
+  };
+
+  switch (change.reason) {
+    case "display-fx":
+      return {
+        title: `${comparisonCurrency} 折算汇率波动`,
+        accountLabel: "全部账户",
+        detail: `两日折算汇率变化影响（${prevDate} → ${currDate}）`,
+      };
+    case "rounding-adjustment":
+      return {
+        title: "显示舍入尾差调整",
+        accountLabel: "全部账户",
+        detail: "两日展示金额按位数四舍五入产生的尾差",
+      };
+    case "source-missing":
+      return {
+        title: `${accName(change.accountId)} 数据源缺失`,
+        accountLabel: accName(change.accountId),
+        detail: `未能获取到 ${change.lostPositionCount} 笔持仓的新记录`,
+      };
+    case "visibility-changed":
+      return {
+        title: `${accName(change.accountId)} ${change.direction === "hidden" ? "已隐藏" : "恢复显示"}`,
+        accountLabel: accName(change.accountId),
+        detail: change.direction === "hidden" ? "该账户移出当前统计口径" : "该账户重新纳入当前统计口径",
+      };
+    case "price":
+    case "quantity":
+    case "mixed":
+      return {
+        title: instName(change.holding.instrumentId, change.holding.symbol),
+        accountLabel: accName(change.holding.accountId),
+        detail:
+          compareDecimal(change.beforeQty, change.afterQty) !== 0
+            ? `数量 ${formatQty(change.beforeQty)} → ${formatQty(change.afterQty)}`
+            : change.beforeUnitPrice !== null && change.afterUnitPrice !== null
+              ? `单价 ${formatMoney(change.beforeUnitPrice, change.localCurrency)} → ${formatMoney(change.afterUnitPrice, change.localCurrency)}`
+              : `${prevDate} → ${currDate} 估值变化`,
+      };
+    case "opened":
+    case "tracking-started":
+      return {
+        title: instName(change.holding.instrumentId, change.holding.symbol),
+        accountLabel: accName(change.holding.accountId),
+        detail: `新增数量 ${formatQty(change.afterQty)}`,
+      };
+    case "closed":
+      return {
+        title: instName(change.holding.instrumentId, change.holding.symbol),
+        accountLabel: accName(change.holding.accountId),
+        detail: `原持仓数量 ${formatQty(change.beforeQty)} 已清空`,
+      };
+    default:
+      return {
+        title: instName(change.holding.instrumentId, change.holding.symbol),
+        accountLabel: accName(change.holding.accountId),
+        detail: `${prevDate} → ${currDate} ${REASON_LABELS[change.reason] ?? "状态变化"}`,
+      };
+  }
+}
+
+function buildOverviewInternal(
+  db: DatabaseSync,
+  ledgerMode: LedgerMode,
+  params: PortfolioOverviewParams,
+  defaultTimeZone: string,
+  now: Instant,
+): BuiltOverviewInternal {
+  const timeZone = params.timeZone ?? defaultTimeZone;
+  const requestedCurrency = params.displayCurrency ?? readDisplayCurrency(db);
+  const groupBy: PortfolioGroupBy = params.groupBy ?? "instrument";
+
+  const meta = loadMetadataMaps(db);
+  const availableDates = collectAvailableDates(db, timeZone);
+
+  const latestDate = availableDates[availableDates.length - 1];
+  if (meta.accounts.size === 0 || !latestDate) {
+    return buildEmptyOverview(ledgerMode, requestedCurrency, groupBy, timeZone, now);
+  }
+
+  const selectedDate = params.date ?? latestDate;
+  const selectedIndex = availableDates.indexOf(selectedDate);
+  const autoPrevDate =
+    selectedIndex > 0
+      ? (availableDates[selectedIndex - 1] ?? null)
+      : (availableDates.filter((d) => d < selectedDate).at(-1) ?? null);
+  const prevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
+
+  const snapshotTime = readDailySnapshotTime(db, "21:00");
+  const knownAt = findLatestRecordedAt(db, now);
+  const policy = buildViewPolicy(db, requestedCurrency, timeZone, knownAt);
+
+  const currKey: ViewKey = {
+    cutoff: resolveCutoffForDate(db, selectedDate, timeZone, snapshotTime),
+    knownAt,
+    mode: "day",
+    policy,
+  };
+  const currView: HoldingsView = holdingsAt(db, currKey);
+
+  let prevView: HoldingsView | null = null;
+  let diffView: HoldingsDiff | null = null;
+  if (prevDate && prevDate < selectedDate) {
+    const prevKey: ViewKey = {
+      cutoff: resolveCutoffForDate(db, prevDate, timeZone, snapshotTime),
+      knownAt,
+      mode: "day",
+      policy,
+    };
+    prevView = holdingsAt(db, prevKey);
+    diffView = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+  }
+
+  // Never mislabel USD as CNY/HKD when current date lacks FX!
+  const currDisplayAvailable = requestedCurrency === "USD" || currView.total.display !== null;
+  const effectiveCurrency: SupportedDisplayCurrency = currDisplayAvailable ? requestedCurrency : "USD";
+  const effectiveScale = currencyScale(effectiveCurrency);
+
+  const totalUsdExact = currView.total.usd;
+  const totalDisplayExact = effectiveCurrency === "USD" ? totalUsdExact : (currView.total.display?.amount ?? totalUsdExact);
+  const displayedCurrTotal = mustRound(totalDisplayExact, effectiveScale);
+  const displayedCurrUsd = mustRound(totalUsdExact, 2);
+
+  let displayFxNote: string | null = null;
+  if (requestedCurrency !== "USD") {
+    if (currDisplayAvailable && currView.total.displayFx && currView.total.displayFx !== "base") {
+      const perUsd = mustDiv(ONE, currView.total.displayFx.price.amount, 4);
+      displayFxNote = `当前汇率：1 USD = ${String(perUsd)} ${requestedCurrency}（${formatLocalDateTime(currView.total.displayFx.asOf, timeZone)}）`;
+    } else {
+      displayFxNote = `当日缺少 ${requestedCurrency} 汇率，当前总资产暂按基准美元（USD）展示。`;
+    }
+  }
+
+  const lineageMap = new Map<string, LineageDetail>();
+
+  type DraftRow = {
+    readonly groupKey: string;
+    readonly groupTitle: string;
+    readonly groupSubtitle: string;
+    readonly rowId: string;
+    readonly holding: HoldingSummary;
+    readonly lines: readonly PositionValuation[];
+    readonly accountNames: readonly string[];
+    readonly accountLabel: string;
+    readonly qty: Decimal;
+    readonly rawQty: Decimal;
+    readonly splitBadge: string | null;
+    readonly usdExact: Decimal | null;
+    readonly displayExact: Decimal | null;
+    readonly stale: boolean;
+    readonly unpriced: boolean;
+    readonly hasUnpricedPositions: boolean;
+    readonly unpricedCount: number;
+  };
+
+  const lineIsStale = (line: PositionValuation): boolean => line.valuation.kind !== "unpriced" && line.valuation.stale;
+
+  const sumLinesUsd = (lines: readonly PositionValuation[]): Decimal | null => {
+    const usdVals: Decimal[] = [];
+    for (const line of lines) {
+      if (line.usd !== null) usdVals.push(line.usd);
+    }
+    return usdVals.length > 0 ? sumDecimals(usdVals) : null;
+  };
+
+  const sumLinesDisplay = (lines: readonly PositionValuation[]): Decimal | null => {
+    const usdVals: Decimal[] = [];
+    const displayVals: Decimal[] = [];
+    for (const line of lines) {
+      if (line.usd !== null) {
+        usdVals.push(line.usd);
+        if (line.display !== null) displayVals.push(line.display.amount);
+      }
+    }
+    if (usdVals.length === 0) return null;
+    if (effectiveCurrency === "USD" || displayVals.length !== usdVals.length) return sumDecimals(usdVals);
+    return sumDecimals(displayVals);
+  };
+
+  const draftRows: DraftRow[] = [];
+
+  if (groupBy === "account") {
+    for (const acc of currView.accounts) {
+      const accMeta = meta.accounts.get(acc.accountId);
+      const accLabel = accMeta?.label ?? acc.label;
+      const kindLabel = accountKindLabel(accMeta);
+      for (const holding of currView.holdings) {
+        const accLines = holding.lines.filter((l) => l.accountId === acc.accountId);
+        const firstAccLine = accLines[0];
+        if (!firstAccLine) continue;
+        const pricedCount = accLines.filter((l) => l.usd !== null).length;
+        const unpricedCount = accLines.length - pricedCount;
+        const usdExact = sumLinesUsd(accLines);
+        const displayExact = sumLinesDisplay(accLines);
+        const splitActions = accLines.flatMap((l) => l.corporateActionAdjustments);
+        const lastSplit = splitActions[splitActions.length - 1];
+        const splitBadge = lastSplit ? `拆股 ${lastSplit.ratioNum}:${lastSplit.ratioDen}` : null;
+        draftRows.push({
+          groupKey: `account-${acc.accountId}`,
+          groupTitle: accLabel,
+          groupSubtitle: kindLabel,
+          rowId: `acc-${acc.accountId}-inst-${holding.instrumentId ?? firstAccLine.aliasId}`,
+          holding,
+          lines: accLines,
+          accountNames: [accLabel],
+          accountLabel: accLabel,
+          qty: sumDecimals(accLines.map((l) => l.qty)),
+          rawQty: sumDecimals(accLines.map((l) => l.rawQty)),
+          splitBadge,
+          usdExact,
+          displayExact,
+          stale: accLines.some(lineIsStale),
+          unpriced: pricedCount === 0,
+          hasUnpricedPositions: unpricedCount > 0,
+          unpricedCount,
+        });
+      }
+    }
+  } else {
+    for (const holding of currView.holdings) {
+      const lines = holding.lines;
+      const firstLine = lines[0];
+      if (!firstLine) continue;
+      const pricedCount = lines.filter((l) => l.usd !== null).length;
+      const unpricedCount = lines.length - pricedCount;
+      const usdExact = sumLinesUsd(lines);
+      const displayExact = sumLinesDisplay(lines);
+      const accNames = Array.from(new Set(lines.map((l) => meta.accountLabels.get(l.accountId) ?? `账户 #${l.accountId}`)));
+      const splitActions = lines.flatMap((l) => l.corporateActionAdjustments);
+      const lastSplit = splitActions[splitActions.length - 1];
+      const splitBadge = lastSplit ? `拆股 ${lastSplit.ratioNum}:${lastSplit.ratioDen}` : null;
+
+      const mkt = holding.market ?? "OTHER";
+      const cls = holding.instrumentClass ?? "other";
+      let groupKey: string;
+      let groupTitle: string;
+      let groupSubtitle: string;
+      if (groupBy === "market") {
+        groupKey = `market-${mkt}`;
+        groupTitle = MARKET_LABELS[mkt] ?? mkt;
+        groupSubtitle = `${mkt} 市场`;
+      } else if (groupBy === "assetClass") {
+        groupKey = `class-${cls}`;
+        groupTitle = ASSET_CLASS_LABELS[cls] ?? cls;
+        groupSubtitle = "资产类别";
+      } else {
+        groupKey = "all-instruments";
+        groupTitle = "全部持仓（同名标的跨账户合并）";
+        groupSubtitle = "按标的合并展示";
+      }
+
+      const firstAccName = accNames[0] ?? "未知账户";
+      draftRows.push({
+        groupKey,
+        groupTitle,
+        groupSubtitle,
+        rowId: `inst-${holding.instrumentId ?? firstLine.aliasId}`,
+        holding,
+        lines,
+        accountNames: accNames,
+        accountLabel: accNames.length === 1 ? firstAccName : `${accNames.length} 个账户`,
+        qty: holding.qty,
+        rawQty: holding.rawQty,
+        splitBadge,
+        usdExact,
+        displayExact,
+        stale: lines.some(lineIsStale),
+        unpriced: pricedCount === 0,
+        hasUnpricedPositions: unpricedCount > 0,
+        unpricedCount,
+      });
+    }
+  }
+
+  // Blocker 2: Allocate largest-remainder ONLY across valued rows targeting holdingsAt()'s valued total!
+  const valuedRowIndices: number[] = [];
+  const valuedRowDisplayExacts: Decimal[] = [];
+  const valuedRowUsdExacts: Decimal[] = [];
+  for (let i = 0; i < draftRows.length; i += 1) {
+    const row = draftRows[i];
+    if (row && row.displayExact !== null && row.usdExact !== null) {
+      valuedRowIndices.push(i);
+      valuedRowDisplayExacts.push(row.displayExact);
+      valuedRowUsdExacts.push(row.usdExact);
+    }
+  }
+
+  const allocatedRowDisplays = allocateLargestRemainderToTarget(valuedRowDisplayExacts, displayedCurrTotal, effectiveScale);
+  const allocatedRowUsds = allocateLargestRemainderToTarget(valuedRowUsdExacts, displayedCurrUsd, 2);
+  const rowDisplayMap = new Map<number, Decimal>();
+  const rowUsdMap = new Map<number, Decimal>();
+  for (let k = 0; k < valuedRowIndices.length; k += 1) {
+    const idx = valuedRowIndices[k];
+    if (idx === undefined) continue;
+    rowDisplayMap.set(idx, allocatedRowDisplays[k] ?? ZERO);
+    rowUsdMap.set(idx, allocatedRowUsds[k] ?? ZERO);
+  }
+
+  const groupBuckets = new Map<
+    string,
+    {
+      groupKey: string;
+      groupTitle: string;
+      groupSubtitle: string;
+      rows: HoldingRowView[];
+      valuedDisplays: Decimal[];
+      valuedUsds: Decimal[];
+      unpricedCount: number;
+    }
+  >();
+
+  let totalUnpricedPositions = 0;
+
+  for (let i = 0; i < draftRows.length; i += 1) {
+    const d = draftRows[i];
+    if (!d) continue;
+    totalUnpricedPositions += d.unpricedCount;
+    const allocDisp = rowDisplayMap.get(i) ?? null;
+    const allocUsd = rowUsdMap.get(i) ?? null;
+
+    const valueDisplayStr = allocDisp === null ? "暂无估值（未计入总额）" : formatMoney(allocDisp, effectiveCurrency);
+    const valueUsdStr = allocUsd === null ? "暂无估值（未计入总额）" : formatMoney(allocUsd, "USD");
+    const weightPct =
+      allocUsd !== null && compareDecimal(totalUsdExact, ZERO) > 0
+        ? formatPercent(mustDiv(allocUsd, totalUsdExact, 6))
+        : d.unpriced
+          ? "—"
+          : "0.0%";
+
+    const holdingCurrency = d.holding.currency ?? "USD";
+    const priceMeta = computeRowUnitPriceDisplay(d.lines, holdingCurrency, timeZone);
+    const qtyLineageKey = `qty:${groupBy}:${d.rowId}`;
+    const valueLineageKey = `val:${groupBy}:${d.rowId}`;
+
+    lineageMap.set(
+      qtyLineageKey,
+      buildHoldingLineageDetail(
+        qtyLineageKey,
+        "qty",
+        d.holding,
+        d.lines,
+        effectiveCurrency,
+        currView.total.displayFx,
+        valueDisplayStr,
+        valueUsdStr,
+        meta.accounts,
+        meta.captures,
+        timeZone,
+      ),
+    );
+    lineageMap.set(
+      valueLineageKey,
+      buildHoldingLineageDetail(
+        valueLineageKey,
+        "value",
+        d.holding,
+        d.lines,
+        effectiveCurrency,
+        currView.total.displayFx,
+        valueDisplayStr,
+        valueUsdStr,
+        meta.accounts,
+        meta.captures,
+        timeZone,
+      ),
+    );
+
+    const unpricedNote = d.unpriced
+      ? "暂无估值（未计入总额）"
+      : d.unpricedCount > 0
+        ? `其中 ${d.unpricedCount} 个账户暂无估值（未计入总额）`
+        : null;
+
+    const mkt = d.holding.market ?? "OTHER";
+    const cls = d.holding.instrumentClass ?? "other";
+
+    const rowView: HoldingRowView = {
+      rowId: d.rowId,
+      name: d.holding.name ?? d.holding.symbol ?? "未归类标的",
+      symbol: d.holding.symbol ?? "—",
+      market: mkt,
+      marketLabel: MARKET_LABELS[mkt] ?? mkt,
+      assetClass: cls,
+      assetClassLabel: ASSET_CLASS_LABELS[cls] ?? cls,
+      accountNames: d.accountNames,
+      accountLabel: d.accountLabel,
+      qty: formatQty(d.qty),
+      rawQty: formatQty(d.rawQty),
+      splitBadge: d.splitBadge,
+      unitPrice: priceMeta.unitPrice,
+      priceSourceLabel: priceMeta.priceSourceLabel,
+      dataTime: priceMeta.dataTime,
+      valueDisplay: valueDisplayStr,
+      valueDisplayDecimal: allocDisp === null ? null : String(allocDisp),
+      valueUsd: valueUsdStr,
+      valueUsdDecimal: allocUsd === null ? null : String(allocUsd),
+      weightPct,
+      stale: d.stale,
+      unpriced: d.unpriced,
+      hasUnpricedPositions: d.hasUnpricedPositions,
+      unpricedCount: d.unpricedCount,
+      unpricedNote,
+      qtyLineageKey,
+      valueLineageKey,
+    };
+
+    let bucket = groupBuckets.get(d.groupKey);
+    if (!bucket) {
+      bucket = {
+        groupKey: d.groupKey,
+        groupTitle: d.groupTitle,
+        groupSubtitle: d.groupSubtitle,
+        rows: [],
+        valuedDisplays: [],
+        valuedUsds: [],
+        unpricedCount: 0,
+      };
+      groupBuckets.set(d.groupKey, bucket);
+    }
+    bucket.rows.push(rowView);
+    if (allocDisp !== null) bucket.valuedDisplays.push(allocDisp);
+    if (allocUsd !== null) bucket.valuedUsds.push(allocUsd);
+    bucket.unpricedCount += d.unpricedCount;
+  }
+
+  const groups: HoldingGroupView[] = Array.from(groupBuckets.values())
+    .map((bucket) => {
+      bucket.rows.sort((a, b) => {
+        if (a.valueUsdDecimal === null && b.valueUsdDecimal === null) return a.symbol.localeCompare(b.symbol);
+        if (a.valueUsdDecimal === null) return 1;
+        if (b.valueUsdDecimal === null) return -1;
+        return compareDecimal(mustDec(b.valueUsdDecimal), mustDec(a.valueUsdDecimal));
+      });
+      const hasValued = bucket.valuedDisplays.length > 0;
+      const gDisp = hasValued ? mustRound(sumDecimals(bucket.valuedDisplays), effectiveScale) : null;
+      const gUsd = hasValued ? mustRound(sumDecimals(bucket.valuedUsds), 2) : null;
+      const weightPct =
+        gUsd !== null && compareDecimal(totalUsdExact, ZERO) > 0
+          ? formatPercent(mustDiv(gUsd, totalUsdExact, 6))
+          : hasValued
+            ? "0.0%"
+            : "—";
+      return {
+        groupKey: bucket.groupKey,
+        groupTitle: bucket.groupTitle,
+        subtitle: bucket.groupSubtitle,
+        itemCount: bucket.rows.length,
+        totalDisplay: gDisp === null ? "暂无估值（未计入总额）" : formatMoney(gDisp, effectiveCurrency),
+        totalDisplayDecimal: gDisp === null ? null : String(gDisp),
+        totalUsd: gUsd === null ? "暂无估值（未计入总额）" : formatMoney(gUsd, "USD"),
+        totalUsdDecimal: gUsd === null ? null : String(gUsd),
+        weightPct,
+        hasUnpricedPositions: bucket.unpricedCount > 0,
+        unpricedCount: bucket.unpricedCount,
+        unpricedNote: bucket.unpricedCount > 0 ? `含 ${bucket.unpricedCount} 笔暂无估值持仓（未计入小计）` : null,
+        rows: bucket.rows,
+      };
+    })
+    .sort((a, b) => {
+      if (a.totalUsdDecimal === null && b.totalUsdDecimal === null) return a.groupTitle.localeCompare(b.groupTitle);
+      if (a.totalUsdDecimal === null) return 1;
+      if (b.totalUsdDecimal === null) return -1;
+      return compareDecimal(mustDec(b.totalUsdDecimal), mustDec(a.totalUsdDecimal));
+    });
+
+  // Daily changes: Blocker 3 (never mislabel USD as CNY/HKD) + Important 1 (independent 4-figure V2 closure).
+  let comparisonStatus: DailyComparisonStatus = "no_previous_date";
+  let comparisonCurrency: SupportedDisplayCurrency = effectiveCurrency;
+  let comparisonWarning: string | null = null;
+  let prevTotalDisplay: string | null = null;
+  let prevTotalDecimal: string | null = null;
+  let currCompTotalDisplay = formatMoney(displayedCurrTotal, effectiveCurrency);
+  let currCompTotalDecimal = String(displayedCurrTotal);
+  let totalDeltaDisplay: string | null = null;
+  let totalDeltaDisplayDecimal: string | null = null;
+  let sumDisplay: string | null = null;
+  let sumDisplayDecimal: string | null = null;
+  let sumUsdDecimal: string | null = null;
+  let totalDeltaUsdDecimal: string | null = null;
+  let sumMatchesTotal = false;
+  let usdSumMatchesTotal = false;
+  let verificationBadge = "不适用（暂无更早历史记录）";
+  let roundingNote = "当前日期之前暂无更早历史快照，无法计算每日变化。";
+  const dailyChangeRows: DailyChangeRowView[] = [];
+
+  let summaryChangeDisplay: string | null = null;
+  let summaryChangeDecimal: string | null = null;
+  let summaryChangeUsd: string | null = null;
+  let summaryChangePct: string | null = null;
+  let summaryChangeDirection: "up" | "down" | "flat" = "flat";
+  let summaryChangeCurrency: SupportedDisplayCurrency = effectiveCurrency;
+  let summaryChangeCurrencyNote: string | null = null;
+
+  if (diffView && prevView && prevDate) {
+    const canUseDisplayCurrency = requestedCurrency === "USD" || diffView.total.displayDelta !== null;
+    if (canUseDisplayCurrency) {
+      comparisonStatus = "ok";
+      comparisonCurrency = requestedCurrency;
+    } else {
+      comparisonStatus = "fx_unavailable";
+      comparisonCurrency = "USD";
+      comparisonWarning = `因缺少对比日 ${prevDate} 或 ${selectedDate} 的 ${requestedCurrency} 汇率，本次每日变化按基准美元（USD）展示，未按 ${requestedCurrency} 折算。`;
+      summaryChangeCurrencyNote = `因缺少对比日汇率，按基准美元展示`;
+    }
+    summaryChangeCurrency = comparisonCurrency;
+
+    const compScale = currencyScale(comparisonCurrency);
+    const prevExactComp =
+      comparisonCurrency === "USD" ? prevView.total.usd : (prevView.total.display?.amount ?? prevView.total.usd);
+    const currExactComp =
+      comparisonCurrency === "USD" ? currView.total.usd : (currView.total.display?.amount ?? currView.total.usd);
+
+    const displayedPrevComp = mustRound(prevExactComp, compScale);
+    const displayedCurrComp = mustRound(currExactComp, compScale);
+    const displayedTotalDeltaComp = mustRound(subDecimal(displayedCurrComp, displayedPrevComp), compScale);
+
+    const displayedPrevUsd = mustRound(prevView.total.usd, 2);
+    const displayedCurrUsdComp = mustRound(currView.total.usd, 2);
+    const displayedTotalDeltaUsd = mustRound(subDecimal(displayedCurrUsdComp, displayedPrevUsd), 2);
+
+    prevTotalDisplay = formatMoney(displayedPrevComp, comparisonCurrency);
+    prevTotalDecimal = String(displayedPrevComp);
+    currCompTotalDisplay = formatMoney(displayedCurrComp, comparisonCurrency);
+    currCompTotalDecimal = String(displayedCurrComp);
+    totalDeltaDisplay = formatMoney(displayedTotalDeltaComp, comparisonCurrency, true);
+    totalDeltaDisplayDecimal = String(displayedTotalDeltaComp);
+    totalDeltaUsdDecimal = String(displayedTotalDeltaUsd);
+
+    const rawChanges = diffView.changes.filter((c) => !(comparisonCurrency === "USD" && c.reason === "display-fx"));
+    const exactCompDeltas: Decimal[] = rawChanges.map((item) =>
+      comparisonCurrency === "USD" ? item.usdEffect : (item.displayEffect?.amount ?? item.usdEffect),
+    );
+    const exactUsdDeltas: Decimal[] = rawChanges.map((item) => item.usdEffect);
+
+    const allocCompDeltas = allocateLargestRemainderToTarget(exactCompDeltas, displayedTotalDeltaComp, compScale);
+    const allocUsdDeltas = allocateLargestRemainderToTarget(exactUsdDeltas, displayedTotalDeltaUsd, 2);
+
+    for (let i = 0; i < rawChanges.length; i += 1) {
+      const change = rawChanges[i];
+      if (!change) continue;
+      const compDelta = allocCompDeltas[i] ?? ZERO;
+      const usdDelta = allocUsdDeltas[i] ?? ZERO;
+      const desc = describeChangeItem(change, meta, comparisonCurrency, prevDate, selectedDate);
+      const reasonLabel = REASON_LABELS[change.reason] ?? "资产变动";
+      const cmp = compareDecimal(compDelta, ZERO);
+      const direction: "up" | "down" | "flat" = cmp > 0 ? "up" : cmp < 0 ? "down" : "flat";
+      const rowId = `chg-${i}-${change.reason}`;
+      const lineageKey = `chg:${rowId}`;
+      const deltaDispFormatted = formatMoney(compDelta, comparisonCurrency, true);
+      const deltaUsdFormatted = formatMoney(usdDelta, "USD", true);
+
+      const breakdown: LineageBreakdownItem[] = [
+        { label: "对比区间", value: `${prevDate} → ${selectedDate}` },
+        { label: "变化归因", value: reasonLabel },
+        { label: "归属账户", value: desc.accountLabel },
+        { label: `变化金额（${comparisonCurrency}）`, value: deltaDispFormatted },
+        { label: "变化金额（基准美元）", value: deltaUsdFormatted },
+        { label: "变动说明", value: desc.detail },
+      ];
+
+      lineageMap.set(lineageKey, {
+        id: lineageKey,
+        title: `${desc.title} · 每日变化出处`,
+        summary: `${prevDate} 至 ${selectedDate} 因「${reasonLabel}」产生变化 ${deltaDispFormatted}`,
+        refLabel: `${prevDate} / ${selectedDate} 两日账本对比`,
+        sourceLabel: "双日资产变动分解",
+        accountName: desc.accountLabel,
+        recordedTime: formatLocalDateTime(knownAt, timeZone),
+        dataTime: `${prevDate} → ${selectedDate}`,
+        pricingLabel: reasonLabel,
+        fxLabel: comparisonStatus === "fx_unavailable" ? `缺少对比日 ${requestedCurrency} 汇率，按基准美元核对` : displayFxNote,
+        breakdown,
+        accounts: [],
+        note: "逐项变化之和经最大余数法对齐后，与页面展示的前日总额、当日总额之差完全一致。",
+      });
+
+      dailyChangeRows.push({
+        rowId,
+        title: desc.title,
+        accountLabel: desc.accountLabel,
+        reasonCode: change.reason,
+        reasonLabel,
+        detail: desc.detail,
+        deltaDisplay: deltaDispFormatted,
+        deltaDisplayDecimal: String(compDelta),
+        deltaUsd: deltaUsdFormatted,
+        deltaUsdDecimal: String(usdDelta),
+        direction,
+        lineageKey,
+      });
+    }
+
+    if (dailyChangeRows.length === 0 && !isZeroDecimal(displayedTotalDeltaComp)) {
+      const lineageKey = `chg:rounding-adjustment-${prevDate}-${selectedDate}`;
+      const deltaDispFormatted = formatMoney(displayedTotalDeltaComp, comparisonCurrency, true);
+      const deltaUsdFormatted = formatMoney(displayedTotalDeltaUsd, "USD", true);
+      lineageMap.set(lineageKey, {
+        id: lineageKey,
+        title: "显示舍入尾差 · 出处说明",
+        summary: `两日总额按位数四舍五入后产生 ${deltaDispFormatted} 的显示尾差`,
+        refLabel: `${prevDate} / ${selectedDate} 显示层舍入对齐`,
+        sourceLabel: "显示层舍入核对",
+        accountName: "全部账户",
+        recordedTime: formatLocalDateTime(knownAt, timeZone),
+        dataTime: `${prevDate} → ${selectedDate}`,
+        pricingLabel: "最大余数法舍入对齐",
+        fxLabel: displayFxNote,
+        breakdown: [
+          { label: "前日显示总额", value: prevTotalDisplay },
+          { label: "当日显示总额", value: currCompTotalDisplay },
+          { label: "显示净变化", value: deltaDispFormatted },
+        ],
+        accounts: [],
+        note: "因展示位数限制产生的尾差已单独列示，确保页面四组数字严格闭合。",
+      });
+      const cmp = compareDecimal(displayedTotalDeltaComp, ZERO);
+      dailyChangeRows.push({
+        rowId: "chg-rounding-adjustment",
+        title: "显示舍入尾差调整",
+        accountLabel: "全部账户",
+        reasonCode: "rounding-adjustment",
+        reasonLabel: "显示舍入尾差",
+        detail: "两日展示金额按位数四舍五入产生的尾差",
+        deltaDisplay: deltaDispFormatted,
+        deltaDisplayDecimal: String(displayedTotalDeltaComp),
+        deltaUsd: deltaUsdFormatted,
+        deltaUsdDecimal: String(displayedTotalDeltaUsd),
+        direction: cmp > 0 ? "up" : cmp < 0 ? "down" : "flat",
+        lineageKey,
+      });
+    }
+
+    // Independently sum displayed row decimals — never copy displayedTotalDeltaComp into sumDisplay!
+    const independentSumComp = mustRound(sumDecimals(dailyChangeRows.map((r) => mustDec(r.deltaDisplayDecimal))), compScale);
+    const independentSumUsd = mustRound(sumDecimals(dailyChangeRows.map((r) => mustDec(r.deltaUsdDecimal))), 2);
+
+    sumDisplay = formatMoney(independentSumComp, comparisonCurrency, true);
+    sumDisplayDecimal = String(independentSumComp);
+    sumUsdDecimal = String(independentSumUsd);
+
+    const compClosed = compareDecimal(independentSumComp, displayedTotalDeltaComp) === 0;
+    usdSumMatchesTotal = compareDecimal(independentSumUsd, displayedTotalDeltaUsd) === 0;
+    sumMatchesTotal = comparisonStatus === "ok" && compClosed;
+
+    if (comparisonStatus === "fx_unavailable") {
+      verificationBadge = compClosed ? `按基准美元核对通过（缺少对比日 ${requestedCurrency} 汇率）` : "基准美元核对待复核";
+      roundingNote = `因缺少对比日 ${requestedCurrency} 汇率，已改按基准美元独立核对前日总额、当日总额与逐项变化之和。`;
+    } else if (sumMatchesTotal) {
+      verificationBadge = "核对通过：前日总额 + 逐项变化 = 当日总额";
+      roundingNote = "已采用最大余数法对齐显示位数，页面展示的前日总额、当日总额、净变化与逐项合计零尾差闭合。";
+    } else {
+      verificationBadge = "核对存在差异，请检查数据缺口";
+      roundingNote = "请结合上方数据缺口提示核对两日记录。";
+    }
+
+    summaryChangeDisplay = totalDeltaDisplay;
+    summaryChangeDecimal = totalDeltaDisplayDecimal;
+    summaryChangeUsd = formatMoney(displayedTotalDeltaUsd, "USD", true);
+    summaryChangePct = formatSignedPercent(displayedTotalDeltaComp, displayedPrevComp);
+    const cmpTotal = compareDecimal(displayedTotalDeltaComp, ZERO);
+    summaryChangeDirection = cmpTotal > 0 ? "up" : cmpTotal < 0 ? "down" : "flat";
+
+    dailyChangeRows.sort((a, b) => {
+      const absA = absDecimal(mustDec(a.deltaDisplayDecimal));
+      const absB = absDecimal(mustDec(b.deltaDisplayDecimal));
+      const cmp = compareDecimal(absB, absA);
+      if (cmp !== 0) return cmp;
+      return a.title.localeCompare(b.title);
+    });
+  }
+
+  const accountViews: PortfolioAccountStatusView[] = currView.accounts.map((acc) => {
+    const accMeta = meta.accounts.get(acc.accountId);
+    const accLabel = accMeta?.label ?? acc.label;
+    const accLines = currView.positions.filter((l) => l.accountId === acc.accountId);
+    const hasUnpriced = accLines.some((l) => l.usd === null);
+    const allUnpriced = accLines.length > 0 && accLines.every((l) => l.usd === null);
+    const accDisp = allUnpriced
+      ? "暂无估值（未计入总额）"
+      : effectiveCurrency === "USD" || acc.display === null
+        ? formatMoney(acc.usd, "USD")
+        : formatMoney(acc.display.amount, effectiveCurrency);
+
+    const statusMap: Readonly<Record<string, { kind: PortfolioAccountStatusView["statusKind"]; label: string }>> = {
+      ok: { kind: "ok", label: "正常" },
+      partial: { kind: "partial", label: "部分同步" },
+      "carried-forward": { kind: "carried-forward", label: "沿用历史" },
+      "failed-no-history": { kind: "failed", label: "同步失败" },
+      "never-captured": { kind: "never", label: "尚未同步" },
+    };
+    const st = statusMap[acc.status] ?? { kind: "ok", label: "正常" };
+
+    return {
+      accountId: acc.accountId,
+      label: accLabel,
+      sourceKindLabel: accountKindLabel(accMeta),
+      statusKind: st.kind,
+      statusLabel: st.label,
+      positionCount: acc.positionCount,
+      totalDisplay: accDisp,
+      hasUnpricedPositions: hasUnpriced,
+      lastUpdated: formatLocalDateTime(acc.captureAsOf, timeZone),
+    };
+  });
+
+  const gaps = currView.gaps.map((g) => translateGap(g, meta.accountLabels, meta.instrumentNames, timeZone));
+  const incomplete = currView.incomplete || gaps.some((g) => g.severity === "error");
+  const completenessLabel = incomplete
+    ? "数据不完整（含缺价或待同步项）"
+    : gaps.length > 0
+      ? "已就绪（含偏旧数据提醒）"
+      : "当日数据完整";
+
+  return {
+    lineageMap,
+    result: {
+      ledgerMode,
+      isEmpty: false,
+      selectedDate,
+      prevDate: prevDate && prevDate < selectedDate ? prevDate : null,
+      availableDates,
+      displayCurrency: effectiveCurrency,
+      supportedCurrencies: SUPPORTED_CURRENCIES,
+      groupBy,
+      timeZone,
+      summary: {
+        totalDisplay: formatMoney(displayedCurrTotal, effectiveCurrency),
+        totalDisplayDecimal: String(displayedCurrTotal),
+        totalUsd: formatMoney(displayedCurrUsd, "USD"),
+        totalUsdDecimal: String(displayedCurrUsd),
+        dailyChangeDisplay: summaryChangeDisplay,
+        dailyChangeDisplayDecimal: summaryChangeDecimal,
+        dailyChangeCurrency: summaryChangeCurrency,
+        dailyChangeCurrencyNote: summaryChangeCurrencyNote,
+        dailyChangeUsd: summaryChangeUsd,
+        dailyChangePct: summaryChangePct,
+        dailyChangeDirection: summaryChangeDirection,
+        incomplete,
+        completenessLabel,
+        accountCount: currView.accounts.length,
+        holdingCount: currView.holdings.length,
+        unpricedPositionCount: totalUnpricedPositions,
+        displayFxNote,
+      },
+      gaps,
+      groups,
+      dailyChanges: {
+        comparisonStatus,
+        comparisonCurrency,
+        comparisonWarning,
+        prevDate: prevDate && prevDate < selectedDate ? prevDate : null,
+        currDate: selectedDate,
+        prevTotalDisplay,
+        prevTotalDecimal,
+        currTotalDisplay: currCompTotalDisplay,
+        currTotalDecimal: currCompTotalDecimal,
+        rows: dailyChangeRows,
+        sumDisplay,
+        sumDisplayDecimal,
+        totalDeltaDisplay,
+        totalDeltaDisplayDecimal,
+        sumMatchesTotal,
+        usdSumMatchesTotal,
+        sumUsdDecimal,
+        totalDeltaUsdDecimal,
+        verificationBadge,
+        roundingNote,
+      },
+      accounts: accountViews,
+    },
+  };
+}
+
+function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, timeZone: string): SyncHistoryResult {
+  const isDemo = ledgerMode === "demo";
+  const accountMap = new Map<number, AccountMeta>();
+  for (const row of db
+    .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId FROM account")
+    .all() as AccountMeta[]) {
+    accountMap.set(row.id, row);
+  }
+
+  const runRows = db
+    .prepare("SELECT id, trigger_kind, slot, state, started_at, ended_at, error_json FROM run ORDER BY id DESC LIMIT 20")
+    .all() as Array<{
+    id: number;
+    trigger_kind: string;
+    slot: string | null;
+    state: string;
+    started_at: string;
+    ended_at: string | null;
+    error_json: string | null;
+  }>;
+
+  const captureStmt = db.prepare(
+    "SELECT id, account_id, status, line_count, recorded_at, error_json FROM capture WHERE run_id = ? ORDER BY id ASC",
+  );
+
+  const runs: SyncRunView[] = runRows.map((run) => {
+    const capRows = captureStmt.all(run.id) as Array<{
+      id: number;
+      account_id: number;
+      status: string;
+      line_count: number;
+      recorded_at: string;
+      error_json: string | null;
+    }>;
+
+    let succeededCount = 0;
+    let partialCount = 0;
+    let failedCount = 0;
+    const sources: SyncSourceItemView[] = capRows.map((cap) => {
+      let status: SyncSourceItemView["status"] = "ok";
+      let statusLabel = "成功";
+      if (cap.status === "partial") {
+        status = "partial";
+        statusLabel = "部分成功";
+        partialCount += 1;
+      } else if (cap.status === "failed") {
+        status = "failed";
+        statusLabel = "失败";
+        failedCount += 1;
+      } else {
+        succeededCount += 1;
+      }
+      let reason: string | null = null;
+      if (cap.error_json) {
+        try {
+          const parsed = JSON.parse(cap.error_json) as { message?: string };
+          if (typeof parsed.message === "string" && parsed.message.length > 0) reason = parsed.message;
+        } catch {
+          reason = "数据源返回异常";
+        }
+      }
+      const acc = accountMap.get(cap.account_id);
+      return {
+        id: `run-${run.id}-cap-${cap.id}`,
+        sourceName: acc?.label ?? `账户 #${cap.account_id}`,
+        kindLabel: connectorLabel(acc?.connectorId ?? null),
+        status,
+        statusLabel,
+        itemSummary: status === "failed" ? "本次未获取到新仓位" : `已记录 ${cap.line_count} 笔持仓`,
+        recordedTime: formatLocalDateTime(cap.recorded_at, timeZone),
+        reason,
+        suggestion:
+          status === "failed"
+            ? "请检查该账户的连接状态或授权是否过期，然后重试。"
+            : status === "partial"
+              ? "缺失的仓位已自动沿用上次记录，建议稍后再次同步。"
+              : null,
+      };
+    });
+
+    let status: SyncRunView["status"];
+    if (run.state === "running") {
+      status = "running";
+    } else if (run.state === "succeeded") {
+      status = failedCount > 0 || partialCount > 0 ? "partial" : "ok";
+    } else {
+      status = "failed";
+    }
+
+    const statusLabelMap: Readonly<Record<SyncRunView["status"], string>> = {
+      waiting: "等待中",
+      running: isDemo ? "演示同步中" : "同步中",
+      ok: isDemo ? "演示同步完成" : "已完成",
+      partial: isDemo ? "演示部分完成" : "部分完成",
+      failed: "未完成",
+    };
+    const triggerLabelMap: Readonly<Record<string, string>> = {
+      manual: isDemo ? "手动触发（演示）" : "手动同步",
+      scheduled: isDemo ? "每日计划（演示）" : "每日定时同步",
+      "catch-up": isDemo ? "补录同步（演示）" : "补跑同步",
+    };
+
+    let runErrorMsg: string | null = null;
+    if (run.error_json) {
+      try {
+        const parsed = JSON.parse(run.error_json) as { message?: string };
+        if (typeof parsed.message === "string" && parsed.message.length > 0) runErrorMsg = parsed.message;
+      } catch {
+        runErrorMsg = null;
+      }
+    }
+
+    const summary =
+      runErrorMsg !== null
+        ? runErrorMsg
+        : status === "running"
+          ? isDemo
+            ? "正在执行演示同步..."
+            : "正在同步各账户最新持仓与行情..."
+          : `成功 ${succeededCount} 项${partialCount > 0 ? `，部分成功 ${partialCount} 项` : ""}${failedCount > 0 ? `，失败 ${failedCount} 项` : ""}`;
+
+    return {
+      runId: run.id,
+      isDemo,
+      triggerLabel: triggerLabelMap[run.trigger_kind] ?? "同步任务",
+      slotLabel: run.slot ?? "即时记录",
+      status,
+      statusLabel: statusLabelMap[status],
+      startedTime: formatLocalDateTime(run.started_at, timeZone),
+      endedTime: run.ended_at ? formatLocalDateTime(run.ended_at, timeZone) : null,
+      summary,
+      succeededCount,
+      partialCount,
+      failedCount,
+      sources,
+    };
+  });
+
+  const activeRun = runs.find((r) => r.status === "running") ?? null;
+  const lastCompleted = runs.find((r) => r.status !== "running") ?? null;
+  const lastCompletedSummary = lastCompleted
+    ? `${lastCompleted.startedTime} · ${lastCompleted.statusLabel}（${lastCompleted.summary}）`
+    : ledgerMode === "live"
+      ? "尚未连接真实数据源，暂无同步记录。"
+      : "暂无演示同步记录。";
+
+  return {
+    ledgerMode,
+    isSyncing: activeRun !== null,
+    activeRunId: activeRun?.runId ?? null,
+    lastCompletedSummary,
+    runs,
+  };
+}
+
+function buildSettingsInternal(db: DatabaseSync, ledgerMode: LedgerMode, timeZone: string, now: Instant): SettingsResult {
+  const rec = recommendSnapshotSchedule(db, timeZone, undefined, now);
+  const displayCurrency = readDisplayCurrency(db);
+  const dailySnapshotTime = readDailySnapshotTime(db, rec.recommendedTime);
+
+  return {
+    ledgerMode,
+    displayCurrency,
+    dailySnapshotTime,
+    recommendedSnapshotTime: rec.recommendedTime,
+    recommendationReason: rec.reason,
+    detectedMarketsLabel: rec.detectedMarketsLabel,
+    scheduleNotice: "您设置的每日快照时间已保存；后台定时自动同步与桌面提醒将在后续接入真实数据源版本一并开启。",
+    backupTitle: "本地账本安全保护",
+    backupNotice:
+      "所有资产数据仅保存在您的这台电脑上，账本升级前会自动创建本地安全副本；按月自动备份与保留清理功能将在后续版本开放。",
+    purgeNotice: "未来移除任意账户时，可彻底清除该账户相关的全部本地记录，不留残留。",
+    supportedCurrencies: SUPPORTED_CURRENCIES,
+  };
+}
+
+/** Reconciles leftover state='running' runs from an unclean prior shutdown so sync UI never stays wedged. */
+export function reconcileStaleRunningRuns(db: DatabaseSync, now: Instant = nowInstant()): number {
+  const repo = createLedgerRepository(db);
+  const staleRuns = db.prepare("SELECT id FROM run WHERE state = 'running'").all() as Array<{ id: number }>;
+  for (const row of staleRuns) {
+    repo.finishRun({
+      id: row.id,
+      state: "failed",
+      endedAt: now,
+      error: { code: "internal-error", message: "上次同步因应用退出而中断" },
+    });
+  }
+  return staleRuns.length;
+}
+
+/** Seeds the isolated demo ledger ONLY (`demo-ledger.db`). Caller must pass a migrated writer DB. Never called on real `chaosland.db`! */
+export function ensureDemoLedgerSeeded(db: DatabaseSync): void {
+  if (getSetting(db, DEMO_SEED_MARKER_KEY) === DEMO_SEED_VERSION) return;
+  const accountCount = Number((db.prepare("SELECT COUNT(*) AS c FROM account").get() as { c: number } | undefined)?.c ?? 0);
+  if (accountCount > 0) return;
+
+  const repo = createLedgerRepository(db);
+
+  // Use 12:00:00.000Z each day so local calendar dates are identical across UTC-11 through UTC+11.
+  const d1 = mustInstant("2026-06-15T12:00:00.000Z");
+  const d2 = mustInstant("2026-06-16T12:00:00.000Z");
+  const d3 = mustInstant("2026-06-17T12:00:00.000Z");
+  const d4 = mustInstant("2026-06-18T12:00:00.000Z");
+
+  const usBroker = repo.insertAccount({
+    source: { kind: "connector", connectorId: DEMO_CONNECTOR_BROKER, externalKey: "demo-us-01" },
+    label: "演示美股账户（嘉信模拟）",
+    institution: "演示美股券商",
+    maskedNumber: "****1024",
+    createdAt: d1,
+  });
+  const hkBroker = repo.insertAccount({
+    source: { kind: "connector", connectorId: DEMO_CONNECTOR_BROKER, externalKey: "demo-hk-01" },
+    label: "演示港股账户（富途模拟）",
+    institution: "演示港股券商",
+    maskedNumber: "****8801",
+    createdAt: d1,
+  });
+  const cryptoEx = repo.insertAccount({
+    source: { kind: "connector", connectorId: DEMO_CONNECTOR_EXCHANGE, externalKey: "demo-crypto-01" },
+    label: "演示数字资产（OKX 模拟）",
+    institution: "演示数字资产平台",
+    maskedNumber: "****4096",
+    createdAt: d1,
+  });
+  const cnBroker = repo.insertAccount({
+    source: { kind: "connector", connectorId: DEMO_CONNECTOR_BROKER, externalKey: "demo-cn-01" },
+    label: "演示 A 股账户（华泰模拟）",
+    institution: "演示 A 股券商",
+    maskedNumber: "****3088",
+    createdAt: d1,
+  });
+
+  const aapl = repo.insertInstrument(
+    { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: mustCcy("USD"), name: "苹果公司" },
+    d1,
+  );
+  const msft = repo.insertInstrument(
+    { class: "equity", symbol: "MSFT", venue: "NASDAQ", market: "US", currency: mustCcy("USD"), name: "微软" },
+    d1,
+  );
+  const tencent = repo.insertInstrument(
+    { class: "equity", symbol: "0700.HK", venue: "HKEX", market: "HK", currency: mustCcy("HKD"), name: "腾讯控股" },
+    d1,
+  );
+  const moutai = repo.insertInstrument(
+    { class: "equity", symbol: "600519.SH", venue: "SSE", market: "CN", currency: mustCcy("CNY"), name: "贵州茅台" },
+    d1,
+  );
+  const btc = repo.insertInstrument(
+    { class: "crypto", symbol: "BTC", venue: "SPOT", market: "CRYPTO", currency: mustCcy("USD"), name: "比特币" },
+    d1,
+  );
+  const usdCash = repo.insertInstrument(
+    { class: "cash", symbol: "USD", market: "US", currency: mustCcy("USD"), name: "美元现金" },
+    d1,
+  );
+
+  // Cash instruments for FX conversion (USD per 1 unit of currency)
+  const cnyCash = repo.insertInstrument(
+    { class: "cash", symbol: "CNY", market: "CN", currency: mustCcy("CNY"), name: "人民币" },
+    d1,
+  );
+  const hkdCash = repo.insertInstrument(
+    { class: "cash", symbol: "HKD", market: "HK", currency: mustCcy("HKD"), name: "港币" },
+    d1,
+  );
+  const eurCash = repo.insertInstrument(
+    { class: "cash", symbol: "EUR", market: "OTHER", currency: mustCcy("EUR"), name: "欧元" },
+    d1,
+  );
+  const jpyCash = repo.insertInstrument(
+    { class: "cash", symbol: "JPY", market: "OTHER", currency: mustCcy("JPY"), name: "日元" },
+    d1,
+  );
+
+  const bindAlias = (connectorId: number, rawKey: string, rawName: string, instrumentId: number) => {
+    const alias = repo.insertAlias({
+      scope: { kind: "connector", ref: String(connectorId) },
+      rawKey,
+      rawName: asUntrusted(rawName),
+    });
+    repo.insertAliasBinding({
+      aliasId: alias.id,
+      recordedAt: d1,
+      instrumentId,
+      by: { kind: "connector", connectorId },
+    });
+    return alias.id;
+  };
+
+  const aliasAapl = bindAlias(DEMO_CONNECTOR_BROKER, "AAPL", "Apple Inc.", aapl.id);
+  const aliasMsft = bindAlias(DEMO_CONNECTOR_BROKER, "MSFT", "Microsoft Corp.", msft.id);
+  const aliasTencent = bindAlias(DEMO_CONNECTOR_BROKER, "0700.HK", "Tencent Holdings", tencent.id);
+  const aliasMoutai = bindAlias(DEMO_CONNECTOR_BROKER, "600519.SH", "Kweichow Moutai", moutai.id);
+  const aliasUsd = bindAlias(DEMO_CONNECTOR_BROKER, "USD", "US Dollar Cash", usdCash.id);
+  const aliasBtc = bindAlias(DEMO_CONNECTOR_EXCHANGE, "BTC", "Bitcoin", btc.id);
+
+  // 2:1 split on AAPL effective 2026-06-17
+  repo.insertCorporateAction({
+    instrumentId: aapl.id,
+    effectiveDate: "2026-06-17",
+    recordedAt: d3,
+    kind: "split",
+    ratioNum: mustDec("2"),
+    ratioDen: mustDec("1"),
+    connectorId: DEMO_CONNECTOR_MARKET,
+    note: "演示 2:1 拆股",
+  });
+
+  // FX rates as USD per 1 unit of foreign currency
+  const fxSchedule: Array<{ at: Instant; cnyUsd: string; hkdUsd: string; eurUsd: string; jpyUsd: string }> = [
+    { at: d1, cnyUsd: "0.138696", hkdUsd: "0.128041", eurUsd: "1.0846", jpyUsd: "0.006402" },
+    { at: d2, cnyUsd: "0.138217", hkdUsd: "0.127959", eurUsd: "1.0822", jpyUsd: "0.006378" },
+    { at: d3, cnyUsd: "0.137969", hkdUsd: "0.128074", eurUsd: "1.0858", jpyUsd: "0.006365" },
+    { at: d4, cnyUsd: "0.137703", hkdUsd: "0.128123", eurUsd: "1.0875", jpyUsd: "0.006353" },
+  ];
+
+  for (const fx of fxSchedule) {
+    repo.insertPricePoint({
+      instrumentId: cnyCash.id,
+      asOf: fx.at,
+      recordedAt: fx.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(fx.cnyUsd), currency: mustCcy("USD") },
+    });
+    repo.insertPricePoint({
+      instrumentId: hkdCash.id,
+      asOf: fx.at,
+      recordedAt: fx.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(fx.hkdUsd), currency: mustCcy("USD") },
+    });
+    repo.insertPricePoint({
+      instrumentId: eurCash.id,
+      asOf: fx.at,
+      recordedAt: fx.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(fx.eurUsd), currency: mustCcy("USD") },
+    });
+    repo.insertPricePoint({
+      instrumentId: jpyCash.id,
+      asOf: fx.at,
+      recordedAt: fx.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(fx.jpyUsd), currency: mustCcy("USD") },
+    });
+  }
+
+  const priceSchedule: Array<{ at: Instant; aapl: string; msft: string; tencent: string; moutai: string; btc: string }> = [
+    { at: d1, aapl: "200", msft: "430", tencent: "382", moutai: "1520", btc: "66200" },
+    { at: d2, aapl: "204", msft: "436.5", tencent: "388.5", moutai: "1536", btc: "67400" },
+    { at: d3, aapl: "104.5", msft: "441.2", tencent: "392", moutai: "1548", btc: "68150" },
+    { at: d4, aapl: "106.8", msft: "445.6", tencent: "397.4", moutai: "1560", btc: "69300" },
+  ];
+
+  for (const p of priceSchedule) {
+    repo.insertPricePoint({
+      instrumentId: aapl.id,
+      asOf: p.at,
+      recordedAt: p.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(p.aapl), currency: mustCcy("USD") },
+    });
+    repo.insertPricePoint({
+      instrumentId: msft.id,
+      asOf: p.at,
+      recordedAt: p.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(p.msft), currency: mustCcy("USD") },
+    });
+    repo.insertPricePoint({
+      instrumentId: tencent.id,
+      asOf: p.at,
+      recordedAt: p.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(p.tencent), currency: mustCcy("HKD") },
+    });
+    repo.insertPricePoint({
+      instrumentId: moutai.id,
+      asOf: p.at,
+      recordedAt: p.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(p.moutai), currency: mustCcy("CNY") },
+    });
+    repo.insertPricePoint({
+      instrumentId: btc.id,
+      asOf: p.at,
+      recordedAt: p.at,
+      connectorId: DEMO_CONNECTOR_MARKET,
+      price: { amount: mustDec(p.btc), currency: mustCcy("USD") },
+    });
+  }
+
+  const days = [
+    {
+      slot: "2026-06-15",
+      at: d1,
+      aaplUs: "50",
+      aaplHk: "10",
+      msftQty: "20",
+      tencentQty: "200",
+      moutaiQty: "100",
+      btcQty: "0.45",
+      cashUsd: "8500",
+      cnFailed: false,
+    },
+    {
+      slot: "2026-06-16",
+      at: d2,
+      aaplUs: "50",
+      aaplHk: "10",
+      msftQty: "20",
+      tencentQty: "200",
+      moutaiQty: "100",
+      btcQty: "0.45",
+      cashUsd: "8500",
+      cnFailed: false,
+    },
+    {
+      slot: "2026-06-17",
+      at: d3,
+      aaplUs: "100",
+      aaplHk: "20",
+      msftQty: "22",
+      tencentQty: "200",
+      moutaiQty: "100",
+      btcQty: "0.48",
+      cashUsd: "6400",
+      cnFailed: false,
+    },
+    {
+      slot: "2026-06-18",
+      at: d4,
+      aaplUs: "100",
+      aaplHk: "20",
+      msftQty: "22",
+      tencentQty: "200",
+      moutaiQty: "100",
+      btcQty: "0.5",
+      cashUsd: "5014",
+      cnFailed: true,
+    },
+  ];
+
+  for (const day of days) {
+    const run = repo.insertRun({
+      scheduleId: "demo-daily",
+      slot: day.slot,
+      triggerKind: "scheduled",
+      state: "running",
+      startedAt: day.at,
+    });
+
+    repo.insertCapture({
+      accountId: usBroker.id,
+      asOf: day.at,
+      sourceAsOf: day.at,
+      recordedAt: day.at,
+      slot: day.slot,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: aliasAapl, bucket: "main", qty: mustDec(day.aaplUs) },
+          { aliasId: aliasMsft, bucket: "main", qty: mustDec(day.msftQty) },
+          { aliasId: aliasUsd, bucket: "cash", qty: mustDec(day.cashUsd) },
+        ],
+      },
+    });
+
+    repo.insertCapture({
+      accountId: hkBroker.id,
+      asOf: day.at,
+      sourceAsOf: day.at,
+      recordedAt: day.at,
+      slot: day.slot,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: aliasTencent, bucket: "main", qty: mustDec(day.tencentQty) },
+          { aliasId: aliasAapl, bucket: "us-margin", qty: mustDec(day.aaplHk) },
+        ],
+      },
+    });
+
+    repo.insertCapture({
+      accountId: cryptoEx.id,
+      asOf: day.at,
+      sourceAsOf: day.at,
+      recordedAt: day.at,
+      slot: day.slot,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [{ aliasId: aliasBtc, bucket: "spot", qty: mustDec(day.btcQty) }],
+      },
+    });
+
+    repo.insertCapture({
+      accountId: cnBroker.id,
+      asOf: day.at,
+      sourceAsOf: day.at,
+      recordedAt: day.at,
+      slot: day.slot,
+      origin: { kind: "run", runId: run.id },
+      outcome: day.cnFailed
+        ? { status: "failed", error: { code: "timeout", message: "演示券商连接超时，已沿用上一交易日记录" } }
+        : {
+            status: "ok",
+            lines: [{ aliasId: aliasMoutai, bucket: "main", qty: mustDec(day.moutaiQty) }],
+          },
+    });
+
+    repo.finishRun({ id: run.id, state: "succeeded", endedAt: day.at });
+  }
+
+  setSettingRaw(db, SETTING_DISPLAY_CURRENCY, "USD");
+  setSettingRaw(db, SETTING_SNAPSHOT_TIME, "21:00");
+  setSettingRaw(db, DEMO_SEED_MARKER_KEY, DEMO_SEED_VERSION);
+}
+
+function executeDefaultDemoSync(db: DatabaseSync, now: Instant): SyncExecutionOutcome {
+  const repo = createLedgerRepository(db);
+  const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: now });
+  const accounts = db.prepare("SELECT id FROM account ORDER BY id ASC").all() as Array<{ id: number }>;
+  let succeededCount = 0;
+
+  for (const acc of accounts) {
+    const latestCap = db
+      .prepare("SELECT id FROM capture WHERE account_id = ? AND status IN ('ok', 'partial') ORDER BY as_of DESC, id DESC LIMIT 1")
+      .get(acc.id) as { id: number } | undefined;
+
+    const lines = latestCap
+      ? (db
+          .prepare(
+            "SELECT alias_id, bucket, qty, rep_value_amount, rep_value_ccy FROM position_line WHERE capture_id = ? ORDER BY line_no ASC",
+          )
+          .all(latestCap.id) as Array<{
+          alias_id: number;
+          bucket: string;
+          qty: string;
+          rep_value_amount: string | null;
+          rep_value_ccy: string | null;
+        }>)
+      : [];
+
+    repo.insertCapture({
+      accountId: acc.id,
+      asOf: now,
+      sourceAsOf: now,
+      recordedAt: now,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: lines.map((l) => ({
+          aliasId: l.alias_id,
+          bucket: l.bucket,
+          qty: mustDec(l.qty),
+          ...(l.rep_value_amount !== null && l.rep_value_ccy !== null
+            ? { reportedValue: { amount: mustDec(l.rep_value_amount), currency: mustCcy(l.rep_value_ccy) } }
+            : {}),
+        })),
+      },
+    });
+    succeededCount += 1;
+  }
+
+  const endedAt = instantFromDate(new Date(Date.parse(now) + 1000));
+  repo.finishRun({ id: run.id, state: "succeeded", endedAt });
+
+  return {
+    runId: run.id,
+    state: "ok",
+    succeededCount,
+    failedCount: 0,
+    startedAt: now,
+    endedAt,
+    summary: `已完成演示同步（模拟数据），共更新 ${succeededCount} 个演示账户。`,
+  };
+}
+
+/** Pure read-only query service (runs inside dedicated `chaosland-reader` utilityProcess). */
+export function createPortfolioReaderService(
+  readerDb: DatabaseSync,
+  options: PortfolioReaderOptions = {},
+): PortfolioReaderService {
+  const ledgerMode: LedgerMode = options.ledgerMode ?? "live";
+  const defaultTz = options.defaultTimeZone ?? defaultSystemTimeZone();
+  const getNow = options.now ?? nowInstant;
+
+  return {
+    getPortfolioOverview(rawParams?: unknown): PortfolioOverviewResult {
+      const params = validatePortfolioOverviewParams(rawParams);
+      return buildOverviewInternal(readerDb, ledgerMode, params, defaultTz, getNow()).result;
+    },
+
+    getPortfolioLineage(rawParams: unknown): LineageDetail {
+      const params: PortfolioLineageParams = validatePortfolioLineageParams(rawParams);
+      const built = buildOverviewInternal(readerDb, ledgerMode, params, defaultTz, getNow());
+      const detail = built.lineageMap.get(params.lineageKey);
+      if (!detail) {
+        throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+      }
+      return detail;
+    },
+
+    getSyncHistory(): SyncHistoryResult {
+      return buildSyncHistoryInternal(readerDb, ledgerMode, defaultTz);
+    },
+
+    getSettings(timeZone?: string): SettingsResult {
+      return buildSettingsInternal(readerDb, ledgerMode, timeZone ?? defaultTz, getNow());
+    },
+  };
+}
+
+/** Sole writer service (runs inside `chaosland-host` utilityProcess). */
+export function createPortfolioWriterService(
+  writerDb: DatabaseSync,
+  options: PortfolioWriterOptions = {},
+): PortfolioWriterService {
+  const ledgerMode: LedgerMode = options.ledgerMode ?? "live";
+  const defaultTz = options.defaultTimeZone ?? defaultSystemTimeZone();
+  const getNow = options.now ?? nowInstant;
+  const syncExecutor = options.syncExecutor;
+
+  // Important #6: Settle leftover state='running' runs on startup.
+  reconcileStaleRunningRuns(writerDb, getNow());
+
+  let activeSync: Promise<SyncTriggerResult> | null = null;
+  let activeRunId: number | null = null;
+
+  return {
+    updateSettings(rawParams: unknown, timeZone?: string): SettingsResult {
+      // Important #3: Strictly validate ALL fields first, then commit atomically in one transaction.
+      const params: SettingsUpdateParams = validateSettingsUpdateParams(rawParams);
+      const validatedCurrency = params.displayCurrency !== undefined ? parseStrictCurrency(params.displayCurrency) : undefined;
+      const validatedTime =
+        params.dailySnapshotTime !== undefined ? parseStrictSnapshotTime(params.dailySnapshotTime) : undefined;
+
+      writerDb.exec("BEGIN IMMEDIATE");
+      try {
+        if (validatedCurrency !== undefined) {
+          setSettingRaw(writerDb, SETTING_DISPLAY_CURRENCY, validatedCurrency);
+        }
+        if (validatedTime !== undefined) {
+          setSettingRaw(writerDb, SETTING_SNAPSHOT_TIME, validatedTime);
+        }
+        writerDb.exec("COMMIT");
+      } catch (error) {
+        writerDb.exec("ROLLBACK");
+        throw error;
+      }
+
+      return buildSettingsInternal(writerDb, ledgerMode, timeZone ?? defaultTz, getNow());
+    },
+
+    async triggerSync(): Promise<SyncTriggerResult> {
+      // Blocker 1: In live mode with no real connectors configured, NEVER fabricate fake snapshots or runs!
+      if (ledgerMode === "live" && !syncExecutor) {
+        const ts = formatLocalDateTime(getNow(), defaultTz);
+        return {
+          ledgerMode: "live",
+          isDemo: false,
+          reused: false,
+          runId: null,
+          status: "unconfigured",
+          statusLabel: "尚未接入数据源",
+          summary: "正式账本尚未连接真实券商或行情数据源，未写入模拟同步记录。您可先体验演示账本，或在接入真实账户后再同步。",
+          succeededCount: 0,
+          failedCount: 0,
+          startedTime: ts,
+          endedTime: ts,
+        };
+      }
+
+      if (activeSync !== null) {
+        const result = await activeSync;
+        return { ...result, reused: true };
+      }
+
+      const started = getNow();
+      const executor: SyncExecutor = syncExecutor ?? executeDefaultDemoSync;
+      const promise = (async (): Promise<SyncTriggerResult> => {
+        try {
+          const outcome = await executor(writerDb, started);
+          activeRunId = outcome.runId;
+          const isDemo = ledgerMode === "demo";
+          return {
+            ledgerMode,
+            isDemo,
+            reused: false,
+            runId: outcome.runId,
+            status: outcome.state,
+            statusLabel:
+              outcome.state === "ok"
+                ? isDemo
+                  ? "演示同步完成"
+                  : "同步完成"
+                : outcome.state === "partial"
+                  ? isDemo
+                    ? "演示部分完成"
+                    : "部分完成"
+                  : "同步失败",
+            summary: outcome.summary,
+            succeededCount: outcome.succeededCount,
+            failedCount: outcome.failedCount,
+            startedTime: formatLocalDateTime(outcome.startedAt, defaultTz),
+            endedTime: formatLocalDateTime(outcome.endedAt, defaultTz),
+          };
+        } finally {
+          activeSync = null;
+          activeRunId = null;
+        }
+      })();
+
+      activeSync = promise;
+      return promise;
+    },
+
+    getActiveRunId(): number | null {
+      return activeRunId;
+    },
+  };
+}
+
+/** Scans user-facing text for forbidden developer/infrastructure terms. */
+export function findForbiddenTechnicalTerms(text: string): string[] {
+  const hits: string[] = [];
+  for (const term of FORBIDDEN_UI_TERMS) {
+    const isAscii = /^[\x20-\x7e]+$/.test(term);
+    if (isAscii) {
+      const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, "i");
+      if (re.test(text)) hits.push(term);
+    } else if (text.includes(term)) {
+      hits.push(term);
+    }
+  }
+  return hits;
+}

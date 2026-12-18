@@ -36,11 +36,36 @@
         </div>
       </header>
 
+      <section id="demo-mode-banner" class="demo-banner" aria-label="演示模式提示" hidden>
+        <div class="demo-banner-text">
+          <span class="demo-pill">演示模式（模拟数据）</span>
+          <span>当前正在浏览独立的演示账本，所有操作与您的正式账本完全隔离。</span>
+        </div>
+        <button type="button" id="exit-demo-btn" class="secondary-btn">返回正式账本</button>
+      </section>
+
+      <div id="error-banner" class="error-banner" role="alert" aria-live="assertive" hidden>
+        <span id="error-banner-text"></span>
+        <button type="button" id="error-banner-close" class="icon-btn" aria-label="关闭错误提示">知道了</button>
+      </div>
+
       <div id="global-toast" class="global-toast" role="status" aria-live="polite" hidden></div>
 
       <main class="main-content">
         <!-- 页面 1：持仓与变化 -->
         <section id="page-portfolio" class="page-panel is-active" data-page="portfolio">
+          <section id="empty-live-state" class="card empty-onboarding" aria-label="空账本引导" hidden>
+            <h2 class="onboarding-title">尚未连接任何账户</h2>
+            <p class="onboarding-desc">
+              您的正式账本只保存在这台电脑本地，目前还没有添加券商、交易平台或手动记账账户。
+              后续版本将开放接入真实账户与补录历史持仓；现在您可以先体验独立的演示账本，不会向正式账本写入任何模拟数据。
+            </p>
+            <div class="onboarding-actions">
+              <button type="button" id="enter-demo-btn" class="primary-btn btn-lg">体验演示账本</button>
+            </div>
+          </section>
+
+          <div id="portfolio-populated">
           <section class="summary-grid" aria-label="资产总览">
             <article class="card summary-card summary-card-primary">
               <div class="card-label">总资产</div>
@@ -80,7 +105,7 @@
             <div class="section-header">
               <div>
                 <h2 class="section-title">合并持仓</h2>
-                <p class="section-desc">点击任意数量或金额，即可查看该数字对应的记录来源与换算明细</p>
+                <p class="section-desc">点击任意数量或金额，即可按需查看该数字对应的逐账户记录来源与换算明细</p>
               </div>
               <fieldset class="segmented-control" aria-label="持仓分组方式">
                 <button type="button" class="seg-btn is-active" data-group-by="instrument" aria-pressed="true">按标的合并</button>
@@ -96,26 +121,37 @@
             <div class="section-header">
               <div>
                 <h2 class="section-title">每日变化</h2>
-                <p id="changes-range" class="section-desc">相对上一交易日的逐项变化</p>
+                <p id="changes-range" class="section-desc">相对上一记录日的逐项变化</p>
               </div>
-              <div id="changes-rounding-note" class="conservation-badge">各项合计 = 总额变化（零尾差）</div>
+              <div id="changes-rounding-note" class="conservation-badge">等待核对</div>
             </div>
+
+            <div id="changes-fx-warning" class="fx-warning-banner" role="status" hidden></div>
 
             <div class="card changes-card">
               <div id="changes-list" class="changes-list"></div>
               <div id="changes-footer" class="changes-footer">
                 <div class="changes-footer-item">
-                  <span class="footer-label">各项显示变化合计</span>
-                  <strong id="changes-sum" class="tabular">—</strong>
+                  <span class="footer-label">前日显示总额</span>
+                  <strong id="changes-prev-total" class="tabular">—</strong>
                 </div>
                 <div class="changes-footer-item">
-                  <span class="footer-label">显示总额变化</span>
+                  <span class="footer-label">当日显示总额</span>
+                  <strong id="changes-curr-total" class="tabular">—</strong>
+                </div>
+                <div class="changes-footer-item">
+                  <span class="footer-label">两日净变化</span>
                   <strong id="changes-total" class="tabular">—</strong>
                 </div>
-                <div id="changes-match-pill" class="match-pill">零尾差核对通过</div>
+                <div class="changes-footer-item">
+                  <span class="footer-label">逐项变化合计</span>
+                  <strong id="changes-sum" class="tabular">—</strong>
+                </div>
+                <div id="changes-match-pill" class="match-pill" data-matched="na">不适用</div>
               </div>
             </div>
           </section>
+          </div>
         </section>
 
         <!-- 页面 2：同步 -->
@@ -124,7 +160,7 @@
             <div>
               <h2 class="section-title">数据同步</h2>
               <p id="sync-last-summary" class="section-desc">正在读取最近同步记录…</p>
-              <p class="hint-text">手动同步会实时写入本机账本并保留完整历史，不会占用每日定时快照位置；单个来源失败不影响其他账户，也绝不计为 0。</p>
+              <p id="sync-mode-hint" class="hint-text">单个来源失败不影响其他账户，也绝不会被误算为 0。</p>
             </div>
             <div class="sync-hero-actions">
               <button type="button" id="sync-trigger-btn" class="primary-btn btn-lg">立即同步</button>
@@ -146,16 +182,16 @@
           <div class="settings-grid">
             <form id="settings-form" class="card settings-card">
               <h2 class="section-title">显示与每日快照</h2>
-              <p class="section-desc">账本内部统一以美元合并，界面按你选择的币种自动换算展示。</p>
+              <p class="section-desc">账本内部统一以美元合并，界面按您选择的币种自动换算展示。</p>
 
               <div class="form-group">
                 <label class="form-label" for="settings-currency">默认显示币种</label>
                 <select id="settings-currency" class="form-control"></select>
-                <p class="form-help">保存后立即持久化到本机账本，并同步更新主界面显示币种。</p>
+                <p class="form-help">保存后立即生效到本机账本，并同步更新主界面显示币种。</p>
               </div>
 
               <div class="form-group">
-                <label class="form-label" for="settings-snapshot-time">每日自动快照时间</label>
+                <label class="form-label" for="settings-snapshot-time">每日快照时间</label>
                 <div class="time-input-row">
                   <input id="settings-snapshot-time" type="time" class="form-control" required />
                   <button type="button" id="settings-use-recommended" class="secondary-btn">采用推荐时间</button>
@@ -166,6 +202,7 @@
                     <span>系统推荐：<strong id="settings-recommended-time" class="tabular">—</strong></span>
                   </div>
                   <p id="settings-recommendation-reason" class="form-help">—</p>
+                  <p id="settings-schedule-notice" class="form-help">—</p>
                 </div>
               </div>
 
@@ -176,10 +213,10 @@
             </form>
 
             <aside class="card settings-card">
-              <h2 id="settings-backup-title" class="section-title">本地备份与时间机器</h2>
+              <h2 id="settings-backup-title" class="section-title">本地账本安全保护</h2>
               <p id="settings-backup-notice" class="body-copy">—</p>
               <div class="notice-divider"></div>
-              <h3 class="sub-heading">清除账户与历史副本说明</h3>
+              <h3 class="sub-heading">清除账户记录说明</h3>
               <p id="settings-purge-notice" class="body-copy">—</p>
             </aside>
           </div>
@@ -219,7 +256,7 @@
             <dd id="lineage-recorded" class="tabular">—</dd>
           </div>
           <div class="meta-row">
-            <dt>数据时间</dt>
+            <dt>实际报价/估值时间</dt>
             <dd id="lineage-data-time" class="tabular">—</dd>
           </div>
           <div class="meta-row">
@@ -231,6 +268,11 @@
             <dd id="lineage-fx" class="tabular">—</dd>
           </div>
         </dl>
+
+        <div id="lineage-accounts-section" class="drawer-section" hidden>
+          <h3 class="drawer-subtitle">逐账户快照与单价出处</h3>
+          <div id="lineage-accounts" class="lineage-accounts-stack"></div>
+        </div>
 
         <div class="drawer-section">
           <h3 class="drawer-subtitle">计算与分解明细</h3>

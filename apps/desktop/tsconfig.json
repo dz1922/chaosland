@@ -3,8 +3,9 @@
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
   "include": ["src"],
   "references": [
+    { "path": "../../packages/kernel" },
     { "path": "../../packages/host" },
-    { "path": "../../packages/host/tsconfig.runtime.json" },
+    { "path": "../../packages/ledger" },
     { "path": "../../packages/mcp" }
   ]
 }

@@ -145,7 +145,7 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: [{ fullName: V15_REQUIRED_TEST, state: "passed" }],
     },
     {
-      relativeModuleId: "packages/host/test/p3-ui-view.test.ts",
+      relativeModuleId: "apps/desktop/test/p3-ui-view.test.ts",
       ok: true,
       tests: [{ fullName: "p3UiView", state: "passed" }],
     },

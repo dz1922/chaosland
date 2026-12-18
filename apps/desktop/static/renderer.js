@@ -1,601 +1,800 @@
+const api = window.chaosland;
+
 const state = {
   activeTab: "portfolio",
+  ledgerMode: "live",
   selectedDate: null,
   displayCurrency: null,
   groupBy: "instrument",
   overview: null,
-  settings: null,
   syncHistory: null,
-  overviewSeq: 0,
-  lineageMap: new Map(),
+  settings: null,
+  toastTimer: null,
 };
 
-const el = {
-  health: document.getElementById("health"),
-  dateSelect: document.getElementById("date-select"),
-  currencySelect: document.getElementById("currency-select"),
-  topSyncBtn: document.getElementById("top-sync-btn"),
-  globalToast: document.getElementById("global-toast"),
-  navTabs: Array.from(document.querySelectorAll(".nav-tab")),
-  pages: Array.from(document.querySelectorAll(".page-panel")),
-  groupBtns: Array.from(document.querySelectorAll(".seg-btn")),
-  summaryTotalDisplay: document.getElementById("summary-total-display"),
-  summaryFxNote: document.getElementById("summary-fx-note"),
-  summaryTotalUsd: document.getElementById("summary-total-usd"),
-  summaryMeta: document.getElementById("summary-meta"),
-  summaryDailyChange: document.getElementById("summary-daily-change"),
-  summaryDailyPct: document.getElementById("summary-daily-pct"),
-  summaryCompleteness: document.getElementById("summary-completeness"),
-  summaryDateCaption: document.getElementById("summary-date-caption"),
-  gapsSection: document.getElementById("gaps-section"),
-  gapsCount: document.getElementById("gaps-count"),
-  gapsList: document.getElementById("gaps-list"),
-  holdingsGroups: document.getElementById("holdings-groups"),
-  changesRange: document.getElementById("changes-range"),
-  changesRoundingNote: document.getElementById("changes-rounding-note"),
-  changesList: document.getElementById("changes-list"),
-  changesSum: document.getElementById("changes-sum"),
-  changesTotal: document.getElementById("changes-total"),
-  changesMatchPill: document.getElementById("changes-match-pill"),
-  syncTriggerBtn: document.getElementById("sync-trigger-btn"),
-  syncLastSummary: document.getElementById("sync-last-summary"),
-  syncFeedback: document.getElementById("sync-feedback"),
-  syncRunsList: document.getElementById("sync-runs-list"),
-  settingsForm: document.getElementById("settings-form"),
-  settingsCurrency: document.getElementById("settings-currency"),
-  settingsSnapshotTime: document.getElementById("settings-snapshot-time"),
-  settingsUseRecommended: document.getElementById("settings-use-recommended"),
-  settingsMarkets: document.getElementById("settings-markets"),
-  settingsRecommendedTime: document.getElementById("settings-recommended-time"),
-  settingsRecommendationReason: document.getElementById("settings-recommendation-reason"),
-  settingsFeedback: document.getElementById("settings-feedback"),
-  settingsBackupTitle: document.getElementById("settings-backup-title"),
-  settingsBackupNotice: document.getElementById("settings-backup-notice"),
-  settingsPurgeNotice: document.getElementById("settings-purge-notice"),
-  lineageBackdrop: document.getElementById("lineage-backdrop"),
-  lineageDrawer: document.getElementById("lineage-drawer"),
-  lineageClose: document.getElementById("lineage-close"),
-  lineageTitle: document.getElementById("lineage-title"),
-  lineageSummary: document.getElementById("lineage-summary"),
-  lineageRef: document.getElementById("lineage-ref"),
-  lineageSource: document.getElementById("lineage-source"),
-  lineageAccount: document.getElementById("lineage-account"),
-  lineageRecorded: document.getElementById("lineage-recorded"),
-  lineageDataTime: document.getElementById("lineage-data-time"),
-  lineagePricing: document.getElementById("lineage-pricing"),
-  lineageFxRow: document.getElementById("lineage-fx-row"),
-  lineageFx: document.getElementById("lineage-fx"),
-  lineageBreakdown: document.getElementById("lineage-breakdown"),
-  lineageNoteBox: document.getElementById("lineage-note-box"),
-  lineageNote: document.getElementById("lineage-note"),
-};
-
-let toastTimer = null;
-
-function showToast(message) {
-  if (toastTimer) clearTimeout(toastTimer);
-  el.globalToast.textContent = message;
-  el.globalToast.hidden = false;
-  toastTimer = setTimeout(() => {
-    el.globalToast.hidden = true;
-  }, 4000);
+function el(id) {
+  return document.getElementById(id);
 }
 
-function createEl(tag, className, text) {
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function create(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = String(text);
   return node;
 }
 
-function directionClass(direction) {
-  if (direction === "up") return "text-up";
-  if (direction === "down") return "text-down";
-  return "";
+function extractFriendlyError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? "");
+  const stripped = raw.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, "").trim();
+  if (stripped && /[\u4e00-\u9fff]/.test(stripped)) {
+    return stripped;
+  }
+  return "操作暂时未能完成，请稍后重试。";
 }
 
-function setActiveTab(tabName) {
-  state.activeTab = tabName;
-  for (const btn of el.navTabs) {
-    const active = btn.dataset.tab === tabName;
-    btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-selected", active ? "true" : "false");
-  }
-  for (const panel of el.pages) {
-    const active = panel.dataset.page === tabName;
-    panel.classList.toggle("is-active", active);
-    panel.hidden = !active;
-  }
-  if (tabName === "sync") {
-    void loadSyncHistory();
-  } else if (tabName === "settings") {
-    void loadSettings();
-  }
+function showErrorBanner(message) {
+  const banner = el("error-banner");
+  const text = el("error-banner-text");
+  if (!banner || !text) return;
+  text.textContent = message;
+  banner.hidden = false;
 }
 
-function openLineage(lineageId) {
-  const detail = state.lineageMap.get(lineageId);
-  if (!detail) return;
-
-  el.lineageTitle.textContent = detail.title;
-  el.lineageSummary.textContent = detail.summary;
-  el.lineageRef.textContent = detail.refLabel;
-  el.lineageSource.textContent = detail.sourceLabel;
-  el.lineageAccount.textContent = detail.accountName;
-  el.lineageRecorded.textContent = detail.recordedTime;
-  el.lineageDataTime.textContent = detail.dataTime;
-  el.lineagePricing.textContent = detail.pricingLabel;
-
-  if (detail.fxLabel) {
-    el.lineageFx.textContent = detail.fxLabel;
-    el.lineageFxRow.hidden = false;
-  } else {
-    el.lineageFxRow.hidden = true;
-  }
-
-  el.lineageBreakdown.replaceChildren();
-  for (const item of detail.breakdown) {
-    const li = createEl("li", "breakdown-item");
-    li.append(createEl("span", "breakdown-label", item.label));
-    li.append(createEl("span", "breakdown-value tabular", item.value));
-    el.lineageBreakdown.append(li);
-  }
-
-  if (detail.note) {
-    el.lineageNote.textContent = detail.note;
-    el.lineageNoteBox.hidden = false;
-  } else {
-    el.lineageNoteBox.hidden = true;
-  }
-
-  el.lineageBackdrop.hidden = false;
-  el.lineageDrawer.hidden = false;
+function hideErrorBanner() {
+  const banner = el("error-banner");
+  if (banner) banner.hidden = true;
 }
 
-function closeLineage() {
-  el.lineageBackdrop.hidden = true;
-  el.lineageDrawer.hidden = true;
+function showToast(message) {
+  const toast = el("global-toast");
+  if (!toast) return;
+  toast.textContent = message;
+  toast.hidden = false;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    toast.hidden = true;
+  }, 4000);
 }
 
-function renderSelectOptions(selectEl, options, selectedValue) {
-  selectEl.replaceChildren();
-  for (const opt of options) {
-    const node = document.createElement("option");
-    node.value = opt.value;
-    node.textContent = opt.label;
-    if (opt.value === selectedValue) node.selected = true;
-    selectEl.append(node);
+function updateModeChrome(ledgerMode) {
+  state.ledgerMode = ledgerMode;
+  const isDemo = ledgerMode === "demo";
+  const banner = el("demo-mode-banner");
+  if (banner) banner.hidden = !isDemo;
+
+  const topSyncBtn = el("top-sync-btn");
+  if (topSyncBtn && !topSyncBtn.disabled) {
+    topSyncBtn.textContent = isDemo ? "演示同步" : "立即同步";
+  }
+  const syncTriggerBtn = el("sync-trigger-btn");
+  if (syncTriggerBtn && !syncTriggerBtn.disabled) {
+    syncTriggerBtn.textContent = isDemo ? "触发演示同步" : "立即同步";
+  }
+  const syncHint = el("sync-mode-hint");
+  if (syncHint) {
+    syncHint.textContent = isDemo
+      ? "当前为独立演示账本，手动触发将执行模拟同步，不会影响您的正式账本。"
+      : "正式账本在接入真实券商或行情数据源后可执行同步；单个来源失败不影响其他账户，也绝不会被误算为 0。";
   }
 }
 
-function renderOverview(overview) {
-  state.overview = overview;
-  state.selectedDate = overview.selectedDate;
-  state.displayCurrency = overview.displayCurrency;
-  state.groupBy = overview.groupBy;
-  state.lineageMap.clear();
+function renderTopControls(overview) {
+  const dateSelect = el("date-select");
+  if (dateSelect) {
+    clear(dateSelect);
+    if (overview.availableDates.length === 0) {
+      const opt = create("option", "", "暂无历史记录");
+      opt.value = "";
+      dateSelect.appendChild(opt);
+      dateSelect.disabled = true;
+    } else {
+      dateSelect.disabled = false;
+      for (const date of [...overview.availableDates].reverse()) {
+        const opt = create("option", "", date);
+        opt.value = date;
+        if (date === overview.selectedDate) opt.selected = true;
+        dateSelect.appendChild(opt);
+      }
+    }
+  }
 
-  renderSelectOptions(
-    el.dateSelect,
-    overview.availableDates.map((d) => ({ value: d, label: d })),
-    overview.selectedDate,
-  );
-  renderSelectOptions(
-    el.currencySelect,
-    overview.supportedCurrencies.map((c) => ({ value: c.code, label: c.label })),
-    overview.displayCurrency,
-  );
+  const currencySelect = el("currency-select");
+  if (currencySelect) {
+    clear(currencySelect);
+    for (const c of overview.supportedCurrencies) {
+      const opt = create("option", "", c.label);
+      opt.value = c.code;
+      if (c.code === (state.displayCurrency ?? overview.displayCurrency)) opt.selected = true;
+      currencySelect.appendChild(opt);
+    }
+  }
 
-  for (const btn of el.groupBtns) {
+  for (const btn of document.querySelectorAll(".seg-btn[data-group-by]")) {
     const active = btn.dataset.groupBy === overview.groupBy;
     btn.classList.toggle("is-active", active);
     btn.setAttribute("aria-pressed", active ? "true" : "false");
   }
+}
 
-  // 顶部汇总卡片
-  el.summaryTotalDisplay.textContent = overview.summary.totalDisplay;
-  el.summaryTotalDisplay.dataset.decimal = overview.summary.totalDisplayDecimal;
-  el.summaryFxNote.textContent = overview.summary.displayFxNote || "按基准美元直接汇总";
+function renderSummary(overview) {
+  const s = overview.summary;
+  const totalEl = el("summary-total-display");
+  totalEl.textContent = s.totalDisplay;
+  totalEl.dataset.decimal = s.totalDisplayDecimal;
 
-  el.summaryTotalUsd.textContent = overview.summary.totalUsd;
-  el.summaryMeta.textContent = `${overview.summary.accountCount} 个账户 · ${overview.summary.holdingCount} 项合并标的`;
+  el("summary-fx-note").textContent = s.displayFxNote ?? "当前按基准美元直接汇总";
 
-  el.summaryDailyChange.className = `summary-figure-md tabular ${directionClass(overview.summary.dailyChangeDirection)}`.trim();
-  el.summaryDailyChange.textContent = overview.summary.dailyChangeDisplay ?? "暂无对比";
-  el.summaryDailyChange.dataset.decimal = overview.summary.dailyChangeDisplayDecimal ?? "0";
-  el.summaryDailyPct.textContent = overview.prevDate
-    ? `较 ${overview.prevDate} ${overview.summary.dailyChangePct ? `(${overview.summary.dailyChangePct})` : ""}`.trim()
-    : "当前为最早历史记录";
+  const usdEl = el("summary-total-usd");
+  usdEl.textContent = s.totalUsd;
+  usdEl.dataset.decimal = s.totalUsdDecimal;
 
-  el.summaryCompleteness.textContent = overview.summary.completenessLabel;
-  el.summaryCompleteness.dataset.incomplete = overview.summary.incomplete ? "true" : "false";
-  el.summaryDateCaption.textContent = `快照日期：${overview.selectedDate}`;
+  const unpricedSuffix = s.unpricedPositionCount > 0 ? ` · ${s.unpricedPositionCount} 笔暂无估值` : "";
+  el("summary-meta").textContent = `${s.accountCount} 个账户 · ${s.holdingCount} 项合并标的${unpricedSuffix}`;
 
-  // 缺口提示横幅
-  if (overview.gaps.length > 0) {
-    el.gapsSection.hidden = false;
-    el.gapsCount.textContent = `共 ${overview.gaps.length} 项提醒`;
-    el.gapsList.replaceChildren();
-    for (const gap of overview.gaps) {
-      const card = createEl("article", "gap-item");
-      card.dataset.severity = gap.severity;
-      const head = createEl("div", "gap-item-head");
-      head.append(createEl("span", "gap-tag", gap.tag));
-      head.append(createEl("span", "gap-item-title", gap.title));
-      card.append(head);
-      card.append(createEl("p", "gap-item-reason", gap.reason));
-      card.append(createEl("p", "gap-item-suggestion", gap.suggestion));
-      el.gapsList.append(card);
-    }
+  const changeEl = el("summary-daily-change");
+  changeEl.textContent = s.dailyChangeDisplay ?? "—";
+  changeEl.dataset.direction = s.dailyChangeDirection;
+  changeEl.dataset.currency = s.dailyChangeCurrency;
+
+  const pctParts = [];
+  if (s.dailyChangePct) pctParts.push(`涨跌幅 ${s.dailyChangePct}`);
+  if (s.dailyChangeCurrencyNote) {
+    pctParts.push(s.dailyChangeCurrencyNote);
+  } else if (overview.prevDate) {
+    pctParts.push(`对比 ${overview.prevDate}`);
   } else {
-    el.gapsSection.hidden = true;
-    el.gapsList.replaceChildren();
+    pctParts.push("暂无更早历史记录");
   }
+  el("summary-daily-pct").textContent = pctParts.join(" · ");
 
-  // 分组持仓
-  el.holdingsGroups.replaceChildren();
-  if (overview.groups.length === 0) {
-    el.holdingsGroups.append(createEl("div", "card empty-state", "该日期暂无持仓记录"));
-  } else {
-    for (const group of overview.groups) {
-      const groupCard = createEl("article", "card group-card");
-      groupCard.dataset.groupKey = group.groupKey;
-      groupCard.dataset.groupTotalDecimal = group.totalDisplayDecimal;
+  const compEl = el("summary-completeness");
+  compEl.textContent = s.completenessLabel;
+  compEl.dataset.incomplete = s.incomplete ? "true" : "false";
+  el("summary-date-caption").textContent = `记录日期：${overview.selectedDate}`;
+}
 
-      const head = createEl("div", "group-head");
-      const headLeft = createEl("div", "group-head-left");
-      headLeft.append(createEl("h3", "group-title", group.groupTitle));
-      headLeft.append(createEl("span", "group-subtitle", `${group.subtitle} · ${group.itemCount} 项`));
+function renderGaps(overview) {
+  const section = el("gaps-section");
+  const list = el("gaps-list");
+  clear(list);
+  if (!overview.gaps || overview.gaps.length === 0) {
+    section.hidden = true;
+    return;
+  }
+  section.hidden = false;
+  el("gaps-count").textContent = `共 ${overview.gaps.length} 项提醒`;
 
-      const headRight = createEl("div", "group-head-right");
-      headRight.append(createEl("span", "group-total tabular", group.totalDisplay));
-      headRight.append(createEl("span", "group-weight tabular", group.weightPct));
-      head.append(headLeft, headRight);
-      groupCard.append(head);
+  for (const gap of overview.gaps) {
+    const item = create("div", "gap-item");
+    item.dataset.severity = gap.severity;
+    const head = create("div", "gap-item-head");
+    head.appendChild(create("span", "gap-tag", gap.tag));
+    head.appendChild(create("strong", "gap-item-title", gap.title));
+    item.appendChild(head);
+    item.appendChild(create("p", "gap-reason", gap.reason));
+    item.appendChild(create("p", "gap-suggestion", `建议：${gap.suggestion}`));
+    list.appendChild(item);
+  }
+}
 
-      const table = createEl("table", "holdings-table");
-      const thead = document.createElement("thead");
-      const headRow = document.createElement("tr");
-      const cols = [
-        { text: "标的与代码", num: false },
-        { text: "市场 / 账户", num: false },
-        { text: "数量", num: true },
-        { text: "参考单价与来源", num: true },
-        { text: `市值 (${overview.displayCurrency})`, num: true },
-        { text: "占比", num: true },
-      ];
-      for (const col of cols) {
-        const th = createEl("th", col.num ? "col-num" : "", col.text);
-        headRow.append(th);
-      }
-      thead.append(headRow);
-      table.append(thead);
-
-      const tbody = document.createElement("tbody");
-      for (const row of group.rows) {
-        state.lineageMap.set(row.qtyLineage.id, row.qtyLineage);
-        state.lineageMap.set(row.valueLineage.id, row.valueLineage);
-
-        const tr = document.createElement("tr");
-        tr.dataset.rowId = row.rowId;
-
-        // 名称与代码
-        const tdName = document.createElement("td");
-        tdName.append(createEl("div", "holding-name", row.name));
-        tdName.append(createEl("div", "holding-symbol", `${row.symbol} · ${row.assetClassLabel}`));
-        tr.append(tdName);
-
-        // 市场 / 账户
-        const tdScope = document.createElement("td");
-        tdScope.append(createEl("span", "meta-pill", `${row.marketLabel} · ${row.accountLabel}`));
-        tr.append(tdScope);
-
-        // 数量（可点击查出处）
-        const tdQty = createEl("td", "col-num");
-        const qtyBtn = createEl("button", "num-btn tabular", row.qty);
-        qtyBtn.type = "button";
-        qtyBtn.dataset.lineageId = row.qtyLineage.id;
-        qtyBtn.title = "点击查看数量出处";
-        tdQty.append(qtyBtn);
-        if (row.splitBadge) {
-          tdQty.append(document.createElement("br"));
-          tdQty.append(createEl("span", "split-badge", row.splitBadge));
-        }
-        tr.append(tdQty);
-
-        // 参考单价与来源
-        const tdPrice = createEl("td", "col-num");
-        tdPrice.append(createEl("div", "tabular", row.unitPrice ?? "—"));
-        tdPrice.append(createEl("div", "price-sub", `${row.priceSourceLabel} · ${row.dataTime}`));
-        tr.append(tdPrice);
-
-        // 市值（可点击查出处）
-        const tdValue = createEl("td", "col-num");
-        const valBtn = createEl("button", "num-btn tabular", row.valueDisplay);
-        valBtn.type = "button";
-        valBtn.dataset.lineageId = row.valueLineage.id;
-        valBtn.dataset.valueDecimal = row.valueDisplayDecimal;
-        valBtn.title = "点击查看估值出处";
-        tdValue.append(valBtn);
-        if (overview.displayCurrency !== "USD" && !row.unpriced) {
-          tdValue.append(createEl("div", "price-sub tabular", row.valueUsd));
-        }
-        tr.append(tdValue);
-
-        // 占比
-        const tdWeight = createEl("td", "col-num tabular", row.weightPct);
-        tr.append(tdWeight);
-
-        tbody.append(tr);
-      }
-
-      table.append(tbody);
-      groupCard.append(table);
-      el.holdingsGroups.append(groupCard);
+function createLineageButton(text, lineageKey, extraClass, attrs) {
+  const btn = create("button", `num-btn tabular ${extraClass ?? ""}`.trim(), text);
+  btn.type = "button";
+  btn.dataset.lineageKey = lineageKey;
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      btn.dataset[k] = v;
     }
   }
+  btn.addEventListener("click", () => {
+    void openLineageByKey(lineageKey);
+  });
+  return btn;
+}
 
-  // 每日变化
+function renderHoldingGroups(overview) {
+  const container = el("holdings-groups");
+  clear(container);
+  if (!overview.groups || overview.groups.length === 0) {
+    container.appendChild(create("div", "card empty-state", "该日期暂无可展示的持仓记录"));
+    return;
+  }
+
+  for (const group of overview.groups) {
+    const card = create("article", "card group-card");
+
+    const head = create("div", "group-head");
+    const left = create("div", "group-head-left");
+    left.appendChild(create("h3", "group-title", group.groupTitle));
+    const subParts = [group.subtitle, `${group.itemCount} 项`];
+    if (group.unpricedNote) subParts.push(group.unpricedNote);
+    left.appendChild(create("span", "group-subtitle", subParts.join(" · ")));
+
+    const right = create("div", "group-head-right");
+    right.appendChild(create("span", "group-weight tabular", `占比 ${group.weightPct}`));
+    const gTotal = create("strong", "group-total tabular", group.totalDisplay);
+    if (group.totalDisplayDecimal !== null) gTotal.dataset.decimal = group.totalDisplayDecimal;
+    right.appendChild(gTotal);
+
+    head.appendChild(left);
+    head.appendChild(right);
+    card.appendChild(head);
+
+    const tableWrap = create("div", "table-wrap");
+    const table = create("table", "holdings-table");
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const col of ["标的", "账户 / 市场", "持仓数量", "单价与时间", "已估值金额", "占比"]) {
+      const th = create("th", "", col);
+      if (col === "持仓数量" || col === "单价与时间" || col === "已估值金额" || col === "占比") {
+        th.className = "align-right";
+      }
+      hr.appendChild(th);
+    }
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const row of group.rows) {
+      const tr = document.createElement("tr");
+      if (row.unpriced) tr.classList.add("is-unpriced");
+
+      // Col 1: Name & symbol
+      const tdName = document.createElement("td");
+      const nameWrap = create("div", "holding-name-cell");
+      const titleLine = create("div", "holding-name", row.name);
+      if (row.splitBadge) titleLine.appendChild(create("span", "split-pill", row.splitBadge));
+      if (row.stale) titleLine.appendChild(create("span", "stale-pill", "行情偏旧"));
+      nameWrap.appendChild(titleLine);
+      nameWrap.appendChild(create("div", "holding-symbol", `${row.symbol} · ${row.assetClassLabel}`));
+      tdName.appendChild(nameWrap);
+      tr.appendChild(tdName);
+
+      // Col 2: Account / market
+      const tdAcc = document.createElement("td");
+      tdAcc.appendChild(create("div", "cell-primary", row.accountLabel));
+      tdAcc.appendChild(create("div", "cell-sub", row.marketLabel));
+      tr.appendChild(tdAcc);
+
+      // Col 3: Qty (clickable -> lazy lineage)
+      const tdQty = create("td", "align-right");
+      tdQty.appendChild(createLineageButton(row.qty, row.qtyLineageKey, "qty-btn"));
+      tr.appendChild(tdQty);
+
+      // Col 4: Price & data time
+      const tdPrice = create("td", "align-right");
+      tdPrice.appendChild(create("div", "cell-primary tabular", row.unitPrice ?? "暂无报价"));
+      tdPrice.appendChild(create("div", "cell-sub tabular", `${row.priceSourceLabel} · ${row.dataTime}`));
+      tr.appendChild(tdPrice);
+
+      // Col 5: Value (clickable -> lazy lineage)
+      const tdVal = create("td", "align-right");
+      const valBtn = createLineageButton(row.valueDisplay, row.valueLineageKey, row.unpriced ? "val-btn is-muted" : "val-btn");
+      if (row.valueDisplayDecimal !== null) valBtn.dataset.decimal = row.valueDisplayDecimal;
+      tdVal.appendChild(valBtn);
+      if (row.unpricedNote && !row.unpriced) {
+        tdVal.appendChild(create("div", "unpriced-tag", row.unpricedNote));
+      }
+      tr.appendChild(tdVal);
+
+      // Col 6: Weight
+      const tdWeight = create("td", "align-right tabular");
+      tdWeight.textContent = row.weightPct;
+      tr.appendChild(tdWeight);
+
+      tbody.appendChild(tr);
+    }
+
+    table.appendChild(tbody);
+    tableWrap.appendChild(table);
+    card.appendChild(tableWrap);
+    container.appendChild(card);
+  }
+}
+
+function renderDailyChanges(overview) {
   const dc = overview.dailyChanges;
-  el.changesRange.textContent = dc.prevDate
-    ? `对比区间：${dc.prevDate} → ${dc.currDate}（共 ${dc.rows.length} 条变化）`
-    : `${dc.currDate} 为最早历史日期，暂无前一日对比`;
-  el.changesRoundingNote.textContent = dc.roundingNote;
+  el("changes-range").textContent = dc.prevDate
+    ? `${dc.prevDate} → ${dc.currDate}（核对币种：${dc.comparisonCurrency}）`
+    : `${dc.currDate}（暂无更早历史记录）`;
+  el("changes-rounding-note").textContent = dc.roundingNote;
 
-  el.changesList.replaceChildren();
-  if (!dc.prevDate || dc.rows.length === 0) {
-    el.changesList.append(
-      createEl("div", "empty-state", dc.prevDate ? "所选两日之间资产无变化" : "请切换到更晚的日期以查看每日变化分解"),
-    );
+  const fxWarn = el("changes-fx-warning");
+  if (dc.comparisonWarning) {
+    fxWarn.textContent = dc.comparisonWarning;
+    fxWarn.hidden = false;
+  } else {
+    fxWarn.hidden = true;
+  }
+
+  const list = el("changes-list");
+  clear(list);
+
+  if (dc.comparisonStatus === "no_previous_date") {
+    list.appendChild(create("div", "empty-state", "当前日期之前尚无更早历史快照，无法计算逐项每日变化。"));
+  } else if (dc.rows.length === 0) {
+    list.appendChild(create("div", "empty-state", "对比上一记录日，各项持仓与汇率均无变化。"));
   } else {
     for (const row of dc.rows) {
-      state.lineageMap.set(row.lineage.id, row.lineage);
+      const item = create("div", "change-row");
 
-      const item = createEl("div", "change-row");
-      item.dataset.changeRowId = row.rowId;
+      const left = create("div");
+      left.appendChild(create("div", "change-title", row.title));
+      left.appendChild(create("div", "change-account", row.accountLabel));
+      item.appendChild(left);
 
-      const colTitle = document.createElement("div");
-      colTitle.append(createEl("div", "change-title", row.title));
-      colTitle.append(createEl("div", "change-account", row.accountLabel));
-
-      const colReason = document.createElement("div");
-      const badge = createEl("span", "reason-badge", row.reasonLabel);
+      const badge = create("span", "reason-badge", row.reasonLabel);
       badge.dataset.reason = row.reasonCode;
-      colReason.append(badge);
+      item.appendChild(badge);
 
-      const colDetail = createEl("div", "change-detail", row.detail);
+      item.appendChild(create("div", "change-detail", row.detail));
 
-      const colDelta = createEl("div", `change-delta ${directionClass(row.direction)}`.trim());
-      const deltaBtn = createEl("button", "num-btn tabular", row.deltaDisplay);
-      deltaBtn.type = "button";
-      deltaBtn.dataset.lineageId = row.lineage.id;
-      deltaBtn.dataset.changeDelta = row.deltaDisplayDecimal;
-      deltaBtn.title = "点击查看变化出处";
-      colDelta.append(deltaBtn);
+      const deltaWrap = create("div", "change-delta");
+      const deltaBtn = createLineageButton(row.deltaDisplay, row.lineageKey, `delta-${row.direction}`, {
+        changeDelta: row.deltaDisplayDecimal,
+        changeDirection: row.direction,
+      });
+      deltaWrap.appendChild(deltaBtn);
+      item.appendChild(deltaWrap);
 
-      item.append(colTitle, colReason, colDetail, colDelta);
-      el.changesList.append(item);
+      list.appendChild(item);
     }
   }
 
-  el.changesSum.textContent = dc.prevDate ? dc.totalDeltaDisplay : "—";
-  el.changesSum.dataset.decimal = dc.sumDisplayDecimal;
-  el.changesTotal.textContent = dc.prevDate ? dc.totalDeltaDisplay : "—";
-  el.changesTotal.dataset.decimal = dc.totalDeltaDisplayDecimal;
-  el.changesMatchPill.textContent = dc.sumMatchesTotal ? "零尾差核对通过" : "存在尾差";
-  el.changesMatchPill.dataset.matched = dc.sumMatchesTotal ? "true" : "false";
+  // Render all 4 independent V2 figures separately — never reuse totalDelta into sum!
+  const prevTotalEl = el("changes-prev-total");
+  prevTotalEl.textContent = dc.prevTotalDisplay ?? "—";
+  if (dc.prevTotalDecimal !== null) prevTotalEl.dataset.decimal = dc.prevTotalDecimal;
+  else delete prevTotalEl.dataset.decimal;
+
+  const currTotalEl = el("changes-curr-total");
+  currTotalEl.textContent = dc.currTotalDisplay;
+  currTotalEl.dataset.decimal = dc.currTotalDecimal;
+
+  const totalEl = el("changes-total");
+  totalEl.textContent = dc.totalDeltaDisplay ?? "—";
+  if (dc.totalDeltaDisplayDecimal !== null) totalEl.dataset.decimal = dc.totalDeltaDisplayDecimal;
+  else delete totalEl.dataset.decimal;
+
+  const sumEl = el("changes-sum");
+  sumEl.textContent = dc.sumDisplay ?? "—";
+  if (dc.sumDisplayDecimal !== null) sumEl.dataset.decimal = dc.sumDisplayDecimal;
+  else delete sumEl.dataset.decimal;
+
+  const pill = el("changes-match-pill");
+  pill.textContent = dc.verificationBadge;
+  if (dc.comparisonStatus === "no_previous_date") {
+    pill.dataset.matched = "na";
+  } else if (dc.comparisonStatus === "fx_unavailable") {
+    pill.dataset.matched = "warn";
+  } else {
+    pill.dataset.matched = dc.sumMatchesTotal ? "true" : "false";
+  }
+}
+
+function renderPortfolio(overview) {
+  state.overview = overview;
+  state.selectedDate = overview.selectedDate;
+  if (!state.displayCurrency) state.displayCurrency = overview.displayCurrency;
+  state.groupBy = overview.groupBy;
+
+  updateModeChrome(overview.ledgerMode);
+  renderTopControls(overview);
+
+  const emptySection = el("empty-live-state");
+  const populated = el("portfolio-populated");
+  if (overview.isEmpty) {
+    emptySection.hidden = false;
+    populated.hidden = true;
+    return;
+  }
+  emptySection.hidden = true;
+  populated.hidden = false;
+
+  renderSummary(overview);
+  renderGaps(overview);
+  renderHoldingGroups(overview);
+  renderDailyChanges(overview);
+}
+
+async function openLineageByKey(lineageKey) {
+  try {
+    hideErrorBanner();
+    const detail = await api.getPortfolioLineage({
+      lineageKey,
+      date: state.selectedDate,
+      displayCurrency: state.displayCurrency ?? undefined,
+      groupBy: state.groupBy,
+    });
+    openLineageDrawer(detail);
+  } catch (err) {
+    showErrorBanner(extractFriendlyError(err));
+  }
+}
+
+function openLineageDrawer(detail) {
+  el("lineage-title").textContent = detail.title;
+  el("lineage-summary").textContent = detail.summary;
+  el("lineage-ref").textContent = detail.refLabel;
+  el("lineage-source").textContent = detail.sourceLabel;
+  el("lineage-account").textContent = detail.accountName;
+  el("lineage-recorded").textContent = detail.recordedTime;
+  el("lineage-data-time").textContent = detail.dataTime;
+  el("lineage-pricing").textContent = detail.pricingLabel;
+
+  const fxRow = el("lineage-fx-row");
+  if (detail.fxLabel) {
+    el("lineage-fx").textContent = detail.fxLabel;
+    fxRow.hidden = false;
+  } else {
+    fxRow.hidden = true;
+  }
+
+  const accSection = el("lineage-accounts-section");
+  const accList = el("lineage-accounts");
+  clear(accList);
+  if (detail.accounts && detail.accounts.length > 0) {
+    accSection.hidden = false;
+    for (const acc of detail.accounts) {
+      const card = create("div", "lineage-account-card");
+      const head = create("div", "lineage-account-head");
+      head.appendChild(create("span", "", acc.accountName));
+      head.appendChild(create("span", "tabular", acc.valuedDisplay));
+      card.appendChild(head);
+
+      const addRow = (label, value) => {
+        if (!value) return;
+        const r = create("div", "lineage-account-row");
+        r.appendChild(create("span", "", label));
+        r.appendChild(create("strong", "tabular", value));
+        card.appendChild(r);
+      };
+
+      addRow("快照编号", acc.snapshotRef);
+      addRow("数据来源", acc.sourceLabel);
+      addRow("记录时间", acc.recordedTime);
+      addRow("实际报价/估值时间", acc.dataTime);
+      addRow("券商原始数量", acc.rawQty);
+      if (acc.splitNote) {
+        addRow("拆股调整后数量", acc.adjustedQty);
+        addRow("拆股说明", acc.splitNote);
+      }
+      if (acc.rawUnitPriceLabel && acc.rawUnitPrice) {
+        addRow(acc.rawUnitPriceLabel, acc.rawUnitPrice);
+      }
+      if (acc.adjustedUnitPriceLabel && acc.adjustedUnitPrice) {
+        addRow(acc.adjustedUnitPriceLabel, acc.adjustedUnitPrice);
+      }
+      addRow("估值口径", acc.pricingLabel);
+      if (acc.fxLabel) addRow("所用汇率", acc.fxLabel);
+      accList.appendChild(card);
+    }
+  } else {
+    accSection.hidden = true;
+  }
+
+  const bdList = el("lineage-breakdown");
+  clear(bdList);
+  for (const item of detail.breakdown) {
+    const li = create("li", "breakdown-item");
+    li.appendChild(create("span", "breakdown-label", item.label));
+    li.appendChild(create("span", "breakdown-value tabular", item.value));
+    bdList.appendChild(li);
+  }
+
+  const noteBox = el("lineage-note-box");
+  if (detail.note) {
+    el("lineage-note").textContent = detail.note;
+    noteBox.hidden = false;
+  } else {
+    noteBox.hidden = true;
+  }
+
+  el("lineage-backdrop").hidden = false;
+  el("lineage-drawer").hidden = false;
+}
+
+function closeLineageDrawer() {
+  el("lineage-backdrop").hidden = true;
+  el("lineage-drawer").hidden = true;
 }
 
 function renderSyncHistory(history) {
   state.syncHistory = history;
-  el.syncLastSummary.textContent = `最近同步：${history.lastCompletedSummary}`;
-  el.syncTriggerBtn.disabled = history.isSyncing;
-  el.topSyncBtn.disabled = history.isSyncing;
+  updateModeChrome(history.ledgerMode);
+  el("sync-last-summary").textContent = history.lastCompletedSummary;
 
-  el.syncRunsList.replaceChildren();
-  if (history.runs.length === 0) {
-    el.syncRunsList.append(createEl("div", "card empty-state", "暂无同步历史记录"));
+  const list = el("sync-runs-list");
+  clear(list);
+  if (!history.runs || history.runs.length === 0) {
+    list.appendChild(
+      create(
+        "div",
+        "card empty-state",
+        history.ledgerMode === "live"
+          ? "正式账本尚未接入数据源，暂无同步任务记录。"
+          : "暂无演示同步记录，可点击上方按钮触发一次演示同步。",
+      ),
+    );
     return;
   }
 
   for (const run of history.runs) {
-    const card = createEl("article", "card sync-run-card");
-    card.dataset.runId = String(run.runId);
+    const card = create("article", "card sync-run-card");
+    const head = create("div", "sync-run-head");
+    const titleBox = create("div");
+    titleBox.appendChild(create("div", "sync-run-title", `${run.triggerLabel} · 第 ${run.runId} 次`));
+    titleBox.appendChild(
+      create("div", "sync-run-meta tabular", `${run.startedTime}${run.endedTime ? ` → ${run.endedTime}` : ""}`),
+    );
+    head.appendChild(titleBox);
 
-    const head = createEl("div", "sync-run-head");
-    const titleWrap = createEl("div", "sync-run-title");
-    titleWrap.append(createEl("span", "", `${run.triggerLabel} · #${run.runId}`));
-    const badge = createEl("span", "status-badge", run.statusLabel);
-    badge.dataset.status = run.status;
-    titleWrap.append(badge);
+    const pill = create("span", "status-pill", run.statusLabel);
+    pill.dataset.status = run.status;
+    head.appendChild(pill);
+    card.appendChild(head);
 
-    const meta = createEl("div", "sync-run-meta tabular", `${run.startedTime} · ${run.slotLabel}`);
-    head.append(titleWrap, meta);
-    card.append(head);
-
-    card.append(createEl("div", "sync-source-sub", run.summary));
+    card.appendChild(create("p", "sync-run-summary", run.summary));
 
     if (run.sources.length > 0) {
-      const grid = createEl("div", "sync-sources-grid");
+      const sourcesList = create("div", "sync-sources-list");
       for (const src of run.sources) {
-        const sCard = createEl("div", "sync-source-card");
-        const sHead = createEl("div", "sync-source-head");
-        sHead.append(createEl("span", "sync-source-name", src.sourceName));
-        const sBadge = createEl("span", "status-badge", src.statusLabel);
-        sBadge.dataset.status = src.status;
-        sHead.append(sBadge);
-        sCard.append(sHead);
-        sCard.append(createEl("div", "sync-source-sub", `${src.kindLabel} · ${src.itemSummary}`));
-        if (src.reason) {
-          sCard.append(createEl("div", "sync-source-advice", `原因：${src.reason}`));
-        }
-        if (src.suggestion) {
-          sCard.append(createEl("div", "sync-source-sub", `建议：${src.suggestion}`));
-        }
-        grid.append(sCard);
+        const row = create("div", "sync-source-row");
+        const sHead = create("div", "sync-source-head");
+        sHead.appendChild(create("strong", "", `${src.sourceName}（${src.kindLabel}）`));
+        const sp = create("span", "status-pill", src.statusLabel);
+        sp.dataset.status = src.status;
+        sHead.appendChild(sp);
+        row.appendChild(sHead);
+        row.appendChild(create("div", "sync-source-meta tabular", `${src.itemSummary} · ${src.recordedTime}`));
+        if (src.reason) row.appendChild(create("div", "sync-source-reason", `原因：${src.reason}`));
+        if (src.suggestion) row.appendChild(create("div", "sync-source-suggestion", `建议：${src.suggestion}`));
+        sourcesList.appendChild(row);
       }
-      card.append(grid);
+      card.appendChild(sourcesList);
     }
-
-    el.syncRunsList.append(card);
+    list.appendChild(card);
   }
 }
 
 function renderSettings(settings) {
   state.settings = settings;
-  renderSelectOptions(
-    el.settingsCurrency,
-    settings.supportedCurrencies.map((c) => ({ value: c.code, label: c.label })),
-    settings.displayCurrency,
-  );
-  el.settingsSnapshotTime.value = settings.dailySnapshotTime;
-  el.settingsMarkets.textContent = settings.detectedMarketsLabel;
-  el.settingsRecommendedTime.textContent = settings.recommendedSnapshotTime;
-  el.settingsRecommendationReason.textContent = settings.recommendationReason;
-  el.settingsBackupTitle.textContent = settings.backupTitle;
-  el.settingsBackupNotice.textContent = settings.backupNotice;
-  el.settingsPurgeNotice.textContent = settings.purgeNotice;
+  updateModeChrome(settings.ledgerMode);
+  const select = el("settings-currency");
+  clear(select);
+  for (const c of settings.supportedCurrencies) {
+    const opt = create("option", "", c.label);
+    opt.value = c.code;
+    if (c.code === settings.displayCurrency) opt.selected = true;
+    select.appendChild(opt);
+  }
+  el("settings-snapshot-time").value = settings.dailySnapshotTime;
+  el("settings-markets").textContent = settings.detectedMarketsLabel;
+  el("settings-recommended-time").textContent = settings.recommendedSnapshotTime;
+  el("settings-recommendation-reason").textContent = settings.recommendationReason;
+  el("settings-schedule-notice").textContent = settings.scheduleNotice;
+  el("settings-backup-title").textContent = settings.backupTitle;
+  el("settings-backup-notice").textContent = settings.backupNotice;
+  el("settings-purge-notice").textContent = settings.purgeNotice;
 }
 
-async function loadOverview(overrides = {}) {
-  const seq = ++state.overviewSeq;
-  const params = {
-    date: overrides.date !== undefined ? overrides.date : state.selectedDate,
-    displayCurrency: overrides.displayCurrency !== undefined ? overrides.displayCurrency : state.displayCurrency,
-    groupBy: overrides.groupBy !== undefined ? overrides.groupBy : state.groupBy,
-  };
-  const overview = await window.chaosland.getPortfolioOverview(params);
-  if (seq !== state.overviewSeq) return overview;
-  renderOverview(overview);
-  return overview;
+async function refreshPortfolio(overrides = {}) {
+  try {
+    hideErrorBanner();
+    const params = {
+      date: overrides.date !== undefined ? overrides.date : state.selectedDate,
+      displayCurrency: overrides.displayCurrency !== undefined ? overrides.displayCurrency : state.displayCurrency,
+      groupBy: overrides.groupBy !== undefined ? overrides.groupBy : state.groupBy,
+    };
+    const cleaned = {};
+    if (params.date) cleaned.date = params.date;
+    if (params.displayCurrency) cleaned.displayCurrency = params.displayCurrency;
+    if (params.groupBy) cleaned.groupBy = params.groupBy;
+    const overview = await api.getPortfolioOverview(cleaned);
+    renderPortfolio(overview);
+  } catch (err) {
+    showErrorBanner(extractFriendlyError(err));
+  }
 }
 
-async function loadSyncHistory() {
-  const history = await window.chaosland.getSyncHistory();
-  renderSyncHistory(history);
-  return history;
+async function refreshSyncHistory() {
+  try {
+    hideErrorBanner();
+    const history = await api.getSyncHistory();
+    renderSyncHistory(history);
+  } catch (err) {
+    showErrorBanner(extractFriendlyError(err));
+  }
 }
 
-async function loadSettings() {
-  const settings = await window.chaosland.getSettings();
-  renderSettings(settings);
-  return settings;
+async function refreshSettings() {
+  try {
+    hideErrorBanner();
+    const settings = await api.getSettings();
+    renderSettings(settings);
+  } catch (err) {
+    showErrorBanner(extractFriendlyError(err));
+  }
 }
 
 async function handleTriggerSync() {
-  el.topSyncBtn.disabled = true;
-  el.syncTriggerBtn.disabled = true;
+  const topBtn = el("top-sync-btn");
+  const syncBtn = el("sync-trigger-btn");
+  const feedback = el("sync-feedback");
+  const isDemo = state.ledgerMode === "demo";
+
+  topBtn.disabled = true;
+  syncBtn.disabled = true;
+  topBtn.textContent = isDemo ? "演示同步中…" : "同步中…";
+  syncBtn.textContent = isDemo ? "演示同步中…" : "同步中…";
+
   try {
-    const res = await window.chaosland.triggerSync();
-    el.syncFeedback.textContent = res.summary;
-    el.syncFeedback.dataset.tone = res.reused || res.status !== "ok" ? "warning" : "ok";
-    el.syncFeedback.hidden = false;
-    showToast(res.summary);
-    await Promise.all([loadSyncHistory(), loadOverview()]);
-  } catch {
-    showToast("同步请求暂时未能完成，请稍后重试");
+    hideErrorBanner();
+    const result = await api.triggerSync();
+    feedback.textContent = result.summary;
+    feedback.dataset.tone = result.status === "ok" ? "ok" : "warning";
+    feedback.hidden = false;
+    showToast(result.summary);
+    await Promise.all([refreshSyncHistory(), refreshPortfolio({ date: null })]);
+  } catch (err) {
+    const msg = extractFriendlyError(err);
+    showErrorBanner(msg);
+    feedback.textContent = msg;
+    feedback.dataset.tone = "warning";
+    feedback.hidden = false;
   } finally {
-    el.topSyncBtn.disabled = false;
-    el.syncTriggerBtn.disabled = false;
+    topBtn.disabled = false;
+    syncBtn.disabled = false;
+    updateModeChrome(state.ledgerMode);
   }
+}
+
+async function handleEnterDemo() {
+  const btn = el("enter-demo-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "正在准备演示账本…";
+  }
+  try {
+    hideErrorBanner();
+    await api.activateDemoMode();
+    state.selectedDate = null;
+    state.displayCurrency = null;
+    await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
+    showToast("已切换至独立的演示账本（模拟数据）");
+  } catch (err) {
+    showErrorBanner(extractFriendlyError(err));
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "体验演示账本";
+    }
+  }
+}
+
+async function handleExitDemo() {
+  try {
+    hideErrorBanner();
+    await api.exitDemoMode();
+    state.selectedDate = null;
+    state.displayCurrency = null;
+    await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
+    showToast("已返回您的正式账本");
+  } catch (err) {
+    showErrorBanner(extractFriendlyError(err));
+  }
+}
+
+function switchTab(tab) {
+  state.activeTab = tab;
+  for (const btn of document.querySelectorAll(".nav-tab[data-tab]")) {
+    const active = btn.dataset.tab === tab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  for (const panel of document.querySelectorAll(".page-panel[data-page]")) {
+    const active = panel.dataset.page === tab;
+    panel.classList.toggle("is-active", active);
+    panel.hidden = !active;
+  }
+  if (tab === "sync") void refreshSyncHistory();
+  if (tab === "settings") void refreshSettings();
 }
 
 function bindEvents() {
-  for (const btn of el.navTabs) {
+  for (const btn of document.querySelectorAll(".nav-tab[data-tab]")) {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  }
+
+  el("date-select").addEventListener("change", (event) => {
+    const value = event.target.value;
+    if (!value) return;
+    state.selectedDate = value;
+    void refreshPortfolio({ date: value });
+  });
+
+  el("currency-select").addEventListener("change", (event) => {
+    const value = event.target.value;
+    state.displayCurrency = value;
+    void refreshPortfolio({ displayCurrency: value });
+  });
+
+  for (const btn of document.querySelectorAll(".seg-btn[data-group-by]")) {
     btn.addEventListener("click", () => {
-      if (btn.dataset.tab) setActiveTab(btn.dataset.tab);
+      const next = btn.dataset.groupBy;
+      state.groupBy = next;
+      void refreshPortfolio({ groupBy: next });
     });
   }
 
-  for (const btn of el.groupBtns) {
-    btn.addEventListener("click", () => {
-      const nextGroup = btn.dataset.groupBy;
-      if (!nextGroup || nextGroup === state.groupBy) return;
-      void loadOverview({ groupBy: nextGroup });
-    });
-  }
-
-  el.dateSelect.addEventListener("change", () => {
-    void loadOverview({ date: el.dateSelect.value });
-  });
-
-  el.currencySelect.addEventListener("change", () => {
-    void loadOverview({ displayCurrency: el.currencySelect.value });
-  });
-
-  el.topSyncBtn.addEventListener("click", () => {
+  el("top-sync-btn").addEventListener("click", () => {
     void handleTriggerSync();
   });
-
-  el.syncTriggerBtn.addEventListener("click", () => {
+  el("sync-trigger-btn").addEventListener("click", () => {
     void handleTriggerSync();
   });
-
-  el.settingsUseRecommended.addEventListener("click", () => {
-    if (state.settings) {
-      el.settingsSnapshotTime.value = state.settings.recommendedSnapshotTime;
-    }
+  el("enter-demo-btn").addEventListener("click", () => {
+    void handleEnterDemo();
   });
-
-  el.settingsForm.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void (async () => {
-      el.settingsFeedback.textContent = "正在保存…";
-      try {
-        const updated = await window.chaosland.updateSettings({
-          displayCurrency: el.settingsCurrency.value,
-          dailySnapshotTime: el.settingsSnapshotTime.value,
-        });
-        renderSettings(updated);
-        await loadOverview({ displayCurrency: updated.displayCurrency });
-        el.settingsFeedback.textContent = "设置已保存并立即生效";
-        showToast("已保存显示币种与每日快照时间设置");
-      } catch {
-        el.settingsFeedback.textContent = "保存失败，请检查输入内容后重试";
-      }
-    })();
+  el("exit-demo-btn").addEventListener("click", () => {
+    void handleExitDemo();
   });
+  el("error-banner-close").addEventListener("click", hideErrorBanner);
 
-  document.addEventListener("click", (event) => {
-    const target = event.target;
-    if (!(target instanceof HTMLElement)) return;
-    const btn = target.closest("[data-lineage-id]");
-    if (btn instanceof HTMLElement && btn.dataset.lineageId) {
-      openLineage(btn.dataset.lineageId);
-    }
-  });
-
-  el.lineageClose.addEventListener("click", closeLineage);
-  el.lineageBackdrop.addEventListener("click", closeLineage);
+  el("lineage-close").addEventListener("click", closeLineageDrawer);
+  el("lineage-backdrop").addEventListener("click", closeLineageDrawer);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !el.lineageDrawer.hidden) {
-      closeLineage();
+    if (event.key === "Escape") closeLineageDrawer();
+  });
+
+  el("settings-use-recommended").addEventListener("click", () => {
+    if (state.settings?.recommendedSnapshotTime) {
+      el("settings-snapshot-time").value = state.settings.recommendedSnapshotTime;
+    }
+  });
+
+  el("settings-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const feedback = el("settings-feedback");
+    const displayCurrency = el("settings-currency").value;
+    const dailySnapshotTime = el("settings-snapshot-time").value;
+    feedback.textContent = "正在保存…";
+    try {
+      hideErrorBanner();
+      const updated = await api.updateSettings({ displayCurrency, dailySnapshotTime });
+      renderSettings(updated);
+      state.displayCurrency = updated.displayCurrency;
+      await refreshPortfolio({ displayCurrency: updated.displayCurrency });
+      feedback.textContent = "已保存并生效";
+      showToast("显示币种与每日快照时间已保存");
+    } catch (err) {
+      const msg = extractFriendlyError(err);
+      feedback.textContent = msg;
+      showErrorBanner(msg);
     }
   });
 }
 
-async function bootstrap() {
+async function boot() {
   bindEvents();
-
-  window.chaosland.health().then(
-    (health) => {
-      el.health.dataset.status = health.status;
-      el.health.dataset.pid = String(health.pid);
-      el.health.textContent = "已就绪";
-    },
-    () => {
-      el.health.dataset.status = "error";
-      el.health.textContent = "暂时无法启动";
-    },
-  );
-
+  const healthEl = el("health");
   try {
-    const settings = await loadSettings();
-    state.displayCurrency = settings.displayCurrency;
-    await loadOverview({ displayCurrency: settings.displayCurrency, groupBy: "instrument" });
-  } catch {
-    el.summaryFxNote.textContent = "暂时无法读取持仓数据，请稍后重试";
+    const info = await api.health();
+    healthEl.textContent = "已就绪";
+    healthEl.dataset.status = "ok";
+    healthEl.dataset.pid = String(info.pid);
+  } catch (err) {
+    healthEl.textContent = "只读浏览模式";
+    healthEl.dataset.status = "degraded";
+    showErrorBanner(extractFriendlyError(err));
   }
+
+  // Always load read-only views via independent chaosland-reader even if chaosland-host is unavailable!
+  await Promise.all([refreshPortfolio(), refreshSettings()]);
 }
 
-void bootstrap();
+void boot();

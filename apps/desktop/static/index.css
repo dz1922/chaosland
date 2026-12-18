@@ -1143,6 +1143,152 @@ body {
   }
 }
 
+.demo-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 24px;
+  background: var(--warning-bg);
+  border-bottom: 1px solid var(--warning-border);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.demo-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.demo-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--warning);
+  color: #ffffff;
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 14px 24px 0;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.empty-onboarding {
+  max-width: 640px;
+  margin: 48px auto;
+  padding: 36px 32px;
+  text-align: center;
+}
+
+.onboarding-title {
+  margin: 0 0 12px;
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.onboarding-desc {
+  margin: 0 0 24px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+
+.onboarding-actions {
+  display: flex;
+  justify-content: center;
+  gap: 12px;
+}
+
+.fx-warning-banner {
+  margin-bottom: 10px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.match-pill[data-matched="na"] {
+  background: var(--surface);
+  color: var(--text-muted);
+  border: 1px solid var(--border-strong);
+}
+
+.match-pill[data-matched="warn"],
+.match-pill[data-matched="false"] {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border: 1px solid var(--warning-border);
+}
+
+.unpriced-tag {
+  display: inline-block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--warning);
+}
+
+.lineage-accounts-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.lineage-account-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lineage-account-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-weight: 650;
+}
+
+.lineage-account-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-secondary);
+}
+
+.lineage-account-row strong {
+  color: var(--text);
+  font-weight: 550;
+  text-align: right;
+}
+
+.health-badge[data-status="degraded"] {
+  background: var(--warning-bg);
+  color: var(--warning);
+  border-color: var(--warning-border);
+}
+
 .page-panel[hidden],
 .gaps-banner[hidden],
 .drawer-backdrop[hidden],
@@ -1150,6 +1296,12 @@ body {
 .meta-row[hidden],
 .lineage-note[hidden],
 .global-toast[hidden],
-.inline-feedback[hidden] {
+.inline-feedback[hidden],
+.demo-banner[hidden],
+.error-banner[hidden],
+.empty-onboarding[hidden],
+.fx-warning-banner[hidden],
+.drawer-section[hidden],
+#portfolio-populated[hidden] {
   display: none;
 }

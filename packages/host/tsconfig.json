@@ -1,5 +1,5 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
-  "include": ["src/db.ts", "src/mcp-link.ts", "src/protocol.ts", "src/server.ts"]
+  "include": ["src"]
 }
