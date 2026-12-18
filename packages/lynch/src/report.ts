@@ -13,6 +13,7 @@ import {
   type LynchMethodConstantKey,
   toMethodConstantDeclarations,
 } from "./manifest.js";
+import { findChineseNumericProse } from "./prose.js";
 import { LYNCH_CATEGORY_LABELS, type LynchCategory, type LynchVerdict, MARK_LABELS } from "./scoring.js";
 import { type LynchMarket, type NormalizedSymbol, normalizeSymbol, symbolSpellings } from "./symbols.js";
 import {
@@ -57,6 +58,8 @@ export type LynchReportBinding = {
   /** Facts registered by the evaluation and by this report's thesis quotes. Nothing else may be cited. */
   readonly factIds: readonly string[];
   readonly turn: LynchTurnBinding;
+  /** Exact deterministic lines emitted by `buildLynchReport` that carry `[method:lynch/…]` citations. */
+  readonly methodLines?: readonly string[];
 };
 
 export type LynchReport = {
@@ -556,6 +559,10 @@ export function buildLynchReport(evaluation: LynchEvaluation, options: BuildLync
   const sections = LYNCH_REPORT_SECTIONS.map((s) => ({ key: s.key, title: s.title, body: bodies[s.key] }));
   const text = [header, ...sections.map((s) => `## ${s.title}\n\n${s.body}`)].join("\n\n");
   const noteRefs = Array.from(text.matchAll(NOTE_REF_RE), (match) => match[0]);
+  const methodLines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => /\[method:(?:\/\/)?[A-Za-z0-9_./-]+\]/.test(l));
 
   return {
     text: `${text}\n`,
@@ -573,6 +580,7 @@ export function buildLynchReport(evaluation: LynchEvaluation, options: BuildLync
       knownTickers,
       factIds: [...ev.factIds, ...thesisFactIds],
       turn: ev.turn,
+      methodLines,
     },
   };
 }
@@ -718,14 +726,31 @@ export function verifyLynchReport(
     structureErrors.push({ ref: sectionTitles.join(" / "), reason: "必须恰好按顺序包含六个固定段落" });
   }
   const headerPart = text.slice(0, spans[0]?.start ?? text.length);
-  if (!headerPart.trimStart().startsWith("# Lynch 建议：") || /^#{1,6}\s/m.test(headerPart.trimStart().slice(1))) {
+  const headerTrimmed = headerPart.trimStart();
+  const titleLine = headerTrimmed.split("\n", 1)[0]?.trim() ?? "";
+  if (!headerTrimmed.startsWith("# Lynch 建议：") || /^#{1,6}\s/m.test(headerTrimmed.slice(1))) {
     structureErrors.push({ ref: "header", reason: "报告开头必须是唯一的 Lynch 建议标题" });
+  } else if (binding) {
+    const titleSymMatch = /^# Lynch 建议：.+（([^（）]+)）$/.exec(titleLine);
+    let titleMatches = false;
+    if (titleSymMatch?.[1]) {
+      try {
+        titleMatches = normalizeSymbol(titleSymMatch[1], binding.market).canonical === binding.instrument;
+      } catch {
+        titleMatches = titleSymMatch[1].trim().toUpperCase() === binding.instrument.toUpperCase();
+      }
+    }
+    if (!titleMatches) {
+      bindingErrors.push({ ref: titleLine, reason: "报告标题里的标的和绑定标的不一致" });
+    }
   }
+  const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
   for (const span of spans) {
     const bodyStart = text.indexOf("\n", span.start);
     const body = bodyStart === -1 || bodyStart >= span.end ? "" : text.slice(bodyStart + 1, span.end);
-    if (/^\s*#/m.test(body)) structureErrors.push({ ref: span.title, reason: "段落正文里不能再出现标题" });
-    const substantive = body.replace(FACT_CITE_RE, "").replace(METHOD_CITE_RE, "").replace(NOTE_REF_RE, "");
+    const visibleBody = body.replace(HTML_COMMENT_RE, "");
+    if (/^\s*#/m.test(visibleBody)) structureErrors.push({ ref: span.title, reason: "段落正文里不能再出现标题" });
+    const substantive = visibleBody.replace(FACT_CITE_RE, "").replace(METHOD_CITE_RE, "").replace(NOTE_REF_RE, "");
     const cjk = substantive.match(/[一-鿿]/g)?.length ?? 0;
     if (cjk < MIN_SECTION_CJK) structureErrors.push({ ref: span.title, reason: "段落没有实质正文" });
   }
@@ -787,7 +812,7 @@ export function verifyLynchReport(
     }
   }
 
-  // ---- 3. method constants only inside their rule sentences ----
+  // ---- 3. method constants only inside their deterministic rule sentences ----
   const covered = new Set<number>();
   for (const rule of Object.values(lynchMethodRules(manifest))) {
     let idx = text.indexOf(rule.snippet);
@@ -803,6 +828,66 @@ export function verifyLynchReport(
     if (!covered.has(mm.index ?? -1)) {
       methodContextErrors.push({ ref: mm[0], reason: "方法常量只能出现在它对应的打分规则里，不能为其他说法背书" });
     }
+  }
+  // Bind every line carrying a method citation to the exact deterministic lines emitted by buildLynchReport,
+  // and guard comparison-direction tampering even when a caller supplies a binding without `methodLines`.
+  const allowedMethodLineCounts = new Map<string, number>();
+  if (binding?.methodLines) {
+    for (const ml of binding.methodLines) {
+      allowedMethodLineCounts.set(ml, (allowedMethodLineCounts.get(ml) ?? 0) + 1);
+    }
+  }
+  const seenMethodLineCounts = new Map<string, number>();
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.trim();
+    if (!/\[method:(?:\/\/)?[A-Za-z0-9_./-]+\]/.test(line)) continue;
+    if (binding?.methodLines) {
+      const allowed = allowedMethodLineCounts.get(line) ?? 0;
+      const seen = (seenMethodLineCounts.get(line) ?? 0) + 1;
+      seenMethodLineCounts.set(line, seen);
+      if (seen > allowed) {
+        methodContextErrors.push({ ref: line, reason: "含方法常量的规则行与本次确定性生成的内容不一致" });
+      }
+    } else {
+      // Fallback directional check for risk comparisons when caller omitted `methodLines`.
+      const factMatch = /\[fact:(?:\/\/)?([A-Za-z0-9_./-]+)\]/.exec(line);
+      const factRec = factMatch?.[1] ? registry.getForSession(options.sessionId, factMatch[1]) : undefined;
+      if (factRec && line.includes("[method:lynch/a1_nd_ebitda_no_above]")) {
+        if (exCmp(exact(factRec.value), exact(manifest.constants.a1_nd_ebitda_no_above.literal as Decimal)) <= 0) {
+          methodContextErrors.push({ ref: line, reason: "引用的杠杆数值并未高于风险阈值" });
+        }
+      }
+      if (factRec && line.includes("[method:lynch/c_band_mid_score]")) {
+        if (exCmp(exact(factRec.value), exact(manifest.constants.c_band_mid_score.literal as Decimal)) >= 0) {
+          methodContextErrors.push({ ref: line, reason: "引用的估值分并未低于风险阈值" });
+        }
+      }
+    }
+  }
+
+  // ---- 3b. reject unprovenanced Chinese-numeral quantities outside verbatim thesis quotes ----
+  const ALLOWED_TEMPLATE_CN =
+    /两项评分|两期(?:营收|利润|存货|数据)|三年盈利复合增速|一位小数|六类|六段|六个固定段落|第[一二三四五六]段|[一二三四五六]、(?:结论|论点|证据|风险|证伪条件|缺失数据)|亿(?:美元|港元|元)\[fact:|十点|一成不变/g;
+  const nonQuoteMasked = (() => {
+    let out = "";
+    let pos = 0;
+    const sorted = [...quoteSpans].sort((a, b) => a.start - b.start);
+    for (const q of sorted) {
+      if (q.start > pos) out += text.slice(pos, q.start);
+      pos = Math.max(pos, q.end);
+    }
+    if (pos < text.length) out += text.slice(pos);
+    return out;
+  })();
+  const proseChecked = nonQuoteMasked
+    .replace(HTML_COMMENT_RE, "")
+    .replace(ALLOWED_TEMPLATE_CN, "")
+    .replace(FACT_CITE_RE, "")
+    .replace(METHOD_CITE_RE, "")
+    .replace(NOTE_REF_RE, "");
+  const cnHit = findChineseNumericProse(proseChecked);
+  if (cnHit) {
+    bindingErrors.push({ ref: cnHit, reason: `正文里不能出现未经出处登记的中文数量「${cnHit}」` });
   }
 
   // ---- 4. numeric provenance ----

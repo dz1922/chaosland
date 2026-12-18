@@ -381,11 +381,11 @@ function isSharesUnit(unit: string): boolean {
 // Financial periods (同比 and cross-metric comparisons need strictly aligned periods)
 // ---------------------------------------------------------------------------
 
-type PeriodType = "annual" | "ttm" | "quarterly" | "semiannual" | "unknown";
+type PeriodType = "annual" | "ttm" | "ytd" | "quarterly" | "semiannual" | "unknown";
 
 type PeriodInfo = {
   readonly type: PeriodType;
-  /** `Q1`–`Q4` / `H1`–`H2` for quarterly / half-year periods. */
+  /** `Q1`–`Q4` / `H1`–`H2` / `3M`/`6M`/`9M` for sub-annual periods. */
   readonly sub: string | null;
   readonly year: number | null;
   readonly period: string;
@@ -394,10 +394,11 @@ type PeriodInfo = {
   readonly asOf: string;
 };
 
-/** Same classification as packages/ai metrics (metric `_ttm` suffix or TTM/LTM label → ttm; FYyyyy → annual; Qn; Hn). */
+/** Same classification as packages/ai metrics, plus strict separation of YTD cumulative vs standalone quarterly. */
 function classifyPeriod(metric: string, period: string): PeriodType {
   const p = period.trim().toUpperCase();
   if (/(?:SINGLE_Q|STANDALONE_Q|Q_ONLY|QUARTER_ONLY)/.test(p)) return "quarterly";
+  if (/(?:^|[^A-Z0-9])(?:YTD|CUMULATIVE|YEAR_TO_DATE|9M|6M|3M)(?:$|[^A-Z0-9])/.test(p)) return "ytd";
   if (metric.toLowerCase().endsWith("_ttm") || /(?:^|[^A-Z0-9])(?:TTM|LTM|12M)(?:$|[^A-Z0-9])/.test(p)) return "ttm";
   if (/^(?:FY\d{4}|\d{4}FY|\d{4})$/.test(p) || /(?:^|[^A-Z0-9])(?:ANNUAL|FULL_YEAR|FY)(?:$|[^A-Z0-9])/.test(p)) return "annual";
   if (/(?:^|[^A-Z])Q[1-4](?:$|[^0-9A-Z])/.test(p) || p.includes("QUARTER")) return "quarterly";
@@ -409,7 +410,13 @@ function periodInfo(metricFamily: string, row: LedgerRow): PeriodInfo {
   const p = row.period.trim().toUpperCase();
   const type = classifyPeriod(metricFamily, row.period);
   const sub =
-    type === "quarterly" ? (/Q[1-4]/.exec(p)?.[0] ?? null) : type === "semiannual" ? (/H[12]/.exec(p)?.[0] ?? null) : null;
+    type === "quarterly"
+      ? (/Q[1-4]/.exec(p)?.[0] ?? null)
+      : type === "ytd"
+        ? (/(?:Q[1-4]|H[12]|(?:3|6|9)M)/.exec(p)?.[0] ?? null)
+        : type === "semiannual"
+          ? (/H[12]/.exec(p)?.[0] ?? null)
+          : null;
   const yearMatch = /(?:19|20|21)\d{2}/.exec(p);
   return {
     type,
@@ -421,15 +428,15 @@ function periodInfo(metricFamily: string, row: LedgerRow): PeriodInfo {
   };
 }
 
-/** Same reporting period: same period type (FY/TTM/same quarter) ending on the same date. */
+/** Same reporting period: same period type (FY/TTM/YTD/same quarter) ending on the same date. */
 function samePeriod(a: PeriodInfo, b: PeriodInfo): boolean {
   return a.type !== "unknown" && a.type === b.type && a.sub === b.sub && a.periodEnd === b.periodEnd;
 }
 
-/** `prev` is exactly one year before `cur` with the same period type (FY↔FY, TTM↔TTM, Q3↔prior-year Q3). */
+/** `prev` is exactly one year before `cur` with the same period type (FY↔FY, TTM↔TTM, Q3↔prior-year Q3, YTD↔YTD). */
 function isPriorYear(cur: PeriodInfo, prev: PeriodInfo): boolean {
   if (cur.type === "unknown" || cur.type !== prev.type || cur.sub !== prev.sub) return false;
-  if ((cur.type === "quarterly" || cur.type === "semiannual") && cur.sub === null) return false;
+  if ((cur.type === "quarterly" || cur.type === "ytd" || cur.type === "semiannual") && cur.sub === null) return false;
   const days = (Date.parse(`${cur.periodEnd}T00:00:00Z`) - Date.parse(`${prev.periodEnd}T00:00:00Z`)) / 86_400_000;
   if (!Number.isFinite(days) || days < 358 || days > 372) return false;
   if (cur.year !== null && prev.year !== null && cur.year - prev.year !== 1) return false;
@@ -639,10 +646,16 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
   };
 
   /** Year-over-year growth from two levels; the prior row must be exactly one aligned year earlier. */
-  const levelGrowth = (curMetrics: readonly string[], prevMetric: string, label: string): GrowthAttempt => {
+  const levelGrowth = (
+    curMetrics: readonly string[],
+    prevMetric: string,
+    label: string,
+    unitMode: "total" | "per_share" = "total",
+  ): GrowthAttempt => {
+    const parseAmount = unitMode === "per_share" ? perShareStrict : moneyTotal;
     const cur = firstSource(...curMetrics);
     if (!cur) return NO_GROWTH;
-    const curMoney = moneyTotal(cur.fact);
+    const curMoney = parseAmount(cur.fact);
     if (!curMoney) return NO_GROWTH;
     const curInfo = periodInfo(cur.name, cur.row);
     const candidates: { row: LedgerRow; fact: () => FactRecord }[] = [];
@@ -656,7 +669,7 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
       // Classify the prior row as the same series as the current one (e.g. `revenue_prev_year` of `revenue_ttm` is TTM).
       if (!isPriorYear(curInfo, periodInfo(cur.name, cand.row))) continue;
       const prevFact = cand.fact();
-      const prevMoney = moneyTotal(prevFact);
+      const prevMoney = parseAmount(prevFact);
       if (!prevMoney || prevMoney.currency !== curMoney.currency) continue;
       if (exSign(prevMoney.exact) === 0) {
         return { growth: null, misaligned: false, zeroBase: true, bothZero: exSign(curMoney.exact) === 0 };
@@ -683,7 +696,7 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
   if (revenueAttempt.misaligned) {
     addMissing({
       key: "revenue_growth",
-      label: "上年同期营收（现有两期营收的期间不对齐，不能做同比）",
+      label: "上年同期营收（当期和上年同期营收的期间不对齐，不能做同比）",
       affects: "营收增速、利润增速对比、存货对比",
     });
   }
@@ -697,29 +710,22 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
     earningsGrowth = att.growth;
     earningsMisaligned = att.misaligned;
   }
-  // EPS growth from metrics_get stands in only when its own period is known and (for levels) one aligned year apart.
-  const epsGrowthEntry = metrics.metrics.earnings_growth;
-  const epsGrowth: Growth | null = (() => {
-    if (epsGrowthEntry.status !== "ok") return null;
-    const fact = getFact(epsGrowthEntry.factId);
-    if (!fact) return null;
-    const direct = firstSource("eps_growth_yoy", "earnings_growth_yoy");
-    if (direct) return { fact, exact: exact(fact.value), period: periodInfo(direct.name, direct.row) };
-    const cur = firstSource("eps_ttm", "eps");
-    const prev = source("eps_prev_year");
-    if (!cur || !prev) return null;
-    const curInfo = periodInfo(cur.name, cur.row);
-    if (!isPriorYear(curInfo, periodInfo(cur.name, prev.row))) return null;
-    return { fact, exact: exact(fact.value), period: curInfo };
+  // Exact per-share EPS YoY fallback: enforces explicit per-share units and rational arithmetic (never rounded metrics_get).
+  const epsAttempt: GrowthAttempt = (() => {
+    const direct = directGrowth("eps_growth_yoy", "每股收益增速") ?? directGrowth("earnings_growth_yoy", "每股收益增速");
+    return direct
+      ? { ...NO_GROWTH, growth: direct }
+      : levelGrowth(["eps_ttm", "eps"], "eps_prev_year", "每股收益增速", "per_share");
   })();
+  const epsGrowth: Growth | null = epsAttempt.growth;
   if (!earningsGrowth && epsGrowth) {
     earningsGrowth = epsGrowth;
-    earningsBasis = "口径：缺净利润两期数据，用同一期间的每股收益同比代替";
+    earningsBasis = "口径：缺当期或上年同期净利润，用同一期间的每股收益同比代替";
   }
-  if (!earningsGrowth && earningsMisaligned) {
+  if (!earningsGrowth && (earningsMisaligned || epsAttempt.misaligned)) {
     addMissing({
       key: "earnings_growth",
-      label: "上年同期利润（现有两期利润的期间不对齐，不能做同比）",
+      label: "上年同期利润（当期和上年同期利润的期间不对齐，不能做同比）",
       affects: "利润增速对比",
     });
   }
@@ -765,7 +771,7 @@ export function evaluateInstrumentFromLedger(db: DatabaseSync, options: Evaluate
     inventoryGrowth = att.growth;
     if (att.bothZero) inventoryNotApplicable = true;
     if (att.misaligned) {
-      addMissing({ key: "inventory_growth", label: "上年同期存货（现有两期存货的期间不对齐）", affects: "存货健康" });
+      addMissing({ key: "inventory_growth", label: "上年同期存货（当期和上年同期存货的期间不对齐）", affects: "存货健康" });
     }
   }
 

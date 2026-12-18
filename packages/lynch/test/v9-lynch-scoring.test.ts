@@ -1541,8 +1541,117 @@ describe("[V9] Lynch scoring engine, dynamic revaluation, symbol normalization &
       // A percent metric with no percent sign is ambiguous and never auto-decided; 百分之 counts as an explicit percent
       // (revenue growth 26% is below 40%, so that falsifier triggers).
       expect(report2.falsifierChecks.map((c) => c.status)).toEqual(["qualitative_review", "triggered"]);
+
+      // --- Round-2 review regressions: HTML-comment body, title/binding mismatch, method-rule direction tampering, Chinese quantity prose ---
+      expect(findNumericProse("财报确认新增三家门店")).toBe("三家");
+      const commentBodyReport = [
+        `# Lynch 建议：边界测试（${report.binding.instrument}）`,
+        "",
+        `数据截至 ${KNOWN_AT}。`,
+        ...LYNCH_REPORT_SECTIONS.map((s) => `## ${s.title}\n\n<!-- 这里全是不可见注释文字 -->`),
+      ].join("\n\n");
+      expect(
+        verifyLynchReport(commentBodyReport, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: report.binding,
+        }).structureErrors.length,
+      ).toBeGreaterThanOrEqual(6);
+
+      const wrongTitle = report.text.replace(`（${report.binding.instrument}）`, "（AAPL）");
+      expect(
+        verifyLynchReport(wrongTitle, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: report.binding,
+        }).bindingErrors.some((e) => e.reason.includes("标题")),
+      ).toBe(true);
+
+      const lowLeverageFact = registry.register({
+        sessionId: "v9-exact",
+        label: "low net debt / ebitda",
+        value: d("0.10"),
+        unit: "ratio",
+        precision: 2,
+        knownAt: KNOWN_AT,
+        lineage: { kind: "tool", toolName: "metrics_get", toolCallId: "t-low" },
+      });
+      const fakeRiskLine = `- 杠杆偏高：净负债/EBITDA 0.10[fact:${lowLeverageFact.factId}] 高于 2.5[method:lynch/a1_nd_ebitda_no_above]，下行周期承压。`;
+      const tamperedMethod = report.text.replace("## 四、风险\n\n", `## 四、风险\n\n${fakeRiskLine}\n`);
+      expect(
+        verifyLynchReport(tamperedMethod, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: { ...report.binding, factIds: [...report.binding.factIds, lowLeverageFact.factId] },
+        }).methodContextErrors.length,
+      ).toBeGreaterThan(0);
+
+      const tamperedChineseProse = report.text.replace("## 三、证据\n\n", "## 三、证据\n\n- 财报确认新增三家门店。\n");
+      expect(
+        verifyLynchReport(tamperedChineseProse, registry, {
+          sessionId: "v9-exact",
+          knownAt: KNOWN_AT,
+          binding: report.binding,
+        }).valid,
+      ).toBe(false);
     } finally {
       db.close();
+    }
+
+    // --- Round-2 review regressions: exact per-share EPS fallback & YTD vs SINGLE_Q period separation ---
+    const epsExactSpec: CompanySpec = {
+      ...base,
+      key: "eps-exact",
+      symbol: "XU07",
+      thesis: null,
+      fundamentals: [
+        ["revenue_growth_yoy", "15.0000000005", "percent", "FY2026", "2026-12-31T00:00:00.000Z"],
+        ["eps", "1.15000000001", "USD/share", "FY2026", "2026-12-31T00:00:00.000Z"],
+        ["eps_prev_year", "1", "USD/share", "FY2025", "2025-12-31T00:00:00.000Z"],
+      ],
+    };
+    const epsTotalUnitSpec: CompanySpec = {
+      ...base,
+      key: "eps-total",
+      symbol: "XU08",
+      thesis: null,
+      fundamentals: [
+        ["revenue_growth_yoy", "10", "percent", "FY2026", "2026-12-31T00:00:00.000Z"],
+        ["eps", "1.2", "USD_M", "FY2026", "2026-12-31T00:00:00.000Z"],
+        ["eps_prev_year", "1", "USD_M", "FY2025", "2025-12-31T00:00:00.000Z"],
+      ],
+    };
+    const ytdVsSingleQSpec: CompanySpec = {
+      ...base,
+      key: "ytd-vs-q",
+      symbol: "XU09",
+      thesis: null,
+      fundamentals: [
+        ["revenue_growth_yoy", "15", "percent", "2026-Q3-YTD", "2026-09-30T00:00:00.000Z"],
+        ["net_income_growth_yoy", "20", "percent", "2026-Q3-SINGLE_Q", "2026-09-30T00:00:00.000Z"],
+        ["inventory", "110", "USD_M", "2026-Q3-SINGLE_Q", "2026-09-30T00:00:00.000Z"],
+        ["inventory_prev_year", "100", "USD_M", "2025-Q3-SINGLE_Q", "2025-09-30T00:00:00.000Z"],
+      ],
+    };
+    const r2 = await seedLedger([epsExactSpec, epsTotalUnitSpec, ytdVsSingleQSpec]);
+    const dbR2 = openLedgerReader(r2.dbPath);
+    try {
+      const evalOne = (spec: CompanySpec) =>
+        evaluateInstrumentFromLedger(dbR2, {
+          instrumentId: r2.ids.get(spec.key) as number,
+          knownAt: KNOWN_AT,
+          sessionId: `v9-${spec.key}`,
+          registry: new SessionFactRegistry(),
+          judgments: spec.judgments,
+        });
+      const marks = (ev: ReturnType<typeof evalOne>) => Object.fromEntries(ev.blockB.map((i) => [i.id, i.mark]));
+      expect(marks(evalOne(epsExactSpec)).B2_earn_ge_rev).toBe("yes");
+      expect(marks(evalOne(epsTotalUnitSpec)).B2_earn_ge_rev).toBe("partial");
+      const ytdMarks = marks(evalOne(ytdVsSingleQSpec));
+      expect(ytdMarks.B2_earn_ge_rev).toBe("partial");
+      expect(ytdMarks.B5_inventory).toBe("partial");
+    } finally {
+      dbR2.close();
     }
 
     // --- 7. Unit-less percent thresholds are qualitative; Chinese percent words parse. ---

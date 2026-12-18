@@ -599,7 +599,7 @@ export function computeBlockBFromFundamentals(
   } else {
     const misaligned = present(f.inventoryGrowthPct) && rev !== null;
     if (!present(f.inventoryGrowthPct)) {
-      missing.push({ key: "inventory_growth", label: "两期存货", affects: "存货健康" });
+      missing.push({ key: "inventory_growth", label: "当期和上年同期存货", affects: "存货健康" });
     } else if (misaligned) {
       missing.push({
         key: "inventory_revenue_period",
