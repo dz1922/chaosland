@@ -1454,21 +1454,35 @@ async function verifyHostSocketBoundary(electronPath, outDirHandle) {
       READY_TIMEOUT_MS,
       "host-socket-boundary #health data-pid",
     );
+    const expectedPreloadKeys = [
+      "activateDemoMode",
+      "exitDemoMode",
+      "getPortfolioLineage",
+      "getPortfolioOverview",
+      "getSettings",
+      "getSyncHistory",
+      "health",
+      "triggerSync",
+      "updateSettings",
+    ];
     const rendererGlobals = await withTimeout(
-      page.evaluate(() => {
+      page.evaluate((allowedKeys) => {
         const chaosland = window.chaosland;
         const rawOwnKeys = chaosland && typeof chaosland === "object" ? Reflect.ownKeys(chaosland) : [];
         const chaoslandOwnKeys = rawOwnKeys.map((key) => (typeof key === "symbol" ? key.toString() : String(key))).sort();
+        const exactAllowlistExposed =
+          rawOwnKeys.length === allowedKeys.length &&
+          allowedKeys.every((key, idx) => chaoslandOwnKeys[idx] === key && typeof chaosland?.[key] === "function");
         return {
           chaoslandOwnKeys,
-          onlyHealthExposed: rawOwnKeys.length === 1 && rawOwnKeys[0] === "health" && typeof chaosland?.health === "function",
+          exactAllowlistExposed,
           hasRequire: typeof require !== "undefined" || typeof window.require !== "undefined",
           hasProcess: typeof process !== "undefined" || typeof window.process !== "undefined",
           hasModule: typeof module !== "undefined" || typeof window.module !== "undefined",
           hasDirname: typeof __dirname !== "undefined" || typeof window.__dirname !== "undefined",
           hasFilename: typeof __filename !== "undefined" || typeof window.__filename !== "undefined",
         };
-      }),
+      }, expectedPreloadKeys),
       READY_TIMEOUT_MS,
       "renderer preload API and global checks",
     );
@@ -1498,7 +1512,7 @@ async function verifyHostSocketBoundary(electronPath, outDirHandle) {
         sessionCloseResp.error?.message === "session.close",
       malformedJsonRejected: badJsonResp.id === -1 && badJsonResp.ok === false && badJsonResp.error?.code === "bad-request",
       preloadApiAndNoNodeGlobals:
-        rendererGlobals.onlyHealthExposed &&
+        rendererGlobals.exactAllowlistExposed &&
         !rendererGlobals.hasRequire &&
         !rendererGlobals.hasProcess &&
         !rendererGlobals.hasModule &&

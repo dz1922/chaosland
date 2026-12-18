@@ -2,5 +2,10 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": { "rootDir": "src", "outDir": "dist" },
   "include": ["src"],
-  "references": [{ "path": "../../packages/host" }, { "path": "../../packages/mcp" }]
+  "references": [
+    { "path": "../../packages/kernel" },
+    { "path": "../../packages/host" },
+    { "path": "../../packages/ledger" },
+    { "path": "../../packages/mcp" }
+  ]
 }

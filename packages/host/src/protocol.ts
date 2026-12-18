@@ -1,6 +1,7 @@
 import { connect } from "node:net";
 
 export const MAX_FRAME_BYTES = 64 * 1024;
+export const MAX_RESPONSE_FRAME_BYTES = 1024 * 1024;
 
 export type Health = {
   readonly status: "ok";
@@ -16,15 +17,30 @@ export type McpSession = {
   readonly expiresAt: number;
 };
 
-/** Commands on the public host socket and what each returns. Session issuance is restricted to parentPort. */
-export type HostCommands = { health: Health };
+/** Base commands guaranteed on the public host socket. Session issuance is restricted to parentPort. */
+export type HostCommands = { readonly health: Health };
 export type HostCommand = keyof HostCommands;
 
-export type HostRequest = { readonly id: number; readonly cmd: HostCommand };
+export type HostRequest = {
+  readonly id: number;
+  readonly cmd: string;
+  readonly params?: Record<string, unknown>;
+  readonly auth?: string;
+};
 export type HostError = { readonly code: string; readonly message: string };
 export type HostResponse =
   | { readonly id: number; readonly ok: true; readonly result: unknown }
   | { readonly id: number; readonly ok: false; readonly error: HostError };
+
+export class HostCommandError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "HostCommandError";
+    this.code = code;
+  }
+}
 
 export const HOST_COMMANDS: readonly HostCommand[] = ["health"];
 
@@ -90,13 +106,22 @@ function parseHostResponse(line: string, expectedId: number): HostResponse {
   return { id: parsed.id, ok: false, error: { code: parsed.error.code, message: parsed.error.message } };
 }
 
-/** One request per connection over newline-delimited JSON. */
-export function requestHost<C extends HostCommand>(
+export type RequestSocketOptions<TResult> = {
+  readonly params?: Record<string, unknown>;
+  readonly authToken?: string;
+  readonly timeoutMs?: number;
+  readonly maxFrameBytes?: number;
+  readonly validate?: (result: unknown) => TResult;
+};
+
+/** One request per connection over newline-delimited JSON on a private Unix socket. */
+export function requestSocket<TResult = unknown>(
   socketPath: string,
-  cmd: C,
-  timeoutMs = 5000,
-  maxFrameBytes = MAX_FRAME_BYTES,
-): Promise<HostCommands[C]> {
+  cmd: string,
+  options: RequestSocketOptions<TResult> = {},
+): Promise<TResult> {
+  const timeoutMs = options.timeoutMs ?? 5000;
+  const maxFrameBytes = options.maxFrameBytes ?? MAX_FRAME_BYTES;
   const requestId = 1;
   return new Promise((resolve, reject) => {
     const socket = connect(socketPath);
@@ -112,7 +137,7 @@ export function requestHost<C extends HostCommand>(
       reject(error);
     };
 
-    const succeed = (result: HostCommands[C]) => {
+    const succeed = (result: TResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadlineTimer);
@@ -123,7 +148,15 @@ export function requestHost<C extends HostCommand>(
     // Total whole-frame deadline rather than an idle timer so slow trickle responses cannot stall indefinitely.
     const deadlineTimer = setTimeout(() => fail(new Error(`host did not answer ${cmd} within ${timeoutMs} ms`)), timeoutMs);
     socket.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
-    socket.on("connect", () => socket.write(`${JSON.stringify({ id: requestId, cmd } satisfies HostRequest)}\n`));
+    socket.on("connect", () => {
+      const payload: HostRequest = {
+        id: requestId,
+        cmd,
+        ...(options.params !== undefined ? { params: options.params } : {}),
+        ...(options.authToken !== undefined ? { auth: options.authToken } : {}),
+      };
+      socket.write(`${JSON.stringify(payload)}\n`);
+    });
     socket.on("data", (chunk: Buffer) => {
       if (settled) return;
       const newlineIndex = chunk.indexOf(0x0a);
@@ -159,12 +192,13 @@ export function requestHost<C extends HostCommand>(
 
       if (response.ok) {
         try {
-          succeed(validateCommandResult(cmd, response.result));
+          const validated = options.validate ? options.validate(response.result) : (response.result as TResult);
+          succeed(validated);
         } catch (error) {
           fail(error instanceof Error ? error : new Error(String(error)));
         }
       } else {
-        fail(new Error(`${response.error.code}: ${response.error.message}`));
+        fail(new HostCommandError(response.error.code, response.error.message));
       }
     });
     socket.on("end", () => {
@@ -173,5 +207,19 @@ export function requestHost<C extends HostCommand>(
     socket.on("close", () => {
       if (!settled) fail(new Error("host closed connection before responding"));
     });
+  });
+}
+
+/** One request per connection over newline-delimited JSON for built-in host commands. */
+export function requestHost<C extends HostCommand>(
+  socketPath: string,
+  cmd: C,
+  timeoutMs = 5000,
+  maxFrameBytes = MAX_FRAME_BYTES,
+): Promise<HostCommands[C]> {
+  return requestSocket(socketPath, cmd, {
+    timeoutMs,
+    maxFrameBytes,
+    validate: (result) => validateCommandResult(cmd, result),
   });
 }

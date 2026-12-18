@@ -19,6 +19,11 @@
       "types": "./dist/mcp-link.d.ts",
       "default": "./dist/mcp-link.js"
     },
+    "./server": {
+      "source": "./src/server.ts",
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
+    },
     "./process": "./dist/process.js"
   },
   "devDependencies": {

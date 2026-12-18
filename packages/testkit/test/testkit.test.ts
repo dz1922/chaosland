@@ -144,6 +144,11 @@ function createAllPassingModules(): CollectedTestSummary[] {
       ok: true,
       tests: [{ fullName: V15_REQUIRED_TEST, state: "passed" }],
     },
+    {
+      relativeModuleId: "apps/desktop/test/p3-ui-view.test.ts",
+      ok: true,
+      tests: [{ fullName: "p3UiView", state: "passed" }],
+    },
   ];
 }
 
@@ -172,7 +177,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 14 checks including V1, V2, V3, V4, V7, V8, V14, and V15 with zero stubs", () => {
+  it("reports PASS for all 15 checks including V1, V2, V3, V4, V7, V8, V14, V15, and P3-UI with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -191,6 +196,7 @@ describe("check reporter evaluation and formatting", () => {
       ["V8", "PASS", "CI"],
       ["V14", "PASS", "CI"],
       ["V15", "PASS", "CI"],
+      ["P3-UI", "PASS", "CI"],
     ]);
 
     const table = formatCheckTable(clean.rows);
@@ -204,7 +210,8 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V8");
     expect(table).toContain("V14");
     expect(table).toContain("V15");
-    expect(table).toContain("汇总：PASS 14 | FAIL 0 | STUB 0");
+    expect(table).toContain("P3-UI");
+    expect(table).toContain("汇总：PASS 15 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
