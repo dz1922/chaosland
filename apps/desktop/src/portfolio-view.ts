@@ -2814,13 +2814,25 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
 
   switch (code) {
     case "timeout":
+    case "connector-timeout":
+    case "http-408":
+    case "connector-http-408":
+    case "http-504":
+    case "connector-http-504":
     case "etimedout":
     case "abort_err":
       return scope === "source"
         ? `连接数据源超时，${retentionPhrase}，请稍后重试。`
         : "本次同步等待超时，未能完成全部更新，请稍后重试。";
+    case "auth-error":
     case "auth-expired":
     case "auth-failed":
+    case "connector-auth-failed":
+    case "permission-denied":
+    case "http-401":
+    case "http-403":
+    case "connector-http-401":
+    case "connector-http-403":
     case "unauthorized":
     case "forbidden":
     case "401":
@@ -2829,10 +2841,17 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
         ? `该账户的访问授权已过期或无效，${retentionPhrase}，请重新验证授权后再试。`
         : "部分数据源授权已过期或无效，请检查连接设置后重试。";
     case "rate-limited":
+    case "connector-rate-limited":
+    case "http-429":
+    case "connector-http-429":
     case "rate-limit":
     case "429":
       return scope === "source" ? `请求过于频繁，${retentionPhrase}，请稍后再试。` : "请求过于频繁，请稍后再试。";
     case "network-error":
+    case "http-502":
+    case "http-503":
+    case "connector-http-502":
+    case "connector-http-503":
     case "network":
     case "econnreset":
     case "econnrefused":

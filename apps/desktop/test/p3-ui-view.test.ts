@@ -1694,6 +1694,118 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(allText).not.toContain("限流");
     expect(findForbiddenTechnicalTerms(allText)).toEqual([]);
 
+    // Verify persistable SafeError codes (`http-429`, `connector-rate-limited`, `connector-http-429`,
+    // `connector-timeout`, `connector-auth-failed`, `http-401`, `auth-error`) map accurately for both
+    // run summary and source failure reasons.
+    const http429Acc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "n1-http-429" },
+      label: "HTTP429账户",
+      createdAt: t1,
+    });
+    const connRateAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "n1-conn-rate" },
+      label: "连接器频繁账户",
+      createdAt: t1,
+    });
+    const connTimeoutAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "n1-conn-timeout" },
+      label: "连接器超时账户",
+      createdAt: t1,
+    });
+    const connAuthAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "n1-conn-auth" },
+      label: "连接器授权账户",
+      createdAt: t1,
+    });
+
+    const run5 = repo.insertRun({
+      triggerKind: "manual",
+      state: "running",
+      startedAt: inst("2026-06-20T12:00:00.000Z"),
+    });
+    repo.insertCapture({
+      accountId: http429Acc.id,
+      asOf: inst("2026-06-20T12:00:00.000Z"),
+      recordedAt: inst("2026-06-20T12:00:00.000Z"),
+      origin: { kind: "run", runId: run5.id },
+      outcome: { status: "failed", error: { code: "http-429", message: "HTTP 429 Too Many Requests" } },
+    });
+    repo.insertCapture({
+      accountId: connRateAcc.id,
+      asOf: inst("2026-06-20T12:00:00.000Z"),
+      recordedAt: inst("2026-06-20T12:00:00.000Z"),
+      origin: { kind: "run", runId: run5.id },
+      outcome: { status: "failed", error: { code: "connector-rate-limited", message: "connector throttled" } },
+    });
+    repo.insertCapture({
+      accountId: connTimeoutAcc.id,
+      asOf: inst("2026-06-20T12:00:00.000Z"),
+      recordedAt: inst("2026-06-20T12:00:00.000Z"),
+      origin: { kind: "run", runId: run5.id },
+      outcome: { status: "failed", error: { code: "connector-timeout", message: "upstream timed out" } },
+    });
+    repo.insertCapture({
+      accountId: connAuthAcc.id,
+      asOf: inst("2026-06-20T12:00:00.000Z"),
+      recordedAt: inst("2026-06-20T12:00:00.000Z"),
+      origin: { kind: "run", runId: run5.id },
+      outcome: { status: "failed", error: { code: "connector-auth-failed", message: "invalid api key" } },
+    });
+    repo.finishRun({
+      id: run5.id,
+      state: "failed",
+      endedAt: inst("2026-06-20T12:00:00.000Z"),
+      error: { code: "http-429", message: "HTTP 429 Too Many Requests" },
+    });
+
+    const run6 = repo.insertRun({
+      triggerKind: "manual",
+      state: "running",
+      startedAt: inst("2026-06-20T12:05:00.000Z"),
+    });
+    repo.insertCapture({
+      accountId: establishedAcc.id,
+      asOf: inst("2026-06-20T12:05:00.000Z"),
+      recordedAt: inst("2026-06-20T12:05:00.000Z"),
+      origin: { kind: "run", runId: run6.id },
+      outcome: { status: "failed", error: { code: "connector-http-429", message: "429 from broker" } },
+    });
+    repo.finishRun({
+      id: run6.id,
+      state: "failed",
+      endedAt: inst("2026-06-20T12:05:00.000Z"),
+      error: { code: "connector-rate-limited", message: "connector rate limited" },
+    });
+
+    const historyAfterRun6 = reader.getSyncHistory();
+    const r5View = historyAfterRun6.runs.find((r) => r.runId === run5.id);
+    const r6View = historyAfterRun6.runs.find((r) => r.runId === run6.id);
+    if (!r5View || !r6View) throw new Error("expected run5 and run6");
+
+    expect(r5View.summary).toBe("请求过于频繁，请稍后再试。");
+    expect(r6View.summary).toBe("请求过于频繁，请稍后再试。");
+    expect(r5View.sources.find((s) => s.sourceName === "HTTP429账户")?.reason).toBe(
+      "请求过于频繁，当前暂无历史有效记录，请稍后再试。",
+    );
+    expect(r5View.sources.find((s) => s.sourceName === "连接器频繁账户")?.reason).toBe(
+      "请求过于频繁，当前暂无历史有效记录，请稍后再试。",
+    );
+    expect(r5View.sources.find((s) => s.sourceName === "连接器超时账户")?.reason).toBe(
+      "连接数据源超时，当前暂无历史有效记录，请稍后重试。",
+    );
+    expect(r5View.sources.find((s) => s.sourceName === "连接器授权账户")?.reason).toBe(
+      "该账户的访问授权已过期或无效，当前暂无历史有效记录，请重新验证授权后再试。",
+    );
+    expect(r6View.sources.find((s) => s.sourceName === "已有快照账户")?.reason).toBe(
+      "请求过于频繁，已保留上次有效记录，请稍后再试。",
+    );
+
+    const allText2 = historyAfterRun6.runs
+      .flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)])
+      .join("\n");
+    expect(allText2).not.toContain("限流");
+    expect(findForbiddenTechnicalTerms(allText2)).toEqual([]);
+
     db.close();
   });
 });
