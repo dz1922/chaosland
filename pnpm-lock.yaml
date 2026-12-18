@@ -225,6 +225,15 @@ importers:
         specifier: 1.32.2
         version: 1.32.2(zod@4.6.7)
 
+  packages/connectors:
+    dependencies:
+      '@chaosland/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@chaosland/ledger':
+        specifier: workspace:*
+        version: link:../ledger
+
   packages/host:
     devDependencies:
       electron:

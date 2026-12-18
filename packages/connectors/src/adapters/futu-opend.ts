@@ -1,0 +1,333 @@
+import type { InstrumentClass, InstrumentId, Market } from "@chaosland/ledger";
+import { normalizeOrigin, type OutboundNetworkGuard } from "../network-guard.js";
+import { auditKeyPermissions, type SecretRedactor, type SecretStore } from "../secrets.js";
+import type {
+  Clock,
+  ConnectorAccountHoldings,
+  ConnectorCapability,
+  ConnectorFundamentalPoint,
+  ConnectorPositionLine,
+  ConnectorPriceQuote,
+  ConnectorProbeResult,
+  HoldingsFetchResult,
+  PriceQuoteRequest,
+  PricesFetchResult,
+  ReadOnlyConnector,
+} from "../types.js";
+import {
+  defaultClock,
+  describeConnectorError,
+  guardedGetJson,
+  isPositiveDecimal,
+  parseCurrencyStrict,
+  parseDecimalStrict,
+  parseOptionalInstant,
+  parseOptionalMoney,
+  redactAndSanitizeError,
+} from "./shared.js";
+
+export type FutuOpenDConnectorConfig = {
+  readonly id: number;
+  readonly name?: string;
+  readonly host?: string;
+  readonly port: number;
+  readonly protocol?: "http" | "https";
+  readonly secretStore?: SecretStore;
+  readonly tokenRef?: string;
+  readonly networkGuard: OutboundNetworkGuard;
+  readonly redactor?: SecretRedactor;
+  readonly clock?: Clock;
+};
+
+type OpenDStatusResponse = {
+  readonly connected?: boolean;
+  readonly permissions?: readonly string[];
+  readonly capabilities?: readonly ConnectorCapability[];
+};
+
+type OpenDPositionPayload = {
+  readonly code: string;
+  readonly symbol: string;
+  readonly name?: string;
+  readonly class?: InstrumentClass;
+  readonly venue?: string;
+  readonly market: Market;
+  readonly currency: string;
+  readonly qty: string;
+  readonly canSellQty?: string | null;
+  readonly costPrice?: string | null;
+  readonly nominalPrice?: string | null;
+  readonly marketVal?: string | null;
+};
+
+type OpenDAccountPayload = {
+  readonly accId: string;
+  readonly label: string;
+  readonly institution?: string | null;
+  readonly maskedNumber?: string | null;
+  readonly sourceAsOf?: string | null;
+  readonly positions: readonly OpenDPositionPayload[];
+  readonly cash?: readonly {
+    readonly currency: string;
+    readonly amount: string;
+  }[];
+};
+
+type OpenDPositionsResponse = {
+  readonly accounts: readonly OpenDAccountPayload[];
+};
+
+type OpenDQuotePayload = {
+  readonly symbol: string;
+  readonly market?: Market;
+  readonly price: string;
+  readonly currency: string;
+  readonly asOf: string;
+  readonly adjusted?: boolean;
+};
+
+type OpenDQuotesResponse = {
+  readonly quotes: readonly OpenDQuotePayload[];
+};
+
+type OpenDFundamentalPayload = {
+  readonly symbol: string;
+  readonly metric: string;
+  readonly period: string;
+  readonly periodEnd: string;
+  readonly asOf: string;
+  readonly value: string;
+  readonly unit: string;
+};
+
+type OpenDFundamentalsResponse = {
+  readonly fundamentals: readonly OpenDFundamentalPayload[];
+};
+
+const OPEND_CAPABILITIES: readonly ConnectorCapability[] = ["holdings", "prices", "fundamentals"];
+
+export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): ReadOnlyConnector {
+  const host = config.host ?? "127.0.0.1";
+  const protocol = config.protocol ?? "http";
+  const baseUrl = `${protocol}://${host}:${config.port}`;
+  const origin = normalizeOrigin(baseUrl);
+  const clock = config.clock ?? defaultClock();
+  const name = config.name ?? "富途 / moomoo OpenD";
+
+  async function requestOpenD<T>(pathWithQuery: string, signal?: AbortSignal) {
+    const headers: Record<string, string> = {};
+    if (config.secretStore && config.tokenRef) {
+      const token = await config.secretStore.get(config.tokenRef);
+      if (token) {
+        config.redactor?.register(token);
+        headers["X-OpenD-Token"] = token;
+      }
+    }
+
+    const url = new URL(pathWithQuery, baseUrl);
+    const res = await guardedGetJson<T>(config.networkGuard, url, {
+      headers,
+      ...(signal ? { signal } : {}),
+      connectorId: config.id,
+      connectorKind: "futu-opend",
+      ...(config.redactor ? { redactor: config.redactor } : {}),
+    });
+
+    if (!res.ok) {
+      return { ok: false as const, error: res.error };
+    }
+    return { ok: true as const, data: res.data };
+  }
+
+  return {
+    id: config.id,
+    kind: "futu-opend",
+    name,
+    readOnly: true,
+    allowedOrigins: [origin],
+    capabilities: OPEND_CAPABILITIES,
+
+    async probe(signal?: AbortSignal): Promise<ConnectorProbeResult> {
+      const checkedAt = clock.now();
+      const res = await requestOpenD<OpenDStatusResponse>("/opend/v1/status", signal);
+      if (!res.ok) {
+        const desc = describeConnectorError(res.error);
+        return {
+          ok: false,
+          connectorId: config.id,
+          kind: "futu-opend",
+          capabilities: OPEND_CAPABILITIES,
+          permissionAudit: auditKeyPermissions("futu-opend", []),
+          checkedAt,
+          error: res.error,
+          remediation: desc.remediation,
+        };
+      }
+
+      const permissionAudit = auditKeyPermissions("futu-opend", res.data.permissions ?? ["read"]);
+      return {
+        ok: res.data.connected !== false,
+        connectorId: config.id,
+        kind: "futu-opend",
+        capabilities: OPEND_CAPABILITIES,
+        permissionAudit,
+        checkedAt,
+      };
+    },
+
+    async fetchHoldings(signal?: AbortSignal): Promise<HoldingsFetchResult> {
+      const asOf = clock.now();
+      const res = await requestOpenD<OpenDPositionsResponse>("/opend/v1/positions", signal);
+      if (!res.ok) {
+        throw Object.assign(new Error(res.error.message), { safeError: res.error });
+      }
+
+      const accounts: ConnectorAccountHoldings[] = [];
+      for (const acc of res.data.accounts) {
+        const lines: ConnectorPositionLine[] = [];
+        for (const pos of acc.positions) {
+          const qty = parseDecimalStrict(pos.qty, "opend.position.qty");
+          if (!isPositiveDecimal(qty)) continue;
+          const currency = parseCurrencyStrict(pos.currency, "opend.position.currency");
+          const symbol = pos.symbol.trim().toUpperCase();
+          const instrumentClass: InstrumentClass = pos.class ?? "equity";
+          lines.push({
+            rawKey: pos.code,
+            rawName: pos.name ?? symbol,
+            symbol,
+            instrumentClass,
+            venue: instrumentClass === "cash" ? "" : (pos.venue ?? (pos.market === "HK" ? "HKEX" : pos.market)),
+            market: pos.market,
+            currency,
+            bucket: "securities",
+            qty,
+            availableQty: pos.canSellQty ? parseDecimalStrict(pos.canSellQty, "opend.position.canSellQty") : null,
+            costBasis: parseOptionalMoney(pos.costPrice, currency, "opend.position.costPrice"),
+            reportedPrice: parseOptionalMoney(pos.nominalPrice, currency, "opend.position.nominalPrice"),
+            reportedValue: parseOptionalMoney(pos.marketVal, currency, "opend.position.marketVal"),
+          });
+        }
+
+        for (const cash of acc.cash ?? []) {
+          const qty = parseDecimalStrict(cash.amount, "opend.cash.amount");
+          if (!isPositiveDecimal(qty)) continue;
+          const currency = parseCurrencyStrict(cash.currency, "opend.cash.currency");
+          lines.push({
+            rawKey: `opend:CASH:${currency}`,
+            rawName: `${currency} Cash`,
+            symbol: currency,
+            instrumentClass: "cash",
+            venue: "",
+            market: currency === "HKD" ? "HK" : currency === "CNY" ? "CN" : "US",
+            currency,
+            bucket: "cash",
+            qty,
+            reportedValue: { amount: qty, currency },
+          });
+        }
+
+        accounts.push({
+          externalKey: acc.accId,
+          label: acc.label,
+          institution: acc.institution ?? "Futu OpenD",
+          maskedNumber: acc.maskedNumber ?? null,
+          asOf,
+          sourceAsOf: parseOptionalInstant(acc.sourceAsOf) ?? asOf,
+          status: "ok",
+          lines,
+        });
+      }
+
+      return { accounts };
+    },
+
+    async fetchPrices(requests: readonly PriceQuoteRequest[], signal?: AbortSignal): Promise<PricesFetchResult> {
+      const asOf = clock.now();
+      if (requests.length === 0) {
+        return { quotes: [], asOf };
+      }
+
+      const symbols = requests.map((req) => req.symbol).join(",");
+      const url = new URL("/opend/v1/quotes", baseUrl);
+      url.searchParams.set("symbols", symbols);
+      url.searchParams.set("adjust", "none");
+
+      const res = await requestOpenD<OpenDQuotesResponse>(`${url.pathname}${url.search}`, signal);
+      if (!res.ok) {
+        throw Object.assign(new Error(res.error.message), { safeError: res.error });
+      }
+
+      const quoteBySymbol = new Map<string, OpenDQuotePayload>();
+      for (const q of res.data.quotes) {
+        if (q.adjusted === true) {
+          throw Object.assign(new Error("OpenD returned adjusted quote when unadjusted price is required"), {
+            safeError: redactAndSanitizeError("parse-error", "OpenD 返回了复权价格，已拒绝入账", config.redactor),
+          });
+        }
+        quoteBySymbol.set(q.symbol.toUpperCase(), q);
+      }
+
+      const quotes: ConnectorPriceQuote[] = [];
+      const missingInstrumentIds: InstrumentId[] = [];
+
+      for (const req of requests) {
+        const hit = quoteBySymbol.get(req.symbol.toUpperCase());
+        if (!hit) {
+          missingInstrumentIds.push(req.instrumentId);
+          continue;
+        }
+        const quoteAsOf = parseOptionalInstant(hit.asOf) ?? asOf;
+        quotes.push({
+          instrumentId: req.instrumentId,
+          symbol: req.symbol,
+          asOf: quoteAsOf,
+          price: {
+            amount: parseDecimalStrict(hit.price, "opend.quote.price"),
+            currency: parseCurrencyStrict(hit.currency, "opend.quote.currency"),
+          },
+          adjusted: false,
+        });
+      }
+
+      return { quotes, asOf, missingInstrumentIds };
+    },
+
+    async fetchFundamentals(
+      requests: readonly PriceQuoteRequest[],
+      signal?: AbortSignal,
+    ): Promise<readonly ConnectorFundamentalPoint[]> {
+      if (requests.length === 0) return [];
+      const symbols = requests.map((req) => req.symbol).join(",");
+      const url = new URL("/opend/v1/fundamentals", baseUrl);
+      url.searchParams.set("symbols", symbols);
+
+      const res = await requestOpenD<OpenDFundamentalsResponse>(`${url.pathname}${url.search}`, signal);
+      if (!res.ok) {
+        throw Object.assign(new Error(res.error.message), { safeError: res.error });
+      }
+
+      const reqBySymbol = new Map(requests.map((r) => [r.symbol.toUpperCase(), r]));
+      const out: ConnectorFundamentalPoint[] = [];
+
+      for (const item of res.data.fundamentals) {
+        const req = reqBySymbol.get(item.symbol.toUpperCase());
+        if (!req) continue;
+        const periodEnd = parseOptionalInstant(item.periodEnd);
+        const asOf = parseOptionalInstant(item.asOf);
+        if (!periodEnd || !asOf) continue;
+        out.push({
+          instrumentId: req.instrumentId,
+          symbol: req.symbol,
+          metric: item.metric,
+          period: item.period,
+          periodEnd,
+          asOf,
+          value: parseDecimalStrict(item.value, "opend.fundamental.value"),
+          unit: item.unit,
+        });
+      }
+
+      return out;
+    },
+  };
+}

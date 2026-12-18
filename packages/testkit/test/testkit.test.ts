@@ -20,6 +20,11 @@ const P0_MCP_REQUIRED_TESTS = [
 const V2_REQUIRED_PROPERTY_TEST =
   "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds";
 
+const V5_REQUIRED_TESTS = [
+  "[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & price router failover > syncs all 5 replay sources into SQLite ledger and reconciles every position quantity and native value with zero error",
+  "[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & price router failover > handles partial bucket failure (OKX earn), stale SnapTrade sourceAsOf (§8-L), and PriceSourceRouter failover (C3)",
+] as const;
+
 const V7_REQUIRED_TESTS = [
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools",
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
@@ -36,6 +41,23 @@ const V8_REQUIRED_TESTS = [
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 1 / Important 3 / Important 6] never silently skips standalone (N), scientific overflow, distinguishes % vs ‰, and scores exact normalized tokens",
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 2 / Important 5] binds cutoff strictly to active turn (all 14 tools reject addSession-only knownAt), rejects cross-turn future_fact in V8 verifier, and audits unknown tools",
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra",
+] as const;
+
+const V10_REQUIRED_TESTS = [
+  "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > runs on-time slot once, handles 3-day sleep wake-up catch-up with missed slot records, recovers after crash, and deduplicates concurrent triggers",
+  "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > supports manual sync deduplication without occupying scheduled slots, isolates single-source failure, and emits progress & summary notification (C12 / §8-N)",
+  "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > recommends default snapshot time per held markets & timezone (§8-J), including 07:00 for Asia/Shanghai US+HK+CN and intraday fallback labels",
+] as const;
+
+const V11_REQUIRED_TESTS = [
+  "[V11] canary secret leak prevention, Keychain boundary & dangerous key permission warnings > leaves zero canary secret remnants across SQLite DB, WAL, SHM, outbound logs, progress events, and error objects",
+  "[V11] canary secret leak prevention, Keychain boundary & dangerous key permission warnings > raises DANGEROUS_KEY_PERMISSIONS Chinese security warnings when OKX, Binance, or SnapTrade keys carry trade/withdraw permissions",
+  "[V11] canary secret leak prevention, Keychain boundary & dangerous key permission warnings > enforces MacKeychainSecretStore darwin-only guard and feeds secrets over stdin (never argv)",
+] as const;
+
+const V12_REQUIRED_TESTS = [
+  "[V12] strict read-only connector audit & outbound network domain whitelist > audits all 5 adapters statically and at runtime to confirm zero trading/write methods",
+  "[V12] strict read-only connector audit & outbound network domain whitelist > blocks unconfigured domains, unconfigured loopback/localhost ports, and non-GET methods while keeping sanitized outbound audit logs",
 ] as const;
 
 const V14_REQUIRED_TESTS = [
@@ -125,6 +147,11 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: [{ fullName: "v4Bitemporal", state: "passed" }],
     },
     {
+      relativeModuleId: "packages/connectors/test/v5-reconciliation.test.ts",
+      ok: true,
+      tests: V5_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
       relativeModuleId: "packages/ai/test/v7-ai-lockdown.test.ts",
       ok: true,
       tests: V7_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
@@ -133,6 +160,21 @@ function createAllPassingModules(): CollectedTestSummary[] {
       relativeModuleId: "packages/ai/test/v8-numeric-provenance.test.ts",
       ok: true,
       tests: V8_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/connectors/test/v10-scheduler-sync.test.ts",
+      ok: true,
+      tests: V10_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/connectors/test/v11-secret-safety.test.ts",
+      ok: true,
+      tests: V11_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/connectors/test/v12-readonly-network.test.ts",
+      ok: true,
+      tests: V12_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
     },
     {
       relativeModuleId: "packages/ledger/test/v14-backup-restore-purge.test.ts",
@@ -177,7 +219,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 15 checks including V1, V2, V3, V4, V7, V8, V14, V15, and P3-UI with zero stubs", () => {
+  it("reports PASS for all 19 checks including V1-V5, V7, V8, V10-V12, V14, V15, and P3-UI with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -192,8 +234,12 @@ describe("check reporter evaluation and formatting", () => {
       ["V2", "PASS", "CI"],
       ["V3", "PASS", "CI"],
       ["V4", "PASS", "CI"],
+      ["V5", "PASS", "CI"],
       ["V7", "PASS", "CI"],
       ["V8", "PASS", "CI"],
+      ["V10", "PASS", "CI"],
+      ["V11", "PASS", "CI"],
+      ["V12", "PASS", "CI"],
       ["V14", "PASS", "CI"],
       ["V15", "PASS", "CI"],
       ["P3-UI", "PASS", "CI"],
@@ -206,12 +252,16 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V2");
     expect(table).toContain("V3");
     expect(table).toContain("V4");
+    expect(table).toContain("V5");
     expect(table).toContain("V7");
     expect(table).toContain("V8");
+    expect(table).toContain("V10");
+    expect(table).toContain("V11");
+    expect(table).toContain("V12");
     expect(table).toContain("V14");
     expect(table).toContain("V15");
     expect(table).toContain("P3-UI");
-    expect(table).toContain("汇总：PASS 15 | FAIL 0 | STUB 0");
+    expect(table).toContain("汇总：PASS 19 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
