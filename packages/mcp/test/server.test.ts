@@ -122,4 +122,81 @@ describe("MCP HTTP session authorization, revocation, and TTL expiry", () => {
       expect(() => server.addSession("bad", "tok", invalidTtl)).toThrow(/positive finite integer/);
     }
   });
+
+  it("preserves default ['health'] tool list while supporting optional per-session read-only tools and knownAt updates", async () => {
+    // 1. Default server without custom tools exposes ONLY ["health"] (smoke test invariant).
+    const defaultServer = await startMcpServer(() => ({ queryOnly: true }));
+    servers.push(defaultServer);
+    defaultServer.addSession("default-s", "default-tok");
+
+    const defaultClient = new Client({ name: "mcp-default", version: "0" });
+    await defaultClient.connect(
+      new StreamableHTTPClientTransport(new URL(defaultServer.url), {
+        requestInit: { headers: { authorization: "Bearer default-tok" } },
+      }),
+    );
+    try {
+      const listed = await defaultClient.listTools();
+      expect(listed.tools.map((t) => t.name)).toEqual(["health"]);
+    } finally {
+      await defaultClient.close();
+    }
+
+    // 2. Extended server with read-only tools supports per-session allowlists and knownAt advancement.
+    const extServer = await startMcpServer(() => ({ queryOnly: true }), {
+      tools: [
+        {
+          name: "probe_a",
+          description: "Read-only probe A",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+          handler: (_args, ctx) => ({
+            content: [{ type: "text", text: JSON.stringify({ tool: "probe_a", knownAt: ctx.knownAt }) }],
+          }),
+        },
+        {
+          name: "probe_b",
+          description: "Read-only probe B",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+          handler: (_args, ctx) => ({
+            content: [{ type: "text", text: JSON.stringify({ tool: "probe_b", knownAt: ctx.knownAt }) }],
+          }),
+        },
+      ],
+    });
+    servers.push(extServer);
+
+    extServer.addSession("s-only-a", "tok-a", {
+      knownAt: "2026-06-16T22:00:00.000Z",
+      allowedTools: ["probe_a"],
+    });
+
+    const extClient = new Client({ name: "mcp-ext", version: "0" });
+    await extClient.connect(
+      new StreamableHTTPClientTransport(new URL(extServer.url), {
+        requestInit: { headers: { authorization: "Bearer tok-a" } },
+      }),
+    );
+    try {
+      const listed = await extClient.listTools();
+      expect(listed.tools.map((t) => t.name).sort()).toEqual(["probe_a"]);
+
+      const r1 = await extClient.callTool({ name: "probe_a", arguments: {} });
+      const [c1] = r1.content as Array<{ text: string }>;
+      expect(JSON.parse(c1?.text ?? "{}")).toEqual({ tool: "probe_a", knownAt: "2026-06-16T22:00:00.000Z" });
+
+      // Calling a tool outside the session's allowlist is rejected.
+      const denied = await extClient.callTool({ name: "probe_b", arguments: {} });
+      expect(denied.isError).toBe(true);
+
+      // Updating knownAt takes effect for subsequent calls in the same session.
+      expect(extServer.updateSessionKnownAt("s-only-a", "2026-06-17T08:00:00.000Z")).toBe(true);
+      const r2 = await extClient.callTool({ name: "probe_a", arguments: {} });
+      const [c2] = r2.content as Array<{ text: string }>;
+      expect(JSON.parse(c2?.text ?? "{}")).toEqual({ tool: "probe_a", knownAt: "2026-06-17T08:00:00.000Z" });
+    } finally {
+      await extClient.close();
+    }
+  });
 });

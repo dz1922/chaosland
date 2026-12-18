@@ -104,6 +104,31 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
   },
   {
+    id: "V7",
+    description: "AI 锁得死（内置工具禁用即杀、兜底拒绝、真实子进程环境变量白名单、适配器精确版本锁定与决定 7）",
+    location: "CI",
+    expectedModules: ["packages/ai/test/v7-ai-lockdown.test.ts"],
+    requiredTests: [
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > strips all secrets and non-allowlisted keys in a real child process environment",
+      "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > pins exact adapter versions, enforces Decision 7 & §8-R redlines, detects C1 providers, and enforces MCP session auth",
+    ],
+    matchModule: (id) => id === "packages/ai/test/v7-ai-lockdown.test.ts",
+  },
+  {
+    id: "V8",
+    description: "数字都有出处（14 只读 MCP 工具、metrics_get/calc、按轮推进 knownAt 与 24 组零误拒/100% 检出评测）",
+    location: "CI",
+    expectedModules: ["packages/ai/test/v8-numeric-provenance.test.ts"],
+    requiredTests: [
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > exposes all 14 read-only MCP tools over local HTTP with SQLite query_only=ON and produces traceable factIds",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > advances session.knownAt per user turn (§8-B), locks tool calls within a turn, emits Chinese update notice and footer",
+      "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > achieves 100% true-error detection and 0% false-positive rate across a 24-case V8 numeric provenance suite",
+    ],
+    matchModule: (id) => id === "packages/ai/test/v8-numeric-provenance.test.ts",
+  },
+  {
     id: "V14",
     description: "在线备份、恢复、迁移失败自动回滚与账户彻底清除（§8-G 原始字节零残留）",
     location: "CI",

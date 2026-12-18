@@ -15,6 +15,19 @@ import {
 const V2_REQUIRED_PROPERTY_TEST =
   "[V2] daily change decomposition, §8-D/E/F & 1,000-round Decimal Inexact property tests > conserves USD, display-fx (§8-E), and largest-remainder display rounding (§8-F) with zero error across 1,000 randomized rounds";
 
+const V7_REQUIRED_TESTS = [
+  "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools",
+  "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
+  "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > strips all secrets and non-allowlisted keys in a real child process environment",
+  "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > pins exact adapter versions, enforces Decision 7 & §8-R redlines, detects C1 providers, and enforces MCP session auth",
+] as const;
+
+const V8_REQUIRED_TESTS = [
+  "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > exposes all 14 read-only MCP tools over local HTTP with SQLite query_only=ON and produces traceable factIds",
+  "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > advances session.knownAt per user turn (§8-B), locks tool calls within a turn, emits Chinese update notice and footer",
+  "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > achieves 100% true-error detection and 0% false-positive rate across a 24-case V8 numeric provenance suite",
+] as const;
+
 const V14_REQUIRED_TESTS = [
   "[V14] online backup, restore, migration rollback & §8-G account purge > backs up online, deletes DB and WAL/SHM, restores atomically, and preserves every table, trigger, index, and query result",
   "[V14] online backup, restore, migration rollback & §8-G account purge > automatically rolls back database file from pre-migration backup on migration failure with 100% table parity",
@@ -102,6 +115,16 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: [{ fullName: "v4Bitemporal", state: "passed" }],
     },
     {
+      relativeModuleId: "packages/ai/test/v7-ai-lockdown.test.ts",
+      ok: true,
+      tests: V7_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/ai/test/v8-numeric-provenance.test.ts",
+      ok: true,
+      tests: V8_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
       relativeModuleId: "packages/ledger/test/v14-backup-restore-purge.test.ts",
       ok: true,
       tests: V14_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
@@ -139,7 +162,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 12 checks including V1, V2, V3, V4, V14, and V15 with zero stubs", () => {
+  it("reports PASS for all 14 checks including V1, V2, V3, V4, V7, V8, V14, and V15 with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -154,6 +177,8 @@ describe("check reporter evaluation and formatting", () => {
       ["V2", "PASS", "CI"],
       ["V3", "PASS", "CI"],
       ["V4", "PASS", "CI"],
+      ["V7", "PASS", "CI"],
+      ["V8", "PASS", "CI"],
       ["V14", "PASS", "CI"],
       ["V15", "PASS", "CI"],
     ]);
@@ -165,9 +190,11 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V2");
     expect(table).toContain("V3");
     expect(table).toContain("V4");
+    expect(table).toContain("V7");
+    expect(table).toContain("V8");
     expect(table).toContain("V14");
     expect(table).toContain("V15");
-    expect(table).toContain("汇总：PASS 12 | FAIL 0 | STUB 0");
+    expect(table).toContain("汇总：PASS 14 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -229,6 +256,34 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(v2MissingRequiredCoreTest.hasFailure).toBe(true);
     expect(v2MissingRequiredCoreTest.rows.find((row) => row.id === "V2")?.status).toBe("FAIL");
+
+    const v7MissingRequiredTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/ai/test/v7-ai-lockdown.test.ts"
+          ? {
+              ...mod,
+              tests: V7_REQUIRED_TESTS.slice(0, 3).map((fullName) => ({ fullName, state: "passed" as const })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v7MissingRequiredTest.hasFailure).toBe(true);
+    expect(v7MissingRequiredTest.rows.find((row) => row.id === "V7")?.status).toBe("FAIL");
+
+    const v8MissingRequiredTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/ai/test/v8-numeric-provenance.test.ts"
+          ? {
+              ...mod,
+              tests: V8_REQUIRED_TESTS.slice(0, 2).map((fullName) => ({ fullName, state: "passed" as const })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v8MissingRequiredTest.hasFailure).toBe(true);
+    expect(v8MissingRequiredTest.rows.find((row) => row.id === "V8")?.status).toBe("FAIL");
 
     const v14MissingRequiredPurgeTest = evaluateChecks(
       createAllPassingModules().map((mod) =>
