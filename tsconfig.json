@@ -9,6 +9,7 @@
     { "path": "packages/ai" },
     { "path": "packages/screenshot" },
     { "path": "packages/cognition" },
+    { "path": "packages/lynch" },
     { "path": "packages/testkit" },
     { "path": "apps/desktop" }
   ]

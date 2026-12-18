@@ -69,6 +69,18 @@ const V8_REQUIRED_TESTS = [
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra",
 ] as const;
 
+const V9_REQUIRED_TESTS = [
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > implements every Block A/B/C/K formula and all six valuation rulers exactly per lynch-source.md, reproducing MRVL=5.3 and POOL=6.6",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > declares every method constant in the extension manifest and converts them to verifier MethodConstantDeclarations",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > normalizes US/HK/A-share symbols without misclassifying HK or A-shares as US",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > recomputes valuation inputs and composite score from live ledger prices instead of freezing them",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > parses and compares thesis falsifiers into triggered/clear/missing_data/qualitative_review with note line citations",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > evaluates 10 sample companies from a SQLite ledger into six-section advice with cited falsifiers, explicit missing data, and zero provenance violations",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > rejects method-constant laundering, hollow or smuggled sections, foreign or altered thesis quotes, thesis numbers used as evidence, and facts outside the report's own evaluation",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > refuses asOf after knownAt, requires per-share EPS/BVPS/DPS, degrades negative dividends, aligns financial periods, and labels the Fast Grower trailing fallback",
+  "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > compares thresholds on exact rationals, rounds once for display, and keeps ambiguous percents and Chinese-numeral quantities out of automatic judgments",
+] as const;
+
 const V10_REQUIRED_TESTS = [
   "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > runs on-time slot once, handles 3-day sleep wake-up catch-up with missed slot records, recovers after crash, and deduplicates concurrent triggers",
   "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > supports manual sync deduplication without occupying scheduled slots, isolates single-source failure, and emits progress & summary notification (C12 / §8-N)",
@@ -225,6 +237,11 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: V8_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
     },
     {
+      relativeModuleId: "packages/lynch/test/v9-lynch-scoring.test.ts",
+      ok: true,
+      tests: V9_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
       relativeModuleId: "packages/connectors/test/v10-scheduler-sync.test.ts",
       ok: true,
       tests: V10_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
@@ -287,7 +304,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 21 checks including V1-V8, V10-V15, and P3-UI with zero stubs", () => {
+  it("reports PASS for all 22 checks including V1-V15 and P3-UI with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -306,6 +323,7 @@ describe("check reporter evaluation and formatting", () => {
       ["V6", "PASS", "CI"],
       ["V7", "PASS", "CI"],
       ["V8", "PASS", "CI"],
+      ["V9", "PASS", "CI"],
       ["V10", "PASS", "CI"],
       ["V11", "PASS", "CI"],
       ["V12", "PASS", "CI"],
@@ -326,6 +344,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V6");
     expect(table).toContain("V7");
     expect(table).toContain("V8");
+    expect(table).toContain("V9");
     expect(table).toContain("V10");
     expect(table).toContain("V11");
     expect(table).toContain("V12");
@@ -333,7 +352,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V14");
     expect(table).toContain("V15");
     expect(table).toContain("P3-UI");
-    expect(table).toContain("汇总：PASS 21 | FAIL 0 | STUB 0");
+    expect(table).toContain("汇总：PASS 22 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -471,6 +490,27 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(v8MissingRequiredTest.hasFailure).toBe(true);
     expect(v8MissingRequiredTest.rows.find((row) => row.id === "V8")?.status).toBe("FAIL");
+
+    const v9MissingRequiredTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/lynch/test/v9-lynch-scoring.test.ts"
+          ? {
+              ...mod,
+              tests: V9_REQUIRED_TESTS.slice(0, 5).map((fullName) => ({ fullName, state: "passed" as const })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v9MissingRequiredTest.hasFailure).toBe(true);
+    expect(v9MissingRequiredTest.rows.find((row) => row.id === "V9")?.status).toBe("FAIL");
+
+    const v9MissingModule = evaluateChecks(
+      createAllPassingModules().filter((mod) => mod.relativeModuleId !== "packages/lynch/test/v9-lynch-scoring.test.ts"),
+      0,
+    );
+    expect(v9MissingModule.hasFailure).toBe(true);
+    expect(v9MissingModule.rows.find((row) => row.id === "V9")?.status).toBe("FAIL");
 
     // V13: the SIGKILL drill (or any other required V13 test) can never be silently skipped or dropped
     const v13MissingCrashDrill = evaluateChecks(
