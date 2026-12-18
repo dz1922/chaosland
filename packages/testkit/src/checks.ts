@@ -186,6 +186,22 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/connectors/test/v12-readonly-network.test.ts",
   },
   {
+    id: "V13",
+    description:
+      "AI 不能直接改持仓逻辑（只读工具 + note_propose 只出建议、拒绝零变化/确认恰好 1 个版本、真实 SIGKILL 强杀历史零丢失、外部编辑自检、双时态还原与全文搜索）",
+    location: "CI",
+    expectedModules: ["packages/cognition/test/v13-cognition-notes.test.ts"],
+    requiredTests: [
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > exposes only read-only tools; note_propose writes nothing, rejection changes nothing, confirmation appends exactly one revision, and stale baseRevision is refused",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > survives repeated real SIGKILLs mid-save: integrity_check ok, zero lost revisions, startup check recovers, and later saves succeed",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > records outside edits on startup as external_edit, restores any revision by number or knownAt, and diffs any two revisions line by line",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > searches Chinese and English with FTS5 trigram, falls back to a line scan for 1–2 character queries, and rebuilds the index after deletion",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > reminds about due review_by dates for holding theses only, in plain language, and keeps exited/archived theses out",
+      "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > rejects path traversal, absolute/hidden paths and symlink escapes at every entry point",
+    ],
+    matchModule: (id) => id === "packages/cognition/test/v13-cognition-notes.test.ts",
+  },
+  {
     id: "V14",
     description: "在线备份、恢复、迁移失败自动回滚与账户彻底清除（§8-G 原始字节零残留）",
     location: "CI",

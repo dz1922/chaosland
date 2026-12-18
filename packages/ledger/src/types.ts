@@ -269,3 +269,32 @@ export type PurgeLogRecord = {
   readonly purgedAt: Instant;
   readonly note: string | null;
 };
+
+export type NoteRevisionId = number;
+
+/** Where a note revision came from (04b §2–§3). AI never writes directly; accepted proposals are recorded as `proposal_accepted`. */
+export type NoteRevisionSource = "user" | "proposal_accepted" | "external_edit" | "migration";
+
+export type NewNoteRevision = {
+  /** Canonical path relative to `notes/`, e.g. `theses/NVDA.md`. */
+  readonly notePath: string;
+  /** Full file content of this revision. An empty string is a tombstone (file no longer exists at this path). */
+  readonly content: string;
+  readonly source: NoteRevisionSource;
+  readonly summary?: string | null;
+  /** Defaults to a monotonic "now" (never earlier than this path's previous revision). */
+  readonly recordedAt?: Instant;
+};
+
+export type NoteRevisionRecord = {
+  readonly id: NoteRevisionId;
+  readonly notePath: string;
+  readonly revision: number;
+  readonly recordedAt: Instant;
+  readonly source: NoteRevisionSource;
+  readonly contentSha256: string;
+  readonly content: string;
+  readonly summary: string | null;
+};
+
+export type NoteRevisionMeta = Omit<NoteRevisionRecord, "content">;

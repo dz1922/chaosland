@@ -127,6 +127,9 @@ const REQUIRED_TABLE_COLUMNS_BY_VERSION: Readonly<Record<number, Readonly<Record
     account_label_history: ["account_id", "recorded_at", "label"],
     instrument_name_history: ["instrument_id", "recorded_at", "name"],
   },
+  3: {
+    note_revision: ["id", "note_path", "revision", "recorded_at", "source", "content_sha256", "content", "summary"],
+  },
 };
 
 export const TIME_MACHINE_PURGE_NOTICE =

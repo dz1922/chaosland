@@ -76,6 +76,26 @@ function maskedNumberCheck(col: string): string {
   ].join(" AND ");
 }
 
+/**
+ * Canonical relative note path under `notes/` (04b §1): no leading '/', no '.'/'..'/empty segments,
+ * no NUL, no backslash, no control characters, and must end with '.md'.
+ */
+export function notePathCheck(col: string): string {
+  return [
+    `typeof(${col}) = 'text'`,
+    `length(${col}) BETWEEN 4 AND 512`,
+    `instr(${col}, char(0)) = 0`,
+    `instr(${col}, char(92)) = 0`,
+    `${col} NOT GLOB '*[' || char(1) || '-' || char(31) || char(127) || ']*'`,
+    `substr(${col}, 1, 1) != '/'`,
+    `substr(${col}, -1, 1) != '/'`,
+    `instr(${col}, '//') = 0`,
+    `${col} NOT GLOB '.*'`,
+    `${col} NOT GLOB '*/.*'`,
+    `${col} GLOB '*?.md'`,
+  ].join(" AND ");
+}
+
 function positiveDecimalCheck(col: string): string {
   return `${decimalCheck(col)} AND substr(${col}, 1, 1) != '-' AND ${col} != '0'`;
 }
@@ -1006,6 +1026,76 @@ CREATE INDEX idx_instrument_name_history_inst_rec ON instrument_name_history (in
 CREATE INDEX idx_price_fetch_at ON price_fetch (at DESC);
 `;
 
+const MIGRATION_V3_NOTE_REVISIONS_SQL = `
+-- v3: note_revision (04b §3 / 04 §8-Q): history of the user's own notes ("持仓逻辑" 的历史版本), 3-layer append-only.
+-- An empty content revision is a tombstone: the note file no longer exists at that path (archived or removed).
+CREATE TABLE note_revision (
+  id INTEGER PRIMARY KEY,
+  note_path TEXT NOT NULL CHECK (${notePathCheck("note_path")}),
+  revision INTEGER NOT NULL CHECK (typeof(revision) = 'integer' AND revision >= 1),
+  recorded_at TEXT NOT NULL CHECK (${instantCheck("recorded_at")}),
+  source TEXT NOT NULL CHECK (source IN ('user', 'proposal_accepted', 'external_edit', 'migration')),
+  content_sha256 TEXT NOT NULL CHECK (
+    typeof(content_sha256) = 'text' AND length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*'
+  ),
+  content TEXT NOT NULL CHECK (typeof(content) = 'text'),
+  summary TEXT CHECK (summary IS NULL OR (typeof(summary) = 'text' AND instr(summary, char(0)) = 0)),
+  UNIQUE (note_path, revision)
+);
+
+CREATE TRIGGER note_revision_no_update
+  BEFORE UPDATE ON note_revision
+BEGIN
+  SELECT RAISE(ABORT, 'note_revision: append-only, update forbidden');
+END;
+
+CREATE TRIGGER note_revision_no_delete
+  BEFORE DELETE ON note_revision
+BEGIN
+  SELECT RAISE(ABORT, 'note_revision: append-only, delete forbidden');
+END;
+
+CREATE TRIGGER note_revision_no_replace_pk
+  BEFORE INSERT ON note_revision
+  WHEN NEW.id IS NOT NULL AND EXISTS (SELECT 1 FROM note_revision WHERE id = NEW.id)
+BEGIN
+  SELECT RAISE(ABORT, 'note_revision: primary key already exists');
+END;
+
+CREATE TRIGGER note_revision_no_replace_unique
+  BEFORE INSERT ON note_revision
+  WHEN EXISTS (
+    SELECT 1 FROM note_revision WHERE note_path = NEW.note_path AND revision = NEW.revision
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'note_revision: duplicate (note_path, revision)');
+END;
+
+CREATE TRIGGER note_revision_monotonic_revision
+  BEFORE INSERT ON note_revision
+  WHEN NOT EXISTS (
+      SELECT 1 FROM note_revision WHERE note_path = NEW.note_path AND revision = NEW.revision
+    )
+    AND NEW.revision IS NOT (
+      SELECT COALESCE(MAX(revision), 0) + 1 FROM note_revision WHERE note_path = NEW.note_path
+    )
+BEGIN
+  SELECT RAISE(ABORT, 'note_revision: revision must be exactly previous max + 1 for this note_path');
+END;
+
+CREATE TRIGGER note_revision_monotonic_recorded_at
+  BEFORE INSERT ON note_revision
+  WHEN EXISTS (
+    SELECT 1 FROM note_revision WHERE note_path = NEW.note_path AND recorded_at > NEW.recorded_at
+  )
+BEGIN
+  SELECT RAISE(ABORT, 'note_revision: recorded_at must not go backwards for this note_path');
+END;
+
+CREATE INDEX idx_note_revision_path_rev ON note_revision (note_path, revision DESC);
+CREATE INDEX idx_note_revision_path_rec ON note_revision (note_path, recorded_at DESC);
+`;
+
 export const LEDGER_MIGRATIONS: readonly Migration[] = [
   {
     version: 1,
@@ -1016,5 +1106,10 @@ export const LEDGER_MIGRATIONS: readonly Migration[] = [
     version: 2,
     name: "0002_bitemporal_metadata",
     sql: MIGRATION_V2_BITEMPORAL_METADATA_SQL,
+  },
+  {
+    version: 3,
+    name: "0003_note_revisions",
+    sql: MIGRATION_V3_NOTE_REVISIONS_SQL,
   },
 ];

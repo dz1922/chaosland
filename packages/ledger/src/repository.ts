@@ -16,6 +16,16 @@ import {
 import { LedgerValidationError } from "./errors.js";
 import { migrateLedgerWithRollback, registerActiveLedgerConnection } from "./maintenance.js";
 import { type MigrateOptions, type MigrateResult, type MigrationBackupMeta, migrateLedger } from "./migrate.js";
+import {
+  assertNotePath,
+  NOTE_REVISION_SOURCES,
+  readLatestNoteRevision,
+  readNoteRevision,
+  readNoteRevisionAt,
+  readNoteRevisionList,
+  readNoteRevisionPaths,
+  sha256Hex,
+} from "./note-revisions.js";
 import type {
   AccountFlagRecord,
   AccountId,
@@ -38,10 +48,13 @@ import type {
   NewCorporateAction,
   NewFundamentalPoint,
   NewInstrument,
+  NewNoteRevision,
   NewPriceFetch,
   NewPricePoint,
   NewPurgeLog,
   NewRun,
+  NoteRevisionMeta,
+  NoteRevisionRecord,
   PriceFetchRecord,
   PricePointRecord,
   PurgeLogRecord,
@@ -232,6 +245,14 @@ export interface LedgerRepository {
   setSetting(key: string, value: string): void;
   getSetting(key: string): string | null;
   insertPurgeLog(input: NewPurgeLog): PurgeLogRecord;
+  /** Appends the next revision (max + 1) of a note; never updates or deletes earlier revisions (04 §8-Q). */
+  insertNoteRevision(input: NewNoteRevision): NoteRevisionRecord;
+  getLatestNoteRevision(notePath: string): NoteRevisionRecord | null;
+  getNoteRevision(notePath: string, revision: number): NoteRevisionRecord | null;
+  /** Bitemporal read: newest revision with `recorded_at <= knownAt`. */
+  getNoteRevisionAt(notePath: string, knownAt: Instant): NoteRevisionRecord | null;
+  listNoteRevisions(notePath: string): NoteRevisionMeta[];
+  listNoteRevisionPaths(): string[];
 }
 
 export type OpenedLedgerWriter = {
@@ -320,6 +341,12 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
   );
   const stmtGetSetting = db.prepare("SELECT value FROM setting WHERE key = ?");
   const stmtInsertPurgeLog = db.prepare("INSERT INTO purge_log (purged_at, note) VALUES (?, ?)");
+  const stmtNoteRevisionHead = db.prepare(
+    "SELECT COALESCE(MAX(revision), 0) AS max_rev, MAX(recorded_at) AS max_rec FROM note_revision WHERE note_path = ?",
+  );
+  const stmtInsertNoteRevision = db.prepare(
+    "INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
 
   return {
     insertInstrument(input, recordedAt) {
@@ -906,6 +933,73 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
         purgedAt,
         note,
       };
+    },
+
+    insertNoteRevision(input) {
+      const notePath = assertNotePath(input.notePath, "note_revision.notePath");
+      if (typeof input.content !== "string" || input.content.includes("\u0000")) {
+        throw new LedgerValidationError(
+          "note_revision.content must be a string without NUL",
+          "INVALID_STRING",
+          "note_revision.content",
+        );
+      }
+      if (!NOTE_REVISION_SOURCES.includes(input.source)) {
+        throw new LedgerValidationError(
+          `note_revision.source must be one of ${NOTE_REVISION_SOURCES.join(", ")}`,
+          "INVALID_STRING",
+          "note_revision.source",
+        );
+      }
+      const summary = input.summary ?? null;
+      if (summary !== null && (typeof summary !== "string" || summary.includes("\u0000"))) {
+        throw new LedgerValidationError(
+          "note_revision.summary must be a string without NUL",
+          "INVALID_STRING",
+          "note_revision.summary",
+        );
+      }
+      const content = input.content;
+      const contentSha256 = sha256Hex(content);
+      return withSavepoint(db, "note_revision_insert", () => {
+        const head = stmtNoteRevisionHead.get(notePath) as { max_rev: number; max_rec: string | null };
+        const revision = Number(head.max_rev) + 1;
+        const recordedAt =
+          input.recordedAt !== undefined
+            ? assertInstant(input.recordedAt, "note_revision.recordedAt")
+            : nextMonotonicInstant(head.max_rec);
+        const res = stmtInsertNoteRevision.run(notePath, revision, recordedAt, input.source, contentSha256, content, summary);
+        return {
+          id: toRowId(res.lastInsertRowid),
+          notePath,
+          revision,
+          recordedAt,
+          source: input.source,
+          contentSha256,
+          content,
+          summary,
+        };
+      });
+    },
+
+    getLatestNoteRevision(notePath) {
+      return readLatestNoteRevision(db, notePath);
+    },
+
+    getNoteRevision(notePath, revision) {
+      return readNoteRevision(db, notePath, revision);
+    },
+
+    getNoteRevisionAt(notePath, knownAt) {
+      return readNoteRevisionAt(db, notePath, knownAt);
+    },
+
+    listNoteRevisions(notePath) {
+      return readNoteRevisionList(db, notePath);
+    },
+
+    listNoteRevisionPaths() {
+      return readNoteRevisionPaths(db);
     },
   };
 }

@@ -64,7 +64,7 @@ describe("ledger migrations", () => {
     const dbPath = join(dir, "chaosland.db");
     const backupDir = join(dir, "backups");
 
-    // 1. Initial migration to v2 (applies v1 and v2)
+    // 1. Initial migration to v3 (applies v1, v2 and v3)
     const db = openWriter(dbPath);
     try {
       const first = await migrateLedger(db, {
@@ -72,8 +72,8 @@ describe("ledger migrations", () => {
         backupDir,
         now: () => inst("2026-12-17T07:00:00.000Z"),
       });
-      expect(first.appliedVersions).toEqual([1, 2]);
-      expect(first.currentVersion).toBe(2);
+      expect(first.appliedVersions).toEqual([1, 2, 3]);
+      expect(first.currentVersion).toBe(3);
       expect(first.backupPath).not.toBeNull();
       if (first.backupPath) {
         expect(existsSync(first.backupPath)).toBe(true);
@@ -84,7 +84,7 @@ describe("ledger migrations", () => {
           pagesCopied: number;
         };
         expect(meta.fromVersion).toBe(0);
-        expect(meta.toVersion).toBe(2);
+        expect(meta.toVersion).toBe(3);
         expect(meta.pagesCopied).toBeGreaterThan(0);
       }
 
@@ -94,15 +94,15 @@ describe("ledger migrations", () => {
       // 2. Idempotent second run produces no pending migrations and no extra backup
       const second = await migrateLedger(db, { dbPath, backupDir });
       expect(second.appliedVersions).toEqual([]);
-      expect(second.currentVersion).toBe(2);
+      expect(second.currentVersion).toBe(3);
       expect(second.backupPath).toBeNull();
 
-      // 3. Failing v3 migration creates pre-migration backup and rolls back cleanly
+      // 3. Failing v4 migration creates pre-migration backup and rolls back cleanly
       const failingMigrations: readonly Migration[] = [
         ...LEDGER_MIGRATIONS,
         {
-          version: 3,
-          name: "0003_broken_migration",
+          version: 4,
+          name: "0004_broken_migration",
           sql: `
             CREATE TABLE should_not_exist (id INTEGER PRIMARY KEY);
             INSERT INTO should_not_exist (id) VALUES (1);
@@ -120,10 +120,11 @@ describe("ledger migrations", () => {
         }),
       ).rejects.toThrow(/syntax error/i);
 
-      // Verify state rolled back cleanly to v2 and stored checksums match v1 & v2 SQL
+      // Verify state rolled back cleanly to v3 and stored checksums match v1, v2 & v3 SQL
       const v1 = LEDGER_MIGRATIONS[0];
       const v2 = LEDGER_MIGRATIONS[1];
-      if (!v1 || !v2) throw new Error("expected v1 and v2 migrations");
+      const v3 = LEDGER_MIGRATIONS[2];
+      if (!v1 || !v2 || !v3) throw new Error("expected v1, v2 and v3 migrations");
       const versions = db.prepare("SELECT version, name, checksum FROM schema_migration ORDER BY version").all() as Array<{
         version: number;
         name: string;
@@ -140,16 +141,21 @@ describe("ledger migrations", () => {
           name: v2.name,
           checksum: computeMigrationChecksum(v2.sql),
         },
+        {
+          version: 3,
+          name: v3.name,
+          checksum: computeMigrationChecksum(v3.sql),
+        },
       ]);
       const rogueTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'should_not_exist'").get();
       expect(rogueTable).toBeUndefined();
       const setting = db.prepare("SELECT value FROM setting WHERE key = 'display_ccy'").get() as { value: string };
       expect(setting.value).toBe("USD");
 
-      // Verify pre-v3 backup contains the v2 setting row
-      const preV3Backup = join(backupDir, "pre-migrate-v2-to-v3-2026-12-17T08-00-00-000Z.db");
-      expect(existsSync(preV3Backup)).toBe(true);
-      const backupDb = new DatabaseSync(preV3Backup, { readOnly: true });
+      // Verify pre-v4 backup contains the v3 setting row
+      const preV4Backup = join(backupDir, "pre-migrate-v3-to-v4-2026-12-17T08-00-00-000Z.db");
+      expect(existsSync(preV4Backup)).toBe(true);
+      const backupDb = new DatabaseSync(preV4Backup, { readOnly: true });
       try {
         expect(backupDb.prepare("SELECT value FROM setting WHERE key = 'display_ccy'").get()).toEqual({ value: "USD" });
       } finally {
@@ -211,13 +217,13 @@ describe("ledger migrations", () => {
         "INSERT INTO price_fetch (connector_id, at, status, got) VALUES (20, '2026-12-02T21:00:00.000Z', 'ok', 1)",
       ).run();
 
-      // Step 2: Upgrade v1 -> v2 using full LEDGER_MIGRATIONS
+      // Step 2: Upgrade v1 -> v3 using full LEDGER_MIGRATIONS
       const upgraded = await migrateLedger(db, {
         dbPath,
         now: () => inst("2026-12-03T00:00:00.000Z"),
       });
-      expect(upgraded.appliedVersions).toEqual([2]);
-      expect(upgraded.currentVersion).toBe(2);
+      expect(upgraded.appliedVersions).toEqual([2, 3]);
+      expect(upgraded.currentVersion).toBe(3);
       expect(
         db.prepare("SELECT label FROM account_label_history WHERE account_id = ?").get(whitespaceAcctId) as { label: string },
       ).toEqual({ label: " " });
@@ -321,9 +327,9 @@ describe("ledger migrations", () => {
       const result = await migrateLedger(db, {
         now: () => inst("2026-12-17T09:00:00.000Z"),
       });
-      expect(result.appliedVersions).toEqual([1, 2]);
+      expect(result.appliedVersions).toEqual([1, 2, 3]);
       expect(result.backupPath).not.toBeNull();
-      expect(result.backupPath).toBe(join(realpathSync(backupDir), "pre-migrate-v0-to-v2-2026-12-17T09-00-00-000Z.db"));
+      expect(result.backupPath).toBe(join(realpathSync(backupDir), "pre-migrate-v0-to-v3-2026-12-17T09-00-00-000Z.db"));
 
       const backupPath = result.backupPath;
       if (!backupPath) throw new Error("expected backupPath");
@@ -713,6 +719,105 @@ describe("typed append-only ledger repository", () => {
           outcome: { status: "ok", lines: [] },
         }),
       ).toThrow(LedgerValidationError);
+    } finally {
+      ledger.close();
+    }
+  });
+});
+
+describe("note_revision (v3, 04 §8-Q) migration and append-only repository", () => {
+  it("upgrades an existing v2 ledger to v3 without touching earlier data, and exposes only append/read note revision methods", async () => {
+    const dir = createTempDir();
+    const dbPath = join(dir, "upgrade-v2-to-v3.db");
+    const db = openWriter(dbPath);
+    try {
+      const [v1, v2] = LEDGER_MIGRATIONS;
+      if (!v1 || !v2) throw new Error("expected v1 and v2 migrations");
+      await migrateLedger(db, { dbPath, migrations: [v1, v2], now: () => inst("2026-12-01T00:00:00.000Z") });
+      db.prepare("INSERT INTO setting (key, value) VALUES ('display_ccy', 'USD')").run();
+      const upgraded = await migrateLedger(db, { dbPath, now: () => inst("2026-12-02T00:00:00.000Z") });
+      expect(upgraded.appliedVersions).toEqual([3]);
+      expect(upgraded.currentVersion).toBe(3);
+      expect(db.prepare("SELECT value FROM setting WHERE key = 'display_ccy'").get()).toEqual({ value: "USD" });
+      const indexes = (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'note_revision'").all() as Array<{
+          name: string;
+        }>
+      ).map((r) => r.name);
+      expect(indexes).toEqual(expect.arrayContaining(["idx_note_revision_path_rev", "idx_note_revision_path_rec"]));
+    } finally {
+      db.close();
+    }
+
+    const ledger = await openLedgerWriter(dbPath);
+    try {
+      const { repo } = ledger;
+      const noteMethods = Object.keys(repo).filter((name) => /note/i.test(name));
+      expect(noteMethods.sort()).toEqual([
+        "getLatestNoteRevision",
+        "getNoteRevision",
+        "getNoteRevisionAt",
+        "insertNoteRevision",
+        "listNoteRevisionPaths",
+        "listNoteRevisions",
+      ]);
+
+      const r1 = repo.insertNoteRevision({
+        notePath: "theses/NVDA.md",
+        content: "---\ninstrument: NVDA\n---\n第一版\n",
+        source: "user",
+        recordedAt: inst("2026-12-10T00:00:00.000Z"),
+      });
+      const r2 = repo.insertNoteRevision({
+        notePath: "theses/NVDA.md",
+        content: "---\ninstrument: NVDA\n---\n第二版\n",
+        source: "proposal_accepted",
+        summary: "修改为什么买",
+        recordedAt: inst("2026-12-11T00:00:00.000Z"),
+      });
+      const other = repo.insertNoteRevision({ notePath: "theses/2318.HK.md", content: "x\n", source: "external_edit" });
+      expect([r1.revision, r2.revision, other.revision]).toEqual([1, 2, 1]);
+      expect(r1.contentSha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(repo.getLatestNoteRevision("theses/NVDA.md")?.revision).toBe(2);
+      expect(repo.getNoteRevision("theses/NVDA.md", 1)?.content).toContain("第一版");
+      // Bitemporal: strictly recorded_at <= knownAt
+      expect(repo.getNoteRevisionAt("theses/NVDA.md", inst("2026-12-09T23:59:59.999Z"))).toBeNull();
+      expect(repo.getNoteRevisionAt("theses/NVDA.md", inst("2026-12-10T00:00:00.000Z"))?.revision).toBe(1);
+      expect(repo.getNoteRevisionAt("theses/NVDA.md", inst("2026-12-10T23:59:59.999Z"))?.revision).toBe(1);
+      expect(repo.getNoteRevisionAt("theses/NVDA.md", inst("2026-12-11T00:00:00.000Z"))?.revision).toBe(2);
+      expect(repo.listNoteRevisions("theses/NVDA.md").map((r) => [r.revision, r.source, r.summary])).toEqual([
+        [1, "user", null],
+        [2, "proposal_accepted", "修改为什么买"],
+      ]);
+      expect(repo.listNoteRevisionPaths()).toEqual(["theses/2318.HK.md", "theses/NVDA.md"]);
+
+      // Default recordedAt never goes backwards relative to the path's latest revision
+      const r3 = repo.insertNoteRevision({ notePath: "theses/NVDA.md", content: "第三版\n", source: "user" });
+      expect(r3.revision).toBe(3);
+      expect(r3.recordedAt >= r2.recordedAt).toBe(true);
+      expect(() =>
+        repo.insertNoteRevision({
+          notePath: "theses/NVDA.md",
+          content: "倒退\n",
+          source: "user",
+          recordedAt: inst("2026-01-01T00:00:00.000Z"),
+        }),
+      ).toThrow(/recorded_at must not go backwards/);
+
+      for (const badPath of [
+        "/theses/NVDA.md",
+        "theses/../x.md",
+        "theses\\NVDA.md",
+        "theses/.hidden.md",
+        "theses/NVDA.txt",
+        "",
+      ]) {
+        expect(() => repo.insertNoteRevision({ notePath: badPath, content: "x", source: "user" })).toThrow(LedgerValidationError);
+      }
+      expect(() => repo.insertNoteRevision({ notePath: "theses/X.md", content: "x", source: "ai" as unknown as "user" })).toThrow(
+        LedgerValidationError,
+      );
+      expect(repo.listNoteRevisions("theses/NVDA.md")).toHaveLength(3);
     } finally {
       ledger.close();
     }
