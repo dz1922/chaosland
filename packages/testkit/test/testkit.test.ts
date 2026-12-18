@@ -210,12 +210,8 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V8");
     expect(table).toContain("V14");
     expect(table).toContain("V15");
-<<<<<<< HEAD
-    expect(table).toContain("汇总：PASS 14 | FAIL 0 | STUB 0");
-=======
     expect(table).toContain("P3-UI");
-    expect(table).toContain("汇总：PASS 13 | FAIL 0 | STUB 0");
->>>>>>> 5cf69cb (feat(desktop): implement P3-a main UI with grouped holdings, V2 daily changes, lineage drawer, sync, and settings)
+    expect(table).toContain("汇总：PASS 15 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
