@@ -386,7 +386,7 @@ export function createProposalApprovals(options: {
   readonly now?: () => Instant;
 }): ProposalApprovals {
   const { store, proposals } = options;
-  const isExpired = (proposal: NoteProposal, at: Instant) => at > proposal.expiresAt;
+  const isExpired = (proposal: NoteProposal, at: Instant) => at >= proposal.expiresAt;
   return {
     rejectProposal(proposalId) {
       const found = proposals.take(String(proposalId));

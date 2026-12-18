@@ -95,8 +95,9 @@ export function notePathCheck(col: string): string {
     `${col} NOT GLOB '*/[^A-Za-z0-9]*'`,
     `${col} NOT GLOB '*/'`,
     `${col} GLOB '*[A-Za-z0-9].md'`,
-    `(${col} NOT GLOB 'theses/*' OR (${col} NOT GLOB 'theses/*/*' AND substr(${col}, 8, length(${col}) - 10) NOT GLOB '*[a-z]*'))`,
-    `(${col} NOT GLOB 'archive/theses/*' OR (${col} NOT GLOB 'archive/theses/*/*' AND substr(${col}, 16, length(${col}) - 18) NOT GLOB '*[a-z]*'))`,
+    `(${col} IN ('principles.md', 'profile.md') OR ${col} GLOB 'theses/*' OR ${col} GLOB 'archive/*' OR ${col} GLOB 'journal/*' OR ${col} GLOB 'reviews/*')`,
+    `(${col} NOT GLOB 'theses/*' OR (${col} NOT GLOB 'theses/*/*' AND length(${col}) BETWEEN 11 AND 42 AND substr(${col}, 8, length(${col}) - 10) NOT GLOB '*[a-z]*'))`,
+    `(${col} NOT GLOB 'archive/theses/*' OR (${col} NOT GLOB 'archive/theses/*/*' AND length(${col}) BETWEEN 19 AND 50 AND substr(${col}, 16, length(${col}) - 18) NOT GLOB '*[a-z]*'))`,
   ].join(" AND ");
 }
 

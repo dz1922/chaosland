@@ -906,6 +906,56 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
         ledger.close();
       }
     }
+
+    // Truncated primary archive intent recovers from its mirror; post-commit external recreate of original is preserved.
+    const extraDir = tempDir();
+    const extraNotes = join(extraDir, "notes");
+    const extraDb = join(extraDir, "ledger.db");
+    const pendingDir = join(extraNotes, ".state", "pending");
+
+    const kill1 = await runChild({
+      mode: "archive",
+      dbPath: extraDb,
+      notesDir: extraNotes,
+      instrument: "COP",
+      crashArchiveStep: "archive-after-write",
+    });
+    expect(kill1.signal).toBe("SIGKILL");
+    const primaryIntent = readdirSync(pendingDir).find((n) => n.endsWith(".json"));
+    if (!primaryIntent) throw new Error("expected pending archive intent");
+    writeFileSync(join(pendingDir, primaryIntent), '{"kind":"archive"');
+    const rec1 = await openLedgerWriter(extraDb);
+    try {
+      const s = new NoteStore({ notesDir: extraNotes, ledger: rec1 });
+      const rep = s.startupCheck();
+      expect(rep.recoveredArchives).toEqual([{ fromPath: "theses/COP.md", toPath: "archive/theses/COP.md" }]);
+      expect([
+        existsSync(join(extraNotes, "theses", "COP.md")),
+        existsSync(join(extraNotes, "archive", "theses", "COP.md")),
+      ]).toEqual([false, true]);
+    } finally {
+      rec1.close();
+    }
+
+    const kill2 = await runChild({
+      mode: "archive",
+      dbPath: extraDb,
+      notesDir: extraNotes,
+      instrument: "EOG",
+      crashArchiveStep: "archive-after-revision",
+    });
+    expect(kill2.signal).toBe("SIGKILL");
+    const recreated = thesisText({ instrument: "EOG", why: "归档后新建的原件。" });
+    writeFileSync(join(extraNotes, "theses", "EOG.md"), recreated);
+    const rec2 = await openLedgerWriter(extraDb);
+    try {
+      const s = new NoteStore({ notesDir: extraNotes, ledger: rec2 });
+      s.startupCheck();
+      expect(readFileSync(join(extraNotes, "theses", "EOG.md"), "utf8")).toBe(recreated);
+      expect(s.latest(thesisPath("EOG"))).toMatchObject({ revision: 3, source: "external_edit", content: recreated });
+    } finally {
+      rec2.close();
+    }
   }, 120_000);
 
   it("expires suggestions after their lifetime and never silently overwrites an outside edit made before or during confirmation", async () => {
@@ -1295,12 +1345,68 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     expect([moved.archived.recordedAt, moved.removed.recordedAt]).toEqual([fixed, fixed]);
     expect(store.revisionAt(nvda, { knownAt: fixed })?.eventKind).toBe("archived");
 
-    // A clock that steps backwards is clamped to the latest instant, never pushed past it.
+    // A clock that steps backwards is rejected before touching the disk.
     const behind = new NoteStore({ notesDir, ledger, now: () => "2026-11-30T00:00:00.000Z" as Instant });
-    const r3 = behind.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "时钟回拨。" }), source: "user" });
-    expect(r3.revision.recordedAt).toBe(fixed);
+    expect(() =>
+      behind.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "时钟回拨。" }), source: "user" }),
+    ).toThrow(expect.objectContaining({ code: "CLOCK_SKEW" }));
+    expect(existsSync(join(notesDir, "theses", "NVDA.md"))).toBe(false);
     const latestInstant = ledger.db.prepare("SELECT MAX(recorded_at) AS m FROM note_revision").get() as { m: string };
     expect(latestInstant.m).toBe(fixed);
+
+    // Re-archiving identical content on a later day writes a new pair of revisions in one transaction with the new instant.
+    const nextDay = "2026-12-02T00:00:00.000Z" as Instant;
+    const dayTwoStore = new NoteStore({ notesDir, ledger, now: () => nextDay });
+    dayTwoStore.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "同一毫秒的第二次。" }), source: "user" });
+    const reMoved = dayTwoStore.archiveThesis("NVDA");
+    expect([reMoved.archived.revision, reMoved.removed.revision]).toEqual([2, 5]);
+    expect([reMoved.archived.recordedAt, reMoved.removed.recordedAt]).toEqual([nextDay, nextDay]);
+
+    // WAL-mode search index: read-only search refuses to touch it and creates zero -wal/-shm sidecars;
+    // simple case-folding matches FTS5 trigram on Greek final sigma (αοσ vs ΑΟΣ).
+    dayTwoStore.save({
+      notePath: thesisPath("GRK"),
+      content: thesisText({ instrument: "GRK", why: "样本 αοσ 校验。" }),
+      source: "user",
+    });
+    const idxFile = join(notesDir, ".index", "notes-search.sqlite");
+    const ftsHit = new NotesSearchIndex({ notesDir, ledgerDb: reader }).search("ΑΟΣ");
+    expect(ftsHit.mode).toBe("index");
+    expect(ftsHit.hits.map((h) => h.instrument)).toEqual(["GRK"]);
+    const walDb = new DatabaseSync(idxFile);
+    walDb.exec("PRAGMA journal_mode = WAL;");
+    walDb.close();
+    rmSync(`${idxFile}-wal`, { force: true });
+    rmSync(`${idxFile}-shm`, { force: true });
+    const scanHit = new NotesSearchIndex({ notesDir, ledgerDb: reader }).search("ΑΟΣ");
+    expect(scanHit.mode).toBe("scan");
+    expect(scanHit.fallback).toBe("index_unavailable");
+    expect(scanHit.hits.map((h) => h.instrument)).toEqual(["GRK"]);
+    expect(existsSync(`${idxFile}-wal`)).toBe(false);
+    expect(existsSync(`${idxFile}-shm`)).toBe(false);
+
+    // Proposal expires at the exact expiresAt millisecond; non-ASCII Kelvin sign path is rejected identically to SQL.
+    expect(() => normalizeNotePath("journal/\u212a.md")).toThrow(CognitionError);
+    let exactMs = Date.parse("2026-12-03T00:00:00.000Z");
+    const exactClock = () => new Date(exactMs).toISOString() as Instant;
+    const exactProposals = new ProposalStore();
+    const exactTools = createCognitionMcpTools({
+      db: reader,
+      search: new NotesSearchIndex({ notesDir, ledgerDb: reader }),
+      proposals: exactProposals,
+      now: exactClock,
+      proposalTtlMs: 60_000,
+    });
+    const exactApprovals = createProposalApprovals({ store: dayTwoStore, proposals: exactProposals, now: exactClock });
+    const exp = await call(exactTools, "note_propose", {
+      path: thesisPath("GRK"),
+      patch: { kind: "frontmatter", set: { review_by: "2027-06-01" } },
+    });
+    expect(exp.isError).toBe(false);
+    exactMs += 60_000;
+    expect(() => exactApprovals.confirmProposal(String(exp.body.proposalId))).toThrow(
+      expect.objectContaining({ code: "PROPOSAL_EXPIRED" }),
+    );
   });
 
   it("parses inline lists with '#' inside quotes, explains format problems in plain language, and refuses to write an unreadable header", () => {

@@ -5,6 +5,7 @@ export type CognitionErrorCode =
   | "INVALID_THESIS"
   | "INVALID_PATCH"
   | "INVALID_DATE"
+  | "CLOCK_SKEW"
   | "INVALID_QUERY"
   | "NOTE_NOT_FOUND"
   | "REVISION_NOT_FOUND"

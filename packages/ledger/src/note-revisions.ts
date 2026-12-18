@@ -17,6 +17,9 @@ const NOTE_PATH_CHARS = /^[A-Za-z0-9._/-]+$/;
 const SEGMENT_START = /^[A-Za-z0-9]/;
 const LOWER_CASE = /[a-z]/;
 
+const TOP_LEVEL_NOTE_FILES = new Set(["principles.md", "profile.md"]);
+const TOP_LEVEL_NOTE_DIRS = new Set(["theses", "archive", "journal", "reviews"]);
+
 /**
  * Mirrors the SQL `notePathCheck` (schema.ts) exactly, so callers get a typed error before touching SQLite and the
  * file layer (`@chaosland/cognition` paths) and the ledger agree on what a note path is.
@@ -30,11 +33,16 @@ export function isCanonicalNotePath(value: unknown): value is string {
     if (!SEGMENT_START.test(segment)) return false;
   }
   if (!/[A-Za-z0-9]\.md$/.test(value)) return false;
+  const head = segments[0] ?? "";
+  if (segments.length === 1) {
+    return TOP_LEVEL_NOTE_FILES.has(head);
+  }
+  if (!TOP_LEVEL_NOTE_DIRS.has(head)) return false;
   const thesisName = (prefix: string): string | null => (value.startsWith(prefix) ? value.slice(prefix.length, -3) : null);
   for (const prefix of ["theses/", "archive/theses/"]) {
     const name = thesisName(prefix);
     if (name === null) continue;
-    if (name.includes("/") || LOWER_CASE.test(name)) return false;
+    if (name.includes("/") || LOWER_CASE.test(name) || name.length < 1 || name.length > 32) return false;
   }
   return true;
 }

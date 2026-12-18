@@ -4,6 +4,7 @@ import {
   type Dirent,
   existsSync,
   fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -264,10 +265,24 @@ export class NoteStore {
   }
 
   /**
-   * The real "now". Only if the clock went backwards is it clamped to the path's latest instant (never later than an
-   * already committed revision). Saves within the same millisecond share the instant; `revision` orders them.
+   * Ensures the current wall clock has not stepped behind any existing revision of `notePaths`.
+   * Rejects backwards clocks before touching the disk so a save never updates files with an invisible timestamp.
    */
-  private recordedAtFor(notePaths: readonly string[], at = this.now()): Instant {
+  private assertNotBeforeLatest(notePaths: readonly string[], at = this.now()): Instant {
+    for (const notePath of notePaths) {
+      const latest = this.repo.getLatestNoteRevision(notePath);
+      if (latest && at < latest.recordedAt) {
+        throw new CognitionError("CLOCK_SKEW", "当前时间早于已有历史版本，已停止保存以保护历史记录");
+      }
+    }
+    return at;
+  }
+
+  /**
+   * Reconciliation fallback timestamp: for an outside edit already on disk, never fails startup check if the wall
+   * clock stepped backwards; aligns to the path's latest instant instead of pushing into the future.
+   */
+  private reconcileInstantFor(notePaths: readonly string[], at = this.now()): Instant {
     let out = at;
     for (const notePath of notePaths) {
       const latest = this.repo.getLatestNoteRevision(notePath);
@@ -290,7 +305,7 @@ export class NoteStore {
       source,
       summary,
       eventKind,
-      recordedAt: recordedAt ?? this.recordedAtFor([notePath]),
+      recordedAt: recordedAt ?? this.reconcileInstantFor([notePath]),
     });
   }
 
@@ -362,64 +377,83 @@ export class NoteStore {
     return "conflict";
   }
 
+  private parseIntentFile(file: string, rawFile: string): PendingIntent | null {
+    try {
+      const parsed = JSON.parse(readFileSync(rawFile, "utf8")) as Record<string, unknown>;
+      const source = parsed.source;
+      const summary = typeof parsed.summary === "string" ? parsed.summary : null;
+      if (typeof source === "string" && SAVE_SOURCES.includes(source)) {
+        if (
+          parsed.kind === "archive" &&
+          typeof parsed.fromPath === "string" &&
+          typeof parsed.toPath === "string" &&
+          typeof parsed.content === "string" &&
+          typeof parsed.contentSha256 === "string" &&
+          sha256Hex(parsed.content) === parsed.contentSha256 &&
+          typeof parsed.recordedAt === "string" &&
+          parseInstant(parsed.recordedAt).ok &&
+          Number.isSafeInteger(parsed.fromExpectedRevision) &&
+          Number.isSafeInteger(parsed.toExpectedRevision)
+        ) {
+          return {
+            kind: "archive",
+            file,
+            fromPath: normalizeNotePath(parsed.fromPath),
+            toPath: normalizeNotePath(parsed.toPath),
+            content: parsed.content,
+            contentSha256: parsed.contentSha256,
+            recordedAt: parsed.recordedAt as Instant,
+            source: source as SaveSource,
+            summary,
+            fromExpectedRevision: parsed.fromExpectedRevision as number,
+            toExpectedRevision: parsed.toExpectedRevision as number,
+          };
+        }
+        if (
+          (parsed.kind === undefined || parsed.kind === "save") &&
+          typeof parsed.notePath === "string" &&
+          typeof parsed.sha256 === "string"
+        ) {
+          return {
+            kind: "save",
+            file,
+            notePath: normalizeNotePath(parsed.notePath),
+            sha256: parsed.sha256,
+            source: source as SaveSource,
+            summary,
+          };
+        }
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   private loadIntents(): PendingIntent[] {
     if (!existsSync(this.pendingDir)) return [];
     const out: PendingIntent[] = [];
-    for (const name of readdirSync(this.pendingDir)) {
-      const file = join(this.pendingDir, name);
-      if (!name.endsWith(".json")) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-        const source = parsed.source;
-        const summary = typeof parsed.summary === "string" ? parsed.summary : null;
-        if (typeof source === "string" && SAVE_SOURCES.includes(source)) {
-          if (
-            parsed.kind === "archive" &&
-            typeof parsed.fromPath === "string" &&
-            typeof parsed.toPath === "string" &&
-            typeof parsed.content === "string" &&
-            typeof parsed.contentSha256 === "string" &&
-            sha256Hex(parsed.content) === parsed.contentSha256 &&
-            typeof parsed.recordedAt === "string" &&
-            parseInstant(parsed.recordedAt).ok &&
-            Number.isSafeInteger(parsed.fromExpectedRevision) &&
-            Number.isSafeInteger(parsed.toExpectedRevision)
-          ) {
-            out.push({
-              kind: "archive",
-              file,
-              fromPath: normalizeNotePath(parsed.fromPath),
-              toPath: normalizeNotePath(parsed.toPath),
-              content: parsed.content,
-              contentSha256: parsed.contentSha256,
-              recordedAt: parsed.recordedAt as Instant,
-              source: source as SaveSource,
-              summary,
-              fromExpectedRevision: parsed.fromExpectedRevision as number,
-              toExpectedRevision: parsed.toExpectedRevision as number,
-            });
-            continue;
-          }
-          if (
-            (parsed.kind === undefined || parsed.kind === "save") &&
-            typeof parsed.notePath === "string" &&
-            typeof parsed.sha256 === "string"
-          ) {
-            out.push({
-              kind: "save",
-              file,
-              notePath: normalizeNotePath(parsed.notePath),
-              sha256: parsed.sha256,
-              source: source as SaveSource,
-              summary,
-            });
-            continue;
-          }
-        }
-      } catch {
-        // fall through: unreadable marker is useless, remove it
+    const seen = new Set<string>();
+    const names = readdirSync(this.pendingDir).sort();
+    for (const name of names) {
+      if (!name.endsWith(".json") && !name.endsWith(".json.bak")) continue;
+      const baseName = name.endsWith(".json.bak") ? name.slice(0, -4) : name;
+      if (seen.has(baseName)) continue;
+      seen.add(baseName);
+      const file = join(this.pendingDir, baseName);
+      const backup = `${file}.bak`;
+      const primary = existsSync(file) ? this.parseIntentFile(file, file) : null;
+      if (primary) {
+        out.push(primary);
+        continue;
+      }
+      const recovered = existsSync(backup) ? this.parseIntentFile(file, backup) : null;
+      if (recovered) {
+        out.push(recovered);
+        continue;
       }
       rmSync(file, { force: true });
+      rmSync(backup, { force: true });
     }
     return out;
   }
@@ -428,20 +462,28 @@ export class NoteStore {
     return this.loadIntents().filter((it): it is SaveIntent => it.kind === "save");
   }
 
-  /** Durably writes a pending marker: temp file + fsync + atomic rename + folder fsync. */
-  private writeIntent(payload: Record<string, unknown>): string {
+  /** Durably writes a pending marker: temp file + fsync + atomic rename + folder fsync (+ mirror for archives). */
+  private writeIntent(payload: Record<string, unknown>, mirror = false): string {
     mkdirSync(this.pendingDir, { recursive: true, mode: 0o700 });
     const id = randomBytes(8).toString("hex");
     const finalPath = join(this.pendingDir, `${id}.json`);
+    const body = `${JSON.stringify(payload)}\n`;
     const temp = join(this.pendingDir, `.${id}.json.${randomBytes(8).toString("hex")}.tmp`);
-    writeFileDurably(temp, `${JSON.stringify(payload)}\n`);
+    writeFileDurably(temp, body);
     renameSync(temp, finalPath);
+    if (mirror) {
+      const bakPath = `${finalPath}.bak`;
+      const bakTemp = join(this.pendingDir, `.${id}.json.bak.${randomBytes(8).toString("hex")}.tmp`);
+      writeFileDurably(bakTemp, body);
+      renameSync(bakTemp, bakPath);
+    }
     fsyncDirBestEffort(this.pendingDir);
     return finalPath;
   }
 
   private dropIntent(file: string): void {
     rmSync(file, { force: true });
+    rmSync(`${file}.bak`, { force: true });
     fsyncDirBestEffort(this.pendingDir);
   }
 
@@ -740,9 +782,13 @@ export class NoteStore {
     if (latest && !isNoteTombstone(latest) && latest.contentSha256 === sha) {
       return { revision: latest, unchanged: true, preserved };
     }
+    const commitAt = this.assertNotBeforeLatest([notePath]);
     const expectedOnDisk = liveContentSha(latest);
+    const guardConcurrentOverwrite =
+      (input.expectedBaseRevision !== undefined || input.expectedBaseSha256 !== undefined) && expectedOnDisk !== null;
 
     const temp = tempNameFor(absolute);
+    let prevLink: string | null = null;
     let intentFile: string | null = null;
     let renamed = false;
     try {
@@ -750,6 +796,15 @@ export class NoteStore {
       this.step("after-temp-fsync", notePath);
       intentFile = this.writeIntent({ kind: "save", notePath, sha256: sha, source: input.source, summary });
       this.step("after-intent", notePath);
+      if (guardConcurrentOverwrite) {
+        const candidateLink = tempNameFor(absolute);
+        try {
+          linkSync(absolute, candidateLink);
+          prevLink = candidateLink;
+        } catch {
+          prevLink = null;
+        }
+      }
       // Write boundary: the file must still be exactly what history says. Otherwise keep the outside edit.
       if (this.diskFingerprint(notePath) !== expectedOnDisk) {
         rmSync(temp, { force: true });
@@ -763,6 +818,21 @@ export class NoteStore {
       }
       renameSync(temp, absolute);
       renamed = true;
+      // Check whether the replaced inode was modified in place right before renameSync; if so, restore and keep it.
+      if (prevLink !== null) {
+        const replaced = this.readDiskFile(prevLink);
+        if (replaced !== null && sha256Hex(replaced) !== expectedOnDisk) {
+          this.writeNoteAtomically(notePath, replaced);
+          if (intentFile) {
+            this.dropIntent(intentFile);
+            intentFile = null;
+          }
+          const kept = this.inTransaction(() => this.reconcilePath(notePath, intents));
+          if (kept) preserved.push(kept);
+          this.refreshSearchIndexQuietly();
+          throw staleError();
+        }
+      }
       this.step("after-rename", notePath);
       fsyncDirBestEffort(dir);
       this.step("after-dir-fsync", notePath);
@@ -770,19 +840,43 @@ export class NoteStore {
       if (!renamed) rmSync(temp, { force: true });
       if (!renamed && intentFile) this.dropIntent(intentFile);
       throw error;
+    } finally {
+      if (prevLink !== null) rmSync(prevLink, { force: true });
     }
 
-    const revision = this.append(notePath, content, input.source, summary);
+    const revision = this.append(notePath, content, input.source, summary, "upsert", commitAt);
     this.step("after-revision", notePath);
     if (intentFile) this.dropIntent(intentFile);
     this.refreshSearchIndexQuietly();
     return { revision, unchanged: false, preserved };
   }
 
+  private archiveLedgerDone(intent: ArchiveIntent): {
+    readonly toDone: boolean;
+    readonly fromDone: boolean;
+    readonly toLatest: NoteRevisionRecord | null;
+    readonly fromLatest: NoteRevisionRecord | null;
+  } {
+    const toLatest = this.repo.getLatestNoteRevision(intent.toPath);
+    const fromLatest = this.repo.getLatestNoteRevision(intent.fromPath);
+    const toDone =
+      toLatest !== null &&
+      toLatest.revision > intent.toExpectedRevision &&
+      toLatest.recordedAt === intent.recordedAt &&
+      toLatest.contentSha256 === intent.contentSha256 &&
+      !isNoteTombstone(toLatest);
+    const fromDone =
+      fromLatest !== null &&
+      fromLatest.revision > intent.fromExpectedRevision &&
+      fromLatest.recordedAt === intent.recordedAt &&
+      fromLatest.eventKind === "archived";
+    return { toDone, fromDone, toLatest, fromLatest };
+  }
+
   /**
-   * Ledger part of an archive move, idempotent: in one SQLite transaction, records the archived copy at `toPath`
-   * (unless already recorded) and an `archived` tombstone at `fromPath` (unless already recorded), both with the
-   * same commit instant so any known-at read sees the move entirely or not at all.
+   * Ledger part of an archive move, idempotent per intent: in one SQLite transaction, records the archived copy at
+   * `toPath` (unless this intent already recorded it) and an `archived` tombstone at `fromPath` (unless this intent
+   * already recorded it), both with `intent.recordedAt` so any known-at read sees the move entirely or not at all.
    */
   private applyArchiveLedger(intent: ArchiveIntent): {
     archived: NoteRevisionRecord;
@@ -791,14 +885,12 @@ export class NoteStore {
   } {
     return this.inTransaction(() => {
       const written: NoteRevisionRecord[] = [];
-      const at = this.recordedAtFor([intent.fromPath, intent.toPath]);
-      const toLatest = this.repo.getLatestNoteRevision(intent.toPath);
-      if (liveContentSha(toLatest) !== intent.contentSha256) {
+      const state = this.archiveLedgerDone(intent);
+      const at = this.reconcileInstantFor([intent.fromPath, intent.toPath], intent.recordedAt);
+      if (!state.toDone) {
         written.push(this.append(intent.toPath, intent.content, intent.source, intent.summary, "upsert", at));
       }
-      // Idempotent: once the tombstone is written the latest record is no longer a live file.
-      const fromLatest = this.repo.getLatestNoteRevision(intent.fromPath);
-      if (fromLatest && !isNoteTombstone(fromLatest)) {
+      if (!state.fromDone) {
         written.push(this.append(intent.fromPath, "", intent.source, intent.summary, "archived", at));
       }
       const archived = this.repo.getLatestNoteRevision(intent.toPath);
@@ -811,14 +903,22 @@ export class NoteStore {
   /**
    * Runs (or replays after a crash) the remaining steps of an archive move until it has fully happened:
    * archived copy on disk, original removed, both history records written, marker dropped.
+   * If both ledger records for this intent were already committed before a crash, never deletes a newly created
+   * file at `fromPath` — simply drops the stale marker and lets reconciliation record any new file.
    */
   private completeArchive(
     intent: ArchiveIntent,
     saveIntents: readonly SaveIntent[],
   ): { archived: NoteRevisionRecord; removed: NoteRevisionRecord; written: NoteRevisionRecord[] } {
     const written: NoteRevisionRecord[] = [];
-    this.fixCase(intent.fromPath);
-    this.fixCase(intent.toPath);
+    const ledgerState = this.archiveLedgerDone(intent);
+    if (ledgerState.toDone && ledgerState.fromDone && ledgerState.toLatest && ledgerState.fromLatest) {
+      this.dropIntent(intent.file);
+      return { archived: ledgerState.toLatest, removed: ledgerState.fromLatest, written };
+    }
+    if (this.fixCase(intent.fromPath) === "conflict" || this.fixCase(intent.toPath) === "conflict") {
+      throw nameConflict();
+    }
     // 1. archived copy: (re)write it unless it is already exactly the intended content.
     const toDisk = this.readNoteOnDisk(intent.toPath);
     const fromDisk = this.readNoteOnDisk(intent.fromPath);
@@ -840,7 +940,7 @@ export class NoteStore {
       fsyncDirBestEffort(dirname(absolute));
     }
     this.archiveStep("archive-after-unlink", intent.fromPath);
-    // 3. history: both records in one transaction (idempotent).
+    // 3. history: both records in one transaction (idempotent per intent).
     const result = this.applyArchiveLedger(intent);
     written.push(...result.written);
     this.archiveStep("archive-after-revision", intent.fromPath);
@@ -879,19 +979,20 @@ export class NoteStore {
     if (Buffer.byteLength(content, "utf8") > MAX_NOTE_BYTES) throw new CognitionError("INVALID_THESIS", "持仓逻辑太长了");
     const fromLatest = this.repo.getLatestNoteRevision(from);
     const toLatest = this.repo.getLatestNoteRevision(to);
+    const recordedAt = this.assertNotBeforeLatest([from, to]);
     const payload = {
       kind: "archive",
       fromPath: from,
       toPath: to,
       content,
       contentSha256: sha256Hex(content),
-      recordedAt: this.now(),
+      recordedAt,
       source: "user" as const,
       summary,
       fromExpectedRevision: fromLatest?.revision ?? 0,
       toExpectedRevision: toLatest?.revision ?? 0,
     };
-    const file = this.writeIntent(payload);
+    const file = this.writeIntent(payload, true);
     this.archiveStep("archive-after-intent", from);
     const result = this.completeArchive({ ...payload, kind: "archive", file }, this.saveIntents());
     this.refreshSearchIndexQuietly();

@@ -1,4 +1,17 @@
-import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { type Instant, parseInstant } from "@chaosland/kernel";
@@ -91,10 +104,17 @@ function validateLimit(limit: unknown): number {
   return Math.min(limit, MAX_LIMIT);
 }
 
+/** Per-code-point simple lowercase folding, matching SQLite FTS5 trigram (e.g. final Greek Σ -> σ, not ς). */
+function foldSimpleLower(text: string): string {
+  let out = "";
+  for (const ch of text) out += ch.toLowerCase();
+  return out;
+}
+
 function snippetOf(text: string, query: string): string {
   const chars = [...text];
   if (chars.length <= SNIPPET_CHARS) return text;
-  const at = text.toLowerCase().indexOf(query.toLowerCase());
+  const at = foldSimpleLower(text).indexOf(foldSimpleLower(query));
   const startChar = at < 0 ? 0 : Math.max(0, [...text.slice(0, at)].length - Math.floor(SNIPPET_CHARS / 3));
   const piece = chars.slice(startChar, startChar + SNIPPET_CHARS).join("");
   return `${startChar > 0 ? "…" : ""}${piece}${startChar + SNIPPET_CHARS < chars.length ? "…" : ""}`;
@@ -120,11 +140,11 @@ function scanContent(
   out: NoteSearchHit[],
   limit: number,
 ): boolean {
-  const needle = query.toLowerCase();
+  const needle = foldSimpleLower(query);
   const lines = splitLines(content);
   for (let i = 0; i < lines.length; i += 1) {
     const text = lines[i] ?? "";
-    if (text.toLowerCase().includes(needle)) {
+    if (foldSimpleLower(text).includes(needle)) {
       if (out.length >= limit) return true;
       out.push(makeHit(notePath, revision, i + 1, text, query));
     }
@@ -151,9 +171,12 @@ function defaultIndexPath(notesDir: string): string {
   return join(resolve(notesDir), INDEX_DIR_NAME, SEARCH_INDEX_FILE_NAME);
 }
 
+const INDEX_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
+const SQLITE_MAGIC = Buffer.from("SQLite format 3\0", "ascii");
+
 /**
- * Proves the index folder and file are real (no symlinks) and resolve inside `<notesDir>/.index/`.
- * Returns false if the folder or file does not exist yet. Throws PATH_ESCAPE if anything points elsewhere.
+ * Proves the index folder, file and any existing SQLite sidecars are real (no symlinks) and resolve inside
+ * `<notesDir>/.index/`. Returns false if the folder or main index file does not exist yet.
  */
 function checkIndexLocation(notesDir: string, indexPath: string): boolean {
   const indexDir = dirname(indexPath);
@@ -170,6 +193,18 @@ function checkIndexLocation(notesDir: string, indexPath: string): boolean {
   if (realIndexDir !== join(realpathSync(resolve(notesDir)), INDEX_DIR_NAME)) {
     throw new CognitionError("PATH_ESCAPE", "搜索索引的位置不正确");
   }
+  for (const suffix of INDEX_SIDECAR_SUFFIXES) {
+    const sidecar = `${indexPath}${suffix}`;
+    let sideStat: ReturnType<typeof lstatSync>;
+    try {
+      sideStat = lstatSync(sidecar);
+    } catch {
+      continue;
+    }
+    if (sideStat.isSymbolicLink() || !sideStat.isFile() || !isInsideDir(realIndexDir, realpathSync(sidecar))) {
+      throw new CognitionError("PATH_ESCAPE", "搜索索引的位置不正确");
+    }
+  }
   let fileStat: ReturnType<typeof lstatSync>;
   try {
     fileStat = lstatSync(indexPath);
@@ -180,6 +215,37 @@ function checkIndexLocation(notesDir: string, indexPath: string): boolean {
     throw new CognitionError("PATH_ESCAPE", "搜索索引的位置不正确");
   }
   return true;
+}
+
+/**
+ * Checks that opening `indexPath` read-only will not create any SQLite sidecar files (`-wal`/`-shm`/`-journal`):
+ * rejects WAL-header databases (bytes 18/19 == 2) and rejects databases with leftover sidecars.
+ */
+function isSafeZeroWriteSqlite(indexPath: string): boolean {
+  for (const suffix of INDEX_SIDECAR_SUFFIXES) {
+    if (existsSync(`${indexPath}${suffix}`)) return false;
+  }
+  let fd: number | null = null;
+  try {
+    fd = openSync(indexPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    if (!fstatSync(fd).isFile()) return false;
+    const header = Buffer.alloc(20);
+    const bytes = readSync(fd, header, 0, 20, 0);
+    if (bytes < 20) return false;
+    if (!header.subarray(0, 16).equals(SQLITE_MAGIC)) return false;
+    if (header[18] === 2 || header[19] === 2) return false;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 type IndexedRow = {
@@ -228,6 +294,7 @@ export class NotesSearchIndex {
       return "index_unavailable";
     }
     if (!exists) return "index_missing";
+    if (!isSafeZeroWriteSqlite(this.indexPath)) return "index_unavailable";
     let db: DatabaseSync | null = null;
     try {
       db = new DatabaseSync(this.indexPath, { readOnly: true });
@@ -386,11 +453,16 @@ export class NotesSearchIndexWriter {
       // missing
     }
     mkdirSync(indexDir, { recursive: true, mode: 0o700 });
-    try {
-      const st = lstatSync(this.indexPath);
-      if (st.isSymbolicLink() || !st.isFile()) this.removeIndexFiles();
-    } catch {
-      // missing
+    for (const suffix of ["", ...INDEX_SIDECAR_SUFFIXES]) {
+      const candidate = `${this.indexPath}${suffix}`;
+      try {
+        const st = lstatSync(candidate);
+        if (st.isSymbolicLink() || !st.isFile()) {
+          unlinkSync(candidate);
+        }
+      } catch {
+        // missing
+      }
     }
     checkIndexLocation(this.notesDir, this.indexPath);
   }
