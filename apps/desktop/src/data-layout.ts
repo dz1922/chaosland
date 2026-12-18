@@ -306,11 +306,14 @@ export function verifiedFolderInside(root: string, dir: string, create: boolean)
 }
 
 /**
- * A verified folder held open (P1-3): its identity (device + inode) is fixed when it is checked, and every later step
- * re-checks that the open handle and the path still name that same plain folder of this user. A folder swapped for a
- * link or another folder between the check and the use is noticed and the operation stops.
+ * A verified folder held open (P1-3): its identity (device + inode) and verified root are fixed when checked, and
+ * every later step re-checks that the open handle and the path still name that same plain folder of this user inside
+ * the same root. Note: Node.js `node:fs` does not expose POSIX `*at` (`openat`/`renameat`/`unlinkat`) syscalls, so
+ * holding `O_DIRECTORY | O_NOFOLLOW` and re-verifying identity + `O_NOFOLLOW` + `nlink === 1` + `uid` around every
+ * step inside the user-private `0o700` data directory is the strongest pure-Node defense available without native addons.
  */
 type AnchoredFolder = {
+  readonly realRoot: string;
   readonly realDir: string;
   readonly fd: number;
   readonly dev: number;
@@ -323,9 +326,17 @@ function currentUid(): number | undefined {
   return typeof process.getuid === "function" ? process.getuid() : undefined;
 }
 
+function assertPlainFileName(name: string): string {
+  if (name.length === 0 || name === "." || name === ".." || /[/\\\0]/.test(name)) {
+    throw new DataLayoutError("数据文件名不正确");
+  }
+  return name;
+}
+
 function anchorFolder(root: string, dir: string, create: boolean): AnchoredFolder | null {
   const realDir = verifiedFolderInside(root, dir, create);
   if (realDir === null) return null;
+  const realRoot = realpathSync(root);
   const before = lstatSync(realDir);
   if (before.isSymbolicLink() || !before.isDirectory()) throw new DataLayoutError(FOLDER_SWAPPED_MESSAGE);
   const fd = openSync(realDir, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -335,7 +346,7 @@ function anchorFolder(root: string, dir: string, create: boolean): AnchoredFolde
     if (!st.isDirectory() || st.dev !== before.dev || st.ino !== before.ino || (uid !== undefined && st.uid !== uid)) {
       throw new DataLayoutError(FOLDER_SWAPPED_MESSAGE);
     }
-    const anchor = { realDir, fd, dev: st.dev, ino: st.ino };
+    const anchor = { realRoot, realDir, fd, dev: st.dev, ino: st.ino };
     assertAnchorIntact(anchor);
     return anchor;
   } catch (error) {
@@ -344,13 +355,17 @@ function anchorFolder(root: string, dir: string, create: boolean): AnchoredFolde
   }
 }
 
-/** The held folder is still the one checked: same identity through the handle and through its (real) path. */
+/** The held folder is still the one checked: same identity through the handle and through its (real) path inside root. */
 function assertAnchorIntact(anchor: AnchoredFolder): void {
   let viaHandle: ReturnType<typeof fstatSync>;
   let viaPath: ReturnType<typeof lstatSync>;
+  let currentRealDir: string;
+  let currentRealRoot: string;
   try {
     viaHandle = fstatSync(anchor.fd);
     viaPath = lstatSync(anchor.realDir);
+    currentRealDir = realpathSync(anchor.realDir);
+    currentRealRoot = realpathSync(anchor.realRoot);
   } catch {
     throw new DataLayoutError(FOLDER_SWAPPED_MESSAGE);
   }
@@ -361,7 +376,9 @@ function assertAnchorIntact(anchor: AnchoredFolder): void {
     viaHandle.ino !== anchor.ino ||
     viaPath.dev !== anchor.dev ||
     viaPath.ino !== anchor.ino ||
-    realpathSync(anchor.realDir) !== anchor.realDir
+    currentRealDir !== anchor.realDir ||
+    currentRealRoot !== anchor.realRoot ||
+    (currentRealDir !== currentRealRoot && !currentRealDir.startsWith(`${currentRealRoot}${sep}`))
   ) {
     throw new DataLayoutError(FOLDER_SWAPPED_MESSAGE);
   }
@@ -391,10 +408,11 @@ function assertAnchoredFile(anchor: AnchoredFolder, st: ReturnType<typeof fstatS
  * rename the target is reopened without following links and must be exactly the file just written.
  */
 export function writeStructuredFileInside(root: string, path: string, value: unknown): void {
+  const name = assertPlainFileName(basename(path));
   const anchor = anchorFolder(root, dirname(path), true);
   if (anchor === null) throw new DataLayoutError("数据文件夹位置不正确");
   try {
-    writeAnchored(anchor, basename(path), value);
+    writeAnchored(anchor, name, value);
   } finally {
     releaseAnchor(anchor);
   }
@@ -402,15 +420,23 @@ export function writeStructuredFileInside(root: string, path: string, value: unk
 
 function writeAnchored(anchor: AnchoredFolder, name: string, value: unknown): void {
   const target = join(anchor.realDir, name);
+  const uid = currentUid();
   try {
     const existing = lstatSync(target);
-    if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1) {
+    if (
+      existing.isSymbolicLink() ||
+      !existing.isFile() ||
+      existing.nlink !== 1 ||
+      existing.dev !== anchor.dev ||
+      (uid !== undefined && existing.uid !== uid)
+    ) {
       throw new DataLayoutError("数据文件被替换成了快捷方式或文件别名，为保护账本已停止写入");
     }
   } catch (error) {
     if (error instanceof DataLayoutError) throw error;
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  assertAnchorIntact(anchor);
   const temp = join(anchor.realDir, `.${randomBytes(8).toString("hex")}.tmp`);
   const data = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
   let fd: number | null = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
@@ -450,9 +476,10 @@ function writeAnchored(anchor: AnchoredFolder, name: string, value: unknown): vo
     }
     if (!renamed) {
       try {
+        assertAnchorIntact(anchor);
         unlinkSync(temp);
       } catch {
-        // temp already gone
+        // temp already gone or folder swapped (refuse to unlink outside the verified folder)
       }
     }
   }
@@ -463,25 +490,40 @@ function writeAnchored(anchor: AnchoredFolder, name: string, value: unknown): vo
  * just before a ledger write that then failed). A missing file is fine; anything else unexpected is refused.
  */
 export function removeFileInside(root: string, path: string): void {
+  const name = assertPlainFileName(basename(path));
   const anchor = anchorFolder(root, dirname(path), false);
   if (anchor === null) return;
+  let fd: number | null = null;
   try {
-    const target = join(anchor.realDir, basename(path));
-    let st: ReturnType<typeof lstatSync>;
+    const target = join(anchor.realDir, name);
     try {
-      st = lstatSync(target);
+      fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return;
+      if (code === "ELOOP") throw new DataLayoutError("数据文件被替换成了快捷方式或文件别名，为保护账本已停止");
       throw error;
     }
-    if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || st.dev !== anchor.dev) {
+    const viaHandle = fstatSync(fd);
+    assertAnchoredFile(anchor, viaHandle);
+    const viaPath = lstatSync(target);
+    if (viaPath.isSymbolicLink() || viaPath.dev !== viaHandle.dev || viaPath.ino !== viaHandle.ino) {
       throw new DataLayoutError("数据文件被替换成了快捷方式或文件别名，为保护账本已停止");
     }
+    closeSync(fd);
+    fd = null;
     assertAnchorIntact(anchor);
     unlinkSync(target);
     fsyncSync(anchor.fd);
     assertAnchorIntact(anchor);
   } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
     releaseAnchor(anchor);
   }
 }
@@ -493,8 +535,10 @@ export function removeFileInside(root: string, path: string): void {
  * reading (nothing swapped in between). Anything unexpected gives `fallback`.
  */
 export function readStructuredFileInside<T>(root: string, path: string, fallback: T, guard: (value: unknown) => value is T): T {
+  let name: string;
   let anchor: AnchoredFolder | null;
   try {
+    name = assertPlainFileName(basename(path));
     anchor = anchorFolder(root, dirname(path), false);
   } catch {
     return fallback;
@@ -502,7 +546,7 @@ export function readStructuredFileInside<T>(root: string, path: string, fallback
   if (anchor === null) return fallback;
   let fd: number | null = null;
   try {
-    const target = join(anchor.realDir, basename(path));
+    const target = join(anchor.realDir, name);
     fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
     const before = fstatSync(fd);
     assertAnchoredFile(anchor, before);

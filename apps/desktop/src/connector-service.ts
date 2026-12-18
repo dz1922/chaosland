@@ -259,7 +259,9 @@ export function readSourcesFile(connectorsFile: string): SourcesFile {
   if (state.kind === "damaged") throw new SourcesFileDamagedError();
   const raw = state.value;
   if (Array.isArray(raw)) {
-    return { version: 2, nextSourceId: maxId(raw.map((s) => s.id)) + 1, sources: raw };
+    const highest = maxId(raw.map((s) => s.id));
+    if (highest >= Number.MAX_SAFE_INTEGER) throw new SourcesFileDamagedError();
+    return { version: 2, nextSourceId: highest + 1, sources: raw };
   }
   // Already checked strictly: the counter is used as stored (never lowered, never reset).
   return { version: 2, nextSourceId: raw.nextSourceId, sources: raw.sources };
@@ -544,17 +546,22 @@ export class ConnectorHostService {
   }
 
   #writeFile(file: SourcesFile): void {
+    if (!isSourcesFileShape(file)) throw new SourcesFileDamagedError();
     writeStructuredFileAtomic(this.#o.connectorsFile, file);
   }
 
   /** Next never-used data-source number (config history + everything the ledger recorded). */
   #allocateId(file: SourcesFile): number {
-    return Math.max(
-      file.nextSourceId,
-      maxId(file.sources.map((s) => s.id)) + 1,
-      ledgerUsedSourceIdFloor(this.#o.ledgerDb) + 1,
-      FIRST_SOURCE_ID,
-    );
+    const usedMax = maxId(file.sources.map((s) => s.id));
+    const ledgerFloor = ledgerUsedSourceIdFloor(this.#o.ledgerDb);
+    if (usedMax >= Number.MAX_SAFE_INTEGER || ledgerFloor >= Number.MAX_SAFE_INTEGER) {
+      throw new HostCommandError("notice", "数据来源编号已达上限，无法继续添加新的数据来源");
+    }
+    const id = Math.max(file.nextSourceId, usedMax + 1, ledgerFloor + 1, FIRST_SOURCE_ID);
+    if (!Number.isSafeInteger(id) || id >= Number.MAX_SAFE_INTEGER) {
+      throw new HostCommandError("notice", "数据来源编号已达上限，无法继续添加新的数据来源");
+    }
+    return id;
   }
 
   get mode(): LedgerMode {
@@ -657,7 +664,12 @@ export class ConnectorHostService {
     };
     // Re-read inside the queue: the id counter moves past this source for good.
     const latest = this.#file();
-    this.#writeFile({ version: 2, nextSourceId: Math.max(latest.nextSourceId, id + 1), sources: [...latest.sources, stored] });
+    try {
+      this.#writeFile({ version: 2, nextSourceId: Math.max(latest.nextSourceId, id + 1), sources: [...latest.sources, stored] });
+    } catch (error) {
+      for (const ref of written) await this.#o.secretStore.delete(ref).catch(() => false);
+      throw error;
+    }
     return {
       ledgerMode: this.#o.mode,
       saved: true,

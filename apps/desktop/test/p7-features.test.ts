@@ -2355,6 +2355,22 @@ describe("[P7-a review 3] regressions", () => {
       }),
     ).rejects.toThrow(HostCommandError);
     expect(readFileSync(env.layout.connectorsFile, "utf8")).toBe(badText);
+
+    // At Number.MAX_SAFE_INTEGER, add refuses BEFORE probing or writing so sources.json is never corrupted.
+    const maxText = `${JSON.stringify({ version: 2, nextSourceId: Number.MAX_SAFE_INTEGER, sources: [] }, null, 2)}\n`;
+    writeFileSync(env.layout.connectorsFile, maxText, { mode: 0o600 });
+    expect(readSourcesFile(env.layout.connectorsFile).nextSourceId).toBe(Number.MAX_SAFE_INTEGER);
+    await expect(
+      env.services.connectors.add({
+        kind: "binance",
+        name: "不应写坏上限文件",
+        host: null,
+        port: null,
+        credentials: { apiKey: "k", apiSecret: "s" },
+      }),
+    ).rejects.toThrow(HostCommandError);
+    expect(readFileSync(env.layout.connectorsFile, "utf8")).toBe(maxText);
+    expect(readSourcesFile(env.layout.connectorsFile).nextSourceId).toBe(Number.MAX_SAFE_INTEGER);
   });
 
   it("P1-3: screenshot commit refuses to write the ledger when the evidence link cannot be saved", async () => {
@@ -2579,5 +2595,33 @@ describe("[P7-a review 3] regressions", () => {
     const listed = listReports("demo", reportsDir, TZ).reports.find((r) => r.id === "tampered1");
     expect(listed?.headline).toContain("旧报告无法核对出处");
     expect(listed?.headline).not.toContain("倍");
+
+    // An abnormal headline unit (e.g. "倍") must NEVER downgrade into legacy migration and slip past block checks.
+    const badUnit = JSON.parse(JSON.stringify(view)) as typeof view;
+    (badUnit as { scoreUnit: string }).scoreUnit = "倍";
+    const firstBlock = badUnit.blocks[0];
+    if (firstBlock) {
+      const bDetail = badUnit.factDetails[firstBlock.scoreFactId];
+      if (bDetail) (bDetail as { summary: string }).summary = `${firstBlock.scoreText.replace(/\s*\/\s*10\s*分$/, "")} 倍`;
+    }
+    writeFileSync(
+      join(reportsDir, "tampered2.json"),
+      JSON.stringify({
+        kind: "lynch",
+        id: "tampered2",
+        title: "彼得·林奇评估：苹果",
+        savedAt: instantFromDate(new Date()),
+        knownAt: view.knownAt,
+        taskId: null,
+        slot: null,
+        view: badUnit,
+      }),
+    );
+    const blockedBadUnit = getReport(reportsDir, "tampered2");
+    if (blockedBadUnit.kind !== "lynch") throw new Error("wrong kind");
+    expect(blockedBadUnit.view.blocked).toBe(true);
+    expect(blockedBadUnit.view.blockedReason).toBe(LEGACY_REPORT_UNVERIFIABLE);
+    expect(blockedBadUnit.view.blocks).toEqual([]);
+    expect(blockedBadUnit.view.factDetails).toEqual({});
   });
 });

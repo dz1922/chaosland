@@ -369,34 +369,42 @@ export function migrateLynchView(raw: unknown): LynchView {
     };
   }
   const legacyScore100 = typeof v.score100 === "string" && /^\d+$/.test(v.score100) ? v.score100 : null;
-  const isLegacy =
-    legacyScore100 !== null ||
-    typeof v.scoreText !== "string" ||
-    v.scoreUnit !== "/ 10 分" ||
-    arr<Record<string, unknown>>(v.blocks).some(
-      (b) => typeof b?.scoreText !== "string" || !/\/ 10 分$/.test(b.scoreText as string),
-    );
+  // A genuine legacy report comes strictly from the older 0–100 schema (`score100` present, neither `scoreText` nor
+  // `scoreUnit` present). An unexpected `scoreUnit` (e.g. "倍") or malformed block unit on a current-format report
+  // is never downgraded into legacy migration — it is blocked immediately (P2-3).
+  if (v.scoreUnit !== undefined && v.scoreUnit !== "/ 10 分") return unverifiableLegacyView(v);
+  const isLegacy = legacyScore100 !== null && v.scoreText === undefined && v.scoreUnit === undefined;
+  if (!isLegacy && (typeof v.scoreText !== "string" || v.scoreUnit !== "/ 10 分")) return unverifiableLegacyView(v);
   const { details, broken } = migrateFactDetails(v.factDetails);
-  const scoreText =
-    tenPointText(v.scoreText) ?? (legacyScore100 !== null ? formatAmount(String(Number(legacyScore100) / 10), 1) : null);
+  const scoreText = isLegacy ? tenPointText(formatAmount(String(Number(legacyScore100) / 10), 1)) : tenPointText(v.scoreText);
   const scoreFactId = str(v.scoreFactId);
   const composite = scoreFactId ? details[scoreFactId] : undefined;
+  const legacySummaryOk = (s: string) => /^\d+(?:\.\d)?(?:\s*(?:倍|\/\s*10\s*分))?$/.test(s.trim());
   // Every saved report (legacy or current) must have its headline and every block backed by its own source with the
-  // same value; current-format reports must already carry the `/ 10 分` unit on their score sources as well (P2-3).
+  // same value; current-format reports must already carry the `/ 10 分` unit on both display fields and score sources.
   if (scoreText === null || !composite || broken || leadingNumber(composite.summary) === null) {
     return unverifiableLegacyView(v);
   }
   if (Math.abs((leadingNumber(composite.summary) as number) - Number(scoreText)) > 0.05) return unverifiableLegacyView(v);
-  if (!isLegacy && composite.summary !== `${scoreText} / 10 分`) return unverifiableLegacyView(v);
+  if (isLegacy ? !legacySummaryOk(composite.summary) : composite.summary !== `${scoreText} / 10 分`) {
+    return unverifiableLegacyView(v);
+  }
   details[scoreFactId] = { ...composite, summary: `${scoreText} / 10 分` };
   const blocks: LynchBlockView[] = [];
   for (const b of arr<Record<string, unknown>>(v.blocks)) {
-    const text = tenPointText(b?.scoreText);
+    const rawBlockScore = typeof b?.scoreText === "string" ? b.scoreText.trim() : "";
+    const text = tenPointText(rawBlockScore);
     const factId = str(b?.scoreFactId);
     const detail = factId ? details[factId] : undefined;
     if (text === null || !detail || leadingNumber(detail.summary) === null) return unverifiableLegacyView(v);
     if (Math.abs((leadingNumber(detail.summary) as number) - Number(text)) > 0.05) return unverifiableLegacyView(v);
-    if (!isLegacy && detail.summary !== `${text} / 10 分`) return unverifiableLegacyView(v);
+    if (isLegacy) {
+      if (!/^\d+(?:\.\d)?(?:\s*\/\s*10\s*分)?$/.test(rawBlockScore) || !legacySummaryOk(detail.summary)) {
+        return unverifiableLegacyView(v);
+      }
+    } else if (rawBlockScore !== `${text} / 10 分` || detail.summary !== `${text} / 10 分`) {
+      return unverifiableLegacyView(v);
+    }
     details[factId] = { ...detail, summary: `${text} / 10 分` };
     blocks.push({
       title: str(b.title),
