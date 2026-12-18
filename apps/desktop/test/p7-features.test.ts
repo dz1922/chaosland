@@ -2413,6 +2413,43 @@ describe("[P7-a review 3] regressions", () => {
     for (const ref of writtenRefs) {
       expect(await trackingStore.get(ref)).toBeNull();
     }
+
+    // Conversely, once sources.json is durably written, a post-commit list() error must NOT delete saved credentials.
+    const postCommitStore = new InMemorySecretStore();
+    const savedRefs: string[] = [];
+    const postCommitSpy = {
+      get: (ref: string) => postCommitStore.get(ref),
+      set: async (ref: string, value: string) => {
+        await postCommitStore.set(ref, value);
+        savedRefs.push(ref);
+      },
+      delete: (ref: string) => postCommitStore.delete(ref),
+      listRefs: () => postCommitStore.listRefs(),
+    };
+    writeFileSync(env.layout.connectorsFile, `${JSON.stringify({ version: 2, nextSourceId: 130, sources: [] }, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    const postCommitSvc = new ConnectorHostService({
+      mode: "live",
+      connectorsFile: env.layout.connectorsFile,
+      secretStore: postCommitSpy,
+      probeFactory: demoProbeFactory,
+      timeZone: "Not/A_Real_Zone",
+    });
+    await expect(
+      postCommitSvc.add({
+        kind: "binance",
+        name: "落盘后list失败不应删凭据",
+        host: null,
+        port: null,
+        credentials: { apiKey: "k-keep", secretKey: "s-keep" },
+      }),
+    ).rejects.toThrow();
+    expect(readSourcesFile(env.layout.connectorsFile).sources).toHaveLength(1);
+    expect(savedRefs.length).toBeGreaterThan(0);
+    for (const ref of savedRefs) {
+      expect(await postCommitStore.get(ref)).not.toBeNull();
+    }
   });
 
   it("P1-3: screenshot commit refuses to write the ledger when the evidence link cannot be saved", async () => {
