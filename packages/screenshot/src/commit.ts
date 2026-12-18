@@ -14,6 +14,31 @@ export class CommitBlockedError extends Error {
   }
 }
 
+/** The draft is already in the ledger (same `draft_id`); nothing was written again. */
+export class DraftAlreadyCommittedError extends CommitBlockedError {
+  readonly captureId: number;
+  constructor(captureId: number) {
+    super([`这份草稿已经入账过了（快照编号 ${captureId}），不会重复入账`]);
+    this.name = "DraftAlreadyCommittedError";
+    this.captureId = captureId;
+  }
+}
+
+/** The write failed AND undoing it failed too: the connection's state is unknown. */
+export class CommitRollbackError extends Error {
+  readonly originalError: unknown;
+  readonly rollbackError: unknown;
+  constructor(originalError: unknown, rollbackError: unknown) {
+    const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+    super(
+      `入账没有完成，撤销时也出了错（入账失败原因：${why(originalError)}；撤销失败原因：${why(rollbackError)}）。请关闭并重新打开应用，再核对这个账户的记录`,
+    );
+    this.name = "CommitRollbackError";
+    this.originalError = originalError;
+    this.rollbackError = rollbackError;
+  }
+}
+
 export type CommitOptions = {
   /** Host writer connection (foreign_keys + recursive_triggers ON). */
   readonly db: DatabaseSync;
@@ -24,6 +49,14 @@ export type CommitOptions = {
 
 export type CommitResult = {
   readonly captureId: number;
+  /** The capture's `recorded_at`, fixed before the transaction began. */
+  readonly committedAt: Instant;
+  /**
+   * Whether the in-memory draft was marked committed. The ledger write is final either way; when
+   * this is false, call {@link syncCommittedDraft} to bring the draft in line (by `draft_id`).
+   */
+  readonly draftSynced: boolean;
+  readonly syncError?: string;
   readonly lineCount: number;
   readonly waiverCount: number;
   readonly aliasIds: readonly number[];
@@ -61,6 +94,62 @@ function nestedTransactionView(db: DatabaseSync): DatabaseSync {
   });
 }
 
+export type CommittedDraftRecord = {
+  readonly captureId: number;
+  readonly accountId: number;
+  readonly draftId: string;
+  readonly asOf: Instant;
+  readonly recordedAt: Instant;
+  readonly lineCount: number;
+  readonly waiverCount: number;
+};
+
+/** Finds the import capture written for `draftId`, if any (the ledger keeps `draft_id` unique). */
+export function lookupCommittedDraft(db: DatabaseSync, draftId: string): CommittedDraftRecord | null {
+  if (typeof draftId !== "string" || draftId.length === 0) return null;
+  const row = db
+    .prepare(
+      "SELECT id, account_id, as_of, recorded_at, line_count, waiver_count FROM capture WHERE draft_id = ? AND origin_kind = 'import'",
+    )
+    .get(draftId) as
+    | { id: number; account_id: number; as_of: Instant; recorded_at: Instant; line_count: number; waiver_count: number }
+    | undefined;
+  if (!row) return null;
+  return {
+    captureId: row.id,
+    accountId: row.account_id,
+    draftId,
+    asOf: row.as_of,
+    recordedAt: row.recorded_at,
+    lineCount: row.line_count,
+    waiverCount: row.waiver_count,
+  };
+}
+
+/**
+ * Recovery after a crash or a failed in-memory sync: if the ledger already holds this draft's
+ * capture, marks the in-memory draft committed with that capture id (idempotent) and returns it.
+ */
+export function syncCommittedDraft(
+  workspace: ScreenshotDraftWorkspace,
+  db: DatabaseSync,
+  draftId: string,
+): CommittedDraftRecord | null {
+  const found = lookupCommittedDraft(db, draftId);
+  if (!found) return null;
+  const state = workspace.getState(draftId);
+  if (state && state.accountId !== found.accountId) {
+    throw new CommitBlockedError(["本机记录里这份草稿入账到的账户和草稿上的账户不一致，请核对"]);
+  }
+  if (state) workspace.markCommitted(draftId, found.captureId);
+  return found;
+}
+
+function draftIdBlockers(db: DatabaseSync, draftId: string): DraftAlreadyCommittedError | null {
+  const existing = lookupCommittedDraft(db, draftId);
+  return existing ? new DraftAlreadyCommittedError(existing.captureId) : null;
+}
+
 function accountBlockers(db: DatabaseSync, accountId: number): string[] {
   const row = db.prepare("SELECT source_kind FROM account WHERE id = ?").get(accountId) as { source_kind: string } | undefined;
   if (!row) return ["目标账户不存在"];
@@ -85,10 +174,11 @@ export function commitScreenshotDraft(
   if (!state) throw new CommitBlockedError(["找不到这份草稿"]);
   if (!parseInstant(options.asOf).ok) throw new CommitBlockedError(["截图时间格式不对"]);
   const view = viewDraft(state);
-  const blockers = [...view.commitBlockers, ...accountBlockers(options.db, state.accountId)];
-  if (blockers.length > 0) throw new CommitBlockedError(blockers);
+  if (view.commitBlockers.length > 0) throw new CommitBlockedError(view.commitBlockers);
 
+  // Every piece of metadata is fixed before the transaction starts; nothing is computed after COMMIT.
   const recordedAt = options.recordedAt ?? instantFromDate(new Date());
+  if (!parseInstant(recordedAt).ok) throw new CommitBlockedError(["入账时间格式不对"]);
   const accountRef = String(state.accountId);
 
   // Draft-level waivers still relevant now.
@@ -141,8 +231,17 @@ export function commitScreenshotDraft(
   }
 
   const { db } = options;
+  if (db.isTransaction) throw new CommitBlockedError(["本机记录正在处理别的操作，请稍后再试"]);
   db.exec("BEGIN IMMEDIATE;");
+  let committed = false;
+  let result: Omit<CommitResult, "draftSynced" | "syncError">;
   try {
+    // Account and draft_id checks run INSIDE the write lock: nothing can change between check and write.
+    const already = draftIdBlockers(db, draftId);
+    if (already) throw already;
+    const dbBlockers = accountBlockers(db, state.accountId);
+    if (dbBlockers.length > 0) throw new CommitBlockedError(dbBlockers);
+
     const repo = createLedgerRepository(nestedTransactionView(db));
     const findInstrument = db.prepare("SELECT id FROM instrument WHERE class = ? AND symbol = ? AND venue = ?");
     const findAlias = db.prepare("SELECT id FROM alias WHERE scope_kind = 'account' AND scope_ref = ? AND raw_key = ?");
@@ -206,22 +305,34 @@ export function commitScreenshotDraft(
       origin: { kind: "import", draftId },
       outcome: { status: "ok", lines, reportedTotal },
     });
-    db.exec("COMMIT;");
-    workspace.markCommitted(draftId, capture.id);
-    return {
+    result = {
       captureId: capture.id,
+      committedAt: recordedAt,
       lineCount: capture.lineCount,
       waiverCount: capture.waiverCount,
       aliasIds,
       instrumentIds,
       bindingsWritten,
     };
+    db.exec("COMMIT;");
+    committed = true;
   } catch (error) {
-    try {
-      db.exec("ROLLBACK;");
-    } catch {
-      // already rolled back
+    if (!committed) {
+      try {
+        if (db.isTransaction) db.exec("ROLLBACK;");
+      } catch (rollbackError) {
+        throw new CommitRollbackError(error, rollbackError);
+      }
     }
     throw error;
+  }
+
+  // The ledger write is final from here on. A failure to update the in-memory draft is reported, not
+  // turned into a false "commit failed"; syncCommittedDraft() repairs it from the ledger by draft_id.
+  try {
+    workspace.markCommitted(draftId, result.captureId);
+    return { ...result, draftSynced: true };
+  } catch (error) {
+    return { ...result, draftSynced: false, syncError: error instanceof Error ? error.message : String(error) };
   }
 }

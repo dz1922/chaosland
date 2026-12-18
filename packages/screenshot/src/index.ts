@@ -1,30 +1,54 @@
-export { BlobStoreError, readScreenshotBlob, type StoredBlob, sha256Hex, storeScreenshotBlob } from "./blob-store.js";
+export {
+  BLOB_DIR_NAME,
+  BlobStoreError,
+  MAX_BLOB_BYTES,
+  readScreenshotBlob,
+  type StoredBlob,
+  sha256Hex,
+  storeScreenshotBlob,
+} from "./blob-store.js";
 export {
   CommitBlockedError,
   type CommitOptions,
   type CommitResult,
+  CommitRollbackError,
+  type CommittedDraftRecord,
   commitScreenshotDraft,
   DRAFT_WAIVER_PREFIX,
+  DraftAlreadyCommittedError,
+  lookupCommittedDraft,
+  syncCommittedDraft,
 } from "./commit.js";
 export {
   type AddPageResult,
   addPageToDraft,
+  candidateKey,
   DraftActionError,
   type DraftView,
   type DraftWorkspaceOptions,
+  immutableSnapshot,
   type RowStatus,
+  removePageFromDraft,
   ScreenshotDraftWorkspace,
+  type ScreenshotReadOnlyDraftStore,
   toDraftLineItems,
   viewDraft,
 } from "./draft.js";
 export {
   type CellKind,
   type CellParseOutcome,
+  type CurrencyTextClass,
+  classifyCurrencyText,
   halfUlp,
+  isSupportedScreenCurrency,
+  MAX_SCREEN_NUMBER_LENGTH,
+  MAX_SIGNIFICANT_DIGITS,
+  markerConflicts,
   normalizeCell,
   type ParsedScreenNumber,
   parseScreenNumber,
   recognizeCurrency,
+  SUPPORTED_SCREEN_CURRENCIES,
 } from "./parse.js";
 export {
   type AiDraftField,

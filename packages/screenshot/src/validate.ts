@@ -10,8 +10,17 @@ import {
   subDecimal,
   sumDecimals,
 } from "@chaosland/kernel";
-import { type CellParseOutcome, halfUlp, normalizeCell, recognizeCurrency } from "./parse.js";
 import {
+  type CellParseOutcome,
+  classifyCurrencyText,
+  halfUlp,
+  isSupportedScreenCurrency,
+  markerConflicts,
+  normalizeCell,
+  recognizeCurrency,
+} from "./parse.js";
+import {
+  AMOUNT_FIELDS,
   type Cell,
   type CheckId,
   type DraftPage,
@@ -102,6 +111,7 @@ const FIELD_LABEL: Record<PositionField | SummaryField, string> = {
   totalAssets: "总资产",
   totalMarketValue: "总市值",
   cash: "现金",
+  cashWeight: "现金占比",
   unrealizedPnl: "浮动盈亏",
   todayPnl: "今日盈亏",
   todayPnlPct: "今日盈亏比例",
@@ -117,8 +127,10 @@ function rowLabel(row: DraftRow): string {
   return row.nameShown && row.nameLegible ? `「${row.nameShown}」` : `第 ${row.lineNo} 行`;
 }
 
+/** The page header's currency, only when it is unambiguous and supported. */
 export function pageCurrency(page: DraftPage): Currency | null {
-  return recognizeCurrency(page.account.currencyShown ?? null) ?? recognizeCurrency(page.account.accountTypeShown);
+  const c = recognizeCurrency(page.account.currencyShown ?? null) ?? recognizeCurrency(page.account.accountTypeShown);
+  return isSupportedScreenCurrency(c) ? c : null;
 }
 
 export function isNameLegible(row: Pick<DraftRow, "nameShown" | "nameLegible">): boolean {
@@ -133,16 +145,32 @@ function reparse(cell: Cell, field: PositionField | SummaryField): CellParseOutc
   return normalizeCell(cell, PERCENT_FIELDS.has(field) ? "percent" : "amount");
 }
 
-/** Resolves a row's currency from its own text first, then from the header of any page it came from. */
-export function resolveRowCurrency(row: DraftRow, pagesByNo: ReadonlyMap<number, DraftPage>): Currency | null {
-  const own = recognizeCurrency(row.currencyShown, row.market);
-  if (own) return own;
+/** Currencies of the page headers a row came from (distinct, supported only). */
+function headerCurrencies(row: Pick<DraftRow, "sources">, pagesByNo: ReadonlyMap<number, DraftPage>): Currency[] {
+  const set = new Set<Currency>();
   for (const src of row.sources) {
     const page = pagesByNo.get(src.pageNo);
     const c = page ? pageCurrency(page) : null;
-    if (c) return c;
+    if (c) set.add(c);
   }
-  return null;
+  return [...set];
+}
+
+/**
+ * Resolves a row's currency. A currency the row itself states wins; when the row states one that is
+ * unknown or unsupported (e.g. `CAD`) the result is `null` — it never silently falls back to the page
+ * header. Only rows that state nothing take the header currency, and only when every page they came
+ * from agrees.
+ */
+export function resolveRowCurrency(
+  row: Pick<DraftRow, "currencyShown" | "market" | "sources">,
+  pagesByNo: ReadonlyMap<number, DraftPage>,
+): Currency | null {
+  const own = classifyCurrencyText(row.currencyShown, row.market);
+  if (own.kind === "supported") return own.currency;
+  if (own.kind !== "none") return null;
+  const headers = headerCurrencies(row, pagesByNo);
+  return headers.length === 1 ? (headers[0] as Currency) : null;
 }
 
 /**
@@ -219,6 +247,18 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       const scope: FindingScope = { kind: "summary", pageNo: page.pageNo, field };
       if (outcome.kind === "illegible") {
         findings.push(finding("cell_illegible", "error", scope, `第 ${page.pageNo} 张截图的${FIELD_LABEL[field]}看不清，待确认`));
+      } else if (outcome.kind === "ok" && AMOUNT_FIELDS.has(field)) {
+        const ccy = pageCurrency(page);
+        if (ccy !== null && markerConflicts(outcome, ccy)) {
+          findings.push(
+            finding(
+              "currency_conflict",
+              "error",
+              scope,
+              `第 ${page.pageNo} 张截图的${FIELD_LABEL[field]}「${cell.raw ?? ""}」写的币种和页头的 ${ccy} 不一致，待确认`,
+            ),
+          );
+        }
       } else if (outcome.kind === "invalid") {
         findings.push(
           finding(
@@ -230,7 +270,17 @@ export function validateDraft(input: ValidationInput): DraftValidation {
         );
       }
     }
-    if (page.summaryOther.length > 0) {
+    const blurredOther = page.summaryOther.filter((o) => o.cell.legible !== true);
+    if (blurredOther.length > 0) {
+      findings.push(
+        finding(
+          "column_mapped_other",
+          "warning",
+          { kind: "page", pageNo: page.pageNo },
+          `第 ${page.pageNo} 张截图里未识别的汇总项看不清：${blurredOther.map((o) => o.label || "（无标题）").join("、")}，不参与计算，请确认`,
+        ),
+      );
+    } else if (page.summaryOther.length > 0) {
       findings.push(
         finding(
           "column_mapped_other",
@@ -254,7 +304,7 @@ export function validateDraft(input: ValidationInput): DraftValidation {
     const { row, inferred } = computeRow(draftRow, pagesByNo);
     rows.push(row);
     const label = rowLabel(row);
-    const scope = (field?: PositionField | "name" | "currency"): FindingScope =>
+    const scope = (field?: PositionField | "name" | "currency" | "otherCols"): FindingScope =>
       field === undefined ? { kind: "row", lineNo: row.lineNo } : { kind: "row", lineNo: row.lineNo, field };
 
     // Rule 1: illegible / unparseable → error.
@@ -266,6 +316,29 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       const cell = row.fields[field];
       if (!cell) continue;
       const outcome = reparse(cell, field);
+      if (outcome.kind === "ok" && outcome.currencyMarker !== null) {
+        if (!AMOUNT_FIELDS.has(field)) {
+          broken.add(field);
+          findings.push(
+            finding(
+              "currency_conflict",
+              "error",
+              scope(field),
+              `${label}的${FIELD_LABEL[field]}「${cell.raw ?? ""}」带了币种，这一列不应有币种，待确认`,
+            ),
+          );
+        } else if (row.currency !== null && markerConflicts(outcome, row.currency)) {
+          broken.add(field);
+          findings.push(
+            finding(
+              "currency_conflict",
+              "error",
+              scope(field),
+              `${label}的${FIELD_LABEL[field]}「${cell.raw ?? ""}」写的币种和这一行的币种 ${row.currency} 不一致，待确认`,
+            ),
+          );
+        }
+      }
       if (outcome.kind === "illegible") {
         broken.add(field);
         findings.push(finding("cell_illegible", "error", scope(field), `${label}的${FIELD_LABEL[field]}看不清，待确认`));
@@ -317,6 +390,20 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       }
     }
 
+    // Rule 2b: zero quantity but a non-zero market value is a contradiction, never a holding.
+    if (qty !== null && isZeroDecimal(qty) && mv !== null && !isZeroDecimal(mv)) {
+      const qh = qtyHu(row);
+      const dust =
+        !isZeroDecimal(qh) &&
+        price !== null &&
+        compareDecimal(absDecimal(mv), addDecimal(mulDecimal(absDecimal(price), qh), hu(e.marketValue))) <= 0;
+      if (!dust) {
+        findings.push(
+          finding("qty_zero_with_value", "error", scope("qty"), `${label}：数量是 0，市值却是 ${mv}，两者矛盾，待确认`),
+        );
+      }
+    }
+
     // Rule 4: available ≤ qty.
     const available = value(e.available);
     if (available !== null && qty !== null && compareDecimal(available, qty) > 0) {
@@ -325,16 +412,40 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       );
     }
 
-    // Rule 5: currency must be recognizable.
-    if (row.currency === null) {
+    // Rule 5: currency must be recognizable and supported; a stated currency is never replaced by the header.
+    const ownCcy = classifyCurrencyText(row.currencyShown, row.market);
+    if (ownCcy.kind === "unsupported") {
       findings.push(
         finding(
           "currency_unrecognized",
           "error",
           scope("currency"),
-          `${label}的币种无法从屏幕文字确定${row.currencyShown ? `（「${row.currencyShown}」）` : ""}，请指定币种`,
+          `${label}写的币种是「${ownCcy.shown}」（${ownCcy.currency}），目前不支持这个币种，没有改用页头币种，请确认`,
         ),
       );
+    } else if (ownCcy.kind === "unrecognized") {
+      findings.push(
+        finding(
+          "currency_unrecognized",
+          "error",
+          scope("currency"),
+          `${label}写的币种「${ownCcy.shown}」无法识别，没有改用页头币种，请指定币种`,
+        ),
+      );
+    } else if (row.currency === null) {
+      findings.push(finding("currency_unrecognized", "error", scope("currency"), `${label}的币种无法从屏幕文字确定，请指定币种`));
+    } else if (ownCcy.kind === "supported") {
+      const headers = headerCurrencies(row, pagesByNo);
+      if (headers.some((h) => h !== ownCcy.currency)) {
+        findings.push(
+          finding(
+            "currency_differs_from_page",
+            "warning",
+            scope("currency"),
+            `${label}写的币种是 ${ownCcy.currency}，和截图页头的 ${headers.join("、")} 不同，请确认这一行按 ${ownCcy.currency} 计`,
+          ),
+        );
+      }
     }
 
     // Rule 7a: row P&L ≈ mv − cost × qty.
@@ -406,7 +517,18 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       }
     }
 
-    // Rule 11: column mapped to "other" → info.
+    // Rule 11: column mapped to "other" → info; an unreadable one is an error (the row stays pending).
+    const blurredCols = row.otherCols.filter((o) => o.cell.legible !== true);
+    if (blurredCols.length > 0) {
+      findings.push(
+        finding(
+          "cell_illegible",
+          "error",
+          scope("otherCols"),
+          `${label}有未识别的列看不清：${blurredCols.map((o) => o.label || "（无标题）").join("、")}，待确认`,
+        ),
+      );
+    }
     if (row.otherCols.length > 0) {
       findings.push(
         finding(
@@ -423,7 +545,9 @@ export function validateDraft(input: ValidationInput): DraftValidation {
     let chosen: SymbolCandidate | undefined;
     if (ident.status === "confirmed") {
       const key = ident.confirmed;
-      chosen = ident.candidates.find((c) => c.symbol === key.symbol && c.market === key.market);
+      chosen = ident.candidates.find(
+        (c) => c.symbol === key.symbol && c.market === key.market && c.class === key.class && c.venue === key.venue,
+      );
     } else {
       chosen = ident.candidates[0];
     }
@@ -435,6 +559,17 @@ export function validateDraft(input: ValidationInput): DraftValidation {
           "warning",
           scope(),
           `${label}：按代码 ${chosen?.symbol} 查到当天价格 ${check.ledgerPrice}，和「市值 ÷ 数量」= ${check.impliedPrice} 相差 ${check.deviationPct}%，代码可能不对`,
+        ),
+      );
+    } else if (check?.status === "ambiguous-ledger-instrument" || check?.status === "row-currency-unknown") {
+      findings.push(
+        finding(
+          "instrument_price_unverifiable",
+          "info",
+          scope(),
+          check.status === "ambiguous-ledger-instrument"
+            ? `${label}：代码 ${chosen?.symbol} 在本机记录里对应不止一个交易所或品种，没有拿价格核对，请先选定具体是哪一个`
+            : `${label}：这一行的币种还不确定，没有拿当天价格核对`,
         ),
       );
     } else if (check?.status === "consistent") {
@@ -454,6 +589,10 @@ export function validateDraft(input: ValidationInput): DraftValidation {
   checkTotals(rows, input.pages, findings);
 
   for (const notice of input.mergeNotices ?? []) {
+    if (notice.kind === "not-merged") {
+      findings.push(finding("cross_page_duplicate_unmerged", "warning", { kind: "row", lineNo: notice.lineNo }, notice.message));
+      continue;
+    }
     findings.push(
       finding(
         "cross_page_duplicate_merged",
@@ -472,7 +611,12 @@ function roundForMessage(d: Decimal): string {
   return r.ok ? r.value : d;
 }
 
-type Denominator = { readonly value: Decimal; readonly tol: Decimal; readonly currency: Currency | null };
+type Denominator = {
+  readonly value: Decimal;
+  readonly tol: Decimal;
+  readonly currency: Currency | null;
+  readonly basis: "assets" | "holdings";
+};
 
 function summaryValue(page: DraftPage, field: SummaryField): { value: Decimal; tol: Decimal } | null {
   const cell = page.summary[field];
@@ -487,6 +631,23 @@ function singleRowCurrency(rows: readonly ComputedRow[]): Currency | null {
   return only ?? null;
 }
 
+type Basis = "assets" | "holdings";
+
+function weightFits(row: ComputedRow, d: Denominator): boolean {
+  const w = value(row.effective.weight);
+  const mv = rowMarketValue(row);
+  if (w === null || mv === null) return false;
+  const expected = div(mulDecimal(mv.value, HUNDRED), d.value);
+  if (expected === null) return false;
+  const rel =
+    div(
+      mulDecimal(HUNDRED, addDecimal(mv.tol, mulDecimal(absDecimal(mv.value), div(d.tol, absDecimal(d.value)) ?? ZERO))),
+      absDecimal(d.value),
+    ) ?? ZERO;
+  const tol = sumDecimals([hu(row.effective.weight), rel, PCT_SLACK]);
+  return within(subDecimal(w, expected), tol);
+}
+
 function checkWeights(rows: readonly ComputedRow[], pages: readonly DraftPage[], findings: Finding[]): void {
   const fallbackCcy = singleRowCurrency(rows);
   const denominators: Denominator[] = [];
@@ -494,29 +655,24 @@ function checkWeights(rows: readonly ComputedRow[], pages: readonly DraftPage[],
     const ccy = pageCurrency(page) ?? fallbackCcy;
     for (const field of ["totalAssets", "totalMarketValue"] as const) {
       const v = summaryValue(page, field);
-      if (v && !isZeroDecimal(v.value)) denominators.push({ ...v, currency: ccy });
+      if (v && !isZeroDecimal(v.value)) {
+        denominators.push({ ...v, currency: ccy, basis: field === "totalAssets" ? "assets" : "holdings" });
+      }
     }
   }
 
-  // Rule 7d: per-row weight ≈ mv ÷ (total assets or total market value).
+  // Rule 7d: per-row weight ≈ mv ÷ (total assets or total market value). Also tells which basis the app uses.
+  let fitsAssets = 0;
+  let fitsHoldings = 0;
   for (const row of rows) {
     const w = value(row.effective.weight);
-    const mv = rowMarketValue(row);
-    if (w === null || mv === null) continue;
+    if (w === null || rowMarketValue(row) === null) continue;
     const usable = denominators.filter((d) => d.currency === row.currency);
     if (usable.length === 0) continue;
-    const ok = usable.some((d) => {
-      const expected = div(mulDecimal(mv.value, HUNDRED), d.value);
-      if (expected === null) return false;
-      const rel =
-        div(
-          mulDecimal(HUNDRED, addDecimal(mv.tol, mulDecimal(absDecimal(mv.value), div(d.tol, absDecimal(d.value)) ?? ZERO))),
-          absDecimal(d.value),
-        ) ?? ZERO;
-      const tol = sumDecimals([hu(row.effective.weight), rel, PCT_SLACK]);
-      return within(subDecimal(w, expected), tol);
-    });
-    if (!ok) {
+    const fits = usable.filter((d) => weightFits(row, d));
+    if (fits.some((d) => d.basis === "assets")) fitsAssets += 1;
+    if (fits.some((d) => d.basis === "holdings")) fitsHoldings += 1;
+    if (fits.length === 0) {
       findings.push(
         finding(
           "row_weight",
@@ -527,12 +683,43 @@ function checkWeights(rows: readonly ComputedRow[], pages: readonly DraftPage[],
       );
     }
   }
+  const basis: Basis | null = fitsAssets > fitsHoldings ? "assets" : fitsHoldings > fitsAssets ? "holdings" : null;
 
-  // Rule 8: Σ weight + cash share ≈ 100% (info when it holds, warning otherwise).
+  // Rule 8: Σ weight (+ cash share on the total-assets basis) ≈ 100%. Info when it holds, warning otherwise.
   if (rows.length === 0 || rows.some((r) => value(r.effective.weight) === null)) return;
-  const weights = rows.map((r) => value(r.effective.weight) as Decimal);
-  const total = sumDecimals(weights);
+  const total = sumDecimals(rows.map((r) => value(r.effective.weight) as Decimal));
   const tol = addDecimal(sumDecimals(rows.map((r) => hu(r.effective.weight))), WEIGHT_SUM_SLACK);
+  const draft: FindingScope = { kind: "draft" };
+  const off = (sum: Decimal) => roundForMessage(absDecimal(subDecimal(sum, HUNDRED)));
+
+  // (a) The screen states the cash share itself: holdings + cash must make 100% (total-assets basis).
+  let shownCash: { value: Decimal; tol: Decimal } | null = null;
+  for (const page of pages) {
+    shownCash = summaryValue(page, "cashWeight");
+    if (shownCash) break;
+  }
+  if (shownCash && !isZeroDecimal(shownCash.value)) {
+    const sum = addDecimal(total, shownCash.value);
+    const holds = within(subDecimal(sum, HUNDRED), addDecimal(tol, shownCash.tol));
+    findings.push(
+      holds
+        ? finding(
+            "weight_sum",
+            "info",
+            draft,
+            `各行占比合计 ${total}%，加上屏幕上的现金占比 ${shownCash.value}%，合计 ${sum}%，约等于 100%`,
+          )
+        : finding(
+            "weight_sum",
+            "warning",
+            draft,
+            `各行占比合计 ${total}%，加上屏幕上的现金占比 ${shownCash.value}%，合计 ${sum}%，偏离 100%（差 ${off(sum)} 个百分点），可能漏了行或占比看错了`,
+          ),
+    );
+    return;
+  }
+
+  // (b) Cash share derived from cash ÷ total assets.
   let cashPct: Decimal | null = null;
   for (const page of pages) {
     const cash = summaryValue(page, "cash");
@@ -542,21 +729,58 @@ function checkWeights(rows: readonly ComputedRow[], pages: readonly DraftPage[],
       break;
     }
   }
-  const holds = within(subDecimal(addDecimal(total, cashPct ?? ZERO), HUNDRED), tol) || within(subDecimal(total, HUNDRED), tol);
+  const alone = within(subDecimal(total, HUNDRED), tol);
+  if (cashPct === null || isZeroDecimal(cashPct)) {
+    findings.push(
+      alone
+        ? finding("weight_sum", "info", draft, `各行占比合计 ${total}%，约等于 100%`)
+        : finding("weight_sum", "warning", draft, `各行占比合计 ${total}%，偏离 100%（差 ${off(total)} 个百分点），可能漏了行`),
+    );
+    return;
+  }
+  const cashShown = roundForMessage(cashPct);
+  const withCashSum = addDecimal(total, cashPct);
+  const withCash = within(subDecimal(withCashSum, HUNDRED), tol);
+  // Each row's own weight tells which basis the app uses; only when that is unknown is either basis accepted.
+  const used: Basis | null = basis ?? (withCash ? "assets" : alone ? "holdings" : null);
+  if (used === "assets") {
+    findings.push(
+      withCash
+        ? finding(
+            "weight_sum",
+            "info",
+            draft,
+            `各行占比合计 ${total}%，加上现金占比约 ${cashShown}%（现金 ÷ 总资产），约等于 100%（占比按含现金的总资产计算）`,
+          )
+        : finding(
+            "weight_sum",
+            "warning",
+            draft,
+            `占比按含现金的总资产计算：各行占比合计 ${total}%，加上现金占比约 ${cashShown}%，合计约 ${roundForMessage(withCashSum)}%，偏离 100%（差 ${off(withCashSum)} 个百分点），可能漏了行或占比看错了`,
+          ),
+    );
+    return;
+  }
+  if (used === "holdings") {
+    findings.push(
+      alone
+        ? finding("weight_sum", "info", draft, `各行占比合计 ${total}%，约等于 100%（占比按持仓总市值计算，不含现金）`)
+        : finding(
+            "weight_sum",
+            "warning",
+            draft,
+            `占比按持仓总市值计算（不含现金）：各行占比合计 ${total}%，偏离 100%（差 ${off(total)} 个百分点），可能漏了行`,
+          ),
+    );
+    return;
+  }
   findings.push(
-    holds
-      ? finding(
-          "weight_sum",
-          "info",
-          { kind: "draft" },
-          `各行占比合计 ${total}%${cashPct !== null ? `，加上现金占比约 ${roundForMessage(cashPct)}%` : ""}，约等于 100%`,
-        )
-      : finding(
-          "weight_sum",
-          "warning",
-          { kind: "draft" },
-          `各行占比合计 ${total}%${cashPct !== null ? `，加上现金占比约 ${roundForMessage(cashPct)}%` : ""}，和 100% 差得较多，可能漏了行`,
-        ),
+    finding(
+      "weight_sum",
+      "warning",
+      draft,
+      `各行占比合计 ${total}%；加上现金占比约 ${cashShown}% 是 ${roundForMessage(withCashSum)}%，两种算法都不等于 100%，可能漏了行`,
+    ),
   );
 }
 

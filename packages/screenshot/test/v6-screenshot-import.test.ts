@@ -17,22 +17,34 @@ import {
   type Finding,
   POSITION_FIELDS,
   parseScreenNumber,
+  readScreenshotBlob,
   resolveRowReference,
   rowFindings,
   runPriceCrossChecks,
   ScreenshotDraftWorkspace,
   SUMMARY_FIELDS,
+  sha256Hex,
+  storeScreenshotBlob,
 } from "../src/index.js";
 import {
+  atlasCharsOf,
+  B2_PIXEL_THRESHOLDS,
   buildHkScreen,
+  type CellFate,
   DEGRADATIONS,
   type Degradation,
+  decodePng,
+  degradePixels,
   display,
+  encodePng,
+  PNG_PAGE_WIDTH,
   prng,
+  renderScreenPage,
   SIM_EXTRACTED_AT,
   type SimulatedPage,
   simulateB2,
   type TruthScreen,
+  transcribePngB2,
 } from "./synthetic-screens.js";
 
 const inst = (s: string) => s as Instant;
@@ -69,6 +81,61 @@ function buildDraft(screen: TruthScreen, level: Degradation, accountId = 1) {
     ws.addPage(draft.draftId, sim.transcription);
   }
   return { ws, draftId: draft.draftId, sims, clock };
+}
+
+/** Fate of each transcribed cell, judged against the fictional truth only AFTER transcription. */
+function fatesOf(pageNo: number, t: B2PageTranscription, truthRowOf: readonly number[], screen: TruthScreen) {
+  const fates = new Map<string, CellFate>();
+  const judge = (raw: string | null, legible: boolean, truth: string): CellFate =>
+    !legible ? "illegible" : raw === truth ? "exact" : "lookalike";
+  t.positions.forEach((pos, rowIndex) => {
+    const truth = screen.rows[truthRowOf[rowIndex] ?? -1];
+    if (!truth) throw new Error("transcriber found a row the screen never showed");
+    fates.set(`${pageNo}:${rowIndex}:name`, judge(pos.nameShown, pos.nameLegible, truth.name));
+    for (const field of POSITION_FIELDS) {
+      const cell = pos.fields[field];
+      fates.set(`${pageNo}:${rowIndex}:${field}`, judge(cell?.raw ?? null, cell?.legible === true, truth.cells[field]));
+    }
+  });
+  for (const field of SUMMARY_FIELDS) {
+    const cell = t.summary[field];
+    const truth = screen.summary[field];
+    if (cell && truth !== undefined && pageNo - 1 === screen.summaryOnPage) {
+      fates.set(`${pageNo}:summary:${field}`, judge(cell.raw, cell.legible, truth));
+    }
+  }
+  return fates;
+}
+
+/**
+ * Real-pixel V6 pipeline: render the fictional screen → PNG bytes → pixel degradation → PNG bytes →
+ * BlobStore (SHA-256 named, read back and re-verified) → deterministic B2 image transcription from
+ * the stored bytes → draft (parse / validate / merge), with the image bound to its transcription.
+ */
+function buildPngDraft(screen: TruthScreen, level: Degradation, blobDir: string) {
+  const clock = makeClock();
+  const ws = new ScreenshotDraftWorkspace({ now: clock.now, blobDir });
+  const draft = ws.createDraft({ accountId: 1 });
+  const sims: SimulatedPage[] = [];
+  const shas: string[] = [];
+  const widths: number[] = [];
+  const rowsFound: number[] = [];
+  screen.pages.forEach((rowIdxs, p) => {
+    const pixels = degradePixels(renderScreenPage(screen, p), level, p, screen.pages.length);
+    const png = encodePng(pixels);
+    const stored = storeScreenshotBlob(blobDir, png);
+    const bytes = readScreenshotBlob(blobDir, stored.sha256);
+    expect(sha256Hex(bytes)).toBe(stored.sha256);
+    const { transcription, rowsFound: found } = transcribePngB2(bytes, stored.sha256, atlasCharsOf(screen));
+    clock.advance();
+    ws.addPage(draft.draftId, transcription, bytes);
+    const truthRowOf = rowIdxs.slice(0, transcription.positions.length);
+    sims.push({ transcription, truthRowOf, fates: fatesOf(p + 1, transcription, truthRowOf, screen) });
+    shas.push(stored.sha256);
+    widths.push(decodePng(bytes).width);
+    rowsFound.push(found);
+  });
+  return { ws, draftId: draft.draftId, sims, shas, widths, rowsFound };
 }
 
 function nonInfo(findings: readonly Finding[]): Finding[] {
@@ -218,7 +285,15 @@ function tableSnapshot(db: DatabaseSync, sql: string, ...params: Array<string | 
   return JSON.stringify(db.prepare(sql).all(...params));
 }
 
+/**
+ * V6 automatic acceptance scope (stated honestly): real synthetic PNG degradation + deterministic B2
+ * transcription / parse / validate / mutation / merge / patch / commit, all offline. Real-image
+ * transcription by the external multimodal model (Claude Vision) is NOT covered here; it is run by
+ * hand / nightly once the desktop vision call is wired in.
+ */
 describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches", () => {
+  // Symbol-level simulation (no pixels): models the over-confident look-alike letters spike 2b saw in
+  // real models. The real-pixel PNG eval below covers actual image bytes.
   it("synthetic degradation eval (clear, blur, compress, crop, 40%/28% small fonts, unreadable) has zero silent misreads and flags every illegible cell as pending", () => {
     const screen = buildHkScreen();
     const report: Record<string, Score & { needsReupload: boolean; errors: number }> = {};
@@ -298,6 +373,108 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     expect(reupload.every((f) => !f.waivable)).toBe(true);
     expect(() => unreadable.ws.acceptDraftChecks(unreadable.draftId, ["page_unreadable"])).toThrow(DraftActionError);
   });
+
+  it("real PNG degradation eval: PNG bytes → BlobStore → B2 image transcription → parse/validate/merge keeps silent misreads at 0, flags every blurred/small cell pending, catches the cropped row and asks to re-upload an unreadable image", () => {
+    // Scope (honest): real synthetic PNG bytes and real pixel degradations through the deterministic
+    // B2 transcriber and the whole parse / validate / merge / patch / commit chain. The external
+    // multimodal model (Claude Vision) is evaluated on real images by hand / nightly, not here.
+    const screen = buildHkScreen();
+    const root = mkdtempSync(path.join(tmpdir(), "chaosland-v6-png-"));
+    tempDirs.push(root);
+    const blobDir = path.join(root, "blobs");
+    const report: Record<string, Score & { confidentMisreads: number; needsReupload: boolean }> = {};
+    const runs = new Map<Degradation, ReturnType<typeof buildPngDraft>>();
+    const run = (level: Degradation) => {
+      const r = runs.get(level);
+      if (!r) throw new Error(`no run for ${level}`);
+      return r;
+    };
+
+    for (const level of DEGRADATIONS) {
+      const built = buildPngDraft(screen, level, blobDir);
+      runs.set(level, built);
+      const view = built.ws.view(built.draftId);
+      const score = scoreDraft(view, built.sims, screen);
+      let confidentMisreads = 0;
+      for (const sim of built.sims) for (const fate of sim.fates.values()) if (fate === "lookalike") confidentMisreads += 1;
+      report[level] = { ...score, confidentMisreads, needsReupload: view.needsReupload };
+
+      // Real PNG files, stored content-addressed and bound to their transcription.
+      built.shas.forEach((sha, i) => {
+        expect(view.state.pages[i]?.source.fileSha256).toBe(sha);
+        expect(view.state.pages[i]?.blobPath).toBe(`blobs/${sha}`);
+      });
+      const expectedWidth =
+        level === "small40" ? PNG_PAGE_WIDTH * 0.4 : level === "small28" ? PNG_PAGE_WIDTH * 0.28 : PNG_PAGE_WIDTH;
+      expect(built.widths.every((w) => w === expectedWidth)).toBe(true);
+      // B2 contract on what the transcriber emitted: any uncertain glyph means legible: false.
+      for (const sim of built.sims) {
+        for (const pos of sim.transcription.positions) {
+          if ((pos.nameShown ?? "").includes("?")) expect(pos.nameLegible).toBe(false);
+          for (const cell of Object.values(pos.fields)) {
+            if (cell && typeof cell === "object" && "raw" in cell && (cell.raw ?? "").includes("?"))
+              expect(cell.legible).toBe(false);
+          }
+        }
+      }
+
+      // V6: zero silent misreads; the transcriber never even confidently misreads; every degraded
+      // cell is pending with a non-waivable error.
+      expect(score.silent, `${level}: silent misreads`).toBe(0);
+      expect(score.misreads, `${level}: misreads`).toBe(0);
+      expect(confidentMisreads, `${level}: confident misreads`).toBe(0);
+      expect(score.flaggedDegraded, `${level}: every unreadable cell flagged`).toBe(score.degradedCells);
+      for (const row of view.state.rows) {
+        const hard = rowFindings(view.findings, row.lineNo).filter((f) => !f.waivable && f.severity === "error");
+        if (hard.length > 0) {
+          expect(view.rowStatus.get(row.lineNo)).not.toBe("confirmed");
+          expect(() => built.ws.confirmRow(built.draftId, row.lineNo, { acceptChecks: [] })).toThrow(DraftActionError);
+        }
+      }
+      if (level !== "clear" && level !== "crop") expect(view.commitBlockers.length, level).toBeGreaterThan(0);
+    }
+
+    // Clear PNG: every glyph read exactly; zero errors and warnings; one cross-page merge.
+    const clear = run("clear");
+    const clearView = clear.ws.view(clear.draftId);
+    expect(report.clear?.degradedCells).toBe(0);
+    expect(nonInfo(clearView.findings)).toEqual([]);
+    expect(clearView.state.rows).toHaveLength(screen.rows.length);
+    expect(clearView.findings.filter((f) => f.checkId === "cross_page_duplicate_merged")).toHaveLength(1);
+
+    // The degradations really degrade, and smaller is worse.
+    for (const level of ["blur", "compress", "small40", "small28"] as const) {
+      expect(report[level]?.degradedCells ?? 0, level).toBeGreaterThan(0);
+    }
+    expect(report.small28?.degradedCells ?? 0).toBeGreaterThan(report.small40?.degradedCells ?? 0);
+    // 40%: the app's small print (percent columns) goes first.
+    const small = run("small40");
+    const smallFlags = small.ws
+      .view(small.draftId)
+      .findings.filter((f) => f.checkId === "cell_illegible" && f.scope.kind === "row");
+    expect(smallFlags.some((f) => f.scope.kind === "row" && (f.scope.field === "pnlPct" || f.scope.field === "weight"))).toBe(
+      true,
+    );
+
+    // Crop: the last row's pixels are gone; Σ market value vs page 1's total blocks it.
+    const crop = run("crop");
+    expect(crop.rowsFound).toEqual([5, 3]);
+    const cropSum = crop.ws.view(crop.draftId).findings.find((f) => f.checkId === "total_value_sum");
+    expect(cropSum?.severity).toBe("error");
+    expect(cropSum?.scope).toEqual({ kind: "summary", pageNo: 1, field: "totalMarketValue" });
+    expect(cropSum?.message).toContain("请补充下一屏截图");
+
+    // Heavy blur over the whole image: washed out below the evaluator's ink threshold → re-upload.
+    const unreadable = run("unreadable");
+    const unreadableView = unreadable.ws.view(unreadable.draftId);
+    expect(B2_PIXEL_THRESHOLDS.pageMinPeakInk).toBeGreaterThan(0);
+    expect(unreadable.sims.every((s) => s.transcription.pageUnreadable === true)).toBe(true);
+    expect(unreadableView.needsReupload).toBe(true);
+    expect(unreadableView.state.rows).toEqual([]);
+    const reupload = unreadableView.findings.filter((f) => f.checkId === "page_unreadable");
+    expect(reupload).toHaveLength(2);
+    expect(reupload.every((f) => f.message.includes("请重新上传") && !f.waivable)).toBe(true);
+  }, 60_000);
 
   it("mutation test: deterministic checks catch single-figure tampering across every row and field", () => {
     const screen = buildHkScreen();
@@ -533,6 +710,7 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     const fix = buildChatCorrection(before, { target: "美团", field: "qty", newValue: "600" });
     if (fix.kind !== "patch") throw new Error("expected a patch");
     expect(fix.ops).toEqual([
+      { op: "test", path: "/rows/2/lineNo", value: 3 },
       { op: "test", path: "/rows/2/nameShown", value: "美团-W" },
       { op: "test", path: "/rows/2/fields/qty", value: "500" },
       { op: "replace", path: "/rows/2/fields/qty", value: "600" },
@@ -543,6 +721,7 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     const removal = ws.applyJsonPatch(
       draftId,
       [
+        { op: "test", path: "/rows/0/lineNo", value: 1 },
         { op: "test", path: "/rows/0/nameShown", value: "腾讯控股" },
         { op: "remove", path: "/rows/0" },
       ],
@@ -553,16 +732,26 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     clock.advance();
     const stale = ws.applyJsonPatch(draftId, fix.ops, "chat");
     expect(stale.ok).toBe(false);
-    expect(!stale.ok && stale.error.code).toBe("row-name-mismatch");
+    expect(!stale.ok && stale.error.code).toBe("line-mismatch");
     expect(!stale.ok && stale.error.message).toContain("行序可能已经变化");
-    expect(ws.getState(draftId)).toBe(afterRemoval);
+    expect(ws.getState(draftId)).toEqual(afterRemoval);
 
     // Missing guards are refused.
-    const noRowGuard = ws.applyJsonPatch(draftId, [{ op: "replace", path: "/rows/1/fields/qty", value: "600" }], "chat");
+    const noLineGuard = ws.applyJsonPatch(draftId, [{ op: "replace", path: "/rows/1/fields/qty", value: "600" }], "chat");
+    expect(!noLineGuard.ok && noLineGuard.error.code).toBe("missing-line-guard");
+    const noRowGuard = ws.applyJsonPatch(
+      draftId,
+      [
+        { op: "test", path: "/rows/1/lineNo", value: 3 },
+        { op: "replace", path: "/rows/1/fields/qty", value: "600" },
+      ],
+      "chat",
+    );
     expect(!noRowGuard.ok && noRowGuard.error.code).toBe("missing-row-guard");
     const noValueGuard = ws.applyJsonPatch(
       draftId,
       [
+        { op: "test", path: "/rows/1/lineNo", value: 3 },
         { op: "test", path: "/rows/1/nameShown", value: "美团-W" },
         { op: "replace", path: "/rows/1/fields/qty", value: "600" },
       ],
@@ -572,6 +761,7 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     const wrongOld = ws.applyJsonPatch(
       draftId,
       [
+        { op: "test", path: "/rows/1/lineNo", value: 3 },
         { op: "test", path: "/rows/1/nameShown", value: "美团-W" },
         { op: "test", path: "/rows/1/fields/qty", value: "450" },
         { op: "replace", path: "/rows/1/fields/qty", value: "600" },
@@ -582,6 +772,7 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     const badValue = ws.applyJsonPatch(
       draftId,
       [
+        { op: "test", path: "/rows/1/lineNo", value: 3 },
         { op: "test", path: "/rows/1/nameShown", value: "美团-W" },
         { op: "test", path: "/rows/1/fields/qty", value: "500" },
         { op: "replace", path: "/rows/1/fields/qty", value: "6OO" },

@@ -87,20 +87,26 @@ function draftOf(...pages: B2PageTranscription[]) {
 
 describe("screenshot import units: parsing, tolerances, rules, symbols, blobs, workspace", () => {
   it("parses broker figures deterministically with BigInt decimals and rejects anything ambiguous", () => {
-    const ok = (raw: string, value: string, decimals: number, percent = false) =>
-      expect(parseScreenNumber(raw), raw).toEqual({ kind: "value", value, decimals, percent });
+    const ok = (
+      raw: string,
+      value: string,
+      decimals: number,
+      percent = false,
+      currency: string | null = null,
+      currencyMarker: string | null = null,
+    ) => expect(parseScreenNumber(raw), raw).toEqual({ kind: "value", value, decimals, percent, currency, currencyMarker });
     ok("1,234.50", "1234.5", 2);
     ok("(1,234.50)", "-1234.5", 2);
     ok("+12.30%", "12.3", 2, true);
     ok("-0.85%", "-0.85", 2, true);
-    ok("HK$-1,000", "-1000", 0);
-    ok("-HK$1,000.00", "-1000", 2);
-    ok("US$ 3,210.9", "3210.9", 1);
+    ok("HK$-1,000", "-1000", 0, false, "HKD", "HK$");
+    ok("-HK$1,000.00", "-1000", 2, false, "HKD", "HK$");
+    ok("US$ 3,210.9", "3210.9", 1, false, "USD", "US$");
     ok("１２３．４５", "123.45", 2);
     ok("−7.10", "-7.1", 2);
     ok("1.2万", "12000", -3);
     ok("3亿", "300000000", -8);
-    ok("1,234.56元", "1234.56", 2);
+    ok("1,234.56元", "1234.56", 2, false, null, "元");
     ok("123,456,789,012,345,678.123456789", "123456789012345678.123456789", 9);
     for (const empty of ["--", "-", "—", "", "N/A", "暂无"]) expect(parseScreenNumber(empty).kind, empty).toBe("empty");
     for (const bad of ["1,23,456", "1.234,56", "12,5", "1,234.5O", "12?.5", "1.2.3", "+-5", "12%万", "abc", "1e5", ".5"]) {
@@ -294,7 +300,9 @@ describe("screenshot import units: parsing, tolerances, rules, symbols, blobs, w
     expect(() => storeScreenshotBlob("relative/blobs", bytes)).toThrow(/绝对路径/);
     const real = path.join(root, "real");
     mkdirSync(real);
-    const link = path.join(root, "linked-blobs");
+    const linkRoot = path.join(root, "other-root");
+    mkdirSync(linkRoot);
+    const link = path.join(linkRoot, "blobs");
     symlinkSync(real, link);
     expect(() => storeScreenshotBlob(link, bytes)).toThrow(/符号链接/);
 
@@ -315,6 +323,7 @@ describe("screenshot import units: parsing, tolerances, rules, symbols, blobs, w
     d.ws.applyJsonPatch(
       d.draftId,
       [
+        { op: "test", path: "/rows/0/lineNo", value: 1 },
         { op: "test", path: "/rows/0/nameShown", value: "腾讯控股" },
         { op: "test", path: "/rows/0/fields/qty", value: "100" },
         { op: "replace", path: "/rows/0/fields/qty", value: "200" },

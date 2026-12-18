@@ -34,12 +34,21 @@ export type Cell = {
 };
 
 export type SummaryField =
-  "totalAssets" | "totalMarketValue" | "cash" | "unrealizedPnl" | "todayPnl" | "todayPnlPct" | "buyingPower" | "withdrawableCash";
+  | "totalAssets"
+  | "totalMarketValue"
+  | "cash"
+  | "cashWeight"
+  | "unrealizedPnl"
+  | "todayPnl"
+  | "todayPnlPct"
+  | "buyingPower"
+  | "withdrawableCash";
 
 export const SUMMARY_FIELDS: readonly SummaryField[] = [
   "totalAssets",
   "totalMarketValue",
   "cash",
+  "cashWeight",
   "unrealizedPnl",
   "todayPnl",
   "todayPnlPct",
@@ -61,7 +70,27 @@ export const POSITION_FIELDS: readonly PositionField[] = [
 ];
 
 /** Fields whose screen value is a percentage (stored in percentage points: `12.5%` → 12.5). */
-export const PERCENT_FIELDS: ReadonlySet<PositionField | SummaryField> = new Set(["pnlPct", "weight", "todayPnlPct"]);
+export const PERCENT_FIELDS: ReadonlySet<PositionField | SummaryField> = new Set([
+  "pnlPct",
+  "weight",
+  "todayPnlPct",
+  "cashWeight",
+]);
+
+/** Fields whose screen value is a money amount (a currency marker on them must agree with the row currency). */
+export const AMOUNT_FIELDS: ReadonlySet<PositionField | SummaryField> = new Set([
+  "cost",
+  "price",
+  "marketValue",
+  "pnl",
+  "totalAssets",
+  "totalMarketValue",
+  "cash",
+  "unrealizedPnl",
+  "todayPnl",
+  "buyingPower",
+  "withdrawableCash",
+]);
 
 /** A column the model could not map to a known field; kept verbatim and reported as `info`. */
 export type OtherColumn = { readonly label: string; readonly cell: Cell };
@@ -118,6 +147,9 @@ export type CheckId =
   | "qty_price_value"
   | "available_exceeds_qty"
   | "currency_unrecognized"
+  | "currency_conflict"
+  | "currency_differs_from_page"
+  | "qty_zero_with_value"
   | "total_value_sum"
   | "total_value_unverifiable"
   | "total_assets_identity"
@@ -130,8 +162,10 @@ export type CheckId =
   | "duplicate_name"
   | "column_mapped_other"
   | "cross_page_duplicate_merged"
+  | "cross_page_duplicate_unmerged"
   | "instrument_price_mismatch"
-  | "instrument_price_consistent";
+  | "instrument_price_consistent"
+  | "instrument_price_unverifiable";
 
 /** Errors the user can never waive: the value is simply not known yet. */
 export const NON_WAIVABLE_CHECKS: ReadonlySet<CheckId> = new Set<CheckId>([
@@ -141,10 +175,12 @@ export const NON_WAIVABLE_CHECKS: ReadonlySet<CheckId> = new Set<CheckId>([
   "name_illegible",
   "row_missing_core",
   "currency_unrecognized",
+  "currency_conflict",
+  "qty_zero_with_value",
 ]);
 
 export type FindingScope =
-  | { readonly kind: "row"; readonly lineNo: number; readonly field?: PositionField | "name" | "currency" }
+  | { readonly kind: "row"; readonly lineNo: number; readonly field?: PositionField | "name" | "currency" | "otherCols" }
   | { readonly kind: "summary"; readonly pageNo: number; readonly field: SummaryField }
   | { readonly kind: "page"; readonly pageNo: number }
   | { readonly kind: "draft" };
@@ -176,7 +212,17 @@ export type PriceCrossCheck =
       readonly deviationPct: Decimal;
       readonly currency: Currency;
     }
-  | { readonly status: "no-ledger-instrument" | "no-ledger-price" | "currency-mismatch" | "insufficient-row-data" };
+  | {
+      readonly status:
+        | "no-ledger-instrument"
+        | "no-ledger-price"
+        | "currency-mismatch"
+        | "insufficient-row-data"
+        /** Several ledger instruments share this code and market; class / venue were not given. */
+        | "ambiguous-ledger-instrument"
+        /** The row's currency is unknown or invalid, so no price can be compared. */
+        | "row-currency-unknown";
+    };
 
 export type SymbolCandidate = InstrumentKey & {
   /** 0..1. Never treated as a confirmation, whatever the value. */
@@ -202,6 +248,23 @@ export type RowReview =
 
 export type RowSource = { readonly pageNo: number; readonly rowIndex: number };
 
+/** One transcribed row exactly as a page showed it (normalized cells). Immutable source data. */
+export type PageRow = {
+  readonly market: ScreenMarket;
+  readonly nameShown: string | null;
+  readonly nameLegible: boolean;
+  readonly currencyShown: string | null;
+  readonly fields: Partial<Record<PositionField, Cell>>;
+  readonly otherCols: readonly OtherColumn[];
+};
+
+/** Row attributes the user changed explicitly (kept when the draft is rebuilt after adding/removing a page). */
+export type RowUserEdits = {
+  readonly nameShown?: string;
+  readonly market?: ScreenMarket;
+  readonly currencyShown?: string;
+};
+
 export type DraftRow = {
   /** Stable row id inside the draft. Never reused, never renumbered. */
   readonly lineNo: number;
@@ -214,6 +277,7 @@ export type DraftRow = {
   readonly otherCols: readonly OtherColumn[];
   readonly instrument: InstrumentIdentity;
   readonly review: RowReview;
+  readonly userEdits: RowUserEdits;
 };
 
 export type DraftPage = {
@@ -223,6 +287,8 @@ export type DraftPage = {
   readonly summary: Partial<Record<SummaryField, Cell>>;
   readonly summaryOther: readonly OtherColumn[];
   readonly unreadable: boolean;
+  /** Every row this page showed, verbatim and in order. Never edited: drafts are rebuilt from these. */
+  readonly positions: readonly PageRow[];
   /** Relative blob path (`blobs/<sha256>`) when the image bytes were stored. */
   readonly blobPath: string | null;
 };
@@ -242,13 +308,16 @@ export type PatchLogEntry = {
 };
 
 export type JsonPatchOp =
-  | { readonly op: "test"; readonly path: string; readonly value: string | null }
+  /** `value` is a number only for the stable row id anchor `/rows/<i>/lineNo`. */
+  | { readonly op: "test"; readonly path: string; readonly value: string | number | null }
   | { readonly op: "replace"; readonly path: string; readonly value: string | null }
   | { readonly op: "remove"; readonly path: string };
 
 export type MergeConflict = { readonly field: PositionField; readonly kept: string | null; readonly other: string | null };
 
 export type MergeNotice = {
+  /** `not-merged`: looked like the same holding, but the currency could not be shown to match. */
+  readonly kind: "merged" | "not-merged";
   readonly lineNo: number;
   readonly keptFrom: RowSource;
   readonly mergedFrom: RowSource;
@@ -267,6 +336,10 @@ export type DraftState = {
   readonly rows: readonly DraftRow[];
   readonly nextLineNo: number;
   readonly nextPageNo: number;
+  /** `"<pageNo>:<rowIndex>"` → the lineNo that source row was first given. Never reused. */
+  readonly lineNoBySource: Readonly<Record<string, number>>;
+  /** Rows the user deleted; they stay deleted when the draft is rebuilt. */
+  readonly removedLineNos: readonly number[];
   readonly patchLog: readonly PatchLogEntry[];
   readonly mergeNotices: readonly MergeNotice[];
   /** Draft-level checks (e.g. total market value deviation) the user explicitly accepted. */
