@@ -2831,9 +2831,7 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     case "rate-limited":
     case "rate-limit":
     case "429":
-      return scope === "source"
-        ? `请求过于频繁，数据源暂时限流，${retentionPhrase}，请稍后再试。`
-        : "数据源暂时限流，请稍后再试。";
+      return scope === "source" ? `请求过于频繁，${retentionPhrase}，请稍后再试。` : "请求过于频繁，请稍后再试。";
     case "network-error":
     case "network":
     case "econnreset":

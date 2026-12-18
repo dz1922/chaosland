@@ -106,7 +106,7 @@ function renderTopControls(overview) {
   const dateSelect = el("date-select");
   if (dateSelect) {
     const dates = overview.availableDates;
-    const datesSig = dates.length === 0 ? "empty" : `${dates.length}:${dates[0]}:${dates[dates.length - 1]}`;
+    const datesSig = dates.length === 0 ? "empty" : dates.join(",");
     if (datesSig !== state.renderedDatesSig) {
       state.renderedDatesSig = datesSig;
       if (dates.length === 0) {
@@ -662,6 +662,16 @@ function renderPortfolio(overview) {
   const emptySection = el("empty-live-state");
   const populated = el("portfolio-populated");
   if (overview.isEmpty) {
+    renderedGroupPool.length = 0;
+    renderedChangePool.length = 0;
+    const holdingsContainer = el("holdings-groups");
+    if (holdingsContainer) holdingsContainer.textContent = "";
+    const changesList = el("changes-list");
+    if (changesList) changesList.textContent = "";
+    const gapsList = el("gaps-list");
+    if (gapsList) gapsList.textContent = "";
+    const gapsSection = el("gaps-section");
+    if (gapsSection) gapsSection.hidden = true;
     emptySection.hidden = false;
     populated.hidden = true;
     return;
