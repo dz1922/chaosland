@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { chmodSync, existsSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { threadId as CURRENT_THREAD_ID } from "node:worker_threads";
 import { asUntrusted, type Currency, type Instant, instantFromDate, type SafeError } from "@chaosland/kernel";
@@ -165,11 +164,11 @@ const MEMORY_DB_IDS = new WeakMap<DatabaseSync, number>();
 let nextMemoryDbId = 1;
 const THREAD_ACTIVE_RUNS = new Set<string>();
 const THREAD_RUN_LOCKS = new Map<string, { readonly db: DatabaseSync; readonly path: string }>();
-const RUN_SENTINEL_DIR = join(tmpdir(), "chaosland-sync-runs");
+const KNOWN_LOCK_DIRS = new Set<string>();
 
-function lockPathForRun(runKey: string, pid: number, tid: number): string {
+function lockPathForRun(dbFilePath: string, runKey: string, pid: number, tid: number): string {
   const digest = createHash("sha256").update(runKey).digest("hex").slice(0, 24);
-  return join(RUN_SENTINEL_DIR, `p${pid}-t${tid}-${digest}.lock`);
+  return `${dbFilePath}.sync-lock-p${pid}-t${tid}-${digest}.lock`;
 }
 
 function removeLockFiles(lockPath: string): void {
@@ -182,29 +181,42 @@ function removeLockFiles(lockPath: string): void {
   }
 }
 
-function registerActiveRun(runKey: string, pid: number, tid: number): void {
-  THREAD_ACTIVE_RUNS.add(runKey);
-  if (pid !== process.pid || THREAD_RUN_LOCKS.has(runKey)) return;
-  try {
-    mkdirSync(RUN_SENTINEL_DIR, { recursive: true, mode: 0o700 });
-    const filePath = lockPathForRun(runKey, pid, tid);
-    const lockDb = new DatabaseSync(filePath);
+function registerActiveRun(dbFilePath: string | null, runKey: string, pid: number, tid: number): void {
+  if (dbFilePath !== null && pid === process.pid && !THREAD_RUN_LOCKS.has(runKey)) {
+    const lockDir = dirname(dbFilePath);
+    KNOWN_LOCK_DIRS.add(lockDir);
+    const filePath = lockPathForRun(dbFilePath, runKey, pid, tid);
+    let lockDb: DatabaseSync | null = null;
     try {
-      chmodSync(filePath, 0o600);
-    } catch {
-      // Ignore chmod error on platforms without POSIX mode support.
+      lockDb = new DatabaseSync(filePath);
+      try {
+        chmodSync(filePath, 0o600);
+      } catch {
+        // Ignore chmod error on platforms without POSIX mode support.
+      }
+      // Hold an exclusive SQLite lock beside the shared ledger DB for the entire lifetime of this run.
+      // Placing the lock adjacent to `dbFilePath` guarantees main thread and worker_threads always
+      // resolve the exact same path regardless of TMPDIR; fail-closed if lock creation fails so an
+      // unguarded `running` row is never committed to SQLite.
+      lockDb.exec(
+        "PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY); INSERT OR REPLACE INTO run_lock (id) VALUES (1);",
+      );
+      THREAD_RUN_LOCKS.set(runKey, { db: lockDb, path: filePath });
+    } catch (error) {
+      if (lockDb !== null) {
+        try {
+          lockDb.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+      removeLockFiles(filePath);
+      throw new Error(
+        `无法创建同步运行锁文件（${basename(filePath)}）：${error instanceof Error ? error.message : String(error)}`,
+      );
     }
-    // Hold an exclusive SQLite lock for the entire lifetime of this run.
-    // SQLite's in-process unix VFS tracks locks per connection even within the same OS PID,
-    // and Node.js automatically closes all native DatabaseSync handles when a worker_threads
-    // Worker exits or is abruptly terminated via worker.terminate() — regardless of module load order.
-    lockDb.exec(
-      "PRAGMA journal_mode = DELETE; PRAGMA synchronous = OFF; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY); INSERT OR REPLACE INTO run_lock (id) VALUES (1);",
-    );
-    THREAD_RUN_LOCKS.set(runKey, { db: lockDb, path: filePath });
-  } catch {
-    // Best-effort lock for cross-worker liveness; same-thread registry still applies.
   }
+  THREAD_ACTIVE_RUNS.add(runKey);
 }
 
 function deregisterActiveRun(runKey: string): void {
@@ -221,8 +233,10 @@ function deregisterActiveRun(runKey: string): void {
   }
 }
 
-function hasLiveRunLock(runKey: string, pid: number, tid: number): boolean {
-  const filePath = lockPathForRun(runKey, pid, tid);
+function hasLiveRunLock(dbFilePath: string | null, runKey: string, pid: number, tid: number): boolean {
+  if (dbFilePath === null) return false;
+  KNOWN_LOCK_DIRS.add(dirname(dbFilePath));
+  const filePath = lockPathForRun(dbFilePath, runKey, pid, tid);
   try {
     if (!existsSync(filePath)) return false;
     const probe = new DatabaseSync(filePath);
@@ -253,16 +267,18 @@ function hasLiveRunLock(runKey: string, pid: number, tid: number): boolean {
 }
 
 function cleanupLocksForThread(pid: number, tid: number): void {
-  const prefix = `p${pid}-t${tid}-`;
-  try {
-    if (!existsSync(RUN_SENTINEL_DIR)) return;
-    for (const entry of readdirSync(RUN_SENTINEL_DIR)) {
-      if (entry.startsWith(prefix) && entry.endsWith(".lock")) {
-        removeLockFiles(join(RUN_SENTINEL_DIR, entry));
+  const marker = `.sync-lock-p${pid}-t${tid}-`;
+  for (const dir of KNOWN_LOCK_DIRS) {
+    try {
+      if (!existsSync(dir)) continue;
+      for (const entry of readdirSync(dir)) {
+        if (entry.includes(marker) && entry.endsWith(".lock")) {
+          removeLockFiles(join(dir, entry));
+        }
       }
+    } catch {
+      // Ignore directory read errors.
     }
-  } catch {
-    // Ignore directory read errors.
   }
 }
 
@@ -288,7 +304,7 @@ process.once("exit", () => {
   THREAD_RUN_LOCKS.clear();
 });
 
-function resolveDatabaseIdentity(db: DatabaseSync): string {
+function resolveDatabaseIdentity(db: DatabaseSync): { readonly dbKey: string; readonly dbFilePath: string | null } {
   try {
     const rows = db.prepare("PRAGMA database_list").all() as Array<{
       readonly name?: string;
@@ -302,7 +318,8 @@ function resolveDatabaseIdentity(db: DatabaseSync): string {
       } catch {
         // Keep raw path if file cannot be resolved.
       }
-      return `file:${canonicalPath}`;
+      KNOWN_LOCK_DIRS.add(dirname(canonicalPath));
+      return { dbKey: `file:${canonicalPath}`, dbFilePath: canonicalPath };
     }
   } catch {
     // Fall back to connection-scoped identity if PRAGMA cannot be queried.
@@ -312,7 +329,7 @@ function resolveDatabaseIdentity(db: DatabaseSync): string {
     id = nextMemoryDbId++;
     MEMORY_DB_IDS.set(db, id);
   }
-  return `mem:${id}`;
+  return { dbKey: `mem:${id}`, dbFilePath: null };
 }
 
 function makeRunRegistryKey(dbKey: string, pid: number, ownerThreadId: number, bootId: string, runId: RunId): string {
@@ -372,6 +389,137 @@ interface UnpersistedSourceRetryRecord {
   readonly hashes: ReadonlySet<string>;
 }
 
+const RETRY_UNPERSISTED_SETTING_PREFIX = "sync.retry.unpersisted.run.";
+
+function retryUnpersistedSettingKey(runId: RunId): string {
+  return `${RETRY_UNPERSISTED_SETTING_PREFIX}${runId}`;
+}
+
+/**
+ * Encodes a non-negative safe integer into lowercase letters `[a-z]` grouped by `.` (max 4 letters per segment).
+ * Contains zero digits and no long token runs, so error sanitizers / PII redactors can never corrupt it
+ * even for 8+ digit sourceIds (e.g. `10000000`) or large failure counts.
+ */
+function encodeLetterInt(value: number): string {
+  if (!Number.isSafeInteger(value) || value < 0) return "a";
+  let n = value;
+  const digits: string[] = [];
+  do {
+    digits.push(String.fromCharCode(97 + (n % 26)));
+    n = Math.floor(n / 26);
+  } while (n > 0);
+  digits.reverse();
+  const raw = digits.join("");
+  if (raw.length <= 4) return raw;
+  const chunks: string[] = [];
+  for (let i = 0; i < raw.length; i += 4) {
+    chunks.push(raw.slice(i, i + 4));
+  }
+  return chunks.join(".");
+}
+
+function decodeLetterInt(encoded: string): number | null {
+  const raw = encoded.replace(/\./g, "");
+  if (raw.length === 0 || !/^[a-z]+$/.test(raw)) return null;
+  let value = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    value = value * 26 + (raw.charCodeAt(i) - 97);
+    if (!Number.isSafeInteger(value)) return null;
+  }
+  return value;
+}
+
+function encodeSourceTag(sourceId: number): string {
+  return `k${encodeLetterInt(sourceId)}`;
+}
+
+function parseSourceTag(token: string): number | null {
+  const trimmed = token.trim();
+  if (trimmed.startsWith("k")) {
+    return decodeLetterInt(trimmed.slice(1));
+  }
+  const legacy = /^s(\d+)$/.exec(trimmed);
+  if (legacy?.[1]) {
+    const id = Number(legacy[1]);
+    return Number.isSafeInteger(id) && id >= 0 ? id : null;
+  }
+  return null;
+}
+
+function parseCountTag(token: string): number | null {
+  const trimmed = token.trim();
+  if (trimmed.startsWith("n")) {
+    return decodeLetterInt(trimmed.slice(1));
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const count = Number(trimmed);
+    return Number.isSafeInteger(count) && count >= 0 ? count : null;
+  }
+  return null;
+}
+
+function serializeUnpersistedRetryRecords(unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>): string | null {
+  const entries: Array<[number, number, string[]]> = [];
+  for (const [sourceId, rec] of [...unpersistedBySource.entries()].sort((a, b) => a[0] - b[0])) {
+    const hashes = [...rec.hashes].sort();
+    const totalCount = Math.max(rec.totalCount, hashes.length);
+    if (totalCount > 0 || hashes.length > 0) {
+      entries.push([sourceId, totalCount, hashes]);
+    }
+  }
+  if (entries.length === 0) return null;
+  return JSON.stringify(entries);
+}
+
+function parseUnpersistedRetryRecords(
+  raw: string | null,
+  failedSourceIds: Set<number>,
+  unpersistedHashes: Map<number, Set<string>>,
+  unpersistedCounts: Map<number, number>,
+): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return false;
+    let loadedAny = false;
+    for (const item of parsed) {
+      if (!Array.isArray(item) || item.length < 3) continue;
+      const sourceId = item[0];
+      const totalCount = item[1];
+      const hashes = item[2];
+      if (
+        typeof sourceId !== "number" ||
+        !Number.isSafeInteger(sourceId) ||
+        sourceId < 0 ||
+        typeof totalCount !== "number" ||
+        !Number.isSafeInteger(totalCount) ||
+        totalCount < 0 ||
+        !Array.isArray(hashes)
+      ) {
+        continue;
+      }
+      const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
+      for (const h of hashes) {
+        if (typeof h === "string" && /^[a-p]{4}\.[a-p]{4}(?:\.[a-p]{4}\.[a-p]{4})?$/.test(h)) {
+          set.add(h);
+        }
+      }
+      const effectiveCount = Math.max(totalCount, set.size);
+      if (effectiveCount > 0 || set.size > 0) {
+        failedSourceIds.add(sourceId);
+        if (set.size > 0) {
+          unpersistedHashes.set(sourceId, set);
+        }
+        unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, effectiveCount));
+        loadedAny = true;
+      }
+    }
+    return loadedAny;
+  } catch {
+    return false;
+  }
+}
+
 function encodeRetryFailureCause(
   failedSourceIds: ReadonlySet<number>,
   unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>,
@@ -380,7 +528,7 @@ function encodeRetryFailureCause(
     failedSourceIds.size > 0
       ? `failedSourceIds=${[...failedSourceIds]
           .sort((a, b) => a - b)
-          .map((id) => `s${id}`)
+          .map((id) => encodeSourceTag(id))
           .join(",")}`
       : "failedSourceIds=none";
 
@@ -392,10 +540,10 @@ function encodeRetryFailureCause(
     return { code: "connector-error", message: headerPart };
   }
 
-  // Always preserve exact totalCount per source first (`failedAccountCounts=s<id>:<count>,...`),
+  // Always preserve exact totalCount per source first (`failedAccountCounts=<sourceTag>:n<letterCount>,...`),
   // then pack as many exact fingerprints as fit cleanly below sanitizeError's 500-char limit across up to 3 cause frames.
   const countPart = `failedAccountCounts=${activeSources
-    .map(([id, rec]) => `s${id}:${Math.max(rec.totalCount, rec.hashes.size)}`)
+    .map(([id, rec]) => `${encodeSourceTag(id)}:n${encodeLetterInt(Math.max(rec.totalCount, rec.hashes.size))}`)
     .join(",")}`;
 
   const hashTokens: { readonly sourceId: number; readonly hash: string }[] = [];
@@ -420,9 +568,10 @@ function encodeRetryFailureCause(
       const item = hashTokens[tokenIdx];
       if (!item) break;
       const existing = perSourcePacked.get(item.sourceId);
+      const sourcePrefix = `${encodeSourceTag(item.sourceId)}:`;
       const addedLen = existing
         ? 1 + item.hash.length
-        : (perSourcePacked.size > 0 ? 1 : 0) + `s${item.sourceId}:`.length + item.hash.length;
+        : (perSourcePacked.size > 0 ? 1 : 0) + sourcePrefix.length + item.hash.length;
       if (used + addedLen > budget) break;
       if (existing) {
         existing.push(item.hash);
@@ -434,7 +583,9 @@ function encodeRetryFailureCause(
     }
 
     if (perSourcePacked.size > 0) {
-      const hashSegment = [...perSourcePacked.entries()].map(([id, list]) => `s${id}:${list.join("|")}`).join(",");
+      const hashSegment = [...perSourcePacked.entries()]
+        .map(([id, list]) => `${encodeSourceTag(id)}:${list.join("|")}`)
+        .join(",");
       chunks.push(
         currentFramePrefix.length > 0
           ? `${currentFramePrefix};failedAccountHashes=${hashSegment}`
@@ -475,9 +626,9 @@ function parseRetryFailureText(
       redactedMarker = true;
     } else if (rawList !== "none") {
       for (const token of rawList.split(",")) {
-        const m = /^s(\d+)$/.exec(token.trim());
-        if (m?.[1]) {
-          failedSourceIds.add(Number(m[1]));
+        const sourceId = parseSourceTag(token);
+        if (sourceId !== null) {
+          failedSourceIds.add(sourceId);
         }
       }
     }
@@ -491,11 +642,11 @@ function parseRetryFailureText(
       redactedMarker = true;
     } else {
       for (const token of rawList.split(",")) {
-        const m = /^s(\d+):(\d+)$/.exec(token.trim());
-        if (m?.[1] && m[2]) {
-          const sourceId = Number(m[1]);
-          const count = Number(m[2]);
-          if (count > 0) {
+        const sep = token.indexOf(":");
+        if (sep > 0) {
+          const sourceId = parseSourceTag(token.slice(0, sep));
+          const count = parseCountTag(token.slice(sep + 1));
+          if (sourceId !== null && count !== null && count > 0) {
             failedSourceIds.add(sourceId);
             unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, count));
           }
@@ -515,19 +666,22 @@ function parseRetryFailureText(
       // instead of discarding the whole group.
       const cleaned = rawList.replace(/[….]+$/u, "");
       for (const token of cleaned.split(",")) {
-        const m = /^s(\d+):([a-p.|]+)$/.exec(token.trim());
-        if (m?.[1] && m[2]) {
-          const sourceId = Number(m[1]);
-          const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
-          for (const h of m[2].split("|")) {
-            if (/^[a-p]{4}\.[a-p]{4}(?:\.[a-p]{4}\.[a-p]{4})?$/.test(h)) {
-              set.add(h);
+        const sep = token.indexOf(":");
+        if (sep > 0) {
+          const sourceId = parseSourceTag(token.slice(0, sep));
+          const rawHashes = token.slice(sep + 1);
+          if (sourceId !== null && rawHashes.length > 0) {
+            const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
+            for (const h of rawHashes.split("|")) {
+              if (/^[a-p]{4}\.[a-p]{4}(?:\.[a-p]{4}\.[a-p]{4})?$/.test(h)) {
+                set.add(h);
+              }
             }
-          }
-          if (set.size > 0) {
-            failedSourceIds.add(sourceId);
-            unpersistedHashes.set(sourceId, set);
-            unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, set.size));
+            if (set.size > 0) {
+              failedSourceIds.add(sourceId);
+              unpersistedHashes.set(sourceId, set);
+              unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, set.size));
+            }
           }
         }
       }
@@ -610,6 +764,7 @@ export class SyncEngine {
   readonly #ownerThreadId: number;
   readonly #ownerTag: string;
   readonly #dbKey: string;
+  readonly #dbFilePath: string | null;
   #disposed = false;
   readonly #isProcessAlive: (pid: number) => boolean;
   readonly #defaultMaxBackfillDays: number;
@@ -629,7 +784,9 @@ export class SyncEngine {
     this.#ownerPid = options.ownerPid ?? process.pid;
     this.#ownerThreadId = options.ownerThreadId ?? CURRENT_THREAD_ID;
     this.#ownerTag = encodeRunOwner(this.#ownerPid, this.#ownerThreadId, this.#bootId);
-    this.#dbKey = resolveDatabaseIdentity(options.db);
+    const dbIdentity = resolveDatabaseIdentity(options.db);
+    this.#dbKey = dbIdentity.dbKey;
+    this.#dbFilePath = dbIdentity.dbFilePath;
     this.#isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
     this.#defaultMaxBackfillDays = options.maxBackfillDays ?? DEFAULT_MAX_BACKFILL_DAYS;
     if (options.onProgress) this.#progressListeners.add(options.onProgress);
@@ -718,8 +875,8 @@ export class SyncEngine {
         const runKey = makeRunRegistryKey(this.#dbKey, parsed.pid, effectiveTid, parsed.bootId, runId);
         if (parsed.threadId !== null && parsed.threadId !== CURRENT_THREAD_ID) {
           // Same OS PID in a different worker_threads isolate: probe the per-run exclusive SQLite lock
-          // which is held from BEFORE transaction COMMIT until `finally` or Worker exit/terminate.
-          return hasLiveRunLock(runKey, parsed.pid, parsed.threadId);
+          // co-located beside the ledger DB file (held from BEFORE transaction COMMIT until `finally` or Worker exit/terminate).
+          return hasLiveRunLock(this.#dbFilePath, runKey, parsed.pid, parsed.threadId);
         }
         return THREAD_ACTIVE_RUNS.has(runKey);
       }
@@ -873,7 +1030,7 @@ export class SyncEngine {
           bootId: this.#ownerTag,
         });
         preRegisteredRunKey = makeRunRegistryKey(this.#dbKey, this.#ownerPid, this.#ownerThreadId, this.#bootId, runRecord.id);
-        registerActiveRun(preRegisteredRunKey, this.#ownerPid, this.#ownerThreadId);
+        registerActiveRun(this.#dbFilePath, preRegisteredRunKey, this.#ownerPid, this.#ownerThreadId);
         return { kind: "claimed", runId: runRecord.id };
       });
     } catch (err) {
@@ -1073,7 +1230,7 @@ export class SyncEngine {
           this.#bootId,
           runRecord.id,
         );
-        registerActiveRun(preRegisteredScheduledRunKey, this.#ownerPid, this.#ownerThreadId);
+        registerActiveRun(this.#dbFilePath, preRegisteredScheduledRunKey, this.#ownerPid, this.#ownerThreadId);
 
         return {
           kind: "claimed",
@@ -1378,7 +1535,7 @@ export class SyncEngine {
     const threadRunKey = makeRunRegistryKey(this.#dbKey, this.#ownerPid, this.#ownerThreadId, this.#bootId, params.runId);
     this.#activeRuns.set(params.runKey, ctx);
     this.#activeRunIds.add(params.runId);
-    registerActiveRun(threadRunKey, this.#ownerPid, this.#ownerThreadId);
+    registerActiveRun(this.#dbFilePath, threadRunKey, this.#ownerPid, this.#ownerThreadId);
 
     this.#executeRun(ctx, params.signal).then(resolveCompletion, rejectCompletion);
 
@@ -1522,14 +1679,14 @@ export class SyncEngine {
   } {
     const rows = this.#db
       .prepare(
-        `SELECT state, error_json
+        `SELECT id, state, error_json
            FROM run
           WHERE schedule_id = ?
             AND slot = ?
             AND state IN ('failed', 'abandoned')
           ORDER BY attempt DESC`,
       )
-      .all(scheduleId, slot) as { readonly state: string; readonly error_json: string | null }[];
+      .all(scheduleId, slot) as { readonly id: number; readonly state: string; readonly error_json: string | null }[];
 
     const failedSourceIds = new Set<number>();
     const unpersistedFailedAccountHashes = new Map<number, Set<string>>();
@@ -1544,7 +1701,16 @@ export class SyncEngine {
     }
 
     const latest = rows[0];
-    let forceRerunAllSources = !latest || latest.state === "abandoned" || !latest.error_json;
+    let forceRerunAllSources = !latest || latest.state === "abandoned";
+
+    const loadUnpersistedSetting = (runId: RunId): boolean => {
+      try {
+        const raw = this.#repo.getSetting(retryUnpersistedSettingKey(runId));
+        return parseUnpersistedRetryRecords(raw, failedSourceIds, unpersistedFailedAccountHashes, unpersistedFailedAccountCounts);
+      } catch {
+        return false;
+      }
+    };
 
     const extractFromErrorJson = (rawJson: string | null): { readonly found: boolean; readonly redacted: boolean } => {
       if (!rawJson) return { found: false, redacted: false };
@@ -1574,16 +1740,19 @@ export class SyncEngine {
       }
     };
 
-    if (latest && latest.state === "failed" && latest.error_json) {
+    if (latest && latest.state === "failed") {
+      // Merge unbounded exact non-PII fingerprints from `setting` AND structured retry metadata from `error_json`.
+      const loadedSetting = loadUnpersistedSetting(latest.id);
       const latestParsed = extractFromErrorJson(latest.error_json);
-      if (latestParsed.redacted || !latestParsed.found) {
+      if (latestParsed.redacted || (!latestParsed.found && !loadedSetting)) {
         forceRerunAllSources = true;
       }
     } else {
       // Latest prior attempt was abandoned (crashed mid-flight); also check the most recent prior `failed`
       // attempt so any previously recorded unpersisted account hashes/counts remain enforced on retry.
-      const prevFailed = rows.find((r) => r.state === "failed" && r.error_json !== null);
+      const prevFailed = rows.find((r) => r.state === "failed");
       if (prevFailed) {
+        loadUnpersistedSetting(prevFailed.id);
         extractFromErrorJson(prevFailed.error_json);
       }
     }
@@ -2361,6 +2530,20 @@ export class SyncEngine {
               this.#redactor,
               retryCause,
             );
+
+      // Persist unbounded exact non-PII fingerprints of any unpersisted failed accounts in `setting`
+      // (keyed by runId) so large-scale retries (e.g. 120+ failed accounts) never lose a single hash
+      // to `sanitizeError`'s 500-char / 3-frame cap, while storing zero raw external keys or PII.
+      if (logicalState !== "succeeded" && unpersistedBySource.size > 0) {
+        const serializedUnpersisted = serializeUnpersistedRetryRecords(unpersistedBySource);
+        if (serializedUnpersisted !== null) {
+          try {
+            this.#repo.setSetting(retryUnpersistedSettingKey(ctx.runId), serializedUnpersisted);
+          } catch {
+            // Fall back to error_json frames if setting write fails.
+          }
+        }
+      }
 
       finishAttempted = true;
       const finishOutcome = this.#tryFinishRunWithRetry({
