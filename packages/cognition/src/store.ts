@@ -516,8 +516,14 @@ export class NoteStore {
     return out;
   }
 
+  private hasLiveBackup(intent: SaveIntent): boolean {
+    if (intent.backupFile === null) return false;
+    const target = resolveNoteFile(this.notesDir, intent.notePath);
+    return existsSync(join(dirname(target), intent.backupFile));
+  }
+
   private saveIntents(): SaveIntent[] {
-    return this.loadIntents().filter((it): it is SaveIntent => it.kind === "save");
+    return this.loadIntents().filter((it): it is SaveIntent => it.kind === "save" && !this.hasLiveBackup(it));
   }
 
   /** Durably writes a pending marker: temp file + fsync + atomic rename + folder fsync (+ mirror for archives). */
@@ -716,6 +722,8 @@ export class NoteStore {
 
     const preIntents = this.loadIntents();
     const protectedBackups = new Set<string>();
+    const protectedIntentFiles = new Set<string>();
+    const blockedRollbackPaths = new Set<string>();
     const pendingRollback = (notePath: string, backupFile: string, proposalSha256: string, intentFile: string) => {
       const target = resolveNoteFile(this.notesDir, notePath);
       const backup = join(dirname(target), backupFile);
@@ -729,6 +737,8 @@ export class NoteStore {
         currentSha = existsSync(target) ? sha256File(target) : null;
       } catch {
         protectedBackups.add(backup);
+        protectedIntentFiles.add(intentFile);
+        blockedRollbackPaths.add(notePath);
         return;
       }
       if (currentSha === null || currentSha === proposalSha256) {
@@ -739,6 +749,8 @@ export class NoteStore {
         } catch {
           // Keep both the backup hardlink and the marker for the next recovery attempt.
           protectedBackups.add(backup);
+          protectedIntentFiles.add(intentFile);
+          blockedRollbackPaths.add(notePath);
         }
       } else {
         this.dropIntent(intentFile);
@@ -772,7 +784,9 @@ export class NoteStore {
     }
 
     const intents = this.loadIntents();
-    const saveIntents = intents.filter((it): it is SaveIntent => it.kind === "save");
+    const saveIntents = intents.filter(
+      (it): it is SaveIntent => it.kind === "save" && !protectedIntentFiles.has(it.file) && !this.hasLiveBackup(it),
+    );
     const recorded: NoteRevisionRecord[] = [];
     const recoveredArchives: Array<{ fromPath: string; toPath: string }> = [];
     const archives = intents
@@ -804,6 +818,7 @@ export class NoteStore {
         const out: NoteRevisionRecord[] = [];
         const onDisk = new Set(diskPaths);
         for (const notePath of [...diskPaths].sort()) {
+          if (blockedRollbackPaths.has(notePath)) continue;
           const rec = this.reconcilePath(notePath, saveIntents);
           if (rec) out.push(rec);
         }
@@ -815,6 +830,7 @@ export class NoteStore {
           } catch {
             continue;
           }
+          if (blockedRollbackPaths.has(canonical)) continue;
           const rec = this.reconcilePath(canonical, saveIntents);
           if (rec) out.push(rec);
         }
