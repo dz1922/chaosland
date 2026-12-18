@@ -151,6 +151,22 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/ai/test/v8-numeric-provenance.test.ts",
   },
   {
+    id: "V9",
+    description:
+      "Lynch 打分正确（P6-b 公式逐条单测与 MRVL=5.3/POOL=6.6 基准、清单方法常量、价格变动动态重算、美/港/A 股代码规范化、10 家示例公司六段建议与证伪条件引用、出处校验 0 违规）",
+    location: "CI",
+    expectedModules: ["packages/lynch/test/v9-lynch-scoring.test.ts"],
+    requiredTests: [
+      "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > implements every Block A/B/C/K formula and all six valuation rulers exactly per lynch-source.md, reproducing MRVL=5.3 and POOL=6.6",
+      "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > declares every method constant in the extension manifest and converts them to verifier MethodConstantDeclarations",
+      "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > normalizes US/HK/A-share symbols without misclassifying HK or A-shares as US",
+      "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > recomputes valuation inputs and composite score from live ledger prices instead of freezing them",
+      "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > parses and compares thesis falsifiers into triggered/clear/missing_data/qualitative_review with note line citations",
+      "[V9] Lynch scoring engine, dynamic revaluation, symbol normalization & 10-company six-section advice eval > evaluates 10 sample companies from a SQLite ledger into six-section advice with cited falsifiers, explicit missing data, and zero provenance violations",
+    ],
+    matchModule: (id) => id === "packages/lynch/test/v9-lynch-scoring.test.ts",
+  },
+  {
     id: "V10",
     description: "调度器与同步引擎（假时钟补跑/missed、崩溃重启、并发去重、手动同步不占槽位与默认快照时间）",
     location: "CI",

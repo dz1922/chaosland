@@ -7,6 +7,7 @@
     { "path": "packages/connectors" },
     { "path": "packages/mcp" },
     { "path": "packages/ai" },
+    { "path": "packages/lynch" },
     { "path": "packages/testkit" },
     { "path": "apps/desktop" }
   ]

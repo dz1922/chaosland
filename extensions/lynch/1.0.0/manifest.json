@@ -1,0 +1,431 @@
+{
+  "id": "lynch",
+  "version": "1.0.0",
+  "builtin": true,
+  "displayName": "Lynch 选股专家",
+  "description": "按 Lynch 式方法给持仓打分，并对照你的持仓逻辑写出固定六段的建议。只读，不做任何交易。",
+  "methodSource": "docs/product/experts/lynch-source.md",
+  "entries": [
+    {
+      "id": "advise",
+      "kind": "native",
+      "title": "生成 Lynch 建议"
+    }
+  ],
+  "grants": ["holdings_get", "instrument_search", "prices_history", "fundamentals_get", "metrics_get", "lineage", "calc"],
+  "methodConstants": [
+    {
+      "key": "mark_yes",
+      "value": "1",
+      "unit": "method_threshold",
+      "description": "清单项「符合」记分",
+      "source": "lynch-source.md §2 打分方式"
+    },
+    {
+      "key": "mark_partial",
+      "value": "0.5",
+      "unit": "method_threshold",
+      "description": "清单项「部分符合」记分",
+      "source": "lynch-source.md §2 打分方式"
+    },
+    {
+      "key": "mark_no",
+      "value": "0",
+      "unit": "method_threshold",
+      "description": "清单项「不符合」记分",
+      "source": "lynch-source.md §2 打分方式"
+    },
+    {
+      "key": "block_a_item_count",
+      "value": "6",
+      "unit": "count",
+      "description": "质量/业务清单项数",
+      "source": "lynch-source.md §2 Block A"
+    },
+    {
+      "key": "block_b_item_count",
+      "value": "5",
+      "unit": "count",
+      "description": "量化指标清单项数",
+      "source": "lynch-source.md §2 Block B"
+    },
+    {
+      "key": "block_k_item_count",
+      "value": "10",
+      "unit": "count",
+      "description": "特征清单项数",
+      "source": "lynch-source.md §2 Chaosland 特征"
+    },
+    {
+      "key": "block_scale",
+      "value": "10",
+      "unit": "method_threshold",
+      "description": "块分 = 合计 / 项数 × 10",
+      "source": "lynch-source.md §2 公式"
+    },
+    {
+      "key": "score_min",
+      "value": "0",
+      "unit": "method_threshold",
+      "description": "分数下限",
+      "source": "lynch-source.md §2 公式 clamp"
+    },
+    {
+      "key": "score_max",
+      "value": "10",
+      "unit": "method_threshold",
+      "description": "分数上限（满分）",
+      "source": "lynch-source.md §2 公式 clamp"
+    },
+    {
+      "key": "a1_nd_ebitda_yes_below",
+      "value": "1",
+      "unit": "method_threshold",
+      "description": "净负债/EBITDA 低于此值记「符合」",
+      "source": "lynch-source.md §2 A1"
+    },
+    {
+      "key": "a1_nd_ebitda_no_above",
+      "value": "2.5",
+      "unit": "method_threshold",
+      "description": "净负债/EBITDA 高于此值记「不符合」",
+      "source": "lynch-source.md §2 A1"
+    },
+    {
+      "key": "b1_rev_growth_yes_min",
+      "value": "15",
+      "unit": "percent",
+      "description": "营收增速达到此值记「符合」",
+      "source": "lynch-source.md §2 B1"
+    },
+    {
+      "key": "b1_rev_growth_partial_min",
+      "value": "5",
+      "unit": "percent",
+      "description": "营收增速达到此值记「部分符合」，低于记「不符合」",
+      "source": "lynch-source.md §2 B1"
+    },
+    {
+      "key": "b2_earn_growth_floor",
+      "value": "0",
+      "unit": "percent",
+      "description": "利润增速为正但低于营收增速记「部分符合」，不为正记「不符合」",
+      "source": "lynch-source.md §2 B2"
+    },
+    {
+      "key": "b3_return_yes_above",
+      "value": "15",
+      "unit": "percent",
+      "description": "ROIC/ROE 高于此值记「符合」",
+      "source": "lynch-source.md §2 B3"
+    },
+    {
+      "key": "b3_return_partial_min",
+      "value": "8",
+      "unit": "percent",
+      "description": "ROIC/ROE 达到此值记「部分符合」，低于记「不符合」",
+      "source": "lynch-source.md §2 B3"
+    },
+    {
+      "key": "b4_cash_flow_floor",
+      "value": "0",
+      "unit": "method_threshold",
+      "description": "自由现金流（缺资本开支时回退经营现金流）高于此值记「符合」",
+      "source": "lynch-source.md §2 B4、§6"
+    },
+    {
+      "key": "c_fast_peg_bp1",
+      "value": "0.5",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点一（及以下满分）",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_score_bp1",
+      "value": "10",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点一对应估值分",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_peg_bp2",
+      "value": "1.0",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点二",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_score_bp2",
+      "value": "6",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点二对应估值分",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_peg_bp3",
+      "value": "1.5",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点三",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_score_bp3",
+      "value": "3",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点三对应估值分",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_peg_bp4",
+      "value": "2.0",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点四",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_score_bp4",
+      "value": "1",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 断点四对应估值分",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_fast_peg_bp5",
+      "value": "3.0",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 归零点（断点四之后线性降到 0；取 3 与 §6「PEG 超过 3，C 变成 0」一致）",
+      "source": "lynch-source.md §3 Fast Grower、§6"
+    },
+    {
+      "key": "c_fast_score_bp5",
+      "value": "0",
+      "unit": "method_threshold",
+      "description": "快速成长 PEG 归零点对应估值分",
+      "source": "lynch-source.md §3 Fast Grower"
+    },
+    {
+      "key": "c_stalwart_scale",
+      "value": "10",
+      "unit": "method_threshold",
+      "description": "稳健股估值分 = 10 − 市盈率历史分位 × 10",
+      "source": "lynch-source.md §3 Stalwart"
+    },
+    {
+      "key": "c_band_cheap_score",
+      "value": "10",
+      "unit": "method_threshold",
+      "description": "区间尺子：便宜端得分",
+      "source": "lynch-source.md §3 _ratio_band"
+    },
+    {
+      "key": "c_band_mid_score",
+      "value": "5",
+      "unit": "method_threshold",
+      "description": "区间尺子：中位得分",
+      "source": "lynch-source.md §3 _ratio_band"
+    },
+    {
+      "key": "c_band_rich_score",
+      "value": "0",
+      "unit": "method_threshold",
+      "description": "区间尺子：昂贵端得分",
+      "source": "lynch-source.md §3 _ratio_band"
+    },
+    {
+      "key": "c_cyclical_pb_cheap",
+      "value": "0.6",
+      "unit": "method_threshold",
+      "description": "周期股市净率便宜端",
+      "source": "lynch-source.md §3 Cyclical"
+    },
+    {
+      "key": "c_cyclical_pb_mid",
+      "value": "1.2",
+      "unit": "method_threshold",
+      "description": "周期股市净率中位",
+      "source": "lynch-source.md §3 Cyclical"
+    },
+    {
+      "key": "c_cyclical_pb_rich",
+      "value": "2.0",
+      "unit": "method_threshold",
+      "description": "周期股市净率昂贵端",
+      "source": "lynch-source.md §3 Cyclical"
+    },
+    {
+      "key": "c_cyclical_w_pb",
+      "value": "0.6",
+      "unit": "method_threshold",
+      "description": "周期股市净率权重",
+      "source": "lynch-source.md §3 Cyclical"
+    },
+    {
+      "key": "c_cyclical_w_cycle",
+      "value": "0.4",
+      "unit": "method_threshold",
+      "description": "周期股周期位置权重",
+      "source": "lynch-source.md §3 Cyclical"
+    },
+    {
+      "key": "c_cyclical_cycle_pos_default",
+      "value": "0.5",
+      "unit": "method_threshold",
+      "description": "周期位置默认值",
+      "source": "lynch-source.md §3 Cyclical"
+    },
+    {
+      "key": "c_asset_pnav_cheap",
+      "value": "0.5",
+      "unit": "method_threshold",
+      "description": "资产隐藏股 P/NAV 便宜端",
+      "source": "lynch-source.md §3 Asset Play"
+    },
+    {
+      "key": "c_asset_pnav_mid",
+      "value": "0.8",
+      "unit": "method_threshold",
+      "description": "资产隐藏股 P/NAV 中位",
+      "source": "lynch-source.md §3 Asset Play"
+    },
+    {
+      "key": "c_asset_pnav_rich",
+      "value": "1.2",
+      "unit": "method_threshold",
+      "description": "资产隐藏股 P/NAV 昂贵端",
+      "source": "lynch-source.md §3 Asset Play"
+    },
+    {
+      "key": "c_slow_div_yield_cap",
+      "value": "6",
+      "unit": "percent",
+      "description": "慢成长股息率封顶（达到即股息部分满分）",
+      "source": "lynch-source.md §3 Slow Grower"
+    },
+    {
+      "key": "c_slow_w_div",
+      "value": "0.7",
+      "unit": "method_threshold",
+      "description": "慢成长股息率权重",
+      "source": "lynch-source.md §3 Slow Grower"
+    },
+    {
+      "key": "c_slow_w_cover",
+      "value": "0.3",
+      "unit": "method_threshold",
+      "description": "慢成长派息覆盖权重",
+      "source": "lynch-source.md §3 Slow Grower"
+    },
+    {
+      "key": "c_slow_cover_default",
+      "value": "0.7",
+      "unit": "method_threshold",
+      "description": "派息覆盖默认值",
+      "source": "lynch-source.md §3 Slow Grower"
+    },
+    {
+      "key": "c_turn_w_surv",
+      "value": "0.6",
+      "unit": "method_threshold",
+      "description": "困境反转存活力权重",
+      "source": "lynch-source.md §3 Turnaround"
+    },
+    {
+      "key": "c_turn_w_ev",
+      "value": "0.4",
+      "unit": "method_threshold",
+      "description": "困境反转 EV/正常化盈利权重",
+      "source": "lynch-source.md §3 Turnaround"
+    },
+    {
+      "key": "c_turn_ev_cheap",
+      "value": "6",
+      "unit": "method_threshold",
+      "description": "EV/正常化盈利便宜端",
+      "source": "lynch-source.md §3 Turnaround"
+    },
+    {
+      "key": "c_turn_ev_mid",
+      "value": "12",
+      "unit": "method_threshold",
+      "description": "EV/正常化盈利中位",
+      "source": "lynch-source.md §3 Turnaround"
+    },
+    {
+      "key": "c_turn_ev_rich",
+      "value": "20",
+      "unit": "method_threshold",
+      "description": "EV/正常化盈利昂贵端",
+      "source": "lynch-source.md §3 Turnaround"
+    },
+    {
+      "key": "c_turn_ev_default",
+      "value": "12",
+      "unit": "method_threshold",
+      "description": "EV/正常化盈利默认值",
+      "source": "lynch-source.md §3 Turnaround"
+    },
+    {
+      "key": "c_missing_score",
+      "value": "0",
+      "unit": "method_threshold",
+      "description": "估值输入缺失时估值分保守按此值计",
+      "source": "chaosland v1 约定（§6 冻结问题的修复）"
+    },
+    {
+      "key": "w_fin_a",
+      "value": "0.40",
+      "unit": "method_threshold",
+      "description": "财务分中质量/业务权重",
+      "source": "lynch-source.md §2 公式"
+    },
+    {
+      "key": "w_fin_b",
+      "value": "0.30",
+      "unit": "method_threshold",
+      "description": "财务分中量化指标权重",
+      "source": "lynch-source.md §2 公式"
+    },
+    {
+      "key": "w_fin_c",
+      "value": "0.30",
+      "unit": "method_threshold",
+      "description": "财务分中估值权重",
+      "source": "lynch-source.md §2 公式"
+    },
+    {
+      "key": "w_comp_fin",
+      "value": "0.90",
+      "unit": "method_threshold",
+      "description": "综合分中财务权重",
+      "source": "lynch-source.md §2 公式"
+    },
+    {
+      "key": "w_comp_k",
+      "value": "0.10",
+      "unit": "method_threshold",
+      "description": "综合分中特征权重",
+      "source": "lynch-source.md §2 公式"
+    },
+    {
+      "key": "verdict_typical_min",
+      "value": "8.0",
+      "unit": "method_threshold",
+      "description": "综合分达到此值判定「典型」",
+      "source": "lynch-source.md §2 判定档位"
+    },
+    {
+      "key": "verdict_partial_strong_min",
+      "value": "6.5",
+      "unit": "method_threshold",
+      "description": "综合分达到此值判定「部分符合（偏强）」",
+      "source": "lynch-source.md §2 判定档位"
+    },
+    {
+      "key": "verdict_neutral_min",
+      "value": "5.0",
+      "unit": "method_threshold",
+      "description": "综合分达到此值判定「中性，等催化剂或更好价位」",
+      "source": "lynch-source.md §2 判定档位"
+    }
+  ]
+}

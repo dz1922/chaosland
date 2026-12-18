@@ -251,6 +251,19 @@ importers:
         specifier: workspace:*
         version: link:../kernel
 
+  packages/lynch:
+    dependencies:
+      '@chaosland/ai':
+        specifier: workspace:*
+        version: link:../ai
+      '@chaosland/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+    devDependencies:
+      '@chaosland/ledger':
+        specifier: workspace:*
+        version: link:../ledger
+
   packages/mcp:
     dependencies:
       '@chaosland/host':
