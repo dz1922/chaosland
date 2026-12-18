@@ -269,3 +269,44 @@ export type PurgeLogRecord = {
   readonly purgedAt: Instant;
   readonly note: string | null;
 };
+
+export type NoteRevisionId = number;
+
+/** Where a note revision came from (04b §2–§3). AI never writes directly; accepted proposals are recorded as `proposal_accepted`. */
+export type NoteRevisionSource = "user" | "proposal_accepted" | "external_edit" | "migration";
+
+/**
+ * What a revision records at its path: `upsert` = the file exists with exactly this content (an empty file is an
+ * `upsert` with empty content, never a removal); `deleted` / `archived` = the file is gone from this path (tombstone).
+ */
+export type NoteRevisionEventKind = "upsert" | "deleted" | "archived";
+
+export type NewNoteRevision = {
+  /** Canonical path relative to `notes/`, e.g. `theses/NVDA.md`. */
+  readonly notePath: string;
+  /** Full file content of this revision. Must be empty for `deleted` / `archived`. */
+  readonly content: string;
+  readonly source: NoteRevisionSource;
+  readonly summary?: string | null;
+  /** Defaults to `upsert`. */
+  readonly eventKind?: NoteRevisionEventKind;
+  /**
+   * Defaults to "now", clamped so it is never earlier than this path's previous revision. Equal instants are allowed:
+   * revisions saved within the same millisecond are ordered by their revision number (never pushed into the future).
+   */
+  readonly recordedAt?: Instant;
+};
+
+export type NoteRevisionRecord = {
+  readonly id: NoteRevisionId;
+  readonly notePath: string;
+  readonly revision: number;
+  readonly recordedAt: Instant;
+  readonly source: NoteRevisionSource;
+  readonly contentSha256: string;
+  readonly content: string;
+  readonly summary: string | null;
+  readonly eventKind: NoteRevisionEventKind;
+};
+
+export type NoteRevisionMeta = Omit<NoteRevisionRecord, "content">;
