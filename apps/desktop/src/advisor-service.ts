@@ -385,18 +385,66 @@ export function migrateLynchView(raw: unknown): LynchView {
   if (scoreText === null || !composite || broken || leadingNumber(composite.summary) === null) {
     return unverifiableLegacyView(v);
   }
+  if (!composite.title.endsWith("综合得分") || composite.inputFactIds.length !== 2) return unverifiableLegacyView(v);
+  const [financialId, expectedKId] = composite.inputFactIds;
+  const financial = financialId ? details[financialId] : undefined;
+  if (!financialId || !financial?.title.endsWith("财务得分") || financial.inputFactIds.length !== 3) {
+    return unverifiableLegacyView(v);
+  }
+  const [expectedAId, expectedBId, expectedCId] = financial.inputFactIds;
+  if (
+    !expectedAId ||
+    !expectedBId ||
+    !expectedCId ||
+    !expectedKId ||
+    new Set([scoreFactId, financialId, expectedAId, expectedBId, expectedCId, expectedKId]).size !== 6
+  ) {
+    return unverifiableLegacyView(v);
+  }
+  const finNum = leadingNumber(financial.summary);
+  if (finNum === null) return unverifiableLegacyView(v);
+  const finText = formatAmount(String(finNum), 1);
+  if (isLegacy ? !legacySummaryOk(financial.summary) : financial.summary !== `${finText} / 10 分`) {
+    return unverifiableLegacyView(v);
+  }
+  details[financialId] = { ...financial, summary: `${finText} / 10 分` };
   if (Math.abs((leadingNumber(composite.summary) as number) - Number(scoreText)) > 0.05) return unverifiableLegacyView(v);
   if (isLegacy ? !legacySummaryOk(composite.summary) : composite.summary !== `${scoreText} / 10 分`) {
     return unverifiableLegacyView(v);
   }
   details[scoreFactId] = { ...composite, summary: `${scoreText} / 10 分` };
+  const rawBlocks = arr<Record<string, unknown>>(v.blocks);
+  const expectedBlocks: readonly {
+    readonly prefix: string;
+    readonly factId: string;
+    readonly detailSuffix: string;
+  }[] = [
+    { prefix: "质量与业务", factId: expectedAId, detailSuffix: "质量/业务子分" },
+    { prefix: "财务表现", factId: expectedBId, detailSuffix: "量化指标子分" },
+    { prefix: "估值", factId: expectedCId, detailSuffix: "估值分" },
+    { prefix: "林奇特征", factId: expectedKId, detailSuffix: "特征分" },
+  ];
+  if (rawBlocks.length !== expectedBlocks.length) return unverifiableLegacyView(v);
   const blocks: LynchBlockView[] = [];
-  for (const b of arr<Record<string, unknown>>(v.blocks)) {
+  for (let idx = 0; idx < expectedBlocks.length; idx += 1) {
+    const b = rawBlocks[idx] as Record<string, unknown>;
+    const expected = expectedBlocks[idx];
+    if (!expected) return unverifiableLegacyView(v);
+    const blockTitle = str(b?.title);
     const rawBlockScore = typeof b?.scoreText === "string" ? b.scoreText.trim() : "";
     const text = tenPointText(rawBlockScore);
     const factId = str(b?.scoreFactId);
     const detail = factId ? details[factId] : undefined;
-    if (text === null || !detail || leadingNumber(detail.summary) === null) return unverifiableLegacyView(v);
+    if (
+      !blockTitle.startsWith(expected.prefix) ||
+      factId !== expected.factId ||
+      text === null ||
+      !detail ||
+      !detail.title.endsWith(expected.detailSuffix) ||
+      leadingNumber(detail.summary) === null
+    ) {
+      return unverifiableLegacyView(v);
+    }
     if (Math.abs((leadingNumber(detail.summary) as number) - Number(text)) > 0.05) return unverifiableLegacyView(v);
     if (isLegacy) {
       if (!/^\d+(?:\.\d)?(?:\s*\/\s*10\s*分)?$/.test(rawBlockScore) || !legacySummaryOk(detail.summary)) {
@@ -407,7 +455,7 @@ export function migrateLynchView(raw: unknown): LynchView {
     }
     details[factId] = { ...detail, summary: `${text} / 10 分` };
     blocks.push({
-      title: str(b.title),
+      title: blockTitle,
       scoreText: `${text} / 10 分`,
       scoreFactId: factId,
       items: arr<Record<string, unknown>>(b.items).map((i) => ({

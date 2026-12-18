@@ -93,7 +93,7 @@ export function readImageFileNoFollow(filePath: string): Uint8Array {
   if (st.size === 0 || st.size > MAX_IMAGE_FILE_BYTES) throw new ImageFileError("截图文件为空或超过 20 MB");
   let fd: number;
   try {
-    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
     throw new ImageFileError("请直接选择截图图片文件，不要选择指向别处的快捷方式");
   }

@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -76,6 +76,7 @@ import {
   ledgerLayout,
   readStructuredFile,
   readStructuredFileInside,
+  removeFileInside,
   writeStructuredFileInside,
 } from "../src/data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "../src/demo-features.js";
@@ -2351,9 +2352,9 @@ describe("[P7-a review 3] regressions", () => {
         name: "不应该分配100",
         host: null,
         port: null,
-        credentials: { apiKey: "k", apiSecret: "s" },
+        credentials: { apiKey: "k", secretKey: "s" },
       }),
-    ).rejects.toThrow(HostCommandError);
+    ).rejects.toThrow(SourcesFileDamagedError);
     expect(readFileSync(env.layout.connectorsFile, "utf8")).toBe(badText);
 
     // At Number.MAX_SAFE_INTEGER, add refuses BEFORE probing or writing so sources.json is never corrupted.
@@ -2366,11 +2367,52 @@ describe("[P7-a review 3] regressions", () => {
         name: "不应写坏上限文件",
         host: null,
         port: null,
-        credentials: { apiKey: "k", apiSecret: "s" },
+        credentials: { apiKey: "k", secretKey: "s" },
       }),
-    ).rejects.toThrow(HostCommandError);
+    ).rejects.toThrow("编号已达上限");
     expect(readFileSync(env.layout.connectorsFile, "utf8")).toBe(maxText);
     expect(readSourcesFile(env.layout.connectorsFile).nextSourceId).toBe(Number.MAX_SAFE_INTEGER);
+
+    // If sources.json is damaged after credentials were written (so re-reading before save fails), clean up Keychain.
+    let damagedAfterSecrets = false;
+    const trackingStore = new InMemorySecretStore();
+    const writtenRefs: string[] = [];
+    const spyingStore = {
+      get: (ref: string) => trackingStore.get(ref),
+      set: async (ref: string, value: string) => {
+        await trackingStore.set(ref, value);
+        writtenRefs.push(ref);
+        if (!damagedAfterSecrets) {
+          damagedAfterSecrets = true;
+          writeFileSync(env.layout.connectorsFile, "{damaged", { mode: 0o600 });
+        }
+      },
+      delete: (ref: string) => trackingStore.delete(ref),
+      listRefs: () => trackingStore.listRefs(),
+    };
+    writeFileSync(env.layout.connectorsFile, `${JSON.stringify({ version: 2, nextSourceId: 120, sources: [] }, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    const trackedSvc = new ConnectorHostService({
+      mode: "live",
+      connectorsFile: env.layout.connectorsFile,
+      secretStore: spyingStore,
+      probeFactory: demoProbeFactory,
+      timeZone: TZ,
+    });
+    await expect(
+      trackedSvc.add({
+        kind: "binance",
+        name: "重读失败应清理凭据",
+        host: null,
+        port: null,
+        credentials: { apiKey: "k-clean", secretKey: "s-clean" },
+      }),
+    ).rejects.toThrow(SourcesFileDamagedError);
+    expect(writtenRefs.length).toBeGreaterThan(0);
+    for (const ref of writtenRefs) {
+      expect(await trackingStore.get(ref)).toBeNull();
+    }
   });
 
   it("P1-3: screenshot commit refuses to write the ledger when the evidence link cannot be saved", async () => {
@@ -2431,6 +2473,14 @@ describe("[P7-a review 3] regressions", () => {
     const committed = shot.commit(draft.draftId);
     expect(captureCount(env.writer.db)).toBe(before + 1);
     expect(shot.evidenceFor(committed.captureId)).toEqual([sha]);
+    // A FIFO planted in the verified folder must be rejected immediately (O_NONBLOCK) without hanging read or remove.
+    const fifoRoot = tempDir();
+    const fifoDir = join(fifoRoot, "sub");
+    mkdirSync(fifoDir, { mode: 0o700 });
+    const fifoPath = join(fifoDir, "trap.json");
+    execFileSync("mkfifo", [fifoPath]);
+    expect(readStructuredFileInside(fifoRoot, fifoPath, "fallback", (v): v is string => typeof v === "string")).toBe("fallback");
+    expect(() => removeFileInside(fifoRoot, fifoPath)).toThrow(DataLayoutError);
   });
 
   it("P1-5: invalid market rejects the whole page; production screenshot.file wires cancel signal and stops hung adapter", async () => {
@@ -2623,5 +2673,40 @@ describe("[P7-a review 3] regressions", () => {
     expect(blockedBadUnit.view.blockedReason).toBe(LEGACY_REPORT_UNVERIFIABLE);
     expect(blockedBadUnit.view.blocks).toEqual([]);
     expect(blockedBadUnit.view.factDetails).toEqual({});
+
+    // A block borrowing another provenance entry with the exact same numeric score must also be rejected.
+    const spoofedBlock = JSON.parse(JSON.stringify(view)) as typeof view;
+    const targetBlock = spoofedBlock.blocks[0];
+    if (targetBlock) {
+      const decoyId = "fact_decoy_same_score";
+      const origDetail = spoofedBlock.factDetails[targetBlock.scoreFactId];
+      if (origDetail) {
+        (spoofedBlock.factDetails as Record<string, typeof origDetail>)[decoyId] = {
+          ...origDetail,
+          title: "AAPL 市盈率",
+          summary: targetBlock.scoreText,
+        };
+        (targetBlock as { scoreFactId: string }).scoreFactId = decoyId;
+      }
+    }
+    writeFileSync(
+      join(reportsDir, "tampered3.json"),
+      JSON.stringify({
+        kind: "lynch",
+        id: "tampered3",
+        title: "彼得·林奇评估：苹果",
+        savedAt: instantFromDate(new Date()),
+        knownAt: view.knownAt,
+        taskId: null,
+        slot: null,
+        view: spoofedBlock,
+      }),
+    );
+    const blockedSpoof = getReport(reportsDir, "tampered3");
+    if (blockedSpoof.kind !== "lynch") throw new Error("wrong kind");
+    expect(blockedSpoof.view.blocked).toBe(true);
+    expect(blockedSpoof.view.blockedReason).toBe(LEGACY_REPORT_UNVERIFIABLE);
+    expect(blockedSpoof.view.blocks).toEqual([]);
+    expect(blockedSpoof.view.factDetails).toEqual({});
   });
 });

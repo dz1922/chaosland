@@ -191,7 +191,7 @@ export function readStructuredFileState<T>(path: string, guard: (value: unknown)
   }
   let fd: number | null = null;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink !== 1) return { kind: "damaged" };
     const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
@@ -208,9 +208,9 @@ export function readStructuredFile<T>(path: string, fallback: T, guard: (value: 
   if (!existsSync(path)) return fallback;
   let fd: number | null = null;
   try {
-    // Never follow a link planted in place of a data file, and never read a file that also lives elsewhere: the
-    // file is opened without following links and the opened handle itself must be a plain, single-name file.
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // Never follow a link planted in place of a data file, never block on a FIFO, and never read a file that also
+    // lives elsewhere: open without following links or blocking, then verify the opened handle is a plain file.
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const st = fstatSync(fd);
     if (!st.isFile() || st.nlink !== 1) return fallback;
     const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
@@ -453,7 +453,7 @@ function writeAnchored(anchor: AnchoredFolder, name: string, value: unknown): vo
     renameSync(temp, target);
     renamed = true;
     assertAnchorIntact(anchor);
-    const check = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const check = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const st = fstatSync(check);
       assertAnchoredFile(anchor, st);
@@ -497,7 +497,8 @@ export function removeFileInside(root: string, path: string): void {
   try {
     const target = join(anchor.realDir, name);
     try {
-      fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+      // O_NONBLOCK prevents hanging if a FIFO is planted at `target`; assertAnchoredFile immediately rejects non-files.
+      fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === "ENOENT") return;
@@ -547,7 +548,8 @@ export function readStructuredFileInside<T>(root: string, path: string, fallback
   let fd: number | null = null;
   try {
     const target = join(anchor.realDir, name);
-    fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // O_NONBLOCK prevents hanging if a FIFO is planted at `target`; assertAnchoredFile immediately rejects non-files.
+    fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const before = fstatSync(fd);
     assertAnchoredFile(anchor, before);
     const text = readFileSync(fd, "utf8");

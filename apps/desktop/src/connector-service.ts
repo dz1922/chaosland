@@ -645,41 +645,42 @@ export class ConnectorHostService {
       for (const ref of written) await this.#o.secretStore.delete(ref).catch(() => false);
       throw new HostCommandError("notice", "无法写入系统钥匙串，请确认已允许本应用访问钥匙串后再试");
     }
-    const nowIso = instantFromDate(this.#now());
-    const stored: StoredSource = {
-      id,
-      kind: input.kind,
-      name: input.name,
-      host: input.kind === "futu-opend" ? (input.host ?? "127.0.0.1") : null,
-      port: input.kind === "futu-opend" ? (input.port ?? 11111) : null,
-      secretRefs: refs,
-      capabilities: probe.capabilities,
-      auditStatus: probe.permissionAudit.status === "verified_readonly" ? "verified_readonly" : "unverified",
-      addedAt: nowIso,
-      lastCheckAt: nowIso,
-      lastCheckOk: true,
-      lastMessage: null,
-      enabled: true,
-      disabledReason: null,
-    };
-    // Re-read inside the queue: the id counter moves past this source for good.
-    const latest = this.#file();
+    // Everything after writing credentials to Keychain rolls back those newly written refs if re-reading or saving fails.
     try {
+      const nowIso = instantFromDate(this.#now());
+      const stored: StoredSource = {
+        id,
+        kind: input.kind,
+        name: input.name,
+        host: input.kind === "futu-opend" ? (input.host ?? "127.0.0.1") : null,
+        port: input.kind === "futu-opend" ? (input.port ?? 11111) : null,
+        secretRefs: refs,
+        capabilities: probe.capabilities,
+        auditStatus: probe.permissionAudit.status === "verified_readonly" ? "verified_readonly" : "unverified",
+        addedAt: nowIso,
+        lastCheckAt: nowIso,
+        lastCheckOk: true,
+        lastMessage: null,
+        enabled: true,
+        disabledReason: null,
+      };
+      // Re-read inside the queue: the id counter moves past this source for good.
+      const latest = this.#file();
       this.#writeFile({ version: 2, nextSourceId: Math.max(latest.nextSourceId, id + 1), sources: [...latest.sources, stored] });
+      return {
+        ledgerMode: this.#o.mode,
+        saved: true,
+        message:
+          stored.auditStatus === "verified_readonly"
+            ? "已添加，权限检查通过（只读）。"
+            : "已添加。没能自动确认只读权限，请自行确认没有开启交易或转账。",
+        probe: view,
+        sources: this.list(),
+      };
     } catch (error) {
       for (const ref of written) await this.#o.secretStore.delete(ref).catch(() => false);
       throw error;
     }
-    return {
-      ledgerMode: this.#o.mode,
-      saved: true,
-      message:
-        stored.auditStatus === "verified_readonly"
-          ? "已添加，权限检查通过（只读）。"
-          : "已添加。没能自动确认只读权限，请自行确认没有开启交易或转账。",
-      probe: view,
-      sources: this.list(),
-    };
   }
 
   test(id: number): Promise<{ readonly probe: ProbeView; readonly sources: SourcesListResult; readonly message: string }> {
