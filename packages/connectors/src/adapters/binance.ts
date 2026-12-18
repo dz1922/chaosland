@@ -1,7 +1,7 @@
 import { addDecimal, type Currency, type Instant } from "@chaosland/kernel";
 import type { PartialMissingEntry } from "@chaosland/ledger";
 import { normalizeOrigin, type OutboundNetworkGuard } from "../network-guard.js";
-import { auditKeyPermissions, type SecretRedactor, type SecretStore } from "../secrets.js";
+import { auditKeyPermissions, SecretRedactor, type SecretStore } from "../secrets.js";
 import type {
   Clock,
   ConnectorAccountHoldings,
@@ -15,8 +15,9 @@ import {
   defaultClock,
   describeConnectorError,
   guardedGetJson,
+  guardedReadOnlyQueryPostJson,
   hmacSha256Hex,
-  isPositiveDecimal,
+  isNonZeroDecimal,
   parseDecimalStrict,
   parseOptionalInstant,
   parseOptionalMoney,
@@ -93,32 +94,56 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
   const origin = normalizeOrigin(baseUrl);
   const clock = config.clock ?? defaultClock();
   const name = config.name ?? "Binance";
+  const redactor = config.redactor ?? new SecretRedactor();
 
-  async function requestBinance<T>(path: string, signal?: AbortSignal) {
-    const apiKey = await requireSecret(config.secretStore, config.secretRefs.apiKeyRef, "Binance API Key", config.redactor);
+  async function buildSignedBinanceRequest(path: string) {
+    const apiKey = await requireSecret(config.secretStore, config.secretRefs.apiKeyRef, "Binance API Key", redactor);
     if (!apiKey.ok) return { ok: false as const, error: apiKey.error };
 
-    const secretKey = await requireSecret(
-      config.secretStore,
-      config.secretRefs.secretKeyRef,
-      "Binance Secret Key",
-      config.redactor,
-    );
+    const secretKey = await requireSecret(config.secretStore, config.secretRefs.secretKeyRef, "Binance Secret Key", redactor);
     if (!secretKey.ok) return { ok: false as const, error: secretKey.error };
 
     const timestampMs = Date.parse(clock.now());
     const query = `timestamp=${timestampMs}`;
-    const signature = hmacSha256Hex(secretKey.value, query);
+    const signature = hmacSha256Hex(secretKey.value, query, redactor);
     const url = new URL(`${path}?${query}&signature=${signature}`, baseUrl);
-
-    const res = await guardedGetJson<T>(config.networkGuard, url, {
+    return {
+      ok: true as const,
+      url,
       headers: {
         "X-MBX-APIKEY": apiKey.value,
       },
+    };
+  }
+
+  async function requestBinance<T>(path: string, signal?: AbortSignal) {
+    const req = await buildSignedBinanceRequest(path);
+    if (!req.ok) return req;
+
+    const res = await guardedGetJson<T>(config.networkGuard, req.url, {
+      headers: req.headers,
       ...(signal ? { signal } : {}),
       connectorId: config.id,
       connectorKind: "binance",
-      ...(config.redactor ? { redactor: config.redactor } : {}),
+      redactor,
+    });
+
+    if (!res.ok) {
+      return { ok: false as const, error: res.error };
+    }
+    return { ok: true as const, data: res.data };
+  }
+
+  async function requestBinanceReadOnlyQueryPost<T>(path: string, signal?: AbortSignal) {
+    const req = await buildSignedBinanceRequest(path);
+    if (!req.ok) return req;
+
+    const res = await guardedReadOnlyQueryPostJson<T>(config.networkGuard, req.url, {
+      headers: req.headers,
+      ...(signal ? { signal } : {}),
+      connectorId: config.id,
+      connectorKind: "binance",
+      redactor,
     });
 
     if (!res.ok) {
@@ -132,6 +157,7 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
     kind: "binance",
     name,
     readOnly: true,
+    transportMode: "replay",
     allowedOrigins: [origin],
     capabilities: BINANCE_CAPABILITIES,
 
@@ -188,7 +214,7 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
 
       const [spotRes, fundingRes, earnRes] = await Promise.all([
         requestBinance<BinanceSpotAccountResponse>("/api/v3/account", signal),
-        requestBinance<readonly BinanceFundingAssetRow[]>("/sapi/v1/asset/get-funding-asset", signal),
+        requestBinanceReadOnlyQueryPost<readonly BinanceFundingAssetRow[]>("/sapi/v1/asset/get-funding-asset", signal),
         requestBinance<BinanceEarnResponse>("/sapi/v1/simple-earn/flexible/position", signal),
       ]);
 
@@ -201,7 +227,7 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
           const free = parseDecimalStrict(bal.free, "binance.spot.free");
           const locked = parseDecimalStrict(bal.locked, "binance.spot.locked");
           const qty = addDecimal(free, locked);
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           const symbol = bal.asset.trim().toUpperCase();
           lines.push({
             rawKey: `binance:${symbol}`,
@@ -228,7 +254,7 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
           const locked = row.locked ? parseDecimalStrict(row.locked, "binance.funding.locked") : parseDecimalStrict("0", "zero");
           const freeze = row.freeze ? parseDecimalStrict(row.freeze, "binance.funding.freeze") : parseDecimalStrict("0", "zero");
           const qty = addDecimal(addDecimal(free, locked), freeze);
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           updateSourceAsOf(parseOptionalInstant(row.updateTime));
           const symbol = row.asset.trim().toUpperCase();
           lines.push({
@@ -253,7 +279,7 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
         succeededBuckets += 1;
         for (const row of earnRes.data.rows ?? []) {
           const qty = parseDecimalStrict(row.totalAmount, "binance.earn.totalAmount");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           updateSourceAsOf(parseOptionalInstant(row.updateTime));
           const symbol = row.asset.trim().toUpperCase();
           lines.push({
@@ -279,7 +305,7 @@ export function createBinanceConnector(config: BinanceConnectorConfig): ReadOnly
       let account: ConnectorAccountHoldings;
       if (succeededBuckets === 0) {
         const primaryError =
-          missing[0]?.error ?? redactAndSanitizeError("connector-error", "Binance 全部子账户拉取失败", config.redactor);
+          missing[0]?.error ?? redactAndSanitizeError("connector-error", "Binance 全部子账户拉取失败", redactor);
         account = {
           externalKey,
           label,

@@ -12,7 +12,7 @@ import {
   sanitizeError,
 } from "@chaosland/kernel";
 import { OutboundBlockedError, type OutboundNetworkGuard } from "../network-guard.js";
-import type { SecretRedactor, SecretStore } from "../secrets.js";
+import { SecretRedactor, type SecretStore } from "../secrets.js";
 import type { Clock, ConnectorKind } from "../types.js";
 
 export type ConnectorHttpResult<T> =
@@ -23,18 +23,23 @@ export function defaultClock(): Clock {
   return { now: () => instantFromDate(new Date()) };
 }
 
-export function hmacSha256Hex(secret: string, payload: string): string {
-  return createHmac("sha256", secret).update(payload).digest("hex");
+export function hmacSha256Hex(secret: string, payload: string, redactor?: SecretRedactor): string {
+  const sig = createHmac("sha256", secret).update(payload).digest("hex");
+  redactor?.registerEphemeral(sig);
+  return sig;
 }
 
-export function hmacSha256Base64(secret: string, payload: string): string {
-  return createHmac("sha256", secret).update(payload).digest("base64");
+export function hmacSha256Base64(secret: string, payload: string, redactor?: SecretRedactor): string {
+  const sig = createHmac("sha256", secret).update(payload).digest("base64");
+  redactor?.registerEphemeral(sig);
+  return sig;
 }
 
 export function redactAndSanitizeError(code: string, rawMessage: string, redactor?: SecretRedactor, cause?: unknown): SafeError {
-  const safeMsg = redactor ? redactor.redactText(rawMessage) : rawMessage;
-  const sanitized = sanitizeError(code, safeMsg, cause);
-  return redactor ? redactor.redactSafeError(sanitized) : sanitized;
+  const effectiveRedactor = redactor ?? new SecretRedactor();
+  const safeMsg = effectiveRedactor.redactText(rawMessage);
+  const safeCause = cause !== undefined ? effectiveRedactor.redactError(cause, "internal-error") : undefined;
+  return effectiveRedactor.redactSafeError(sanitizeError(code, safeMsg, safeCause));
 }
 
 export function httpStatusToErrorCode(status: number): string {
@@ -44,6 +49,17 @@ export function httpStatusToErrorCode(status: number): string {
   if (status === 408 || status === 504) return "connector-timeout";
   if (status >= 400 && status <= 599) return `connector-http-${status}`;
   return "connector-error";
+}
+
+function classifyHttpStatusSummary(status: number): string {
+  if (status === 401) return "HTTP 401：密钥认证失败或已过期";
+  if (status === 403) return "HTTP 403：接口拒绝访问或权限不足";
+  if (status === 404) return "HTTP 404：请求的只读资源不存在";
+  if (status === 408 || status === 504) return `HTTP ${status}：上游响应超时`;
+  if (status === 429) return "HTTP 429：请求触发上游频率限制";
+  if (status >= 400 && status < 500) return `HTTP ${status}：上游拒绝该只读请求`;
+  if (status >= 500 && status < 600) return `HTTP ${status}：上游服务暂时不可用`;
+  return `HTTP ${status}：上游返回非预期状态`;
 }
 
 export function describeConnectorError(error: SafeError): { readonly reason: string; readonly remediation: string } {
@@ -101,17 +117,72 @@ export async function requireSecret(
   return { ok: true, value: val };
 }
 
+type GuardedRequestOptions = {
+  readonly headers?: Record<string, string>;
+  readonly signal?: AbortSignal;
+  readonly connectorId: number;
+  readonly connectorKind: ConnectorKind;
+  readonly redactor?: SecretRedactor;
+};
+
+async function handleGuardedJsonResponse<T>(response: Response, redactor: SecretRedactor): Promise<ConnectorHttpResult<T>> {
+  if (!response.ok) {
+    // V11: Never read or embed raw upstream HTTP error bodies into error messages or persisted SQLite rows.
+    await response.body?.cancel().catch(() => {});
+    const code = httpStatusToErrorCode(response.status);
+    return {
+      ok: false,
+      status: response.status,
+      error: redactAndSanitizeError(code, classifyHttpStatusSummary(response.status), redactor),
+    };
+  }
+
+  let text: string;
+  try {
+    text = await response.text();
+  } catch {
+    return {
+      ok: false,
+      status: response.status,
+      error: redactAndSanitizeError("network-error", "读取上游响应流失败", redactor),
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(text) as T;
+    return { ok: true, status: response.status, data: parsed };
+  } catch {
+    return {
+      ok: false,
+      status: response.status,
+      error: redactAndSanitizeError("parse-error", "响应 JSON 格式无效", redactor),
+    };
+  }
+}
+
+function handleGuardedRequestException(error: unknown, redactor: SecretRedactor): ConnectorHttpResult<never> {
+  if (error instanceof OutboundBlockedError) {
+    return {
+      ok: false,
+      status: null,
+      error: redactAndSanitizeError("permission-denied", error.message, redactor),
+    };
+  }
+  const isTimeout = error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
+  const safeErr = redactor.redactError(error, isTimeout ? "connector-timeout" : "network-error");
+  return {
+    ok: false,
+    status: null,
+    error: redactAndSanitizeError(isTimeout ? "connector-timeout" : "network-error", safeErr.message, redactor),
+  };
+}
+
 export async function guardedGetJson<T>(
   guard: OutboundNetworkGuard,
   url: URL,
-  options: {
-    readonly headers?: Record<string, string>;
-    readonly signal?: AbortSignal;
-    readonly connectorId: number;
-    readonly connectorKind: ConnectorKind;
-    readonly redactor?: SecretRedactor;
-  },
+  options: GuardedRequestOptions,
 ): Promise<ConnectorHttpResult<T>> {
+  const redactor = options.redactor ?? new SecretRedactor();
   try {
     const response = await guard.fetch(
       url,
@@ -125,42 +196,33 @@ export async function guardedGetJson<T>(
         connectorKind: options.connectorKind,
       },
     );
-
-    const text = await response.text();
-    if (!response.ok) {
-      const code = httpStatusToErrorCode(response.status);
-      return {
-        ok: false,
-        status: response.status,
-        error: redactAndSanitizeError(code, `HTTP ${response.status}: ${text}`, options.redactor),
-      };
-    }
-
-    try {
-      const parsed = JSON.parse(text) as T;
-      return { ok: true, status: response.status, data: parsed };
-    } catch {
-      return {
-        ok: false,
-        status: response.status,
-        error: redactAndSanitizeError("parse-error", "响应 JSON 格式无效", options.redactor),
-      };
-    }
+    return await handleGuardedJsonResponse<T>(response, redactor);
   } catch (error) {
-    if (error instanceof OutboundBlockedError) {
-      return {
-        ok: false,
-        status: null,
-        error: redactAndSanitizeError("permission-denied", error.message, options.redactor),
-      };
-    }
-    const rawMsg = error instanceof Error ? error.message : String(error);
-    const isTimeout = error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
-    return {
-      ok: false,
-      status: null,
-      error: redactAndSanitizeError(isTimeout ? "connector-timeout" : "network-error", rawMsg, options.redactor),
-    };
+    return handleGuardedRequestException(error, redactor);
+  }
+}
+
+export async function guardedReadOnlyQueryPostJson<T>(
+  guard: OutboundNetworkGuard,
+  url: URL,
+  options: GuardedRequestOptions,
+): Promise<ConnectorHttpResult<T>> {
+  const redactor = options.redactor ?? new SecretRedactor();
+  try {
+    const response = await guard.fetchReadOnlyQueryPost(
+      url,
+      {
+        ...(options.headers ? { headers: options.headers } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      },
+      {
+        connectorId: options.connectorId,
+        connectorKind: options.connectorKind,
+      },
+    );
+    return await handleGuardedJsonResponse<T>(response, redactor);
+  } catch (error) {
+    return handleGuardedRequestException(error, redactor);
   }
 }
 
@@ -217,4 +279,8 @@ export function parseOptionalInstant(raw: string | number | null | undefined): I
 
 export function isPositiveDecimal(dec: Decimal): boolean {
   return dec !== "0" && !dec.startsWith("-");
+}
+
+export function isNonZeroDecimal(dec: Decimal): boolean {
+  return dec !== "0" && dec !== "-0";
 }

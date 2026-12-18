@@ -1,12 +1,14 @@
 import type { CorporateActionKind, InstrumentId } from "@chaosland/ledger";
 import { normalizeOrigin, type OutboundNetworkGuard } from "../network-guard.js";
-import { auditKeyPermissions, type SecretRedactor, type SecretStore } from "../secrets.js";
+import { auditKeyPermissions, SecretRedactor, type SecretStore } from "../secrets.js";
 import type {
   Clock,
   ConnectorCapability,
   ConnectorCorporateAction,
   ConnectorPriceQuote,
   ConnectorProbeResult,
+  HistoricalPriceRequest,
+  HistoricalPricesFetchResult,
   PriceQuoteRequest,
   PricesFetchResult,
   ReadOnlyConnector,
@@ -57,6 +59,25 @@ type TwelveDataQuotesResponse = {
   readonly quotes?: readonly TwelveDataQuoteItem[];
 };
 
+type TwelveDataSeriesPoint = {
+  readonly datetime: string;
+  readonly close: string;
+  readonly adjusted?: boolean;
+};
+
+type TwelveDataSeriesBlock = {
+  readonly symbol: string;
+  readonly currency: string;
+  readonly adjusted?: boolean;
+  readonly values: readonly TwelveDataSeriesPoint[];
+};
+
+type TwelveDataTimeSeriesResponse = {
+  readonly status?: string;
+  readonly message?: string;
+  readonly series?: readonly TwelveDataSeriesBlock[];
+};
+
 type TwelveDataSplitItem = {
   readonly symbol?: string;
   readonly date: string;
@@ -90,13 +111,14 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
   const origin = normalizeOrigin(baseUrl);
   const clock = config.clock ?? defaultClock();
   const name = config.name ?? "Twelve Data";
+  const redactor = config.redactor ?? new SecretRedactor();
 
   async function requestTwelveData<T extends { readonly status?: string; readonly message?: string }>(
     pathname: string,
     params: Record<string, string>,
     signal?: AbortSignal,
   ) {
-    const apiKey = await requireSecret(config.secretStore, config.secretRefs.apiKeyRef, "Twelve Data API Key", config.redactor);
+    const apiKey = await requireSecret(config.secretStore, config.secretRefs.apiKeyRef, "Twelve Data API Key", redactor);
     if (!apiKey.ok) return { ok: false as const, error: apiKey.error };
 
     const url = new URL(pathname, baseUrl);
@@ -109,7 +131,7 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
       ...(signal ? { signal } : {}),
       connectorId: config.id,
       connectorKind: "twelvedata",
-      ...(config.redactor ? { redactor: config.redactor } : {}),
+      redactor,
     });
 
     if (!res.ok) {
@@ -120,7 +142,7 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
       const code = /apikey|unauthorized|invalid api/i.test(msg) ? "auth-expired" : "connector-error";
       return {
         ok: false as const,
-        error: redactAndSanitizeError(code, msg, config.redactor),
+        error: redactAndSanitizeError(code, msg, redactor),
       };
     }
     return { ok: true as const, data: res.data };
@@ -131,6 +153,7 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
     kind: "twelvedata",
     name,
     readOnly: true,
+    transportMode: "replay",
     allowedOrigins: [origin],
     capabilities: TWELVEDATA_CAPABILITIES,
 
@@ -151,7 +174,7 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
         };
       }
 
-      const permissionAudit = auditKeyPermissions("twelvedata", res.data.permissions ?? ["read"]);
+      const permissionAudit = auditKeyPermissions("twelvedata", res.data.permissions ?? []);
       return {
         ok: true,
         connectorId: config.id,
@@ -188,7 +211,7 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
       for (const item of res.data.quotes ?? []) {
         if (item.adjusted === true) {
           throw Object.assign(new Error("Twelve Data returned adjusted quote when adjust=none is required"), {
-            safeError: redactAndSanitizeError("parse-error", "Twelve Data 返回了复权价格，已拒绝入账", config.redactor),
+            safeError: redactAndSanitizeError("parse-error", "Twelve Data 返回了复权价格，已拒绝入账", redactor),
           });
         }
         bySymbol.set(item.symbol.toUpperCase(), item);
@@ -218,6 +241,86 @@ export function createTwelveDataConnector(config: TwelveDataConnectorConfig): Re
       }
 
       return { quotes, asOf, missingInstrumentIds };
+    },
+
+    async fetchHistoricalPrices(
+      requests: readonly HistoricalPriceRequest[],
+      signal?: AbortSignal,
+    ): Promise<HistoricalPricesFetchResult> {
+      const asOf = clock.now();
+      if (requests.length === 0) {
+        return { points: [], asOf };
+      }
+
+      const points: ConnectorPriceQuote[] = [];
+      const missingInstrumentIds: InstrumentId[] = [];
+
+      for (const req of requests) {
+        const apiSymbol = req.instrumentClass === "cash" ? `${req.symbol}/USD` : req.symbol;
+        // §8-O MANDATORY: Historical series MUST also enforce `adjust=none` (unadjusted raw prices).
+        const res = await requestTwelveData<TwelveDataTimeSeriesResponse>(
+          "/time_series",
+          {
+            symbol: apiSymbol,
+            interval: req.interval ?? "1day",
+            start_date: req.startDate,
+            end_date: req.endDate,
+            adjust: "none",
+          },
+          signal,
+        );
+
+        if (!res.ok) {
+          throw Object.assign(new Error(res.error.message), { safeError: res.error });
+        }
+
+        const block = (res.data.series ?? []).find(
+          (item) =>
+            item.symbol.toUpperCase() === apiSymbol.toUpperCase() || item.symbol.toUpperCase() === req.symbol.toUpperCase(),
+        );
+        if (!block || block.values.length === 0) {
+          missingInstrumentIds.push(req.instrumentId);
+          continue;
+        }
+        if (block.adjusted === true) {
+          throw Object.assign(new Error("Twelve Data returned adjusted historical series when adjust=none is required"), {
+            safeError: redactAndSanitizeError("parse-error", "Twelve Data 返回了复权历史价序列，已拒绝入账", redactor),
+          });
+        }
+
+        const currency = parseCurrencyStrict(
+          req.instrumentClass === "cash" ? "USD" : block.currency,
+          "twelvedata.time_series.currency",
+        );
+
+        let addedForReq = 0;
+        for (const bar of block.values) {
+          if (bar.adjusted === true) {
+            throw Object.assign(new Error("Twelve Data returned adjusted historical bar when adjust=none is required"), {
+              safeError: redactAndSanitizeError("parse-error", "Twelve Data 返回了复权历史价数据点，已拒绝入账", redactor),
+            });
+          }
+          const barAsOf = parseOptionalInstant(bar.datetime);
+          if (!barAsOf) continue;
+          points.push({
+            instrumentId: req.instrumentId,
+            symbol: req.symbol,
+            asOf: barAsOf,
+            price: {
+              amount: parseDecimalStrict(bar.close, "twelvedata.time_series.close"),
+              currency,
+            },
+            adjusted: false,
+          });
+          addedForReq += 1;
+        }
+
+        if (addedForReq === 0) {
+          missingInstrumentIds.push(req.instrumentId);
+        }
+      }
+
+      return { points, asOf, missingInstrumentIds };
     },
 
     async fetchCorporateActions(

@@ -443,7 +443,7 @@ describe("[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & pri
       });
 
       const res = await engine.runManualSync().completion;
-      expect(res.state).toBe("succeeded");
+      expect(res.state).toBe("partial");
 
       // OKX capture must be `partial` with `earn` missing
       const okxCap = res.captures.find((c) => c.status === "partial");
@@ -484,6 +484,254 @@ describe("[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & pri
       // Stale sourceAsOf forces valuationSource = "market" from Twelve Data quote
       expect(stAapl?.valuationSource).toBe("market");
       expect(stAapl?.valuation.kind).toBe("quoted");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("declares replay transportMode, uses Binance Funding POST, fetches unadjusted Twelve Data history, and covers 4 vendor edge fixtures (Important 7)", async () => {
+    const replay = await startReplayServer({
+      asOf: "2026-03-19T22:00:00.000Z",
+      signedPositions: true,
+      openDCrossMarketCollision: true,
+    });
+    serversToClose.push(replay);
+
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v5-important7.db"));
+
+    try {
+      const redactor = new SecretRedactor();
+      const secrets = new InMemorySecretStore({ redactor });
+      await seedSecrets(secrets);
+      const clock = makeStepClock("2026-03-19T23:00:00.000Z");
+      const guard = new OutboundNetworkGuard({
+        allowLoopback: true,
+        allowedOrigins: [replay.origin],
+        redactor,
+        clock,
+      });
+
+      const okx = createOkxConnector({
+        id: 1,
+        baseUrl: replay.origin,
+        secretStore: secrets,
+        secretRefs: { apiKeyRef: "okx:apiKey", secretKeyRef: "okx:secretKey", passphraseRef: "okx:passphrase" },
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+      const binance = createBinanceConnector({
+        id: 2,
+        baseUrl: replay.origin,
+        secretStore: secrets,
+        secretRefs: { apiKeyRef: "binance:apiKey", secretKeyRef: "binance:secretKey" },
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+      const snaptrade = createSnapTradeConnector({
+        id: 3,
+        baseUrl: replay.origin,
+        secretStore: secrets,
+        secretRefs: {
+          clientIdRef: "snaptrade:clientId",
+          consumerKeyRef: "snaptrade:consumerKey",
+          userSecretRef: "snaptrade:userSecret",
+        },
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+      const futu = createFutuOpenDConnector({
+        id: 4,
+        host: "127.0.0.1",
+        port: replay.port,
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+      const twelveData = createTwelveDataConnector({
+        id: 5,
+        baseUrl: replay.origin,
+        secretStore: secrets,
+        secretRefs: { apiKeyRef: "twelvedata:apiKey" },
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+
+      // 0) Explicit transportMode === "replay" on all 5 adapters
+      for (const c of [okx, binance, snaptrade, futu, twelveData]) {
+        expect(c.transportMode).toBe("replay");
+      }
+
+      // 1) Baseline healthy sync with signed positions (MSFT -2 shares, USD cash -350) + Binance Funding POST
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [
+          { connector: binance },
+          { connector: snaptrade },
+          { connector: futu, pricePriority: 1 },
+          { connector: twelveData, pricePriority: 2 },
+        ],
+        redactor,
+        clock,
+      });
+
+      const baselineRes = await engine.runManualSync().completion;
+      expect(baselineRes.state).toBe("succeeded");
+
+      // Confirm Binance Funding endpoint used official read-only query POST method
+      const fundingReq = replay.requests.find((r) => r.pathname === "/sapi/v1/asset/get-funding-asset");
+      expect(fundingReq).toBeDefined();
+      expect(fundingReq?.method).toBe("POST");
+
+      // Edge ③: Signed positions (short equity -2 MSFT + negative margin cash -350 USD) reconcile accurately
+      const signedView = holdingsAt(ledger.db, {
+        cutoff: "2026-03-20T00:00:00.000Z" as Instant,
+        knownAt: null,
+        mode: "now",
+        policy: {
+          staleRule: "market-calendar",
+          manualMaxAgeDays: 7,
+          captureMaxAgeHours: 24,
+          hidden: [],
+          display: USD,
+          dayTz: "Asia/Shanghai",
+          connectorCapabilityRank: { "4": 1, "5": 2 },
+        },
+      });
+      const stAcc = signedView.accounts.find((a) => a.label === "美股模拟券商账户");
+      const msftShort = signedView.positions.find((p) => p.accountId === stAcc?.accountId && p.symbol === "MSFT");
+      const usdMargin = signedView.positions.find((p) => p.accountId === stAcc?.accountId && p.symbol === "USD");
+      expect(msftShort?.qty).toBe("-2");
+      expect(usdMargin?.qty).toBe("-350");
+      // AAPL (10 * 200 = 2000) + MSFT (-2 * 420 = -840) + USD (-350) = 810 USD
+      const stPositions = signedView.positions.filter((p) => p.accountId === stAcc?.accountId);
+      let stTotalUsd = ZERO;
+      for (const pos of stPositions) {
+        expect(pos.valuation.kind === "quoted" || pos.valuation.kind === "reported").toBe(true);
+        if (pos.valuation.kind === "quoted" || pos.valuation.kind === "reported") {
+          stTotalUsd = subDecimal(stTotalUsd, subDecimal(ZERO, pos.valuation.localValue.amount));
+        }
+      }
+      expect(compareDecimal(stTotalUsd, "810" as Decimal)).toBe(0);
+
+      // Edge ① & ②: All-bucket failure on Binance (spot + funding + earn all fail) retains prior good snapshot (never zeroes out);
+      // SnapTrade sourceAsOf = null persists null and triggers `source-old` gap!
+      replay.setScenario({
+        asOf: "2026-03-20T22:00:00.000Z",
+        signedPositions: true,
+        snapTradeSourceAsOf: null,
+        openDCrossMarketCollision: true,
+        faults: {
+          binanceSpot: { status: 503, body: "spot down" },
+          binanceFunding: { status: 503, body: "funding down" },
+          binanceEarn: { status: 503, body: "earn down" },
+        },
+      });
+
+      const dualFailRes = await engine.runManualSync().completion;
+      expect(dualFailRes.state).toBe("partial");
+      const bnFailedCap = dualFailRes.captures.find((c) => c.status === "failed");
+      expect(bnFailedCap).toBeDefined();
+
+      const afterDualFailView = holdingsAt(ledger.db, {
+        cutoff: "2026-03-21T00:00:00.000Z" as Instant,
+        knownAt: null,
+        mode: "now",
+        policy: {
+          staleRule: "market-calendar",
+          manualMaxAgeDays: 7,
+          captureMaxAgeHours: 72,
+          hidden: [],
+          display: USD,
+          dayTz: "Asia/Shanghai",
+          connectorCapabilityRank: { "4": 1, "5": 2 },
+        },
+      });
+      // Binance still has its prior good BTC/SOL/USDT holdings (NOT zeroed out!)
+      const bnAcc = afterDualFailView.accounts.find((a) => a.label === "Binance 主账户");
+      const bnBtc = afterDualFailView.positions.find((p) => p.accountId === bnAcc?.accountId && p.symbol === "BTC");
+      expect(bnBtc).toBeDefined();
+      if (bnBtc) {
+        expect(compareDecimal(bnBtc.qty, ZERO)).toBeGreaterThan(0);
+      }
+
+      // SnapTrade sourceAsOf === null persisted and flagged as `source-old` gap
+      const stAccNull = afterDualFailView.accounts.find((a) => a.label === "美股模拟券商账户");
+      expect(stAccNull?.sourceAsOf).toBeNull();
+      expect(afterDualFailView.gaps.some((g) => g.kind === "source-old" && g.accountId === stAccNull?.accountId)).toBe(true);
+
+      // Edge ④: OpenD cross-market same-symbol ("6000" in HK vs CN) quotes & fundamentals stay strictly isolated
+      const hk6000 = ledger.repo.insertInstrument({
+        class: "equity",
+        symbol: "6000",
+        venue: "HKEX",
+        market: "HK",
+        currency: "HKD" as Currency,
+        name: "HK 6000 Corp",
+      });
+      const cn6000 = ledger.repo.insertInstrument({
+        class: "equity",
+        symbol: "6000",
+        venue: "SSE",
+        market: "CN",
+        currency: "CNY" as Currency,
+        name: "CN 6000 Corp",
+      });
+
+      const futuFetchPrices = futu.fetchPrices;
+      const futuFetchFundamentals = futu.fetchFundamentals;
+      const tdFetchHistoricalPrices = twelveData.fetchHistoricalPrices;
+      expect(futuFetchPrices).toBeDefined();
+      expect(futuFetchFundamentals).toBeDefined();
+      expect(tdFetchHistoricalPrices).toBeDefined();
+      if (!futuFetchPrices || !futuFetchFundamentals || !tdFetchHistoricalPrices) {
+        throw new Error("expected OpenD price/fundamentals and Twelve Data historical hooks");
+      }
+
+      const crossQuoteRes = await futuFetchPrices([
+        { instrumentId: hk6000.id, symbol: "6000", market: "HK", currency: "HKD" as Currency, instrumentClass: "equity" },
+        { instrumentId: cn6000.id, symbol: "6000", market: "CN", currency: "CNY" as Currency, instrumentClass: "equity" },
+      ]);
+      const hkQuote = crossQuoteRes.quotes.find((q) => q.instrumentId === hk6000.id);
+      const cnQuote = crossQuoteRes.quotes.find((q) => q.instrumentId === cn6000.id);
+      expect(hkQuote?.price).toEqual({ amount: "52.5", currency: "HKD" });
+      expect(cnQuote?.price).toEqual({ amount: "14.2", currency: "CNY" });
+
+      const crossFundRes = await futuFetchFundamentals([
+        { instrumentId: hk6000.id, symbol: "6000", market: "HK", currency: "HKD" as Currency, instrumentClass: "equity" },
+        { instrumentId: cn6000.id, symbol: "6000", market: "CN", currency: "CNY" as Currency, instrumentClass: "equity" },
+      ]);
+      const hkPe = crossFundRes.find((p) => p.instrumentId === hk6000.id && p.metric === "pe_ttm");
+      const cnPe = crossFundRes.find((p) => p.instrumentId === cn6000.id && p.metric === "pe_ttm");
+      expect(hkPe?.value).toBe("11.8");
+      expect(cnPe?.value).toBe("24.6");
+
+      // Twelve Data unadjusted historical prices (`fetchHistoricalPrices`) strictly enforces adjust=none
+      replay.clearRequests();
+      const histRes = await tdFetchHistoricalPrices([
+        {
+          instrumentId: hk6000.id,
+          symbol: "AAPL",
+          market: "US",
+          currency: "USD" as Currency,
+          instrumentClass: "equity",
+          interval: "1day",
+          startDate: "2026-03-16",
+          endDate: "2026-03-18",
+        },
+      ]);
+      expect(histRes.points).toHaveLength(2);
+      expect(histRes.points.every((p) => p.adjusted === false)).toBe(true);
+      expect(histRes.points.map((p) => p.price.amount)).toEqual(["198.5", "200"]);
+      const tsReq = replay.requests.find((r) => r.pathname === "/time_series");
+      expect(tsReq?.query.adjust).toBe("none");
+      expect(tsReq?.query.symbol).toBe("AAPL");
     } finally {
       ledger.close();
     }

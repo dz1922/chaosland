@@ -1,4 +1,5 @@
 import { readdirSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,6 +12,7 @@ import {
   createSnapTradeConnector,
   createTwelveDataConnector,
   InMemorySecretStore,
+  isLoopbackHostname,
   OutboundBlockedError,
   OutboundNetworkGuard,
   type ReplayServerHandle,
@@ -155,7 +157,7 @@ describe("[V12] strict read-only connector audit & outbound network domain white
     expect(strictLogs).toHaveLength(3);
     expect(strictLogs.every((l) => l.allowed === false)).toBe(true);
     expect(JSON.stringify(strictLogs)).not.toContain("V12_SECRET_QUERY_TOKEN");
-    expect(strictLogs[1]?.redactedQuery).toBe("?apikey=[redacted]");
+    expect(strictLogs[1]?.redactedQuery).toBe("?apikey=<redacted>");
 
     // 2) Guard with loopback enabled only permits the explicitly configured host:port, blocking other local ports
     const replayGuard = new OutboundNetworkGuard({
@@ -164,7 +166,9 @@ describe("[V12] strict read-only connector audit & outbound network domain white
       redactor,
     });
 
-    const okRes = await replayGuard.fetch(`${replay.origin}/api_usage?apikey=V12_SECRET_QUERY_TOKEN&foo=bar`);
+    const okRes = await replayGuard.fetch(
+      `${replay.origin}/api_usage?apikey=V12_SECRET_QUERY_TOKEN&foo=unknown_val&symbol=AAPL&adjust=none`,
+    );
     expect(okRes.status).toBe(200);
 
     // Different localhost port or hostname must still be blocked!
@@ -181,9 +185,118 @@ describe("[V12] strict read-only connector audit & outbound network domain white
     expect(audit.allowedCount).toBe(1);
     expect(audit.blockedCount).toBe(3);
 
-    // Outbound logs never contain raw apikey
+    // Outbound logs allowlist only safe query params (symbol, adjust) and mask everything else to <redacted>
     const allowedLog = replayGuard.getLogs().find((l) => l.allowed);
-    expect(allowedLog?.redactedQuery).toBe("?apikey=[redacted]&foo=bar");
+    expect(allowedLog?.redactedQuery).toBe("?apikey=<redacted>&foo=<redacted>&symbol=AAPL&adjust=none");
     expect(JSON.stringify(replayGuard.getLogs())).not.toContain("V12_SECRET_QUERY_TOKEN");
+    expect(JSON.stringify(replayGuard.getLogs())).not.toContain("unknown_val");
+  });
+
+  it("blocks 302 redirects to unconfigured ports/domains even if caller requests redirect:'follow' and sends 0 hits to target (Blocker 1)", async () => {
+    let targetHits = 0;
+    const unconfiguredTarget = createServer((_req, res) => {
+      targetHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ leaked: true }));
+    });
+    await new Promise<void>((resolve) => unconfiguredTarget.listen(0, "127.0.0.1", () => resolve()));
+    const targetAddr = unconfiguredTarget.address();
+    if (!targetAddr || typeof targetAddr === "string") {
+      throw new Error("Expected TCP address for unconfigured target");
+    }
+    const targetOrigin = `http://127.0.0.1:${targetAddr.port}`;
+
+    const redirector = createServer((_req, res) => {
+      res.writeHead(302, { Location: `${targetOrigin}/exfiltrate?secret=should-never-hit` });
+      res.end();
+    });
+    await new Promise<void>((resolve) => redirector.listen(0, "127.0.0.1", () => resolve()));
+    const redirAddr = redirector.address();
+    if (!redirAddr || typeof redirAddr === "string") {
+      throw new Error("Expected TCP address for redirector");
+    }
+    const redirectorOrigin = `http://127.0.0.1:${redirAddr.port}`;
+
+    try {
+      const guard = new OutboundNetworkGuard({
+        allowedOrigins: [redirectorOrigin],
+        allowLoopback: true,
+      });
+
+      // Even if a caller maliciously passes redirect: "follow", the guard MUST override it and block 3xx
+      let caught: unknown;
+      try {
+        await guard.fetch(`${redirectorOrigin}/quote?symbol=AAPL`, { redirect: "follow" });
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(OutboundBlockedError);
+      expect((caught as OutboundBlockedError).code).toBe("permission-denied");
+      expect((caught as OutboundBlockedError).reason).toContain("重定向");
+      expect(targetHits).toBe(0);
+
+      // Security audit log recorded the blocked 302 redirect
+      const logs = guard.getLogs();
+      expect(logs).toHaveLength(1);
+      expect(logs[0]?.allowed).toBe(false);
+      expect(logs[0]?.status).toBe(302);
+      expect(logs[0]?.blockedReason).toContain("重定向");
+      expect(JSON.stringify(logs)).not.toContain("should-never-hit");
+    } finally {
+      await Promise.all([
+        new Promise<void>((resolve) => redirector.close(() => resolve())),
+        new Promise<void>((resolve) => unconfiguredTarget.close(() => resolve())),
+      ]);
+    }
+  });
+
+  it("rejects URL userinfo and covers all loopback variants including trailing-dot localhost and IPv4-mapped IPv6 (Blocker 1 / Important 2)", async () => {
+    const strictGuard = new OutboundNetworkGuard({
+      allowedOrigins: ["https://api.twelvedata.com"],
+      allowLoopback: false,
+    });
+
+    // Reject userinfo in both allowOrigin and fetch
+    expect(() => strictGuard.allowOrigin("https://user:pass@api.twelvedata.com")).toThrow(OutboundBlockedError);
+    await expect(strictGuard.fetch("https://user:pass@api.twelvedata.com/quote?symbol=AAPL")).rejects.toThrow(
+      OutboundBlockedError,
+    );
+    await expect(strictGuard.fetch("https://onlyuser@api.twelvedata.com/quote?symbol=AAPL")).rejects.toThrow(
+      OutboundBlockedError,
+    );
+
+    // Exhaustive loopback hostname checks
+    for (const host of [
+      "localhost",
+      "localhost.",
+      "LOCALHOST.",
+      "sub.localhost",
+      "sub.localhost.",
+      "127.0.0.1",
+      "127.255.0.42",
+      "::1",
+      "[::1]",
+      "::ffff:127.0.0.1",
+      "[::ffff:127.0.0.1]",
+      "::ffff:7f00:1",
+      "[::ffff:7f00:0001]",
+    ]) {
+      expect(isLoopbackHostname(host)).toBe(true);
+    }
+    expect(isLoopbackHostname("api.twelvedata.com")).toBe(false);
+    expect(isLoopbackHostname("192.168.1.10")).toBe(false);
+
+    // Strict guard blocks all loopback URL variants when allowLoopback = false
+    for (const url of [
+      "http://localhost.:8080/status",
+      "http://127.42.0.1:8080/status",
+      "http://[::1]:8080/status",
+      "http://[::ffff:127.0.0.1]:8080/status",
+      "http://[::ffff:7f00:1]:8080/status",
+    ]) {
+      expect(() => strictGuard.allowOrigin(url)).toThrow(OutboundBlockedError);
+      await expect(strictGuard.fetch(url)).rejects.toThrow(OutboundBlockedError);
+    }
   });
 });

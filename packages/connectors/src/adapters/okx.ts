@@ -1,7 +1,7 @@
 import type { Currency, Instant } from "@chaosland/kernel";
 import type { PartialMissingEntry } from "@chaosland/ledger";
 import { normalizeOrigin, type OutboundNetworkGuard } from "../network-guard.js";
-import { auditKeyPermissions, type SecretRedactor, type SecretStore } from "../secrets.js";
+import { auditKeyPermissions, SecretRedactor, type SecretStore } from "../secrets.js";
 import type {
   Clock,
   ConnectorAccountHoldings,
@@ -16,7 +16,7 @@ import {
   describeConnectorError,
   guardedGetJson,
   hmacSha256Base64,
-  isPositiveDecimal,
+  isNonZeroDecimal,
   parseCurrencyStrict,
   parseDecimalStrict,
   parseOptionalInstant,
@@ -101,22 +101,18 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
   const origin = normalizeOrigin(baseUrl);
   const clock = config.clock ?? defaultClock();
   const name = config.name ?? "OKX";
+  const redactor = config.redactor ?? new SecretRedactor();
 
   async function loadHeaders(pathWithQuery: string, timestamp: Instant) {
-    const apiKey = await requireSecret(config.secretStore, config.secretRefs.apiKeyRef, "OKX API Key", config.redactor);
+    const apiKey = await requireSecret(config.secretStore, config.secretRefs.apiKeyRef, "OKX API Key", redactor);
     if (!apiKey.ok) return apiKey;
-    const secretKey = await requireSecret(config.secretStore, config.secretRefs.secretKeyRef, "OKX Secret Key", config.redactor);
+    const secretKey = await requireSecret(config.secretStore, config.secretRefs.secretKeyRef, "OKX Secret Key", redactor);
     if (!secretKey.ok) return secretKey;
-    const passphrase = await requireSecret(
-      config.secretStore,
-      config.secretRefs.passphraseRef,
-      "OKX Passphrase",
-      config.redactor,
-    );
+    const passphrase = await requireSecret(config.secretStore, config.secretRefs.passphraseRef, "OKX Passphrase", redactor);
     if (!passphrase.ok) return passphrase;
 
     const signPayload = `${timestamp}GET${pathWithQuery}`;
-    const signature = hmacSha256Base64(secretKey.value, signPayload);
+    const signature = hmacSha256Base64(secretKey.value, signPayload, redactor);
     return {
       ok: true as const,
       headers: {
@@ -140,7 +136,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
       ...(signal ? { signal } : {}),
       connectorId: config.id,
       connectorKind: "okx",
-      ...(config.redactor ? { redactor: config.redactor } : {}),
+      redactor,
     });
     if (!res.ok) {
       return { ok: false as const, error: res.error };
@@ -150,7 +146,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
         res.data.code === "50111" || res.data.code === "50113" || res.data.code === "50119" ? "auth-expired" : "connector-error";
       return {
         ok: false as const,
-        error: redactAndSanitizeError(errCode, res.data.msg ?? `OKX error code ${res.data.code}`, config.redactor),
+        error: redactAndSanitizeError(errCode, res.data.msg ?? `OKX error code ${res.data.code}`, redactor),
       };
     }
     return { ok: true as const, data: res.data.data ?? [] };
@@ -161,6 +157,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
     kind: "okx",
     name,
     readOnly: true,
+    transportMode: "replay",
     allowedOrigins: [origin],
     capabilities: OKX_CAPABILITIES,
 
@@ -182,10 +179,13 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
       }
 
       const row = res.data[0];
-      const rawPerms = (row?.perm ?? "read_only")
-        .split(",")
-        .map((p) => p.trim())
-        .filter((p) => p.length > 0);
+      const rawPerms =
+        typeof row?.perm === "string"
+          ? row.perm
+              .split(",")
+              .map((p) => p.trim())
+              .filter((p) => p.length > 0)
+          : [];
       const permissionAudit = auditKeyPermissions("okx", rawPerms);
 
       return {
@@ -224,7 +224,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
           updateSourceAsOf(parseOptionalInstant(row.uTime));
           for (const detail of row.details ?? []) {
             const qty = parseDecimalStrict(detail.eq, "okx.trading.eq");
-            if (!isPositiveDecimal(qty)) continue;
+            if (!isNonZeroDecimal(qty)) continue;
             updateSourceAsOf(parseOptionalInstant(detail.uTime));
             const symbol = detail.ccy.trim().toUpperCase();
             const meta = parseOkxCurrencyClass(symbol);
@@ -251,7 +251,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
         succeededBuckets += 1;
         for (const row of fundingRes.data) {
           const qty = parseDecimalStrict(row.bal, "okx.funding.bal");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           updateSourceAsOf(parseOptionalInstant(row.uTime));
           const symbol = row.ccy.trim().toUpperCase();
           const meta = parseOkxCurrencyClass(symbol);
@@ -277,7 +277,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
         succeededBuckets += 1;
         for (const row of earnRes.data) {
           const qty = parseDecimalStrict(row.amt, "okx.earn.amt");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           updateSourceAsOf(parseOptionalInstant(row.uTime));
           const symbol = row.ccy.trim().toUpperCase();
           const meta = parseOkxCurrencyClass(symbol);
@@ -303,8 +303,7 @@ export function createOkxConnector(config: OkxConnectorConfig): ReadOnlyConnecto
 
       let account: ConnectorAccountHoldings;
       if (succeededBuckets === 0) {
-        const primaryError =
-          missing[0]?.error ?? redactAndSanitizeError("connector-error", "OKX 全部子账户拉取失败", config.redactor);
+        const primaryError = missing[0]?.error ?? redactAndSanitizeError("connector-error", "OKX 全部子账户拉取失败", redactor);
         account = {
           externalKey,
           label,

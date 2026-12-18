@@ -1,6 +1,6 @@
 import type { InstrumentClass, InstrumentId, Market } from "@chaosland/ledger";
 import { normalizeOrigin, type OutboundNetworkGuard } from "../network-guard.js";
-import { auditKeyPermissions, type SecretRedactor, type SecretStore } from "../secrets.js";
+import { auditKeyPermissions, SecretRedactor, type SecretStore } from "../secrets.js";
 import type {
   Clock,
   ConnectorAccountHoldings,
@@ -18,7 +18,7 @@ import {
   defaultClock,
   describeConnectorError,
   guardedGetJson,
-  isPositiveDecimal,
+  isNonZeroDecimal,
   parseCurrencyStrict,
   parseDecimalStrict,
   parseOptionalInstant,
@@ -92,6 +92,7 @@ type OpenDQuotesResponse = {
 
 type OpenDFundamentalPayload = {
   readonly symbol: string;
+  readonly market?: Market;
   readonly metric: string;
   readonly period: string;
   readonly periodEnd: string;
@@ -106,6 +107,10 @@ type OpenDFundamentalsResponse = {
 
 const OPEND_CAPABILITIES: readonly ConnectorCapability[] = ["holdings", "prices", "fundamentals"];
 
+function marketSymbolKey(market: Market, symbol: string): string {
+  return `${market}:${symbol.trim().toUpperCase()}`;
+}
+
 export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): ReadOnlyConnector {
   const host = config.host ?? "127.0.0.1";
   const protocol = config.protocol ?? "http";
@@ -113,13 +118,14 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
   const origin = normalizeOrigin(baseUrl);
   const clock = config.clock ?? defaultClock();
   const name = config.name ?? "富途 / moomoo OpenD";
+  const redactor = config.redactor ?? new SecretRedactor();
 
   async function requestOpenD<T>(pathWithQuery: string, signal?: AbortSignal) {
     const headers: Record<string, string> = {};
     if (config.secretStore && config.tokenRef) {
       const token = await config.secretStore.get(config.tokenRef);
       if (token) {
-        config.redactor?.register(token);
+        redactor.register(token);
         headers["X-OpenD-Token"] = token;
       }
     }
@@ -130,7 +136,7 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
       ...(signal ? { signal } : {}),
       connectorId: config.id,
       connectorKind: "futu-opend",
-      ...(config.redactor ? { redactor: config.redactor } : {}),
+      redactor,
     });
 
     if (!res.ok) {
@@ -144,6 +150,7 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
     kind: "futu-opend",
     name,
     readOnly: true,
+    transportMode: "replay",
     allowedOrigins: [origin],
     capabilities: OPEND_CAPABILITIES,
 
@@ -164,7 +171,7 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
         };
       }
 
-      const permissionAudit = auditKeyPermissions("futu-opend", res.data.permissions ?? ["read"]);
+      const permissionAudit = auditKeyPermissions("futu-opend", res.data.permissions ?? []);
       return {
         ok: res.data.connected !== false,
         connectorId: config.id,
@@ -187,7 +194,7 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
         const lines: ConnectorPositionLine[] = [];
         for (const pos of acc.positions) {
           const qty = parseDecimalStrict(pos.qty, "opend.position.qty");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           const currency = parseCurrencyStrict(pos.currency, "opend.position.currency");
           const symbol = pos.symbol.trim().toUpperCase();
           const instrumentClass: InstrumentClass = pos.class ?? "equity";
@@ -210,7 +217,7 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
 
         for (const cash of acc.cash ?? []) {
           const qty = parseDecimalStrict(cash.amount, "opend.cash.amount");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           const currency = parseCurrencyStrict(cash.currency, "opend.cash.currency");
           lines.push({
             rawKey: `opend:CASH:${currency}`,
@@ -248,8 +255,10 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
       }
 
       const symbols = requests.map((req) => req.symbol).join(",");
+      const markets = requests.map((req) => req.market).join(",");
       const url = new URL("/opend/v1/quotes", baseUrl);
       url.searchParams.set("symbols", symbols);
+      url.searchParams.set("markets", markets);
       url.searchParams.set("adjust", "none");
 
       const res = await requestOpenD<OpenDQuotesResponse>(`${url.pathname}${url.search}`, signal);
@@ -257,21 +266,36 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
         throw Object.assign(new Error(res.error.message), { safeError: res.error });
       }
 
-      const quoteBySymbol = new Map<string, OpenDQuotePayload>();
+      const quoteByMarketSymbol = new Map<string, OpenDQuotePayload>();
+      const unscopedQuoteBySymbol = new Map<string, OpenDQuotePayload>();
+      const requestCountBySymbol = new Map<string, number>();
+      for (const req of requests) {
+        const sym = req.symbol.trim().toUpperCase();
+        requestCountBySymbol.set(sym, (requestCountBySymbol.get(sym) ?? 0) + 1);
+      }
+
       for (const q of res.data.quotes) {
         if (q.adjusted === true) {
           throw Object.assign(new Error("OpenD returned adjusted quote when unadjusted price is required"), {
-            safeError: redactAndSanitizeError("parse-error", "OpenD 返回了复权价格，已拒绝入账", config.redactor),
+            safeError: redactAndSanitizeError("parse-error", "OpenD 返回了复权价格，已拒绝入账", redactor),
           });
         }
-        quoteBySymbol.set(q.symbol.toUpperCase(), q);
+        const sym = q.symbol.trim().toUpperCase();
+        if (q.market) {
+          quoteByMarketSymbol.set(marketSymbolKey(q.market, sym), q);
+        } else if (!unscopedQuoteBySymbol.has(sym)) {
+          unscopedQuoteBySymbol.set(sym, q);
+        }
       }
 
       const quotes: ConnectorPriceQuote[] = [];
       const missingInstrumentIds: InstrumentId[] = [];
 
       for (const req of requests) {
-        const hit = quoteBySymbol.get(req.symbol.toUpperCase());
+        const sym = req.symbol.trim().toUpperCase();
+        const exactHit = quoteByMarketSymbol.get(marketSymbolKey(req.market, sym));
+        // Only fall back to unscoped symbol match when that symbol is unambiguous across markets.
+        const hit = exactHit ?? ((requestCountBySymbol.get(sym) ?? 0) === 1 ? unscopedQuoteBySymbol.get(sym) : undefined);
         if (!hit) {
           missingInstrumentIds.push(req.instrumentId);
           continue;
@@ -298,19 +322,39 @@ export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): Read
     ): Promise<readonly ConnectorFundamentalPoint[]> {
       if (requests.length === 0) return [];
       const symbols = requests.map((req) => req.symbol).join(",");
+      const markets = requests.map((req) => req.market).join(",");
       const url = new URL("/opend/v1/fundamentals", baseUrl);
       url.searchParams.set("symbols", symbols);
+      url.searchParams.set("markets", markets);
 
       const res = await requestOpenD<OpenDFundamentalsResponse>(`${url.pathname}${url.search}`, signal);
       if (!res.ok) {
         throw Object.assign(new Error(res.error.message), { safeError: res.error });
       }
 
-      const reqBySymbol = new Map(requests.map((r) => [r.symbol.toUpperCase(), r]));
+      const reqByMarketSymbol = new Map<string, PriceQuoteRequest>();
+      const reqsBySymbol = new Map<string, PriceQuoteRequest[]>();
+      for (const req of requests) {
+        const sym = req.symbol.trim().toUpperCase();
+        reqByMarketSymbol.set(marketSymbolKey(req.market, sym), req);
+        const list = reqsBySymbol.get(sym) ?? [];
+        list.push(req);
+        reqsBySymbol.set(sym, list);
+      }
+
       const out: ConnectorFundamentalPoint[] = [];
 
       for (const item of res.data.fundamentals) {
-        const req = reqBySymbol.get(item.symbol.toUpperCase());
+        const sym = item.symbol.trim().toUpperCase();
+        let req: PriceQuoteRequest | undefined;
+        if (item.market) {
+          req = reqByMarketSymbol.get(marketSymbolKey(item.market, sym));
+        } else {
+          const candidates = reqsBySymbol.get(sym) ?? [];
+          if (candidates.length === 1) {
+            req = candidates[0];
+          }
+        }
         if (!req) continue;
         const periodEnd = parseOptionalInstant(item.periodEnd);
         const asOf = parseOptionalInstant(item.asOf);

@@ -3,16 +3,21 @@ import type { CorporateActionKind, InstrumentClass, InstrumentId, Market, Partia
 
 export type ConnectorKind = "okx" | "binance" | "snaptrade" | "futu-opend" | "twelvedata";
 
+export type ConnectorTransportMode = "replay";
+
 export type ConnectorCapability = "holdings" | "prices" | "corporate-actions" | "fundamentals";
+
+export type PermissionAuditStatus = "verified_readonly" | "unverified" | "dangerous";
 
 export type PermissionAuditWarning = {
   readonly level: "warning";
-  readonly code: "DANGEROUS_KEY_PERMISSIONS";
+  readonly code: "DANGEROUS_KEY_PERMISSIONS" | "UNVERIFIED_KEY_PERMISSIONS";
   readonly dangerousPermissions: readonly string[];
   readonly message: string;
 };
 
 export type PermissionAuditResult = {
+  readonly status: PermissionAuditStatus;
   readonly safe: boolean;
   readonly grantedPermissions: readonly string[];
   readonly dangerousPermissions: readonly string[];
@@ -87,6 +92,18 @@ export type PricesFetchResult = {
   readonly missingInstrumentIds?: readonly InstrumentId[];
 };
 
+export type HistoricalPriceRequest = PriceQuoteRequest & {
+  readonly startDate: string;
+  readonly endDate: string;
+  readonly interval?: "1day" | "1week";
+};
+
+export type HistoricalPricesFetchResult = {
+  readonly points: readonly ConnectorPriceQuote[];
+  readonly asOf: Instant;
+  readonly missingInstrumentIds?: readonly InstrumentId[];
+};
+
 export type ConnectorCorporateAction = {
   readonly instrumentId: InstrumentId;
   readonly symbol: string;
@@ -117,11 +134,13 @@ export interface ReadOnlyConnector {
   readonly kind: ConnectorKind;
   readonly name: string;
   readonly readOnly: true;
+  readonly transportMode: ConnectorTransportMode;
   readonly allowedOrigins: readonly string[];
   readonly capabilities: readonly ConnectorCapability[];
   probe(signal?: AbortSignal): Promise<ConnectorProbeResult>;
   fetchHoldings?(signal?: AbortSignal): Promise<HoldingsFetchResult>;
   fetchPrices?(requests: readonly PriceQuoteRequest[], signal?: AbortSignal): Promise<PricesFetchResult>;
+  fetchHistoricalPrices?(requests: readonly HistoricalPriceRequest[], signal?: AbortSignal): Promise<HistoricalPricesFetchResult>;
   fetchCorporateActions?(
     requests: readonly PriceQuoteRequest[],
     signal?: AbortSignal,

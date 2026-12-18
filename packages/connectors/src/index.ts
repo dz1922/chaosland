@@ -6,6 +6,7 @@ export { createSnapTradeConnector, type SnapTradeConnectorConfig } from "./adapt
 export { createTwelveDataConnector, type TwelveDataConnectorConfig } from "./adapters/twelvedata.js";
 export {
   type FetchLike,
+  isLoopbackHostname,
   normalizeOrigin,
   type OutboundAuditReport,
   OutboundBlockedError,
@@ -41,15 +42,20 @@ export {
   type MacKeychainSecretStoreOptions,
   SecretRedactor,
   type SecretStore,
+  SecretStoreError,
+  type SecretStoreErrorCode,
   type SecurityCliExecResult,
   type SecurityCliRunner,
 } from "./secrets.js";
 export {
+  type DstTransitionKind,
   describeMarketsAtSnapshotTime,
   localWallTimeToInstant,
   type MarketSnapshotLabel,
   type RecommendSnapshotTimeOptions,
+  type ResolvedLocalWallTime,
   recommendSnapshotTime,
+  resolveLocalWallTime,
   type SnapshotTimeRecommendation,
 } from "./snapshot-time.js";
 export {
@@ -61,6 +67,7 @@ export {
   type SyncProgressEvent,
   type SyncRunHandle,
   type SyncRunResult,
+  type SyncRunState,
   type SyncSourceRegistration,
   type SyncSourceStatus,
 } from "./sync-engine.js";
@@ -74,8 +81,12 @@ export type {
   ConnectorPositionLine,
   ConnectorPriceQuote,
   ConnectorProbeResult,
+  ConnectorTransportMode,
+  HistoricalPriceRequest,
+  HistoricalPricesFetchResult,
   HoldingsFetchResult,
   PermissionAuditResult,
+  PermissionAuditStatus,
   PermissionAuditWarning,
   PriceQuoteRequest,
   PricesFetchResult,

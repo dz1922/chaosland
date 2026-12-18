@@ -8,9 +8,21 @@ import {
   getTradingSessionBounds,
   instantToLocalDate,
   isExchangeMarket,
+  isMarketTradingDay,
   type Market,
   parseCalendarDate,
 } from "@chaosland/ledger";
+
+export type DstTransitionKind = "normal" | "spring-forward-adjusted" | "fall-back-first";
+
+export type ResolvedLocalWallTime = {
+  readonly instant: Instant;
+  readonly requestedDate: string;
+  readonly requestedTime: string;
+  readonly effectiveTime: string;
+  readonly timeZone: string;
+  readonly dstTransition: DstTransitionKind;
+};
 
 export type MarketSnapshotLabel = {
   readonly market: Market;
@@ -95,7 +107,28 @@ function getLocalParts(
   return { year, month, day, hour, minute, second };
 }
 
-export function localWallTimeToInstant(date: string, time: string, timeZone: string): Instant {
+function localPartsToUtcMs(p: {
+  readonly year: number;
+  readonly month: number;
+  readonly day: number;
+  readonly hour: number;
+  readonly minute: number;
+  readonly second: number;
+}): number {
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second, 0);
+}
+
+function getTimeZoneOffsetMs(utcMs: number, timeZone: string): number {
+  return localPartsToUtcMs(getLocalParts(utcMs, timeZone)) - utcMs;
+}
+
+/**
+ * Resolves a local wall-clock `(date, time, timeZone)` to an exact UTC Instant with explicit DST handling (§8-J):
+ * - Normal wall time: `dstTransition = "normal"`.
+ * - Fall-back ambiguous wall time (appears twice): selects the FIRST occurrence (`dstTransition = "fall-back-first"`).
+ * - Spring-forward nonexistent wall time (skipped): advances to the next valid local minute (`dstTransition = "spring-forward-adjusted"`).
+ */
+export function resolveLocalWallTime(date: string, time: string, timeZone: string): ResolvedLocalWallTime {
   assertValidTimeZone(timeZone, "timeZone");
   const { year, month, day } = parseCalendarDate(date, "date");
   const match = HHMM_PATTERN.exec(time);
@@ -106,15 +139,93 @@ export function localWallTimeToInstant(date: string, time: string, timeZone: str
   const minute = Number(match[2]);
 
   const targetAsUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
-  let candidate = targetAsUtc;
-  for (let i = 0; i < 3; i += 1) {
-    const actual = getLocalParts(candidate, timeZone);
-    const actualAsUtc = Date.UTC(actual.year, actual.month - 1, actual.day, actual.hour, actual.minute, actual.second, 0);
-    const diff = targetAsUtc - actualAsUtc;
-    if (diff === 0) break;
-    candidate += diff;
+
+  // Sample offsets around the target to capture any DST transition in the surrounding 36-hour window.
+  const offsets = new Set<number>([
+    getTimeZoneOffsetMs(targetAsUtc - 18 * 3_600_000, timeZone),
+    getTimeZoneOffsetMs(targetAsUtc - 2 * 3_600_000, timeZone),
+    getTimeZoneOffsetMs(targetAsUtc + 2 * 3_600_000, timeZone),
+    getTimeZoneOffsetMs(targetAsUtc + 18 * 3_600_000, timeZone),
+  ]);
+
+  const exactMatches = new Set<number>();
+  for (const offset of offsets) {
+    const candidateUtc = targetAsUtc - offset;
+    const actual = getLocalParts(candidateUtc, timeZone);
+    if (
+      actual.year === year &&
+      actual.month === month &&
+      actual.day === day &&
+      actual.hour === hour &&
+      actual.minute === minute
+    ) {
+      exactMatches.add(candidateUtc);
+    }
   }
-  return instantFromDate(new Date(candidate));
+
+  const sortedMatches = [...exactMatches].sort((a, b) => a - b);
+
+  if (sortedMatches.length >= 2) {
+    const firstUtc = sortedMatches[0] as number;
+    return {
+      instant: instantFromDate(new Date(firstUtc)),
+      requestedDate: date,
+      requestedTime: time,
+      effectiveTime: time,
+      timeZone,
+      dstTransition: "fall-back-first",
+    };
+  }
+
+  if (sortedMatches.length === 1) {
+    const matchedUtc = sortedMatches[0] as number;
+    return {
+      instant: instantFromDate(new Date(matchedUtc)),
+      requestedDate: date,
+      requestedTime: time,
+      effectiveTime: time,
+      timeZone,
+      dstTransition: "normal",
+    };
+  }
+
+  // Spring-forward skipped wall-clock time: find the earliest valid UTC minute whose local wall-clock >= target.
+  const minOffset = Math.min(...offsets);
+  const maxOffset = Math.max(...offsets);
+  // Start just before the gap (using the larger post-jump offset) and advance minute by minute.
+  let scanUtc = Math.floor((targetAsUtc - maxOffset) / 60_000) * 60_000 - 60_000;
+  const maxScanUtc = targetAsUtc - minOffset + 4 * 3_600_000;
+  while (scanUtc <= maxScanUtc) {
+    const actual = getLocalParts(scanUtc, timeZone);
+    const actualAsUtc = localPartsToUtcMs(actual);
+    if (actualAsUtc >= targetAsUtc) {
+      return {
+        instant: instantFromDate(new Date(scanUtc)),
+        requestedDate: date,
+        requestedTime: time,
+        effectiveTime: formatMinuteOfDay(actual.hour * 60 + actual.minute),
+        timeZone,
+        dstTransition: "spring-forward-adjusted",
+      };
+    }
+    scanUtc += 60_000;
+  }
+
+  // Defensive fallback (unreachable for real IANA timezones).
+  const fallbackUtc = targetAsUtc - minOffset;
+  const actual = getLocalParts(fallbackUtc, timeZone);
+  return {
+    instant: instantFromDate(new Date(fallbackUtc)),
+    requestedDate: date,
+    requestedTime: time,
+    effectiveTime: formatMinuteOfDay(actual.hour * 60 + actual.minute),
+    timeZone,
+    dstTransition: "spring-forward-adjusted",
+  };
+}
+
+export function localWallTimeToInstant(date: string, time: string, timeZone: string): Instant {
+  return resolveLocalWallTime(date, time, timeZone).instant;
 }
 
 function formatMinuteOfDay(minuteOfDay: number): string {
@@ -144,10 +255,47 @@ function getCloseMinuteInUserTz(market: ExchangeMarket, refDate: string, userTim
 }
 
 /**
+ * Determines whether an exchange market is currently inside its trading day BEFORE final daily close
+ * (i.e. actively trading OR in midday lunch break — never mistaking lunch break for daily final close, §8-J).
+ */
+function inspectMarketDayProgress(
+  market: ExchangeMarket,
+  snapshotInstant: Instant,
+): {
+  readonly beforeFinalClose: boolean;
+  readonly isMiddayBreak: boolean;
+  readonly marketLocalHHMM: string;
+} {
+  const marketTz = getMarketTimeZone(market);
+  const instantMs = Date.parse(snapshotInstant);
+  const marketLocal = getLocalParts(instantMs, marketTz);
+  const marketLocalHHMM = formatMinuteOfDay(marketLocal.hour * 60 + marketLocal.minute);
+  const marketLocalDate = instantToLocalDate(snapshotInstant, marketTz);
+
+  const sessionStatus = getMarketSessionStatus(market, snapshotInstant);
+  if (sessionStatus === "open") {
+    return { beforeFinalClose: true, isMiddayBreak: false, marketLocalHHMM };
+  }
+
+  if (isMarketTradingDay(market, marketLocalDate)) {
+    const bounds = getTradingSessionBounds(market, marketLocalDate);
+    const openMs = Date.parse(bounds.openAt);
+    const closeMs = Date.parse(bounds.closeAt);
+    if (instantMs >= openMs && instantMs < closeMs) {
+      // Between daily open and final daily close while sessionStatus !== "open" => midday lunch break (HK/CN).
+      return { beforeFinalClose: true, isMiddayBreak: true, marketLocalHHMM };
+    }
+  }
+
+  return { beforeFinalClose: false, isMiddayBreak: false, marketLocalHHMM };
+}
+
+/**
  * Generates calendar-driven Chinese status labels for each market at a given local snapshot time (§8-J).
  * Examples:
  * - "美股：D-1 收盘"
  * - "港股：截至 14:00 盘中"
+ * - "港股：截至 12:00 午休（盘中）"
  * - "A 股：收盘"
  * - "加密货币：24 小时连续"
  */
@@ -172,15 +320,14 @@ export function describeMarketsAtSnapshotTime(
       };
     }
 
-    const sessionStatus = getMarketSessionStatus(market, snapshotInstant);
-    if (sessionStatus === "open") {
-      const marketTz = getMarketTimeZone(market);
-      const marketLocal = getLocalParts(Date.parse(snapshotInstant), marketTz);
-      const hhmm = formatMinuteOfDay(marketLocal.hour * 60 + marketLocal.minute);
+    const progress = inspectMarketDayProgress(market, snapshotInstant);
+    if (progress.beforeFinalClose) {
       return {
         market,
         status: "intraday",
-        label: `${displayName}：截至 ${hhmm} 盘中`,
+        label: progress.isMiddayBreak
+          ? `${displayName}：截至 ${progress.marketLocalHHMM} 午休（盘中）`
+          : `${displayName}：截至 ${progress.marketLocalHHMM} 盘中`,
       };
     }
 
@@ -204,9 +351,10 @@ function buildDefaultCandidates(): readonly string[] {
 
 /**
  * Computes the recommended default daily snapshot time from held markets and user timezone (§8-J).
- * - Uses the packaged trading calendar (`getMarketSessionStatus`, `getTradingSessionBounds`), never hardcoded per-city maps.
- * - For `Asia/Shanghai` with `["US", "HK", "CN"]`, recommends `"07:00"` (all markets closed year-round across EST/EDT).
- * - When no all-markets-closed window exists among candidates, picks a post-US-close time and emits per-market closed/intraday labels.
+ * - Uses the packaged trading calendar (`getTradingSessionBounds` final close, never mistaking midday break for daily close).
+ * - For `Asia/Shanghai` with `["US", "HK", "CN"]`, recommends `"07:00"` (all markets closed year-round across EST/EDT)
+ *   and never misclassifies `12:00` lunch break as all-closed.
+ * - When no all-markets-closed window exists among candidates, picks a post-anchor-market-close time and emits per-market labels.
  */
 export function recommendSnapshotTime(
   markets: readonly Market[],
@@ -227,7 +375,7 @@ export function recommendSnapshotTime(
       timeZone,
       allMarketsClosed: true,
       marketLabels: describeMarketsAtSnapshotTime(uniqueMarkets, defaultTime, timeZone, labelRefDate),
-      reason: "当前未持有固定休市时段交易所市场，默认采用 07:00 作为每日快照时间",
+      reason: `当前未持有固定休市时段交易所市场，默认采用 ${defaultTime} 作为每日快照时间`,
     };
   }
 
@@ -236,9 +384,9 @@ export function recommendSnapshotTime(
 
   const isAllClosedAt = (time: string): boolean => {
     for (const refDate of refDates) {
-      const instant = localWallTimeToInstant(refDate, time, timeZone);
+      const snapshotInstant = localWallTimeToInstant(refDate, time, timeZone);
       for (const market of exchangeMarkets) {
-        if (getMarketSessionStatus(market, instant) === "open") {
+        if (inspectMarketDayProgress(market, snapshotInstant).beforeFinalClose) {
           return false;
         }
       }
@@ -248,6 +396,7 @@ export function recommendSnapshotTime(
 
   // Anchor market: prefer US close when US is held (per §8-J), otherwise the first held exchange market.
   const anchorMarket: ExchangeMarket = exchangeMarkets.includes("US") ? "US" : (exchangeMarkets[0] as ExchangeMarket);
+  const anchorMarketName = MARKET_DISPLAY_NAME[anchorMarket];
   const anchorCloseMinutes = refDates.map((d) => getCloseMinuteInUserTz(anchorMarket, d, timeZone));
   // Use the latest close minute across standard/DST so the chosen post-close time is safely after close year-round.
   const latestAnchorClose = Math.max(...anchorCloseMinutes);
@@ -286,7 +435,7 @@ export function recommendSnapshotTime(
     };
   }
 
-  // Fallback when no candidate has all markets closed: pick the time closest after US close (§8-J).
+  // Fallback when no candidate has all markets closed: pick the time closest after anchor market final close (§8-J).
   const fallbackTarget = (Math.ceil((latestAnchorClose + 60) / 60) * 60) % 1440;
   let fallbackTime = formatMinuteOfDay(fallbackTarget);
 
@@ -307,6 +456,6 @@ export function recommendSnapshotTime(
     timeZone,
     allMarketsClosed: false,
     marketLabels: describeMarketsAtSnapshotTime(uniqueMarkets, fallbackTime, timeZone, labelRefDate),
-    reason: `未找到所有市场同时收盘的窗口，已按美股收盘后选取 ${fallbackTime} 并按市场标注收盘/盘中状态`,
+    reason: `未找到所有市场同时收盘的窗口，已按${anchorMarketName}收盘后选取 ${fallbackTime} 并按市场标注收盘/盘中状态`,
   };
 }

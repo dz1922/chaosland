@@ -1,7 +1,8 @@
+import type { DatabaseSync } from "node:sqlite";
 import { type Instant, instantFromDate, type SafeError } from "@chaosland/kernel";
 import type { InstrumentId, LedgerRepository, PriceFetchRecord, PricePointRecord, RunId } from "@chaosland/ledger";
 import { describeConnectorError, redactAndSanitizeError } from "./adapters/shared.js";
-import type { SecretRedactor } from "./secrets.js";
+import { SecretRedactor } from "./secrets.js";
 import type { Clock, ConnectorKind, PriceQuoteRequest, ReadOnlyConnector } from "./types.js";
 
 export type PriceSourceAttempt = {
@@ -11,6 +12,7 @@ export type PriceSourceAttempt = {
   readonly status: "succeeded" | "partial" | "failed";
   readonly requestedCount: number;
   readonly fetchedCount: number;
+  readonly missingInstrumentIds: readonly InstrumentId[];
   readonly fetchRecord: PriceFetchRecord;
   readonly error?: SafeError;
   readonly remediation?: string;
@@ -27,37 +29,58 @@ export type PriceRoutingResult = {
 export type PriceSourceRouterOptions = {
   readonly connectors: readonly ReadOnlyConnector[];
   readonly repo: LedgerRepository;
+  readonly db?: DatabaseSync;
   readonly redactor?: SecretRedactor;
   readonly clock?: Clock;
 };
 
-function extractSafeError(error: unknown, redactor?: SecretRedactor): SafeError {
+function extractSafeError(error: unknown, redactor: SecretRedactor): SafeError {
   if (typeof error === "object" && error !== null && "safeError" in error) {
     const candidate = (error as { safeError?: SafeError }).safeError;
     if (candidate && typeof candidate.code === "string" && typeof candidate.message === "string") {
-      return redactor ? redactor.redactSafeError(candidate) : candidate;
+      return redactor.redactSafeError(candidate);
     }
   }
-  const msg = error instanceof Error ? error.message : String(error);
-  return redactAndSanitizeError("price-fetch-failed", msg, redactor);
+  return redactor.redactError(error, "price-fetch-failed");
+}
+
+function runAtomically<T>(db: DatabaseSync | undefined, fn: () => T): T {
+  if (!db) return fn();
+  const savepoint = `sp_price_router_${Date.now()}_${Math.floor(Math.random() * 100_000)}`;
+  db.exec(`SAVEPOINT ${savepoint}`);
+  try {
+    const res = fn();
+    db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    return res;
+  } catch (error) {
+    try {
+      db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+      db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+    } catch {
+      // Ignore rollback cleanup errors if connection state already unwound.
+    }
+    throw error;
+  }
 }
 
 /**
- * Multi-source price priority router (C3).
+ * Multi-source price priority router (C3 / §8-O).
  * Tries price-capable connectors in user-configured priority order; when one source fails
- * or omits some instruments, automatically degrades to the next source and records every
- * `price_fetch` and `price_point` (with connectorId and timestamps) into the SQLite ledger.
+ * or returns 0 / partial quotes, automatically degrades to the next source and atomically records
+ * consistent `price_point` and `price_fetch` entries into the SQLite ledger.
  */
 export class PriceSourceRouter {
   readonly #connectors: readonly ReadOnlyConnector[];
   readonly #repo: LedgerRepository;
-  readonly #redactor: SecretRedactor | undefined;
+  readonly #db: DatabaseSync | undefined;
+  readonly #redactor: SecretRedactor;
   readonly #clock: Clock;
 
   constructor(options: PriceSourceRouterOptions) {
     this.#connectors = options.connectors.filter((c) => typeof c.fetchPrices === "function");
     this.#repo = options.repo;
-    this.#redactor = options.redactor;
+    this.#db = options.db;
+    this.#redactor = options.redactor ?? new SecretRedactor();
     this.#clock = options.clock ?? { now: () => instantFromDate(new Date()) };
   }
 
@@ -102,47 +125,129 @@ export class PriceSourceRouter {
       try {
         const result = await connector.fetchPrices(batch, params.signal);
         const recordedAt: Instant = this.#clock.now();
-        const gotIds: InstrumentId[] = [];
 
+        // Filter to unique quotes belonging to the currently requested batch.
+        const dedupedQuotes = new Map<InstrumentId, (typeof result.quotes)[number]>();
         for (const quote of result.quotes) {
-          if (!remaining.has(quote.instrumentId)) continue;
-          const record = this.#repo.insertPricePoint({
-            instrumentId: quote.instrumentId,
-            asOf: quote.asOf,
-            connectorId: connector.id,
-            recordedAt,
-            price: quote.price,
-          });
-          points.push(record);
-          gotIds.push(quote.instrumentId);
-          resolvedIds.add(quote.instrumentId);
-          remaining.delete(quote.instrumentId);
+          if (!remaining.has(quote.instrumentId) || dedupedQuotes.has(quote.instrumentId)) continue;
+          dedupedQuotes.set(quote.instrumentId, quote);
         }
 
-        const fetchRecord = this.#repo.insertPriceFetch({
-          runId: params.runId ?? null,
-          connectorId: connector.id,
-          at: result.asOf ?? attemptAt,
-          recordedAt,
-          outcome: {
-            status: "ok",
-            got: gotIds.length,
-            gotInstruments: gotIds,
-          },
+        // C3 / §8-O: 0 valid quotes MUST be persisted as `failed` (never `ok` with got=0).
+        if (dedupedQuotes.size === 0) {
+          const emptyError = redactAndSanitizeError(
+            "price-fetch-failed",
+            `${connector.name} 未返回任何有效报价（请求 ${batch.length} 条，命中 0 条）`,
+            this.#redactor,
+          );
+          const fetchRecord = this.#repo.insertPriceFetch({
+            runId: params.runId ?? null,
+            connectorId: connector.id,
+            at: result.asOf ?? attemptAt,
+            recordedAt,
+            outcome: {
+              status: "failed",
+              error: emptyError,
+              wanted: wantedIds,
+            },
+          });
+          fetches.push(fetchRecord);
+
+          const desc = describeConnectorError(emptyError);
+          const attempt: PriceSourceAttempt = {
+            connectorId: connector.id,
+            connectorKind: connector.kind,
+            connectorName: connector.name,
+            status: "failed",
+            requestedCount: batch.length,
+            fetchedCount: 0,
+            missingInstrumentIds: wantedIds,
+            fetchRecord,
+            error: emptyError,
+            remediation: desc.remediation,
+          };
+          attempts.push(attempt);
+          params.onSourceAttempt?.(attempt);
+          continue;
+        }
+
+        const persisted = runAtomically(this.#db, () => {
+          const insertedPoints: PricePointRecord[] = [];
+          const gotIds: InstrumentId[] = [];
+          for (const quote of dedupedQuotes.values()) {
+            const record = this.#repo.insertPricePoint({
+              instrumentId: quote.instrumentId,
+              asOf: quote.asOf,
+              connectorId: connector.id,
+              recordedAt,
+              price: quote.price,
+            });
+            insertedPoints.push(record);
+            gotIds.push(quote.instrumentId);
+          }
+
+          const gotSet = new Set<InstrumentId>(gotIds);
+          const missingIds = wantedIds.filter((id) => !gotSet.has(id));
+
+          const okFetchRecord = this.#repo.insertPriceFetch({
+            runId: params.runId ?? null,
+            connectorId: connector.id,
+            at: result.asOf ?? attemptAt,
+            recordedAt,
+            outcome: {
+              status: "ok",
+              got: gotIds.length,
+              gotInstruments: gotIds,
+            },
+          });
+
+          let partialFailedRecord: PriceFetchRecord | null = null;
+          let partialError: SafeError | undefined;
+          if (missingIds.length > 0) {
+            partialError = redactAndSanitizeError(
+              "price-fetch-failed",
+              `${connector.name} 部分标的未返回报价（缺失 ${missingIds.length}/${batch.length} 条）`,
+              this.#redactor,
+            );
+            partialFailedRecord = this.#repo.insertPriceFetch({
+              runId: params.runId ?? null,
+              connectorId: connector.id,
+              at: result.asOf ?? attemptAt,
+              recordedAt,
+              outcome: {
+                status: "failed",
+                error: partialError,
+                wanted: missingIds,
+              },
+            });
+          }
+
+          return { insertedPoints, gotIds, missingIds, okFetchRecord, partialFailedRecord, partialError };
         });
-        fetches.push(fetchRecord);
 
-        const status: PriceSourceAttempt["status"] =
-          gotIds.length === batch.length ? "succeeded" : gotIds.length > 0 ? "partial" : "failed";
+        for (const p of persisted.insertedPoints) {
+          points.push(p);
+        }
+        for (const id of persisted.gotIds) {
+          resolvedIds.add(id);
+          remaining.delete(id);
+        }
+        fetches.push(persisted.okFetchRecord);
+        if (persisted.partialFailedRecord) {
+          fetches.push(persisted.partialFailedRecord);
+        }
 
+        const isPartial = persisted.missingIds.length > 0;
         const attempt: PriceSourceAttempt = {
           connectorId: connector.id,
           connectorKind: connector.kind,
           connectorName: connector.name,
-          status,
+          status: isPartial ? "partial" : "succeeded",
           requestedCount: batch.length,
-          fetchedCount: gotIds.length,
-          fetchRecord,
+          fetchedCount: persisted.gotIds.length,
+          missingInstrumentIds: persisted.missingIds,
+          fetchRecord: persisted.okFetchRecord,
+          ...(persisted.partialError ? { error: persisted.partialError } : {}),
         };
         attempts.push(attempt);
         params.onSourceAttempt?.(attempt);
@@ -170,6 +275,7 @@ export class PriceSourceRouter {
           status: "failed",
           requestedCount: batch.length,
           fetchedCount: 0,
+          missingInstrumentIds: wantedIds,
           fetchRecord,
           error: safeError,
           remediation: desc.remediation,

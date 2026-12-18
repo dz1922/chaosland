@@ -27,22 +27,47 @@ export type ReplayServerScenario = {
     readonly openDFundamentals?: { readonly status: number; readonly body: string };
     readonly twelveDataUsage?: { readonly status: number; readonly body: string };
     readonly twelveDataQuote?: { readonly status: number; readonly body: string };
+    readonly twelveDataTimeSeries?: { readonly status: number; readonly body: string };
     readonly twelveDataSplits?: { readonly status: number; readonly body: string };
   };
-  /** Permission overrides for V11 dangerous key permission tests. */
+  /** Permission overrides for V11 dangerous / unverified key permission tests. */
   readonly permissions?: {
-    readonly okxPerm?: string;
+    /** Set explicitly to `null` to omit `perm` field and trigger `unverified`. */
+    readonly okxPerm?: string | null;
     readonly binanceRestrictions?: {
       readonly enableReading?: boolean;
       readonly enableSpotAndMarginTrading?: boolean;
       readonly enableWithdrawals?: boolean;
       readonly enableInternalTransfer?: boolean;
     };
-    readonly snapTradePermissions?: readonly string[];
-    readonly openDPermissions?: readonly string[];
+    /** Set explicitly to `null` to omit `permissions` field. */
+    readonly snapTradePermissions?: readonly string[] | null;
+    readonly snapTradeConnections?: readonly {
+      readonly id?: string;
+      readonly type?: string;
+      readonly permissions?: readonly string[];
+      readonly readOnly?: boolean;
+      readonly brokerage_authorization?: {
+        readonly type?: string;
+        readonly permissions?: readonly string[];
+        readonly readOnly?: boolean;
+      };
+    }[];
+    /** Set explicitly to `null` to omit `permissions` field. */
+    readonly openDPermissions?: readonly string[] | null;
+    /** Set explicitly to `null` to omit `permissions` field. */
+    readonly twelveDataPermissions?: readonly string[] | null;
   };
   /** Override SnapTrade sourceAsOf (§8-L tests: null or stale timestamp). */
   readonly snapTradeSourceAsOf?: string | null;
+  /** When true, SnapTrade holdings include signed short equity and negative margin cash. */
+  readonly signedPositions?: boolean;
+  /** When true, OpenD quotes & fundamentals return same-symbol entries across multiple markets (`HK` and `CN`). */
+  readonly openDCrossMarketCollision?: boolean;
+  /** When true, OpenD quotes returns an empty list `[]`. */
+  readonly openDEmptyQuotes?: boolean;
+  /** When true, Twelve Data `/quote` returns an empty list `[]`. */
+  readonly twelveDataEmptyQuotes?: boolean;
   /** Optional delay in ms for holdings endpoints (useful for concurrency / deduplication tests). */
   readonly delayMs?: number;
   /** Override timestamp used in sanitized fixture payloads. */
@@ -97,8 +122,9 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
       headerMap[k.toLowerCase()] = Array.isArray(v) ? v.join(",") : v;
     }
 
+    const method = (req.method ?? "GET").toUpperCase();
     requests.push({
-      method: (req.method ?? "GET").toUpperCase(),
+      method,
       pathname: url.pathname,
       query,
       headers: headerMap,
@@ -115,10 +141,17 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
     // ---------------- OKX ----------------
     if (url.pathname === "/api/v5/account/config") {
       if (faults.okxConfig) return writeRaw(res, faults.okxConfig.status, faults.okxConfig.body);
+      const okxPerm = scenario.permissions?.okxPerm === undefined ? "read_only" : scenario.permissions.okxPerm;
       return writeJson(res, 200, {
         code: "0",
         msg: "",
-        data: [{ uid: "demo-okx-001", perm: scenario.permissions?.okxPerm ?? "read_only", label: "readonly-key" }],
+        data: [
+          {
+            uid: "demo-okx-001",
+            ...(okxPerm !== null ? { perm: okxPerm } : {}),
+            label: "readonly-key",
+          },
+        ],
       });
     }
 
@@ -158,6 +191,9 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
     // ---------------- Binance ----------------
     if (url.pathname === "/sapi/v1/account/apiRestrictions") {
       if (faults.binanceRestrictions) return writeRaw(res, faults.binanceRestrictions.status, faults.binanceRestrictions.body);
+      if (scenario.permissions?.binanceRestrictions === null) {
+        return writeJson(res, 200, {});
+      }
       return writeJson(res, 200, {
         enableReading: scenario.permissions?.binanceRestrictions?.enableReading ?? true,
         enableSpotAndMarginTrading: scenario.permissions?.binanceRestrictions?.enableSpotAndMarginTrading ?? false,
@@ -177,6 +213,9 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
     }
 
     if (url.pathname === "/sapi/v1/asset/get-funding-asset") {
+      if (method !== "POST") {
+        return writeJson(res, 405, { code: -1020, msg: "POST method required for funding query endpoint" });
+      }
       if (faults.binanceFunding) return writeRaw(res, faults.binanceFunding.status, faults.binanceFunding.body);
       return writeJson(res, 200, [{ asset: "SOL", free: "20", locked: "0", usdValue: "3000", updateTime: asOfMs }]);
     }
@@ -191,15 +230,47 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
     // ---------------- SnapTrade ----------------
     if (url.pathname === "/api/v1/snapTrade/status") {
       if (faults.snapTradeStatus) return writeRaw(res, faults.snapTradeStatus.status, faults.snapTradeStatus.body);
+      const snapPerms =
+        scenario.permissions?.snapTradePermissions === undefined ? ["read"] : scenario.permissions.snapTradePermissions;
       return writeJson(res, 200, {
         online: true,
-        permissions: scenario.permissions?.snapTradePermissions ?? ["read"],
+        ...(snapPerms !== null ? { permissions: snapPerms } : {}),
+        ...(scenario.permissions?.snapTradeConnections ? { connections: scenario.permissions.snapTradeConnections } : {}),
       });
     }
 
     if (url.pathname === "/api/v1/holdings") {
       if (faults.snapTradeHoldings) return writeRaw(res, faults.snapTradeHoldings.status, faults.snapTradeHoldings.body);
       const sourceAsOf = scenario.snapTradeSourceAsOf !== undefined ? scenario.snapTradeSourceAsOf : asOf;
+      const positions = [
+        {
+          symbol: "AAPL",
+          rawKey: "snaptrade:AAPL",
+          name: "Apple Inc.",
+          class: "equity",
+          venue: "NASDAQ",
+          market: "US",
+          currency: "USD",
+          units: "10",
+          price: "200",
+          marketValue: "2000",
+          averagePurchasePrice: "165",
+        },
+        {
+          symbol: "MSFT",
+          rawKey: "snaptrade:MSFT",
+          name: "Microsoft Corp.",
+          class: "equity",
+          venue: "NASDAQ",
+          market: "US",
+          currency: "USD",
+          units: scenario.signedPositions ? "-2" : "5",
+          price: "420",
+          marketValue: scenario.signedPositions ? "-840" : "2100",
+          averagePurchasePrice: "350",
+        },
+      ];
+      const cashBalances = [{ currency: "USD", amount: scenario.signedPositions ? "-350" : "1500" }];
       return writeJson(res, 200, {
         accounts: [
           {
@@ -208,35 +279,8 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
             institutionName: "DemoBroker US",
             maskedNumber: "****1042",
             lastSuccessfulSync: sourceAsOf,
-            positions: [
-              {
-                symbol: "AAPL",
-                rawKey: "snaptrade:AAPL",
-                name: "Apple Inc.",
-                class: "equity",
-                venue: "NASDAQ",
-                market: "US",
-                currency: "USD",
-                units: "10",
-                price: "200",
-                marketValue: "2000",
-                averagePurchasePrice: "165",
-              },
-              {
-                symbol: "MSFT",
-                rawKey: "snaptrade:MSFT",
-                name: "Microsoft Corp.",
-                class: "equity",
-                venue: "NASDAQ",
-                market: "US",
-                currency: "USD",
-                units: "5",
-                price: "420",
-                marketValue: "2100",
-                averagePurchasePrice: "350",
-              },
-            ],
-            cashBalances: [{ currency: "USD", amount: "1500" }],
+            positions,
+            cashBalances,
           },
         ],
       });
@@ -245,9 +289,10 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
     // ---------------- Futu OpenD ----------------
     if (url.pathname === "/opend/v1/status") {
       if (faults.openDStatus) return writeRaw(res, faults.openDStatus.status, faults.openDStatus.body);
+      const openDPerms = scenario.permissions?.openDPermissions === undefined ? ["read"] : scenario.permissions.openDPermissions;
       return writeJson(res, 200, {
         connected: true,
-        permissions: scenario.permissions?.openDPermissions ?? ["read"],
+        ...(openDPerms !== null ? { permissions: openDPerms } : {}),
         capabilities: ["holdings", "prices", "fundamentals"],
       });
     }
@@ -300,6 +345,7 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
 
     if (url.pathname === "/opend/v1/quotes") {
       if (faults.openDQuotes) return writeRaw(res, faults.openDQuotes.status, faults.openDQuotes.body);
+      if (scenario.openDEmptyQuotes) return writeJson(res, 200, { quotes: [] });
       const requestedSymbols = new Set(
         (query.symbols ?? "")
           .split(",")
@@ -310,6 +356,12 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
         { symbol: "0700.HK", market: "HK", price: "400", currency: "HKD", asOf, adjusted: false },
         { symbol: "AAPL", market: "US", price: "200", currency: "USD", asOf, adjusted: false },
         { symbol: "MSFT", market: "US", price: "420", currency: "USD", asOf, adjusted: false },
+        ...(scenario.openDCrossMarketCollision
+          ? [
+              { symbol: "6000", market: "HK", price: "52.5", currency: "HKD", asOf, adjusted: false },
+              { symbol: "6000", market: "CN", price: "14.2", currency: "CNY", asOf, adjusted: false },
+            ]
+          : []),
       ];
       const quotes = requestedSymbols.size > 0 ? catalog.filter((q) => requestedSymbols.has(q.symbol)) : catalog;
       return writeJson(res, 200, { quotes });
@@ -321,6 +373,7 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
         fundamentals: [
           {
             symbol: "0700.HK",
+            market: "HK",
             metric: "pe_ttm",
             period: "2025-Q4",
             periodEnd: "2025-12-31T00:00:00.000Z",
@@ -330,6 +383,7 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
           },
           {
             symbol: "AAPL",
+            market: "US",
             metric: "eps_ttm",
             period: "2025-Q4",
             periodEnd: "2025-12-31T00:00:00.000Z",
@@ -337,6 +391,30 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
             value: "6.42",
             unit: "USD",
           },
+          ...(scenario.openDCrossMarketCollision
+            ? [
+                {
+                  symbol: "6000",
+                  market: "HK",
+                  metric: "pe_ttm",
+                  period: "2025-Q4",
+                  periodEnd: "2025-12-31T00:00:00.000Z",
+                  asOf,
+                  value: "11.8",
+                  unit: "x",
+                },
+                {
+                  symbol: "6000",
+                  market: "CN",
+                  metric: "pe_ttm",
+                  period: "2025-Q4",
+                  periodEnd: "2025-12-31T00:00:00.000Z",
+                  asOf,
+                  value: "24.6",
+                  unit: "x",
+                },
+              ]
+            : []),
         ],
       });
     }
@@ -344,11 +422,13 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
     // ---------------- Twelve Data ----------------
     if (url.pathname === "/api_usage") {
       if (faults.twelveDataUsage) return writeRaw(res, faults.twelveDataUsage.status, faults.twelveDataUsage.body);
+      const tdPerms =
+        scenario.permissions?.twelveDataPermissions === undefined ? ["read"] : scenario.permissions.twelveDataPermissions;
       return writeJson(res, 200, {
         status: "ok",
         current_usage: 12,
         plan_limit: 800,
-        permissions: ["read"],
+        ...(tdPerms !== null ? { permissions: tdPerms } : {}),
       });
     }
 
@@ -358,9 +438,13 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
       if (query.adjust !== "none") {
         return writeJson(res, 400, { status: "error", message: "adjust=none is required for raw unadjusted prices" });
       }
+      if (scenario.twelveDataEmptyQuotes) {
+        return writeJson(res, 200, { status: "ok", quotes: [] });
+      }
       const catalog = [
         { symbol: "AAPL", close: "200", currency: "USD", datetime: asOf, adjusted: false },
         { symbol: "MSFT", close: "420", currency: "USD", datetime: asOf, adjusted: false },
+        { symbol: "NVDA", close: "130", currency: "USD", datetime: asOf, adjusted: false },
         { symbol: "0700.HK", close: "400", currency: "HKD", datetime: asOf, adjusted: false },
         { symbol: "BTC", close: "68000", currency: "USD", datetime: asOf, adjusted: false },
         { symbol: "ETH", close: "3000", currency: "USD", datetime: asOf, adjusted: false },
@@ -379,6 +463,47 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
       return writeJson(res, 200, { status: "ok", quotes });
     }
 
+    if (url.pathname === "/time_series") {
+      if (faults.twelveDataTimeSeries) return writeRaw(res, faults.twelveDataTimeSeries.status, faults.twelveDataTimeSeries.body);
+      if (query.adjust !== "none") {
+        return writeJson(res, 400, { status: "error", message: "adjust=none is required for raw unadjusted history" });
+      }
+      const sym = (query.symbol ?? "").trim().toUpperCase();
+      const seriesCatalog: Record<
+        string,
+        {
+          readonly symbol: string;
+          readonly currency: string;
+          readonly adjusted: false;
+          readonly values: readonly { readonly datetime: string; readonly close: string; readonly adjusted: false }[];
+        }
+      > = {
+        AAPL: {
+          symbol: "AAPL",
+          currency: "USD",
+          adjusted: false,
+          values: [
+            { datetime: "2026-03-17T20:00:00.000Z", close: "198.5", adjusted: false },
+            { datetime: "2026-03-18T20:00:00.000Z", close: "200", adjusted: false },
+          ],
+        },
+        NVDA: {
+          symbol: "NVDA",
+          currency: "USD",
+          adjusted: false,
+          values: [
+            { datetime: "2026-03-17T20:00:00.000Z", close: "128", adjusted: false },
+            { datetime: "2026-03-18T20:00:00.000Z", close: "130", adjusted: false },
+          ],
+        },
+      };
+      const block = seriesCatalog[sym];
+      return writeJson(res, 200, {
+        status: "ok",
+        series: block ? [block] : [],
+      });
+    }
+
     if (url.pathname === "/splits") {
       if (faults.twelveDataSplits) return writeRaw(res, faults.twelveDataSplits.status, faults.twelveDataSplits.body);
       return writeJson(res, 200, {
@@ -391,6 +516,14 @@ export async function startReplayServer(initialScenario: ReplayServerScenario = 
             to_factor: "4",
             kind: "split",
             note: "4-for-1 stock split",
+          },
+          {
+            symbol: "NVDA",
+            date: "2024-06-10",
+            from_factor: "1",
+            to_factor: "10",
+            kind: "split",
+            note: "10-for-1 stock split",
           },
         ],
       });

@@ -4,6 +4,7 @@ export const ALLOWED_READONLY_METHODS: ReadonlySet<string> = new Set([
   "probe",
   "fetchHoldings",
   "fetchPrices",
+  "fetchHistoricalPrices",
   "fetchCorporateActions",
   "fetchFundamentals",
 ]);

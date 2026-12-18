@@ -5,6 +5,7 @@ import type { Instant } from "@chaosland/kernel";
 import { openLedgerWriter, scanFilesForSensitiveNeedles } from "@chaosland/ledger";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  auditKeyPermissions,
   createBinanceConnector,
   createOkxConnector,
   createSnapTradeConnector,
@@ -14,6 +15,7 @@ import {
   OutboundNetworkGuard,
   type ReplayServerHandle,
   SecretRedactor,
+  SecretStoreError,
   SyncEngine,
   type SyncNotificationPayload,
   type SyncProgressEvent,
@@ -60,14 +62,15 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
       allCanaryVariants.add(Buffer.from(c, "utf8").toString("base64url"));
     }
 
-    // Hostile server echoes back raw, URL-encoded, and Base64 canary secrets in error responses!
+    // Hostile server echoes back raw, URL-encoded, and Base64 canary secrets + raw body sentinel in error responses!
+    const rawBodySentinel = "HOSTILE_RAW_ERROR_BODY_SHOULD_NEVER_APPEAR";
     const hostileOkxError = JSON.stringify({
       code: "50111",
-      msg: `Invalid key=${canaries.okxKey} enc=${encodeURIComponent(canaries.okxSecret)} b64=${Buffer.from(canaries.okxPass, "utf8").toString("base64")}`,
+      msg: `${rawBodySentinel} Invalid key=${canaries.okxKey} enc=${encodeURIComponent(canaries.okxSecret)} b64=${Buffer.from(canaries.okxPass, "utf8").toString("base64")}`,
     });
     const hostileTwelveError = JSON.stringify({
       status: "error",
-      message: `Bad apikey ${canaries.twelveKey} url=${encodeURIComponent(canaries.twelveKey)}`,
+      message: `${rawBodySentinel} Bad apikey ${canaries.twelveKey} url=${encodeURIComponent(canaries.twelveKey)}`,
     });
 
     const replay = await startReplayServer({
@@ -183,7 +186,16 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
       });
 
       const runResult = await engine.runManualSync().completion;
-      expect(runResult.state).toBe("succeeded");
+      expect(runResult.state).toBe("partial");
+
+      // Collect derived HMAC signatures actually sent on the wire to verify ephemeral signature redaction too!
+      const derivedSignatures = new Set<string>();
+      for (const req of replay.requests) {
+        if (req.headers["ok-access-sign"]) derivedSignatures.add(req.headers["ok-access-sign"]);
+        if (req.headers.signature) derivedSignatures.add(req.headers.signature);
+        if (req.query.signature) derivedSignatures.add(req.query.signature);
+      }
+      expect(derivedSignatures.size).toBeGreaterThanOrEqual(2);
 
       // 1) Check in-memory probe results, progress events, notifications, and outbound network logs
       const serializedArtifacts = JSON.stringify({
@@ -195,15 +207,20 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
         runResult,
       });
       expect(redactor.containsAnySecret(serializedArtifacts)).toBe(false);
+      // HTTP non-2xx raw body must NEVER be embedded in error messages or persisted objects
+      expect(serializedArtifacts).not.toContain(rawBodySentinel);
       for (const variant of allCanaryVariants) {
         expect(serializedArtifacts).not.toContain(variant);
+      }
+      for (const sig of derivedSignatures) {
+        expect(serializedArtifacts).not.toContain(sig);
       }
 
       // 2) Scan raw bytes of SQLite DB, WAL, and SHM files (before and after close)
       const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].filter((f) => existsSync(f));
       expect(dbFiles.length).toBeGreaterThanOrEqual(1);
 
-      const scan = scanFilesForSensitiveNeedles(dbFiles, [...allCanaryVariants]);
+      const scan = scanFilesForSensitiveNeedles(dbFiles, [...allCanaryVariants, ...derivedSignatures, rawBodySentinel]);
       expect(scan.matches).toEqual([]);
 
       for (const filePath of dbFiles) {
@@ -341,5 +358,245 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
     expect(await mockDarwinStore.listRefs("okx:")).toEqual(["okx:apiKey"]);
     expect(await mockDarwinStore.delete("okx:apiKey")).toBe(true);
     expect(await mockDarwinStore.get("okx:apiKey")).toBeNull();
+  });
+
+  it("redacts short secrets, URL/Base64 variants, unknown query params, shared/cyclic object graphs, and nested Error.cause while dropping stack (Blocker 2)", async () => {
+    const redactor = new SecretRedactor();
+    const shortSecret = "K9+!";
+    const fullSecret = "SEC_CANARY+/%TestValue_42";
+    const derivedSig = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    redactor.register(shortSecret);
+    redactor.register(fullSecret);
+    redactor.registerEphemeral(derivedSig);
+
+    // 1) Short secret + lowercase/uppercase percent-encoded URL variants + Base64 + derived signature
+    const upperUrl = encodeURIComponent(fullSecret);
+    const lowerUrl = upperUrl.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+    expect(lowerUrl).not.toBe(upperUrl);
+    const b64 = Buffer.from(fullSecret, "utf8").toString("base64");
+    const dirty = `k=${shortSecret} l=${lowerUrl} u=${upperUrl} b=${b64} sig=${derivedSig.toUpperCase()}`;
+    const cleaned = redactor.redactText(dirty);
+    expect(cleaned).not.toContain(shortSecret);
+    expect(cleaned).not.toContain(lowerUrl);
+    expect(cleaned).not.toContain(upperUrl);
+    expect(cleaned).not.toContain(b64);
+    expect(cleaned).not.toContain(derivedSig);
+    expect(cleaned).not.toContain(derivedSig.toUpperCase());
+
+    // 2) Unknown query params with secrets are masked in outbound logs
+    const replay = await startReplayServer();
+    serversToClose.push(replay);
+    const guard = new OutboundNetworkGuard({
+      allowLoopback: true,
+      allowedOrigins: [replay.origin],
+      redactor,
+    });
+    await guard.fetch(`${replay.origin}/api_usage?mystery_token=${encodeURIComponent(fullSecret)}&symbol=AAPL`);
+    const log = guard.getLogs()[0];
+    expect(log?.redactedQuery).toBe("?mystery_token=<redacted>&symbol=AAPL");
+    expect(JSON.stringify(log)).not.toContain(fullSecret);
+
+    // 3) Shared object references & cyclic object references MUST return redacted copy everywhere (WeakMap cache)
+    const sharedLeaf: Record<string, unknown> = { token: fullSecret, note: `derived:${derivedSig}` };
+    const cyclicNode: Record<string, unknown> = { label: `outer:${shortSecret}`, first: sharedLeaf, second: sharedLeaf };
+    cyclicNode.self = cyclicNode;
+
+    const redactedGraph = redactor.redactValue(cyclicNode) as Record<string, unknown>;
+    expect(redactedGraph).not.toBe(cyclicNode);
+    expect(redactedGraph.first).not.toBe(sharedLeaf);
+    expect(redactedGraph.second).not.toBe(sharedLeaf);
+    // Repeated ref returns the SAME cached redacted copy (not raw original!)
+    expect(redactedGraph.first).toBe(redactedGraph.second);
+    expect(redactedGraph.self).toBe(redactedGraph);
+    expect((redactedGraph.first as Record<string, unknown>).token).toBe("[redacted]");
+    expect((redactedGraph.second as Record<string, unknown>).note).not.toContain(derivedSig);
+    expect(String(redactedGraph.label)).not.toContain(shortSecret);
+
+    // 4) Nested Error.cause recursion + raw stack dropped completely
+    const rootErr = new Error(`inner leak ${fullSecret} sig=${derivedSig}`);
+    rootErr.stack = `Error: stack leak ${fullSecret}\n    at secretFn (/tmp/secret.ts:1:1)`;
+    const midErr = new Error(`middle leak ${shortSecret}`, { cause: rootErr });
+    midErr.stack = `Error: mid stack ${shortSecret}`;
+    const topErr = new Error(`top leak ${lowerUrl}`, { cause: midErr });
+    topErr.stack = `Error: top stack ${fullSecret}`;
+
+    const redactedErr = redactor.redactValue(topErr) as Record<string, unknown>;
+    const errJson = JSON.stringify(redactedErr);
+    expect(errJson).not.toContain(fullSecret);
+    expect(errJson).not.toContain(shortSecret);
+    expect(errJson).not.toContain(lowerUrl);
+    expect(errJson).not.toContain(derivedSig);
+    expect(errJson).not.toContain("secretFn");
+    expect("stack" in redactedErr).toBe(false);
+    const midOut = redactedErr.cause as Record<string, unknown>;
+    expect("stack" in midOut).toBe(false);
+    const rootOut = midOut.cause as Record<string, unknown>;
+    expect("stack" in rootOut).toBe(false);
+    expect(String(rootOut.message)).not.toContain(fullSecret);
+  });
+
+  it("validates MacKeychainSecretStore inputs, enforces <4096-byte security -i line limit, preserves special chars, and throws on listRefs() failure (Important 1)", async () => {
+    // 1) Reject newline / control chars in service, account, secret
+    expect(() => new MacKeychainSecretStore({ platform: "darwin", service: "com.evil\nadd-generic-password" })).toThrow(
+      SecretStoreError,
+    );
+    expect(() => new MacKeychainSecretStore({ platform: "darwin", service: "com.evil\rservice" })).toThrow(SecretStoreError);
+    expect(() => new MacKeychainSecretStore({ platform: "darwin", service: 'com.evil"quote' })).toThrow(SecretStoreError);
+
+    const memory = new Map<string, string>();
+    const unescapeSecurityDoubleQuoted = (quoted: string): string => quoted.replace(/\\(.)/g, (_m, ch: string) => ch);
+
+    const store = new MacKeychainSecretStore({
+      platform: "darwin",
+      service: "com.chaosland.strict",
+      runner: async (args, stdin) => {
+        if (args[0] === "-i" && stdin) {
+          // Verify every line is strictly below 4096 UTF-8 bytes
+          const bytes = Buffer.byteLength(stdin, "utf8");
+          expect(bytes).toBeLessThan(4096);
+          const m = /-a\s+"((?:\\.|[^"\\])*)"\s+-w\s+"((?:\\.|[^"\\])*)"/.exec(stdin);
+          if (m?.[1] && m[2] !== undefined) {
+            memory.set(unescapeSecurityDoubleQuoted(m[1]), unescapeSecurityDoubleQuoted(m[2]));
+          }
+          return { exitCode: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "find-generic-password") {
+          const acct = args[args.indexOf("-a") + 1] ?? "";
+          const found = memory.get(acct);
+          return found !== undefined
+            ? { exitCode: 0, stdout: `${found}\n`, stderr: "" }
+            : { exitCode: 44, stdout: "", stderr: "not found" };
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    await expect(store.set("okx:bad\nref", "valid")).rejects.toThrow(SecretStoreError);
+    await expect(store.set("okx:bad\0ref", "valid")).rejects.toThrow(SecretStoreError);
+    await expect(store.set("okx:apiKey", "secret\nwith\nnewline")).rejects.toThrow(SecretStoreError);
+    await expect(store.set("okx:apiKey", "secret\0with\0null")).rejects.toThrow(SecretStoreError);
+
+    // 2) Reject secrets whose escaped `security -i` line reaches/exceeds 4096 bytes (never silently truncate)
+    const oversizedSecret = "A".repeat(4080);
+    await expect(store.set("okx:oversized", oversizedSecret)).rejects.toThrow(SecretStoreError);
+    const heavilyEscapedSecret = '"'.repeat(2100);
+    await expect(store.set("okx:escaped-oversized", heavilyEscapedSecret)).rejects.toThrow(SecretStoreError);
+
+    // 3) Round-trip special characters safely (quotes, backslashes, $, spaces, symbols)
+    const trickySecret = String.raw`p@ss"word\with$special'chars & 100%!`;
+    await store.set("okx:tricky_ref-1.0", trickySecret);
+    expect(await store.get("okx:tricky_ref-1.0")).toBe(trickySecret);
+
+    // 4) listRefs() MUST throw SecretStoreError when `security dump-keychain` exits non-zero or throws
+    const failingListStore = new MacKeychainSecretStore({
+      platform: "darwin",
+      service: "com.chaosland.strict",
+      runner: async () => ({ exitCode: 36, stdout: "", stderr: "User interaction is not allowed." }),
+    });
+    await expect(failingListStore.listRefs()).rejects.toThrow(SecretStoreError);
+
+    const throwingListStore = new MacKeychainSecretStore({
+      platform: "darwin",
+      service: "com.chaosland.strict",
+      runner: async () => {
+        throw new Error("spawn security ENOENT");
+      },
+    });
+    await expect(throwingListStore.listRefs()).rejects.toThrow(SecretStoreError);
+  });
+
+  it("classifies missing permissions as unverified (never safe) and inspects SnapTrade connection authorizations in probe() (Important 2)", async () => {
+    // Direct 3-state unit checks
+    const verified = auditKeyPermissions("okx", ["read_only"]);
+    expect(verified.status).toBe("verified_readonly");
+    expect(verified.safe).toBe(true);
+    expect(verified.warnings).toEqual([]);
+
+    const unverifiedEmpty = auditKeyPermissions("okx", []);
+    expect(unverifiedEmpty.status).toBe("unverified");
+    expect(unverifiedEmpty.safe).toBe(false);
+    expect(unverifiedEmpty.warnings[0]?.code).toBe("UNVERIFIED_KEY_PERMISSIONS");
+
+    const unverifiedUnknown = auditKeyPermissions("binance", ["custom_opaque_flag"]);
+    expect(unverifiedUnknown.status).toBe("unverified");
+    expect(unverifiedUnknown.safe).toBe(false);
+
+    // Live replay probe with omitted permission evidence on OKX, Binance, and SnapTrade
+    const replay = await startReplayServer({
+      permissions: {
+        okxPerm: null,
+        binanceRestrictions: null,
+        snapTradePermissions: null,
+        snapTradeConnections: [],
+      },
+    });
+    serversToClose.push(replay);
+
+    const redactor = new SecretRedactor();
+    const secrets = new InMemorySecretStore({ redactor });
+    await secrets.set("okx:k", "u-okx-k");
+    await secrets.set("okx:s", "u-okx-s");
+    await secrets.set("okx:p", "u-okx-p");
+    await secrets.set("bn:k", "u-bn-k");
+    await secrets.set("bn:s", "u-bn-s");
+    await secrets.set("st:c", "u-st-c");
+    await secrets.set("st:k", "u-st-k");
+    await secrets.set("st:u", "u-st-u");
+
+    const guard = new OutboundNetworkGuard({ allowLoopback: true, allowedOrigins: [replay.origin], redactor });
+    const okx = createOkxConnector({
+      id: 1,
+      baseUrl: replay.origin,
+      secretStore: secrets,
+      secretRefs: { apiKeyRef: "okx:k", secretKeyRef: "okx:s", passphraseRef: "okx:p" },
+      networkGuard: guard,
+      redactor,
+    });
+    const binance = createBinanceConnector({
+      id: 2,
+      baseUrl: replay.origin,
+      secretStore: secrets,
+      secretRefs: { apiKeyRef: "bn:k", secretKeyRef: "bn:s" },
+      networkGuard: guard,
+      redactor,
+    });
+    const snaptrade = createSnapTradeConnector({
+      id: 3,
+      baseUrl: replay.origin,
+      secretStore: secrets,
+      secretRefs: { clientIdRef: "st:c", consumerKeyRef: "st:k", userSecretRef: "st:u" },
+      networkGuard: guard,
+      redactor,
+    });
+
+    const [okxProbe, bnProbe, stProbe] = await Promise.all([okx.probe(), binance.probe(), snaptrade.probe()]);
+    for (const probe of [okxProbe, bnProbe, stProbe]) {
+      expect(probe.ok).toBe(true);
+      expect(probe.permissionAudit.status).toBe("unverified");
+      expect(probe.permissionAudit.safe).toBe(false);
+      expect(probe.permissionAudit.warnings.some((w) => w.code === "UNVERIFIED_KEY_PERMISSIONS")).toBe(true);
+    }
+
+    // SnapTrade probe inspects connection-level authorization fields when top-level permissions are absent
+    replay.setScenario({
+      permissions: {
+        snapTradePermissions: null,
+        snapTradeConnections: [{ id: "conn-1", brokerage_authorization: { type: "trade" } }],
+      },
+    });
+    const stConnDangerous = await snaptrade.probe();
+    expect(stConnDangerous.permissionAudit.status).toBe("dangerous");
+    expect(stConnDangerous.permissionAudit.safe).toBe(false);
+    expect(stConnDangerous.permissionAudit.dangerousPermissions).toContain("trade");
+
+    replay.setScenario({
+      permissions: {
+        snapTradePermissions: null,
+        snapTradeConnections: [{ id: "conn-1", brokerage_authorization: { type: "read" } }],
+      },
+    });
+    const stConnSafe = await snaptrade.probe();
+    expect(stConnSafe.permissionAudit.status).toBe("verified_readonly");
+    expect(stConnSafe.permissionAudit.safe).toBe(true);
   });
 });

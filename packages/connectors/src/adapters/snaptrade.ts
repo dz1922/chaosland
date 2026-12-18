@@ -1,6 +1,6 @@
 import type { InstrumentClass, Market } from "@chaosland/ledger";
 import { normalizeOrigin, type OutboundNetworkGuard } from "../network-guard.js";
-import { auditKeyPermissions, type SecretRedactor, type SecretStore } from "../secrets.js";
+import { auditKeyPermissions, SecretRedactor, type SecretStore } from "../secrets.js";
 import type {
   Clock,
   ConnectorAccountHoldings,
@@ -14,7 +14,7 @@ import {
   defaultClock,
   describeConnectorError,
   guardedGetJson,
-  isPositiveDecimal,
+  isNonZeroDecimal,
   parseCurrencyStrict,
   parseDecimalStrict,
   parseOptionalInstant,
@@ -37,9 +37,22 @@ export type SnapTradeConnectorConfig = {
   readonly clock?: Clock;
 };
 
+type SnapTradeAuthorizationFields = {
+  readonly type?: string;
+  readonly permissions?: readonly string[];
+  readonly readOnly?: boolean;
+};
+
+type SnapTradeAuthorizationPayload = SnapTradeAuthorizationFields & {
+  readonly id?: string;
+  readonly brokerage_authorization?: SnapTradeAuthorizationFields;
+};
+
 type SnapTradeStatusResponse = {
   readonly online?: boolean;
   readonly permissions?: readonly string[];
+  readonly connections?: readonly SnapTradeAuthorizationPayload[];
+  readonly authorizations?: readonly SnapTradeAuthorizationPayload[];
 };
 
 type SnapTradePositionPayload = {
@@ -82,26 +95,46 @@ type SnapTradeHoldingsResponse = {
 const DEFAULT_SNAPTRADE_BASE_URL = "https://api.snaptrade.com";
 const SNAPTRADE_CAPABILITIES: readonly ConnectorCapability[] = ["holdings"];
 
+function collectSnapTradeAuthorizationFields(rec: SnapTradeAuthorizationFields | undefined, out: string[]): void {
+  if (!rec) return;
+  if (Array.isArray(rec.permissions)) {
+    out.push(...rec.permissions);
+  }
+  if (typeof rec.type === "string" && rec.type.trim().length > 0) {
+    out.push(rec.type.trim());
+  }
+  if (rec.readOnly === true) {
+    out.push("read");
+  } else if (rec.readOnly === false) {
+    out.push("trade");
+  }
+}
+
+function collectSnapTradeConnectionPermissions(records: readonly SnapTradeAuthorizationPayload[] | undefined): string[] {
+  const out: string[] = [];
+  for (const rec of records ?? []) {
+    collectSnapTradeAuthorizationFields(rec, out);
+    collectSnapTradeAuthorizationFields(rec.brokerage_authorization, out);
+  }
+  return out;
+}
+
 export function createSnapTradeConnector(config: SnapTradeConnectorConfig): ReadOnlyConnector {
   const baseUrl = config.baseUrl ?? DEFAULT_SNAPTRADE_BASE_URL;
   const origin = normalizeOrigin(baseUrl);
   const clock = config.clock ?? defaultClock();
   const name = config.name ?? "SnapTrade";
+  const redactor = config.redactor ?? new SecretRedactor();
 
   async function requestSnapTrade<T>(path: string, signal?: AbortSignal) {
-    const clientId = await requireSecret(
-      config.secretStore,
-      config.secretRefs.clientIdRef,
-      "SnapTrade Client ID",
-      config.redactor,
-    );
+    const clientId = await requireSecret(config.secretStore, config.secretRefs.clientIdRef, "SnapTrade Client ID", redactor);
     if (!clientId.ok) return { ok: false as const, error: clientId.error };
 
     const consumerKey = await requireSecret(
       config.secretStore,
       config.secretRefs.consumerKeyRef,
       "SnapTrade Consumer Key",
-      config.redactor,
+      redactor,
     );
     if (!consumerKey.ok) return { ok: false as const, error: consumerKey.error };
 
@@ -109,7 +142,7 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
       config.secretStore,
       config.secretRefs.userSecretRef,
       "SnapTrade User Secret",
-      config.redactor,
+      redactor,
     );
     if (!userSecret.ok) return { ok: false as const, error: userSecret.error };
 
@@ -123,7 +156,7 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
       ...(signal ? { signal } : {}),
       connectorId: config.id,
       connectorKind: "snaptrade",
-      ...(config.redactor ? { redactor: config.redactor } : {}),
+      redactor,
     });
 
     if (!res.ok) {
@@ -137,6 +170,7 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
     kind: "snaptrade",
     name,
     readOnly: true,
+    transportMode: "replay",
     allowedOrigins: [origin],
     capabilities: SNAPTRADE_CAPABILITIES,
 
@@ -157,7 +191,14 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
         };
       }
 
-      const permissionAudit = auditKeyPermissions("snaptrade", res.data.permissions ?? ["read"]);
+      const granted: string[] = [];
+      if (Array.isArray(res.data.permissions)) {
+        granted.push(...res.data.permissions);
+      }
+      granted.push(...collectSnapTradeConnectionPermissions(res.data.connections));
+      granted.push(...collectSnapTradeConnectionPermissions(res.data.authorizations));
+
+      const permissionAudit = auditKeyPermissions("snaptrade", granted);
       return {
         ok: res.data.online !== false,
         connectorId: config.id,
@@ -185,7 +226,7 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
         const lines: ConnectorPositionLine[] = [];
         for (const pos of acc.positions) {
           const qty = parseDecimalStrict(pos.units, "snaptrade.position.units");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           const currency = parseCurrencyStrict(pos.currency, "snaptrade.position.currency");
           const symbol = pos.symbol.trim().toUpperCase();
           const instrumentClass: InstrumentClass = pos.class ?? "equity";
@@ -209,7 +250,7 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
 
         for (const cash of acc.cashBalances ?? []) {
           const qty = parseDecimalStrict(cash.amount, "snaptrade.cash.amount");
-          if (!isPositiveDecimal(qty)) continue;
+          if (!isNonZeroDecimal(qty)) continue;
           const currency = parseCurrencyStrict(cash.currency, "snaptrade.cash.currency");
           lines.push({
             rawKey: `snaptrade:CASH:${currency}`,
