@@ -506,25 +506,43 @@ export function toDraftLineItems(state: DraftState): DraftLineItem[] {
 type Version = { readonly recordedAt: Instant; readonly state: DraftState; readonly lines: readonly DraftLineItem[] };
 
 function freezeMap<K, V>(source: Map<K, V>): ReadonlyMap<K, V> {
-  const inner = new Map<K, V>();
-  for (const [k, v] of source.entries()) inner.set(deepFreeze(k), deepFreeze(v));
+  // Store entries as frozen tuples (no mutable backing Map at all) and look up with plain indexed loops so even
+  // monkey-patching Map.prototype or Array.prototype cannot leak or mutate snapshot state.
+  const pairs: readonly (readonly [K, V])[] = Object.freeze(
+    Array.from(source.entries(), ([k, v]) => Object.freeze([deepFreeze(k), deepFreeze(v)] as const)),
+  );
+  const find = (k: K): readonly [K, V] | undefined => {
+    for (let i = 0; i < pairs.length; i += 1) {
+      const pair = pairs[i];
+      if (pair !== undefined && (pair[0] === k || (Number.isNaN(pair[0]) && Number.isNaN(k)))) return pair;
+    }
+    return undefined;
+  };
+  const iter = <R>(pick: (p: readonly [K, V]) => R): MapIterator<R> =>
+    (function* () {
+      for (let i = 0; i < pairs.length; i += 1) {
+        const pair = pairs[i];
+        if (pair !== undefined) yield pick(pair);
+      }
+    })() as MapIterator<R>;
   const blocked = (): never => {
     throw new TypeError("Cannot mutate a frozen snapshot Map");
   };
-  // Null-prototype frozen facade over a closure-private Map: inner is unreachable via prototype extensions,
-  // valueOf(), forEach(), or Map.prototype.*.call().
   const facade = Object.create(null) as Record<PropertyKey, unknown>;
   Object.defineProperties(facade, {
-    size: { get: () => inner.size, enumerable: true },
-    get: { value: (k: K) => inner.get(k) },
-    has: { value: (k: K) => inner.has(k) },
-    entries: { value: () => inner.entries() },
-    keys: { value: () => inner.keys() },
-    values: { value: () => inner.values() },
-    [Symbol.iterator]: { value: () => inner[Symbol.iterator]() },
+    size: { get: () => pairs.length, enumerable: true },
+    get: { value: (k: K) => find(k)?.[1] },
+    has: { value: (k: K) => find(k) !== undefined },
+    entries: { value: () => iter((p) => [p[0], p[1]] as [K, V]) },
+    keys: { value: () => iter((p) => p[0]) },
+    values: { value: () => iter((p) => p[1]) },
+    [Symbol.iterator]: { value: () => iter((p) => [p[0], p[1]] as [K, V]) },
     forEach: {
       value: (cb: (v: V, k: K, m: ReadonlyMap<K, V>) => void, thisArg?: unknown) => {
-        for (const [k, v] of inner.entries()) cb.call(thisArg, v, k, view);
+        for (let i = 0; i < pairs.length; i += 1) {
+          const pair = pairs[i];
+          if (pair !== undefined) cb.call(thisArg, pair[1], pair[0], view);
+        }
       },
     },
     valueOf: { value: () => view },

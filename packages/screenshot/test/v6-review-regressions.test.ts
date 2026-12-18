@@ -496,6 +496,16 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
     } finally {
       delete (Map.prototype as unknown as Record<string, unknown>)[protoKey];
     }
+    // Even monkey-patching Map.prototype.get cannot leak or mutate any backing Map.
+    const origMapGet = Map.prototype.get;
+    Map.prototype.get = function patchedGet(this: Map<unknown, unknown>) {
+      return this;
+    };
+    try {
+      expect(v.rowStatus.get(1)).toBe("pending");
+    } finally {
+      Map.prototype.get = origMapGet;
+    }
     expect(v.rowStatus.get(1)).toBe("pending");
 
     const list = d.ws.listDrafts();
