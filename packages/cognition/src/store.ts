@@ -781,7 +781,7 @@ export class NoteStore {
       throw new CognitionError("INVALID_PATCH", "保存来源不正确");
     }
     // Check wall clock BEFORE any disk rename or ledger reconciliation so a backwards clock causes zero side effects.
-    const commitAt = this.assertNotBeforeLatest([notePath]);
+    const initialAt = this.assertNotBeforeLatest([notePath]);
     if (this.fixCase(notePath) === "conflict") throw nameConflict();
     const absolute = resolveNoteFile(this.notesDir, notePath);
     const dir = dirname(absolute);
@@ -805,7 +805,8 @@ export class NoteStore {
     if (latest && !isNoteTombstone(latest) && latest.contentSha256 === sha) {
       return { revision: latest, unchanged: true, preserved };
     }
-    this.assertNotBeforeLatest([notePath], commitAt);
+    // Reuse initialAt when nothing was reconciled (single clock read per save); re-read only if reconcile advanced history.
+    const commitAt = before ? this.assertNotBeforeLatest([notePath]) : this.assertNotBeforeLatest([notePath], initialAt);
     const expectedOnDisk = liveContentSha(latest);
     const guardConcurrentOverwrite =
       (input.expectedBaseRevision !== undefined || input.expectedBaseSha256 !== undefined) && expectedOnDisk !== null;
@@ -844,11 +845,23 @@ export class NoteStore {
       }
       renameSync(temp, absolute);
       renamed = true;
-      // Check whether the replaced inode was modified in place right before renameSync; if so, atomically restore it
-      // regardless of file size (no 5 MiB read limit) so the outside edit is never lost.
+      // Check whether the replaced inode was modified in place right before renameSync; if so (or if reading the
+      // preserved hardlink fails with an I/O error), atomically restore the original inode so the proposal never stays on disk.
       if (prevLink !== null) {
-        const replacedSha = sha256File(prevLink);
-        if (replacedSha !== null && replacedSha !== expectedOnDisk) {
+        let replacedSha: string | null;
+        try {
+          replacedSha = sha256File(prevLink);
+        } catch (err) {
+          renameSync(prevLink, absolute);
+          prevLink = null;
+          fsyncDirBestEffort(dir);
+          if (intentFile) {
+            this.dropIntent(intentFile);
+            intentFile = null;
+          }
+          throw err;
+        }
+        if (replacedSha !== expectedOnDisk) {
           renameSync(prevLink, absolute);
           prevLink = null;
           fsyncDirBestEffort(dir);
@@ -998,7 +1011,9 @@ export class NoteStore {
     const from = thesisPath(instrument);
     const to = archivedThesisPath(instrument);
     // Reject backwards clock before any case rename or outside-edit ledger reconciliation.
-    const recordedAt = this.assertNotBeforeLatest([from, to]);
+    const initialAt = this.assertNotBeforeLatest([from, to]);
+    const preFromRev = this.repo.getLatestNoteRevision(from)?.revision ?? 0;
+    const preToRev = this.repo.getLatestNoteRevision(to)?.revision ?? 0;
     const current = this.readCurrent(from);
     if (!current) throw new CognitionError("NOTE_NOT_FOUND", "找不到这份持仓逻辑");
     // Keep any outside edit of an existing archived copy before it is replaced.
@@ -1017,7 +1032,8 @@ export class NoteStore {
     if (Buffer.byteLength(content, "utf8") > MAX_NOTE_BYTES) throw new CognitionError("INVALID_THESIS", "持仓逻辑太长了");
     const fromLatest = this.repo.getLatestNoteRevision(from);
     const toLatest = this.repo.getLatestNoteRevision(to);
-    this.assertNotBeforeLatest([from, to], recordedAt);
+    const reconciled = (fromLatest?.revision ?? 0) !== preFromRev || (toLatest?.revision ?? 0) !== preToRev;
+    const recordedAt = reconciled ? this.assertNotBeforeLatest([from, to]) : this.assertNotBeforeLatest([from, to], initialAt);
     const payload = {
       kind: "archive",
       fromPath: from,

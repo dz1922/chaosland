@@ -1400,12 +1400,34 @@ describe("[V13] AI cannot directly change theses: note_propose boundary, crash-s
     const latestInstant = ledger.db.prepare("SELECT MAX(recorded_at) AS m FROM note_revision").get() as { m: string };
     expect(latestInstant.m).toBe(fixed);
 
+    // An advancing (monotonic) clock still succeeds on save & archiveThesis even when an outside edit is reconciled first.
+    let tickMs = Date.parse("2026-12-01T12:00:00.000Z");
+    const advancingStore = new NoteStore({
+      notesDir,
+      ledger,
+      now: () => {
+        tickMs += 1;
+        return new Date(tickMs).toISOString() as Instant;
+      },
+    });
+    const afterOutsideSave = advancingStore.save({
+      notePath: nvda,
+      content: thesisText({ instrument: "NVDA", why: "递增时钟保存。" }),
+      source: "user",
+    });
+    expect(afterOutsideSave.preserved).toHaveLength(1);
+    expect(afterOutsideSave.preserved[0]?.source).toBe("external_edit");
+    writeFileSync(join(notesDir, "theses", "NVDA.md"), thesisText({ instrument: "NVDA", why: "归档前外部改写。" }));
+    const archivedAdvancing = advancingStore.archiveThesis("NVDA");
+    expect(archivedAdvancing.archived.recordedAt).toBe(archivedAdvancing.removed.recordedAt);
+    expect(archivedAdvancing.archived.content).toContain("归档前外部改写。");
+
     // Re-archiving identical content on a later day writes a new pair of revisions in one transaction with the new instant.
     const nextDay = "2026-12-02T00:00:00.000Z" as Instant;
     const dayTwoStore = new NoteStore({ notesDir, ledger, now: () => nextDay });
     dayTwoStore.save({ notePath: nvda, content: thesisText({ instrument: "NVDA", why: "同一毫秒的第二次。" }), source: "user" });
     const reMoved = dayTwoStore.archiveThesis("NVDA");
-    expect(reMoved.archived.revision).toBe(2);
+    expect(reMoved.archived.revision).toBe(archivedAdvancing.archived.revision + 1);
     expect([reMoved.archived.recordedAt, reMoved.removed.recordedAt]).toEqual([nextDay, nextDay]);
 
     // WAL-mode search index: read-only search refuses to touch it and creates zero -wal/-shm sidecars;
