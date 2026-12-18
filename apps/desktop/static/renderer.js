@@ -70,6 +70,11 @@ function updateModeChrome(ledgerMode) {
   const banner = el("demo-mode-banner");
   if (banner) banner.hidden = !isDemo;
 
+  const modeToggleBtn = el("ledger-mode-toggle-btn");
+  if (modeToggleBtn && !modeToggleBtn.disabled) {
+    modeToggleBtn.textContent = isDemo ? "返回我的账本" : "体验演示账本";
+  }
+
   const topSyncBtn = el("top-sync-btn");
   if (topSyncBtn && !topSyncBtn.disabled) {
     topSyncBtn.textContent = isDemo ? "演示同步" : "立即同步";
@@ -719,10 +724,15 @@ async function handleTriggerSync() {
 }
 
 async function handleEnterDemo() {
-  const btn = el("enter-demo-btn");
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "正在准备演示账本…";
+  const onboardingBtn = el("enter-demo-btn");
+  const toggleBtn = el("ledger-mode-toggle-btn");
+  if (onboardingBtn) {
+    onboardingBtn.disabled = true;
+    onboardingBtn.textContent = "正在准备演示账本…";
+  }
+  if (toggleBtn) {
+    toggleBtn.disabled = true;
+    toggleBtn.textContent = "正在准备演示账本…";
   }
   try {
     hideErrorBanner();
@@ -739,14 +749,22 @@ async function handleEnterDemo() {
   } catch (err) {
     showErrorBanner(extractFriendlyError(err));
   } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "体验演示账本";
+    if (onboardingBtn) {
+      onboardingBtn.disabled = false;
+      onboardingBtn.textContent = "体验演示账本";
     }
+    if (toggleBtn) {
+      toggleBtn.disabled = false;
+    }
+    updateModeChrome(state.ledgerMode);
   }
 }
 
 async function handleExitDemo() {
+  const exitBtn = el("exit-demo-btn");
+  const toggleBtn = el("ledger-mode-toggle-btn");
+  if (exitBtn) exitBtn.disabled = true;
+  if (toggleBtn) toggleBtn.disabled = true;
   try {
     hideErrorBanner();
     await api.exitDemoMode();
@@ -761,6 +779,10 @@ async function handleExitDemo() {
     showToast("已返回您的正式账本");
   } catch (err) {
     showErrorBanner(extractFriendlyError(err));
+  } finally {
+    if (exitBtn) exitBtn.disabled = false;
+    if (toggleBtn) toggleBtn.disabled = false;
+    updateModeChrome(state.ledgerMode);
   }
 }
 
@@ -811,6 +833,13 @@ function bindEvents() {
   });
   el("sync-trigger-btn").addEventListener("click", () => {
     void handleTriggerSync();
+  });
+  el("ledger-mode-toggle-btn").addEventListener("click", () => {
+    if (state.ledgerMode === "demo") {
+      void handleExitDemo();
+    } else {
+      void handleEnterDemo();
+    }
   });
   el("enter-demo-btn").addEventListener("click", () => {
     void handleEnterDemo();

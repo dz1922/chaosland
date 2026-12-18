@@ -593,33 +593,41 @@ function buildViewPolicy(
   db: DatabaseSync,
   displayCurrency: SupportedDisplayCurrency,
   timeZone: string,
-  knownAt: Instant,
+  knownAt: Instant | null,
+  hiddenOverride?: ViewPolicy["hidden"],
 ): ViewPolicy {
   return {
     staleRule: "market-calendar",
     manualMaxAgeDays: 7,
     captureMaxAgeHours: 36,
-    hidden: resolveHiddenAccountsAt(db, knownAt),
+    hidden: hiddenOverride ?? resolveHiddenAccountsAt(db, knownAt),
     display: mustCcy(displayCurrency),
     dayTz: timeZone,
   };
 }
 
-function findLatestRecordedAt(db: DatabaseSync, now: Instant): Instant {
-  const queries = [
-    "SELECT MAX(recorded_at) AS ts FROM capture",
-    "SELECT MAX(recorded_at) AS ts FROM price_point",
-    "SELECT MAX(recorded_at) AS ts FROM corporate_action",
-  ];
-  let best: string = now;
-  for (const sql of queries) {
-    const row = db.prepare(sql).get() as { ts: string | null } | undefined;
-    if (row?.ts && row.ts > best) best = row.ts;
-  }
-  return mustInstant(best);
+function findMaxIngestedAt(db: DatabaseSync): Instant | null {
+  const row = db
+    .prepare(
+      `SELECT MAX(ts) AS ts FROM (
+        SELECT MAX(recorded_at) AS ts FROM capture
+        UNION ALL SELECT MAX(recorded_at) FROM price_point
+        UNION ALL SELECT MAX(recorded_at) FROM corporate_action
+        UNION ALL SELECT MAX(recorded_at) FROM alias_binding
+        UNION ALL SELECT MAX(recorded_at) FROM account_flag
+        UNION ALL SELECT MAX(created_at) FROM account
+        UNION ALL SELECT MAX(started_at) FROM run
+        UNION ALL SELECT MAX(ended_at) FROM run
+        UNION ALL SELECT MAX(recorded_at) FROM price_fetch
+        UNION ALL SELECT MAX(recorded_at) FROM account_label_history
+        UNION ALL SELECT MAX(recorded_at) FROM instrument_name_history
+      )`,
+    )
+    .get() as { ts: string | null } | undefined;
+  return row?.ts ? mustInstant(row.ts) : null;
 }
 
-function detectCurrentlyHeldMarkets(db: DatabaseSync, timeZone: string, now: Instant): string[] {
+function detectCurrentlyHeldMarkets(db: DatabaseSync, timeZone: string, _now: Instant): string[] {
   const accountCount = Number((db.prepare("SELECT COUNT(*) AS c FROM account").get() as { c: number } | undefined)?.c ?? 0);
   if (accountCount === 0) return [];
 
@@ -629,12 +637,11 @@ function detectCurrentlyHeldMarkets(db: DatabaseSync, timeZone: string, now: Ins
 
   const snapshotTime = readDailySnapshotTime(db, "21:00");
   const cutoff = resolveCutoffForDate(db, latestDate, timeZone, snapshotTime);
-  const knownAt = findLatestRecordedAt(db, now);
   const view = holdingsAt(db, {
     cutoff,
-    knownAt,
+    knownAt: null,
     mode: "day",
-    policy: buildViewPolicy(db, "USD", timeZone, knownAt),
+    policy: buildViewPolicy(db, "USD", timeZone, null),
   });
 
   const markets = new Set<string>();
@@ -976,22 +983,32 @@ function loadCapturesByIds(db: DatabaseSync, captureIds: readonly number[]): Map
 type ReaderQueryCache = {
   revision: string | null;
   metadata: OverviewMetadata | null;
+  displayCurrency: SupportedDisplayCurrency | null;
+  snapshotTime: string | null;
   availableDatesByTz: Map<string, string[]>;
   captureDatesByTz: Map<string, string[]>;
   cutoffByKey: Map<string, Instant>;
+  hiddenByTag: Map<string, ViewPolicy["hidden"]>;
   holdingsByKey: Map<string, HoldingsView>;
-  latestRecordedAt: Instant | null;
+  diffByKey: Map<string, HoldingsDiff>;
+  maxIngestedAtLoaded: boolean;
+  maxIngestedAt: Instant | null;
 };
 
 function createReaderQueryCache(): ReaderQueryCache {
   return {
     revision: null,
     metadata: null,
+    displayCurrency: null,
+    snapshotTime: null,
     availableDatesByTz: new Map(),
     captureDatesByTz: new Map(),
     cutoffByKey: new Map(),
+    hiddenByTag: new Map(),
     holdingsByKey: new Map(),
-    latestRecordedAt: null,
+    diffByKey: new Map(),
+    maxIngestedAtLoaded: false,
+    maxIngestedAt: null,
   };
 }
 
@@ -1006,11 +1023,16 @@ function syncCacheRevision(db: DatabaseSync, cache: ReaderQueryCache): void {
   if (cache.revision !== rev) {
     cache.revision = rev;
     cache.metadata = null;
+    cache.displayCurrency = null;
+    cache.snapshotTime = null;
     cache.availableDatesByTz.clear();
     cache.captureDatesByTz.clear();
     cache.cutoffByKey.clear();
+    cache.hiddenByTag.clear();
     cache.holdingsByKey.clear();
-    cache.latestRecordedAt = null;
+    cache.diffByKey.clear();
+    cache.maxIngestedAtLoaded = false;
+    cache.maxIngestedAt = null;
   }
 }
 
@@ -1018,6 +1040,18 @@ function getCachedMetadata(db: DatabaseSync, cache?: ReaderQueryCache): Overview
   if (!cache) return loadOverviewMetadata(db);
   if (!cache.metadata) cache.metadata = loadOverviewMetadata(db);
   return cache.metadata;
+}
+
+function getCachedDisplayCurrency(db: DatabaseSync, cache?: ReaderQueryCache): SupportedDisplayCurrency {
+  if (!cache) return readDisplayCurrency(db);
+  if (!cache.displayCurrency) cache.displayCurrency = readDisplayCurrency(db);
+  return cache.displayCurrency;
+}
+
+function getCachedSnapshotTime(db: DatabaseSync, fallback: string, cache?: ReaderQueryCache): string {
+  if (!cache) return readDailySnapshotTime(db, fallback);
+  if (!cache.snapshotTime) cache.snapshotTime = readDailySnapshotTime(db, fallback);
+  return cache.snapshotTime;
 }
 
 function getCachedAvailableDates(db: DatabaseSync, timeZone: string, cache?: ReaderQueryCache): string[] {
@@ -1057,17 +1091,64 @@ function getCachedCutoffForDate(
   return cutoff;
 }
 
-function getCachedLatestRecordedAt(db: DatabaseSync, now: Instant, cache?: ReaderQueryCache): Instant {
-  if (!cache) return findLatestRecordedAt(db, now);
-  if (!cache.latestRecordedAt) {
-    cache.latestRecordedAt = findLatestRecordedAt(db, now);
+function getCachedMaxIngestedAt(db: DatabaseSync, cache?: ReaderQueryCache): Instant | null {
+  if (!cache) return findMaxIngestedAt(db);
+  if (!cache.maxIngestedAtLoaded) {
+    cache.maxIngestedAt = findMaxIngestedAt(db);
+    cache.maxIngestedAtLoaded = true;
   }
-  return cache.latestRecordedAt > now ? cache.latestRecordedAt : now;
+  return cache.maxIngestedAt;
 }
 
-function getCachedHoldingsAt(db: DatabaseSync, key: ViewKey, cache?: ReaderQueryCache): HoldingsView {
+type ResolvedQueryKnownAt = {
+  readonly knownAt: Instant | null;
+  readonly cacheTag: string;
+  readonly displayRecordedAt: Instant;
+};
+
+/**
+ * Important I2: For default latest views (no explicit historical knownAt), avoid embedding millisecond-varying
+ * wall-clock `now` into the cache key. Within the same DB revision (`PRAGMA data_version` + `total_changes()`),
+ * any `now >= max(ingested_at)` reads the exact same snapshot; only distinguish by exact knownAt when an explicit
+ * historical knownAt < max(ingested_at) is requested or future-dated ingested rows exist beyond `now`.
+ */
+function resolveQueryKnownAt(
+  db: DatabaseSync,
+  now: Instant,
+  cache?: ReaderQueryCache,
+  explicitKnownAt?: Instant | null,
+): ResolvedQueryKnownAt {
+  const maxIngestedAt = getCachedMaxIngestedAt(db, cache);
+  if (explicitKnownAt !== undefined && explicitKnownAt !== null) {
+    if (maxIngestedAt === null || explicitKnownAt >= maxIngestedAt) {
+      return { knownAt: null, cacheTag: "latest", displayRecordedAt: maxIngestedAt ?? explicitKnownAt };
+    }
+    return { knownAt: explicitKnownAt, cacheTag: explicitKnownAt, displayRecordedAt: explicitKnownAt };
+  }
+  if (maxIngestedAt === null || now >= maxIngestedAt) {
+    return { knownAt: null, cacheTag: "latest", displayRecordedAt: maxIngestedAt ?? now };
+  }
+  return { knownAt: maxIngestedAt, cacheTag: maxIngestedAt, displayRecordedAt: maxIngestedAt };
+}
+
+function getCachedHiddenAccounts(
+  db: DatabaseSync,
+  knownAt: Instant | null,
+  cacheTag: string,
+  cache?: ReaderQueryCache,
+): ViewPolicy["hidden"] {
+  if (!cache) return resolveHiddenAccountsAt(db, knownAt);
+  let hidden = cache.hiddenByTag.get(cacheTag);
+  if (!hidden) {
+    hidden = resolveHiddenAccountsAt(db, knownAt);
+    cache.hiddenByTag.set(cacheTag, hidden);
+  }
+  return hidden;
+}
+
+function getCachedHoldingsAt(db: DatabaseSync, key: ViewKey, cacheTag: string, cache?: ReaderQueryCache): HoldingsView {
   if (!cache) return holdingsAt(db, key);
-  const cacheKey = `${key.cutoff}|${key.knownAt}|${key.mode}|${String(key.policy.display)}|${key.policy.dayTz}`;
+  const cacheKey = `${cache.revision ?? ""}|${key.cutoff}|${cacheTag}|${key.mode}|${String(key.policy.display)}|${key.policy.dayTz}`;
   const hit = cache.holdingsByKey.get(cacheKey);
   if (hit) {
     // Refresh LRU order.
@@ -1076,12 +1157,37 @@ function getCachedHoldingsAt(db: DatabaseSync, key: ViewKey, cache?: ReaderQuery
     return hit;
   }
   const view = holdingsAt(db, key);
-  if (cache.holdingsByKey.size >= 32) {
+  if (cache.holdingsByKey.size >= 64) {
     const oldest = cache.holdingsByKey.keys().next().value;
     if (oldest !== undefined) cache.holdingsByKey.delete(oldest);
   }
   cache.holdingsByKey.set(cacheKey, view);
   return view;
+}
+
+function getCachedDiffHoldings(
+  prevView: HoldingsView,
+  currView: HoldingsView,
+  cacheTag: string,
+  requestedCurrency: SupportedDisplayCurrency,
+  timeZone: string,
+  cache?: ReaderQueryCache,
+): HoldingsDiff {
+  if (!cache) return diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+  const cacheKey = `${cache.revision ?? ""}|${prevView.key.cutoff}|${currView.key.cutoff}|${cacheTag}|${requestedCurrency}|${timeZone}`;
+  const hit = cache.diffByKey.get(cacheKey);
+  if (hit) {
+    cache.diffByKey.delete(cacheKey);
+    cache.diffByKey.set(cacheKey, hit);
+    return hit;
+  }
+  const diff = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+  if (cache.diffByKey.size >= 32) {
+    const oldest = cache.diffByKey.keys().next().value;
+    if (oldest !== undefined) cache.diffByKey.delete(oldest);
+  }
+  cache.diffByKey.set(cacheKey, diff);
+  return diff;
 }
 
 function accountKindLabel(meta: AccountMeta | undefined): string {
@@ -1679,6 +1785,35 @@ function sumLinesDisplay(lines: readonly PositionValuation[], effectiveCurrency:
   return sumDecimals(displayVals);
 }
 
+function encodeHoldingEntityKey(instrumentId: number | null, aliasId: number): string {
+  return instrumentId !== null ? `inst:${instrumentId}` : `alias:${aliasId}`;
+}
+
+type ParsedHoldingRowId = {
+  readonly accountId: number | null;
+  readonly entityKind: "inst" | "alias";
+  readonly entityId: number;
+};
+
+function parseHoldingRowId(rowId: string, groupBy: PortfolioGroupBy): ParsedHoldingRowId | null {
+  if (groupBy === "account") {
+    const match = /^acc:(\d+):(inst|alias):(\d+)$/.exec(rowId);
+    if (!match) return null;
+    return {
+      accountId: Number(match[1]),
+      entityKind: match[2] as "inst" | "alias",
+      entityId: Number(match[3]),
+    };
+  }
+  const match = /^(inst|alias):(\d+)$/.exec(rowId);
+  if (!match) return null;
+  return {
+    accountId: null,
+    entityKind: match[1] as "inst" | "alias",
+    entityId: Number(match[2]),
+  };
+}
+
 function buildDraftRows(
   currView: HoldingsView,
   groupBy: PortfolioGroupBy,
@@ -1739,7 +1874,7 @@ function buildDraftRows(
           groupKey: `account-${acc.accountId}`,
           groupTitle: accLabel,
           groupSubtitle: kindLabel,
-          rowId: `acc-${acc.accountId}-inst-${holding.instrumentId ?? firstAccLine.aliasId}`,
+          rowId: `acc:${acc.accountId}:${encodeHoldingEntityKey(holding.instrumentId, firstAccLine.aliasId)}`,
           holding,
           lines: accLines,
           accountNames: [accLabel],
@@ -1803,7 +1938,7 @@ function buildDraftRows(
         groupKey,
         groupTitle,
         groupSubtitle,
-        rowId: `inst-${holding.instrumentId ?? firstLine.aliasId}`,
+        rowId: encodeHoldingEntityKey(holding.instrumentId, firstLine.aliasId),
         holding,
         lines,
         accountNames: accNames,
@@ -1878,7 +2013,7 @@ function buildOverviewInternal(
   cache?: ReaderQueryCache,
 ): PortfolioOverviewResult {
   const timeZone = params.timeZone ?? defaultTimeZone;
-  const requestedCurrency = params.displayCurrency ?? readDisplayCurrency(db);
+  const requestedCurrency = params.displayCurrency ?? getCachedDisplayCurrency(db, cache);
   const groupBy: PortfolioGroupBy = params.groupBy ?? "instrument";
 
   const meta = getCachedMetadata(db, cache);
@@ -1895,17 +2030,18 @@ function buildOverviewInternal(
   const autoPrevDate = captureDates.filter((d) => d < selectedDate).at(-1) ?? null;
   const candidatePrevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
 
-  const snapshotTime = readDailySnapshotTime(db, "21:00");
-  const knownAt = getCachedLatestRecordedAt(db, now, cache);
-  const policy = buildViewPolicy(db, requestedCurrency, timeZone, knownAt);
+  const snapshotTime = getCachedSnapshotTime(db, "21:00", cache);
+  const resolvedKnownAt = resolveQueryKnownAt(db, now, cache);
+  const hidden = getCachedHiddenAccounts(db, resolvedKnownAt.knownAt, resolvedKnownAt.cacheTag, cache);
+  const policy = buildViewPolicy(db, requestedCurrency, timeZone, resolvedKnownAt.knownAt, hidden);
 
   const currKey: ViewKey = {
     cutoff: getCachedCutoffForDate(db, selectedDate, timeZone, snapshotTime, cache),
-    knownAt,
+    knownAt: resolvedKnownAt.knownAt,
     mode: "day",
     policy,
   };
-  const currView: HoldingsView = getCachedHoldingsAt(db, currKey, cache);
+  const currView: HoldingsView = getCachedHoldingsAt(db, currKey, resolvedKnownAt.cacheTag, cache);
 
   let effectivePrevDate: string | null = null;
   let prevView: HoldingsView | null = null;
@@ -1913,17 +2049,17 @@ function buildOverviewInternal(
   if (candidatePrevDate && candidatePrevDate < selectedDate) {
     const prevKey: ViewKey = {
       cutoff: getCachedCutoffForDate(db, candidatePrevDate, timeZone, snapshotTime, cache),
-      knownAt,
+      knownAt: resolvedKnownAt.knownAt,
       mode: "day",
       policy,
     };
-    const candidatePrevView = getCachedHoldingsAt(db, prevKey, cache);
+    const candidatePrevView = getCachedHoldingsAt(db, prevKey, resolvedKnownAt.cacheTag, cache);
     // Important I1: If the comparison date has no valid position snapshot (e.g. only unrelated price_point),
     // treat comparison as not_applicable instead of reporting "核对通过".
     if (hasValidPositionSnapshot(candidatePrevView)) {
       effectivePrevDate = candidatePrevDate;
       prevView = candidatePrevView;
-      diffView = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+      diffView = getCachedDiffHoldings(prevView, currView, resolvedKnownAt.cacheTag, requestedCurrency, timeZone, cache);
     }
   }
 
@@ -2364,7 +2500,7 @@ function buildTargetedLineageInternal(
   cache?: ReaderQueryCache,
 ): LineageDetail {
   const timeZone = params.timeZone ?? defaultTimeZone;
-  const requestedCurrency = params.displayCurrency ?? readDisplayCurrency(db);
+  const requestedCurrency = params.displayCurrency ?? getCachedDisplayCurrency(db, cache);
   const meta = getCachedMetadata(db, cache);
   const availableDates = getCachedAvailableDates(db, timeZone, cache);
   const latestDate = availableDates[availableDates.length - 1];
@@ -2373,16 +2509,17 @@ function buildTargetedLineageInternal(
   }
 
   const selectedDate = params.date ?? latestDate;
-  const snapshotTime = readDailySnapshotTime(db, "21:00");
-  const knownAt = getCachedLatestRecordedAt(db, now, cache);
-  const policy = buildViewPolicy(db, requestedCurrency, timeZone, knownAt);
+  const snapshotTime = getCachedSnapshotTime(db, "21:00", cache);
+  const resolvedKnownAt = resolveQueryKnownAt(db, now, cache);
+  const hidden = getCachedHiddenAccounts(db, resolvedKnownAt.knownAt, resolvedKnownAt.cacheTag, cache);
+  const policy = buildViewPolicy(db, requestedCurrency, timeZone, resolvedKnownAt.knownAt, hidden);
   const currKey: ViewKey = {
     cutoff: getCachedCutoffForDate(db, selectedDate, timeZone, snapshotTime, cache),
-    knownAt,
+    knownAt: resolvedKnownAt.knownAt,
     mode: "day",
     policy,
   };
-  const currView = getCachedHoldingsAt(db, currKey, cache);
+  const currView = getCachedHoldingsAt(db, currKey, resolvedKnownAt.cacheTag, cache);
   const currDisplayAvailable = requestedCurrency === "USD" || currView.total.display !== null;
   const effectiveCurrency: SupportedDisplayCurrency = currDisplayAvailable ? requestedCurrency : "USD";
   const effectiveScale = currencyScale(effectiveCurrency);
@@ -2403,9 +2540,19 @@ function buildTargetedLineageInternal(
       keyGroupBy === "instrument" || keyGroupBy === "account" || keyGroupBy === "market" || keyGroupBy === "assetClass"
         ? keyGroupBy
         : (params.groupBy ?? "instrument");
+    const parsedTarget = parseHoldingRowId(targetRowId, effectiveGroupBy);
+    if (!parsedTarget) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
 
     const draftRows = buildDraftRows(currView, effectiveGroupBy, effectiveCurrency, meta);
-    const targetIndex = draftRows.findIndex((r) => r.rowId === targetRowId);
+    const targetIndex = draftRows.findIndex((r) => {
+      if (r.rowId !== targetRowId) return false;
+      if (parsedTarget.entityKind === "inst") {
+        return r.holding.instrumentId === parsedTarget.entityId;
+      }
+      return r.holding.instrumentId === null && r.lines[0]?.aliasId === parsedTarget.entityId;
+    });
     const targetRow = targetIndex >= 0 ? draftRows[targetIndex] : undefined;
     if (!targetRow) {
       throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
@@ -2451,16 +2598,16 @@ function buildTargetedLineageInternal(
 
     const prevKey: ViewKey = {
       cutoff: getCachedCutoffForDate(db, candidatePrevDate, timeZone, snapshotTime, cache),
-      knownAt,
+      knownAt: resolvedKnownAt.knownAt,
       mode: "day",
       policy,
     };
-    const prevView = getCachedHoldingsAt(db, prevKey, cache);
+    const prevView = getCachedHoldingsAt(db, prevKey, resolvedKnownAt.cacheTag, cache);
     if (!hasValidPositionSnapshot(prevView)) {
       throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
     }
 
-    const diffView = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+    const diffView = getCachedDiffHoldings(prevView, currView, resolvedKnownAt.cacheTag, requestedCurrency, timeZone, cache);
     const canUseDisplayCurrency = requestedCurrency === "USD" || diffView.total.displayDelta !== null;
     const comparisonStatus: DailyComparisonStatus = canUseDisplayCurrency ? "ok" : "fx_unavailable";
     const comparisonCurrency: SupportedDisplayCurrency = canUseDisplayCurrency ? requestedCurrency : "USD";
@@ -2488,7 +2635,7 @@ function buildTargetedLineageInternal(
         refLabel: `${candidatePrevDate} / ${selectedDate} 显示层舍入对齐`,
         sourceLabel: "显示层舍入核对",
         accountName: "全部账户",
-        recordedTime: formatLocalDateTime(knownAt, timeZone),
+        recordedTime: formatLocalDateTime(resolvedKnownAt.displayRecordedAt, timeZone),
         dataTime: `${candidatePrevDate} → ${selectedDate}`,
         pricingLabel: "最大余数法舍入对齐",
         fxLabel: displayFxNote,
@@ -2535,7 +2682,7 @@ function buildTargetedLineageInternal(
       refLabel: `${candidatePrevDate} / ${selectedDate} 两日账本对比`,
       sourceLabel: "双日资产变动分解",
       accountName: desc.accountLabel,
-      recordedTime: formatLocalDateTime(knownAt, timeZone),
+      recordedTime: formatLocalDateTime(resolvedKnownAt.displayRecordedAt, timeZone),
       dataTime: `${candidatePrevDate} → ${selectedDate}`,
       pricingLabel: reasonLabel,
       fxLabel: comparisonStatus === "fx_unavailable" ? `缺少对比日 ${requestedCurrency} 汇率，按基准美元核对` : displayFxNote,
@@ -2558,9 +2705,11 @@ function buildTargetedLineageInternal(
 /**
  * Nit N1: Structured error translator for sync history (run summary + per-account failure reasons).
  * NEVER passes through raw upstream error text verbatim so technical jargon (e.g. "持久化", "SQLite", "ECONNRESET") never leaks into UI.
+ * Distinguishes accounts with prior valid (`ok`/`partial`) captures from brand-new accounts whose first sync failed.
  */
-function translateSyncError(errorJson: string | null, scope: "run" | "source"): string | null {
+function translateSyncError(errorJson: string | null, scope: "run" | "source", hasPriorValidCapture = true): string | null {
   if (!errorJson) return null;
+  const retentionPhrase = hasPriorValidCapture ? "已保留上次有效记录" : "当前暂无历史有效记录";
   let code = "";
   let rawMessage = "";
   try {
@@ -2568,7 +2717,7 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source"): 
     if (typeof parsed.code === "string") code = parsed.code.trim().toLowerCase();
     if (typeof parsed.message === "string") rawMessage = parsed.message.trim();
   } catch {
-    return scope === "source" ? "该账户本次同步遇到异常，已保留上次有效记录，请稍后重试。" : "本次同步未能顺利完成，请稍后重试。";
+    return scope === "source" ? `该账户本次同步遇到异常，${retentionPhrase}，请稍后重试。` : "本次同步未能顺利完成，请稍后重试。";
   }
 
   // Known internal interruption marker written by reconcileStaleRunningRuns().
@@ -2581,7 +2730,7 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source"): 
     case "etimedout":
     case "abort_err":
       return scope === "source"
-        ? "连接数据源超时，已保留上次有效记录，请稍后重试。"
+        ? `连接数据源超时，${retentionPhrase}，请稍后重试。`
         : "本次同步等待超时，未能完成全部更新，请稍后重试。";
     case "auth-expired":
     case "auth-failed":
@@ -2606,16 +2755,20 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source"): 
         : "网络连接不稳定，未能完成本次同步，请检查网络后重试。";
     case "partial":
       return scope === "source"
-        ? "该账户仅获取到部分持仓，缺失部分已沿用上次有效记录。"
-        : "本次仅完成部分账户同步，其余账户已保留上次有效记录。";
+        ? hasPriorValidCapture
+          ? "该账户仅获取到部分持仓，缺失部分已保留上次有效记录。"
+          : "该账户仅获取到部分持仓，当前暂无历史有效记录。"
+        : hasPriorValidCapture
+          ? "本次仅完成部分账户同步，其余账户已保留上次有效记录。"
+          : "本次仅完成部分账户同步，部分账户当前暂无历史有效记录。";
     case "invalid-response":
     case "parse-error":
       return scope === "source"
-        ? "数据源返回的内容无法识别，已保留上次有效记录，请稍后重试。"
+        ? `数据源返回的内容无法识别，${retentionPhrase}，请稍后重试。`
         : "数据源返回异常，未能完成同步，请稍后重试。";
     default:
       return scope === "source"
-        ? "该账户本次同步遇到异常，已保留上次有效记录，请稍后重试。"
+        ? `该账户本次同步遇到异常，${retentionPhrase}，请稍后重试。`
         : "本次同步未能顺利完成，请稍后重试。";
   }
 }
@@ -2644,6 +2797,13 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
   const captureStmt = db.prepare(
     "SELECT id, account_id, status, line_count, recorded_at, error_json FROM capture WHERE run_id = ? ORDER BY id ASC",
   );
+  const priorValidCaptureStmt = db.prepare(
+    `SELECT 1 AS found FROM capture
+     WHERE account_id = ?
+       AND status IN ('ok', 'partial')
+       AND (recorded_at < ? OR (recorded_at = ? AND id < ?))
+     LIMIT 1`,
+  );
 
   const runs: SyncRunView[] = runRows.map((run) => {
     const capRows = captureStmt.all(run.id) as Array<{
@@ -2658,6 +2818,7 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
     let succeededCount = 0;
     let partialCount = 0;
     let failedCount = 0;
+    let anyUnhealthyHasPriorValid = false;
     const sources: SyncSourceItemView[] = capRows.map((cap) => {
       let status: SyncSourceItemView["status"] = "ok";
       let statusLabel = "成功";
@@ -2672,7 +2833,14 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
       } else {
         succeededCount += 1;
       }
-      const reason = translateSyncError(cap.error_json, "source");
+      const hasPriorValidCapture =
+        status === "ok"
+          ? true
+          : priorValidCaptureStmt.get(cap.account_id, cap.recorded_at, cap.recorded_at, cap.id) !== undefined;
+      if (status !== "ok" && hasPriorValidCapture) {
+        anyUnhealthyHasPriorValid = true;
+      }
+      const reason = translateSyncError(cap.error_json, "source", hasPriorValidCapture);
       const acc = accountMap.get(cap.account_id);
       return {
         id: `run-${run.id}-cap-${cap.id}`,
@@ -2687,7 +2855,9 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
           status === "failed"
             ? "请检查该账户的连接状态或授权是否过期，然后重试。"
             : status === "partial"
-              ? "缺失的仓位已自动沿用上次记录，建议稍后再次同步。"
+              ? hasPriorValidCapture
+                ? "缺失的仓位已自动沿用上次有效记录，建议稍后再次同步。"
+                : "当前暂无历史有效记录，建议稍后再次同步。"
               : null,
       };
     });
@@ -2714,7 +2884,7 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
       "catch-up": isDemo ? "补录同步（演示）" : "补跑同步",
     };
 
-    const runErrorMsg = translateSyncError(run.error_json, "run");
+    const runErrorMsg = translateSyncError(run.error_json, "run", anyUnhealthyHasPriorValid);
 
     const summary =
       runErrorMsg !== null

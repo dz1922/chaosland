@@ -239,6 +239,7 @@ body {
   font-size: 13px;
   font-weight: 550;
   font-family: inherit;
+  white-space: nowrap;
   cursor: pointer;
   padding: 7px 14px;
   transition:
@@ -271,6 +272,11 @@ body {
 .secondary-btn:hover,
 .icon-btn:hover {
   background: var(--surface-subtle);
+}
+
+.secondary-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .btn-lg {

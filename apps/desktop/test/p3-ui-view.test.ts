@@ -1094,6 +1094,8 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     const src1 = latestRun.sources.find((s) => s.sourceName === "测试券商甲");
     const src2 = latestRun.sources.find((s) => s.sourceName === "测试平台乙");
     expect(src1?.reason).toBeTruthy();
+    expect(src1?.reason).toContain("当前暂无历史有效记录");
+    expect(src1?.reason).not.toContain("已保留上次有效记录");
     expect(src1?.reason).not.toContain("持久化");
     expect(src1?.reason).not.toContain("SQLite");
     expect(src1?.reason).not.toContain("ECONNRESET");
@@ -1106,6 +1108,493 @@ describe("P3-a desktop portfolio reader/writer services", () => {
       ...history.runs.flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)]),
     ].join("\n");
     expect(findForbiddenTechnicalTerms(allHistoryText)).toEqual([]);
+
+    db.close();
+  });
+
+  it("Important I2: 365-day x 10-account x 64-instrument cache hits across ticking nowIso, reuses holdingsAt for lineage, and invalidates on DB writes", async () => {
+    const dbPath = makeTempDbPath("i2-365d-10x64-perf.db");
+    const { db: writerDb } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(writerDb);
+
+    const baseDateMs = Date.parse("2025-06-19T12:00:00.000Z");
+    const dayMs = 86_400_000;
+    const daySlots: string[] = [];
+    const dayInstants: Instant[] = [];
+    for (let d = 0; d < 365; d += 1) {
+      const iso = new Date(baseDateMs + d * dayMs).toISOString();
+      dayInstants.push(inst(iso));
+      daySlots.push(iso.slice(0, 10));
+    }
+    const firstInstant = dayInstants[0];
+    if (!firstInstant) throw new Error("expected firstInstant");
+
+    const accountIds: number[] = [];
+    for (let a = 1; a <= 10; a += 1) {
+      const acc = repo.insertAccount({
+        source: { kind: "connector", connectorId: 200, externalKey: `perf-acc-${a}` },
+        label: `性能测试账户 ${a}`,
+        createdAt: firstInstant,
+      });
+      accountIds.push(acc.id);
+    }
+
+    const instIds: number[] = [];
+    const aliasIds: number[] = [];
+    const markets = ["US", "HK", "CN", "CRYPTO"] as const;
+    for (let i = 1; i <= 64; i += 1) {
+      const mkt = markets[i % markets.length] ?? "US";
+      const cls = mkt === "CRYPTO" ? "crypto" : "equity";
+      const sym = `P365_${String(i).padStart(2, "0")}`;
+      const instrument = repo.insertInstrument(
+        { class: cls, symbol: sym, venue: "EX", market: mkt, currency: ccy("USD"), name: `压测标的 ${i}` },
+        firstInstant,
+      );
+      const alias = repo.insertAlias({ scope: { kind: "connector", ref: "200" }, rawKey: sym, rawName: asUntrusted(sym) });
+      repo.insertAliasBinding({
+        aliasId: alias.id,
+        recordedAt: firstInstant,
+        instrumentId: instrument.id,
+        by: { kind: "connector", connectorId: 200 },
+      });
+      instIds.push(instrument.id);
+      aliasIds.push(alias.id);
+    }
+    const cnyCash = repo.insertInstrument(
+      { class: "cash", symbol: "CNY", market: "CN", currency: ccy("CNY"), name: "人民币" },
+      firstInstant,
+    );
+
+    // Bulk-seed 365 days x 10 accounts x 64 positions + daily prices + daily FX inside one transaction.
+    writerDb.exec("BEGIN IMMEDIATE");
+    try {
+      const stmtRun = writerDb.prepare(
+        "INSERT INTO run (schedule_id, slot, trigger_kind, state, started_at, ended_at) VALUES ('daily', ?, 'scheduled', 'succeeded', ?, ?)",
+      );
+      const stmtCap = writerDb.prepare(
+        "INSERT INTO capture (account_id, as_of, recorded_at, slot, source_as_of, origin_kind, run_id, status, line_count) VALUES (?, ?, ?, ?, ?, 'run', ?, 'ok', 64)",
+      );
+      const stmtLine = writerDb.prepare(
+        "INSERT INTO position_line (capture_id, line_no, alias_id, bucket, qty) VALUES (?, ?, ?, 'main', '10')",
+      );
+      const stmtPrice = writerDb.prepare(
+        "INSERT INTO price_point (instrument_id, as_of, connector_id, recorded_at, price_amount, price_ccy) VALUES (?, ?, 201, ?, ?, 'USD')",
+      );
+
+      for (let d = 0; d < 365; d += 1) {
+        const slot = daySlots[d] ?? "";
+        const at = dayInstants[d] ?? firstInstant;
+        const runRes = stmtRun.run(slot, at, at);
+        const runId = Number(runRes.lastInsertRowid);
+        for (const accId of accountIds) {
+          const capRes = stmtCap.run(accId, at, at, slot, at, runId);
+          const capId = Number(capRes.lastInsertRowid);
+          for (let lineNo = 0; lineNo < aliasIds.length; lineNo += 1) {
+            stmtLine.run(capId, lineNo + 1, aliasIds[lineNo] ?? 1);
+          }
+        }
+        for (let idx = 0; idx < instIds.length; idx += 1) {
+          const price = String(dec((100 + idx + (d % 15) * 0.25).toFixed(2)));
+          stmtPrice.run(instIds[idx] ?? 1, at, at, price);
+        }
+        const cnyRate = String(dec((0.1375 + (d % 7) * 0.0001).toFixed(6)));
+        stmtPrice.run(cnyCash.id, at, at, cnyRate);
+      }
+      writerDb.exec("COMMIT");
+    } catch (err) {
+      writerDb.exec("ROLLBACK");
+      throw err;
+    }
+
+    const readerDb = openLedgerReader(dbPath);
+    warmupLedgerReader(readerDb);
+
+    // Ticking wall clock that advances on every single call — simulates real millisecond-varying `nowInstant()`.
+    let clockMs = Date.parse("2026-12-18T12:00:00.000Z");
+    const tickingNow = (): Instant => {
+      clockMs += 17;
+      return inst(new Date(clockMs).toISOString());
+    };
+    const reader = createPortfolioReaderService(readerDb, {
+      ledgerMode: "live",
+      defaultTimeZone: "UTC",
+      now: tickingNow,
+    });
+
+    const dLatest = daySlots[364] ?? "";
+    const dPrev = daySlots[363] ?? "";
+    const dMid = daySlots[180] ?? "";
+
+    // Warm cache for 3 dates across USD and CNY.
+    const warmLatestUsd = reader.getPortfolioOverview({ date: dLatest, displayCurrency: "USD", groupBy: "instrument" });
+    reader.getPortfolioOverview({ date: dPrev, displayCurrency: "USD", groupBy: "instrument" });
+    reader.getPortfolioOverview({ date: dMid, displayCurrency: "USD", groupBy: "instrument" });
+    reader.getPortfolioOverview({ date: dLatest, displayCurrency: "CNY", groupBy: "instrument" });
+    reader.getPortfolioOverview({ date: dPrev, displayCurrency: "CNY", groupBy: "instrument" });
+
+    const hotPlan: Array<{
+      date: string;
+      displayCurrency: "USD" | "CNY";
+      groupBy: "instrument" | "account" | "market" | "assetClass";
+    }> = [
+      { date: dLatest, displayCurrency: "USD", groupBy: "account" },
+      { date: dPrev, displayCurrency: "USD", groupBy: "instrument" },
+      { date: dLatest, displayCurrency: "CNY", groupBy: "market" },
+      { date: dMid, displayCurrency: "USD", groupBy: "assetClass" },
+      { date: dPrev, displayCurrency: "CNY", groupBy: "account" },
+      { date: dLatest, displayCurrency: "USD", groupBy: "instrument" },
+      { date: dPrev, displayCurrency: "USD", groupBy: "market" },
+      { date: dLatest, displayCurrency: "CNY", groupBy: "account" },
+      { date: dMid, displayCurrency: "USD", groupBy: "instrument" },
+      { date: dPrev, displayCurrency: "CNY", groupBy: "assetClass" },
+      { date: dLatest, displayCurrency: "USD", groupBy: "market" },
+      { date: dPrev, displayCurrency: "USD", groupBy: "account" },
+      { date: dLatest, displayCurrency: "CNY", groupBy: "instrument" },
+      { date: dMid, displayCurrency: "USD", groupBy: "account" },
+      { date: dPrev, displayCurrency: "CNY", groupBy: "market" },
+      { date: dLatest, displayCurrency: "USD", groupBy: "assetClass" },
+      { date: dPrev, displayCurrency: "USD", groupBy: "assetClass" },
+      { date: dLatest, displayCurrency: "CNY", groupBy: "assetClass" },
+      { date: dMid, displayCurrency: "USD", groupBy: "market" },
+      { date: dLatest, displayCurrency: "USD", groupBy: "instrument" },
+    ];
+
+    const hotTimings: number[] = [];
+    for (const step of hotPlan) {
+      const t0 = performance.now();
+      const res = reader.getPortfolioOverview(step);
+      const elapsed = performance.now() - t0;
+      hotTimings.push(elapsed);
+      expect(res.groups.length).toBeGreaterThan(0);
+    }
+
+    const sortedHot = [...hotTimings].sort((a, b) => a - b);
+    const p50Hot = sortedHot[Math.min(sortedHot.length - 1, Math.floor(sortedHot.length * 0.5))] ?? 0;
+    const p95Hot = sortedHot[Math.min(sortedHot.length - 1, Math.ceil(sortedHot.length * 0.95) - 1)] ?? 0;
+    const maxHot = sortedHot[sortedHot.length - 1] ?? 0;
+    expect(p95Hot).toBeLessThan(100);
+    expect(maxHot).toBeLessThan(100);
+
+    // Targeted lineage reuses cached holdingsAt across ticking nowIso with zero full-table re-query.
+    const sampleRow = warmLatestUsd.groups[0]?.rows[0];
+    const sampleChange = warmLatestUsd.dailyChanges.rows[0];
+    if (!sampleRow || !sampleChange) throw new Error("expected sample row and change");
+    const lineageTimings: number[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const t0 = performance.now();
+      const valDetail = reader.getPortfolioLineage({
+        lineageKey: sampleRow.valueLineageKey,
+        date: dLatest,
+        displayCurrency: "USD",
+        groupBy: "instrument",
+      });
+      const chgDetail = reader.getPortfolioLineage({
+        lineageKey: sampleChange.lineageKey,
+        date: dLatest,
+        displayCurrency: "USD",
+        groupBy: "instrument",
+      });
+      const elapsed = performance.now() - t0;
+      lineageTimings.push(elapsed);
+      expect(valDetail.accounts).toHaveLength(10);
+      expect(chgDetail.breakdown.length).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(100);
+    }
+    const sortedLin = [...lineageTimings].sort((a, b) => a - b);
+    const p95Lin = sortedLin[Math.min(sortedLin.length - 1, Math.ceil(sortedLin.length * 0.95) - 1)] ?? 0;
+    const maxLin = sortedLin[sortedLin.length - 1] ?? 0;
+    console.log(
+      `[P3-UI benchmark] 365d x 10x64 hot-switch (n=${hotTimings.length}): p50=${p50Hot.toFixed(2)}ms p95=${p95Hot.toFixed(2)}ms max=${maxHot.toFixed(2)}ms | paired lineage (n=${lineageTimings.length}): p95=${p95Lin.toFixed(2)}ms max=${maxLin.toFixed(2)}ms`,
+    );
+
+    // Cross-connection write immediately invalidates reader cache via PRAGMA data_version!
+    const totalBeforeWrite = warmLatestUsd.summary.totalUsdDecimal;
+    const latestInstant = dayInstants[364] ?? firstInstant;
+    const bumpedRecordedAt = inst("2026-06-19T00:00:00.000Z");
+    repo.insertPricePoint({
+      instrumentId: instIds[0] ?? 1,
+      asOf: latestInstant,
+      recordedAt: bumpedRecordedAt,
+      connectorId: 201,
+      price: { amount: dec("999.00"), currency: ccy("USD") },
+    });
+    const afterWrite = reader.getPortfolioOverview({ date: dLatest, displayCurrency: "USD", groupBy: "instrument" });
+    expect(compareDecimal(dec(afterWrite.summary.totalUsdDecimal), dec(totalBeforeWrite))).toBeGreaterThan(0);
+
+    readerDb.close();
+    writerDb.close();
+  }, 30_000);
+
+  it("Important I5: explicit inst:/alias: lineageKey namespaces prevent collisions when instrument.id === alias.id === 1", async () => {
+    const dbPath = makeTempDbPath("i5-inst-alias-namespace.db");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+    const at = inst("2026-06-18T12:00:00.000Z");
+
+    const acc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "ns-acc-1" },
+      label: "命名空间隔离账户",
+      createdAt: at,
+    });
+
+    // Insert unbound alias FIRST so unboundAlias.id === 1!
+    const unboundAlias = repo.insertAlias({
+      scope: { kind: "connector", ref: "9001" },
+      rawKey: "UNKNOWN_TICKER_1",
+      rawName: asUntrusted("Unknown Asset"),
+    });
+    expect(unboundAlias.id).toBe(1);
+
+    // Insert bound instrument FIRST so boundInstrument.id === 1!
+    const boundInstrument = repo.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      at,
+    );
+    expect(boundInstrument.id).toBe(1);
+
+    const boundAlias = repo.insertAlias({
+      scope: { kind: "connector", ref: "9001" },
+      rawKey: "AAPL",
+      rawName: asUntrusted("Apple Inc."),
+    });
+    repo.insertAliasBinding({
+      aliasId: boundAlias.id,
+      recordedAt: at,
+      instrumentId: boundInstrument.id,
+      by: { kind: "connector", connectorId: 9001 },
+    });
+
+    const run = repo.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      triggerKind: "scheduled",
+      state: "running",
+      startedAt: at,
+    });
+    repo.insertCapture({
+      accountId: acc.id,
+      asOf: at,
+      sourceAsOf: at,
+      recordedAt: at,
+      slot: "2026-06-18",
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: boundAlias.id,
+            bucket: "main",
+            qty: dec("2"),
+            reportedValue: { amount: dec("300"), currency: ccy("USD") },
+          },
+          {
+            aliasId: unboundAlias.id,
+            bucket: "main",
+            qty: dec("5"),
+          },
+        ],
+      },
+    });
+    repo.finishRun({ id: run.id, state: "succeeded", endedAt: at });
+
+    const reader = createPortfolioReaderService(db, { ledgerMode: "live", defaultTimeZone: "UTC" });
+
+    for (const groupBy of ["instrument", "account", "market", "assetClass"] as const) {
+      const ov = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD", groupBy });
+      expect(ov.summary.totalDisplay).toBe("$300.00");
+
+      const allRows = ov.groups.flatMap((g) => g.rows);
+      expect(allRows).toHaveLength(2);
+
+      const boundRow = allRows.find((r) => r.symbol === "AAPL");
+      const unboundRow = allRows.find((r) => r.unpriced);
+      if (!boundRow || !unboundRow) throw new Error(`expected bound and unbound rows for ${groupBy}`);
+
+      const expectedBoundSuffix = groupBy === "account" ? `acc:${acc.id}:inst:1` : "inst:1";
+      const expectedUnboundSuffix = groupBy === "account" ? `acc:${acc.id}:alias:1` : "alias:1";
+
+      expect(boundRow.rowId).toBe(expectedBoundSuffix);
+      expect(unboundRow.rowId).toBe(expectedUnboundSuffix);
+      expect(boundRow.qtyLineageKey).toBe(`qty:${groupBy}:${expectedBoundSuffix}`);
+      expect(boundRow.valueLineageKey).toBe(`val:${groupBy}:${expectedBoundSuffix}`);
+      expect(unboundRow.qtyLineageKey).toBe(`qty:${groupBy}:${expectedUnboundSuffix}`);
+      expect(unboundRow.valueLineageKey).toBe(`val:${groupBy}:${expectedUnboundSuffix}`);
+
+      // Zero collision across all 4 lineage keys
+      const keySet = new Set([
+        boundRow.qtyLineageKey,
+        boundRow.valueLineageKey,
+        unboundRow.qtyLineageKey,
+        unboundRow.valueLineageKey,
+      ]);
+      expect(keySet.size).toBe(4);
+
+      // Clicking bound row lineage returns $300.00 for 苹果公司
+      const boundLineage = reader.getPortfolioLineage({
+        lineageKey: boundRow.valueLineageKey,
+        date: "2026-06-18",
+        displayCurrency: "USD",
+        groupBy,
+      });
+      expect(boundLineage.title).toContain("苹果公司");
+      expect(boundLineage.summary).toContain("$300.00");
+      expect(boundLineage.accounts[0]?.unpriced).toBe(false);
+
+      // Clicking unbound row lineage accurately returns unbound/unpriced info — NEVER $300.00!
+      const unboundLineage = reader.getPortfolioLineage({
+        lineageKey: unboundRow.valueLineageKey,
+        date: "2026-06-18",
+        displayCurrency: "USD",
+        groupBy,
+      });
+      expect(unboundLineage.title).toContain("未归类标的");
+      expect(unboundLineage.summary).toContain("暂无估值");
+      expect(unboundLineage.summary).not.toContain("$300.00");
+      expect(unboundLineage.accounts).toHaveLength(1);
+      expect(unboundLineage.accounts[0]?.unpriced).toBe(true);
+      expect(unboundLineage.accounts[0]?.valuedDisplay).toBe("暂无估值（未计入总额）");
+      expect(unboundLineage.accounts[0]?.pricingLabel).toContain("标的尚未归类");
+    }
+
+    db.close();
+  });
+
+  it("Nit N1: brand-new account first-sync failure reports 当前暂无历史有效记录 while accounts with prior ok/partial snapshots report 已保留上次有效记录", async () => {
+    const dbPath = makeTempDbPath("n1-prior-capture-check.db");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+
+    const t1 = inst("2026-06-16T12:00:00.000Z");
+    const t2 = inst("2026-06-17T12:00:00.000Z");
+    const t3 = inst("2026-06-18T12:00:00.000Z");
+
+    const brandNewAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "new-acc" },
+      label: "全新首败账户",
+      createdAt: t1,
+    });
+    const establishedAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "est-acc" },
+      label: "已有快照账户",
+      createdAt: t1,
+    });
+    const partialAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "partial-acc" },
+      label: "部分快照账户",
+      createdAt: t1,
+    });
+
+    const aapl = repo.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      t1,
+    );
+    const alias = repo.insertAlias({ scope: { kind: "connector", ref: "9001" }, rawKey: "AAPL", rawName: asUntrusted("AAPL") });
+    repo.insertAliasBinding({
+      aliasId: alias.id,
+      recordedAt: t1,
+      instrumentId: aapl.id,
+      by: { kind: "connector", connectorId: 9001 },
+    });
+
+    // Run 1 (t1): brandNewAcc fails on its very first sync; establishedAcc succeeds (`ok`); partialAcc is `partial`.
+    const run1 = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: t1 });
+    repo.insertCapture({
+      accountId: brandNewAcc.id,
+      asOf: t1,
+      recordedAt: t1,
+      origin: { kind: "run", runId: run1.id },
+      outcome: { status: "failed", error: { code: "timeout", message: "raw timeout" } },
+    });
+    repo.insertCapture({
+      accountId: establishedAcc.id,
+      asOf: t1,
+      recordedAt: t1,
+      origin: { kind: "run", runId: run1.id },
+      outcome: { status: "ok", lines: [{ aliasId: alias.id, bucket: "main", qty: dec("10") }] },
+    });
+    repo.insertCapture({
+      accountId: partialAcc.id,
+      asOf: t1,
+      recordedAt: t1,
+      origin: { kind: "run", runId: run1.id },
+      outcome: {
+        status: "partial",
+        missing: [{ bucket: "margin", error: { code: "timeout", message: "margin timeout" } }],
+        lines: [{ aliasId: alias.id, bucket: "main", qty: dec("5") }],
+      },
+    });
+    repo.finishRun({ id: run1.id, state: "succeeded", endedAt: t1 });
+
+    // Run 2 (t2): brandNewAcc succeeds (`ok`) for the first time; establishedAcc and partialAcc both fail.
+    const run2 = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: t2 });
+    repo.insertCapture({
+      accountId: brandNewAcc.id,
+      asOf: t2,
+      recordedAt: t2,
+      origin: { kind: "run", runId: run2.id },
+      outcome: { status: "ok", lines: [{ aliasId: alias.id, bucket: "main", qty: dec("2") }] },
+    });
+    repo.insertCapture({
+      accountId: establishedAcc.id,
+      asOf: t2,
+      recordedAt: t2,
+      origin: { kind: "run", runId: run2.id },
+      outcome: { status: "failed", error: { code: "timeout", message: "raw timeout" } },
+    });
+    repo.insertCapture({
+      accountId: partialAcc.id,
+      asOf: t2,
+      recordedAt: t2,
+      origin: { kind: "run", runId: run2.id },
+      outcome: { status: "failed", error: { code: "invalid-response", message: "bad json" } },
+    });
+    repo.finishRun({ id: run2.id, state: "succeeded", endedAt: t2 });
+
+    // Run 3 (t3): brandNewAcc fails AFTER having succeeded in Run 2 -> now it HAS a prior valid capture!
+    const run3 = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: t3 });
+    repo.insertCapture({
+      accountId: brandNewAcc.id,
+      asOf: t3,
+      recordedAt: t3,
+      origin: { kind: "run", runId: run3.id },
+      outcome: { status: "failed", error: { code: "internal-error", message: "unexpected boom" } },
+    });
+    repo.finishRun({ id: run3.id, state: "succeeded", endedAt: t3 });
+
+    const reader = createPortfolioReaderService(db, { ledgerMode: "live", defaultTimeZone: "Asia/Shanghai" });
+    const history = reader.getSyncHistory();
+
+    const r1View = history.runs.find((r) => r.runId === run1.id);
+    const r2View = history.runs.find((r) => r.runId === run2.id);
+    const r3View = history.runs.find((r) => r.runId === run3.id);
+    if (!r1View || !r2View || !r3View) throw new Error("expected all 3 runs");
+
+    // Run 1: brandNewAcc had NO prior valid capture -> must say 当前暂无历史有效记录 (NOT 已保留上次有效记录)!
+    const r1New = r1View.sources.find((s) => s.sourceName === "全新首败账户");
+    expect(r1New?.reason).toContain("当前暂无历史有效记录");
+    expect(r1New?.reason).not.toContain("已保留上次有效记录");
+    // Run 1: partialAcc also had NO prior valid capture -> suggestion must NOT claim 沿用上次有效记录!
+    const r1Partial = r1View.sources.find((s) => s.sourceName === "部分快照账户");
+    expect(r1Partial?.suggestion).toContain("当前暂无历史有效记录");
+    expect(r1Partial?.suggestion).not.toContain("已自动沿用上次");
+
+    // Run 2: establishedAcc (prior ok) & partialAcc (prior partial) BOTH had prior valid captures -> 已保留上次有效记录!
+    const r2Est = r2View.sources.find((s) => s.sourceName === "已有快照账户");
+    const r2Partial = r2View.sources.find((s) => s.sourceName === "部分快照账户");
+    expect(r2Est?.reason).toContain("已保留上次有效记录");
+    expect(r2Est?.reason).not.toContain("当前暂无历史有效记录");
+    expect(r2Partial?.reason).toContain("已保留上次有效记录");
+    expect(r2Partial?.reason).not.toContain("当前暂无历史有效记录");
+
+    // Run 3: brandNewAcc now has Run 2's ok capture before it -> 已保留上次有效记录!
+    const r3New = r3View.sources.find((s) => s.sourceName === "全新首败账户");
+    expect(r3New?.reason).toContain("已保留上次有效记录");
+    expect(r3New?.reason).not.toContain("当前暂无历史有效记录");
+
+    const allText = history.runs
+      .flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)])
+      .join("\n");
+    expect(findForbiddenTechnicalTerms(allText)).toEqual([]);
 
     db.close();
   });

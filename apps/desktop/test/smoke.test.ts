@@ -308,7 +308,7 @@ describe("desktop shell", () => {
     const unauthLineage = await sendRawHostCommand(readerSocketPath(), {
       id: 102,
       cmd: "portfolio.lineage",
-      params: { lineageKey: "val:instrument:inst-1" },
+      params: { lineageKey: "val:instrument:inst:1" },
     });
     expect(unauthLineage).toEqual({
       id: 102,
@@ -360,12 +360,17 @@ describe("desktop shell", () => {
 
     // Exit demo mode -> real ledger is still completely untouched and empty!
     await page.locator('button[data-tab="portfolio"]').click();
+    expect(await page.locator("#ledger-mode-toggle-btn").isVisible()).toBe(true);
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("返回我的账本");
     await page.locator("#exit-demo-btn").click();
     await expect.poll(async () => await page.locator("#empty-live-state").isVisible(), { timeout: 10_000 }).toBe(true);
+    expect(await page.locator("#ledger-mode-toggle-btn").isVisible()).toBe(true);
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("体验演示账本");
 
-    // Re-enter demo mode, then KILL chaosland-host and prove independent chaosland-reader keeps serving history & lineage!
-    await page.locator("#enter-demo-btn").click();
+    // Re-enter demo mode via persistent topbar toggle, then KILL chaosland-host and prove independent chaosland-reader keeps serving!
+    await page.locator("#ledger-mode-toggle-btn").click();
     await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 10_000 }).toBe(true);
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("返回我的账本");
 
     expect(await killHostProcess()).toBe(true);
     await expect
@@ -446,41 +451,47 @@ describe("desktop shell", () => {
       const page = await isolatedApp.firstWindow();
       await page.waitForLoadState("domcontentloaded");
 
-      // Healthy live ledger boots cleanly and displays $2,500.00!
+      // Healthy live ledger boots cleanly, hides empty onboarding, and displays $2,500.00!
       await expect
         .poll(async () => (await page.locator("#summary-total-display").textContent()) ?? "", { timeout: 15_000 })
         .toBe("$2,500.00");
       expect(await page.locator("#holdings-groups").textContent()).toContain("苹果公司");
+      expect(await page.locator("#empty-live-state").isVisible()).toBe(false);
 
-      // Both utility processes stay alive and healthy.
+      // Persistent topbar toggle button remains visible even when real holdings exist!
+      const toggleBtn = page.locator("#ledger-mode-toggle-btn");
+      expect(await toggleBtn.isVisible()).toBe(true);
+      expect(await toggleBtn.textContent()).toBe("体验演示账本");
+
+      // Both utility processes stay alive and healthy; capture exact PIDs to prove zero crash/restart.
       const launchedApp = isolatedApp;
-      const readUtilityNames = async () =>
-        await launchedApp.evaluate(({ app }) =>
-          app
-            .getAppMetrics()
-            .filter((metric) => metric.type === "Utility")
-            .map(({ name }) => name),
-        );
-      const procsBefore = await readUtilityNames();
-      expect(procsBefore).toContain("chaosland-host");
-      expect(procsBefore).toContain("chaosland-reader");
+      const readUtilityPids = async () =>
+        await launchedApp.evaluate(({ app }) => {
+          const map: Record<string, number> = {};
+          for (const metric of app.getAppMetrics()) {
+            if (metric.type === "Utility" && metric.name) {
+              map[metric.name] = metric.pid;
+            }
+          }
+          return map;
+        });
+      const pidsBefore = await readUtilityPids();
+      expect(pidsBefore["chaosland-host"]).toBeGreaterThan(0);
+      expect(pidsBefore["chaosland-reader"]).toBeGreaterThan(0);
 
-      // Explicitly attempting to enter demo mode with corrupted demo-ledger.db returns a friendly Chinese error
-      // and NEVER crashes chaosland-reader, chaosland-host, or main!
-      const demoErrMessage = await page.evaluate(async () => {
-        try {
-          await (window as unknown as { chaosland: { activateDemoMode: () => Promise<unknown> } }).chaosland.activateDemoMode();
-          return "";
-        } catch (err) {
-          return err instanceof Error ? err.message : String(err);
-        }
-      });
-      expect(demoErrMessage).toContain("演示账本文件已损坏");
+      // Clicking the persistent "体验演示账本" button in the UI triggers a friendly Chinese error banner
+      // and NEVER crashes or restarts chaosland-reader or chaosland-host!
+      await toggleBtn.click();
+      await expect.poll(async () => await page.locator("#error-banner").isVisible(), { timeout: 10_000 }).toBe(true);
+      expect(await page.locator("#error-banner-text").textContent()).toContain("演示账本文件已损坏");
+      expect(await page.locator("#demo-mode-banner").isVisible()).toBe(false);
 
-      const procsAfter = await readUtilityNames();
-      expect(procsAfter).toContain("chaosland-host");
-      expect(procsAfter).toContain("chaosland-reader");
+      const pidsAfter = await readUtilityPids();
+      expect(pidsAfter["chaosland-host"]).toBe(pidsBefore["chaosland-host"]);
+      expect(pidsAfter["chaosland-reader"]).toBe(pidsBefore["chaosland-reader"]);
       expect(await page.locator("#summary-total-display").textContent()).toBe("$2,500.00");
+      expect(await toggleBtn.isEnabled()).toBe(true);
+      expect(await toggleBtn.textContent()).toBe("体验演示账本");
     } finally {
       await isolatedApp?.close();
       rmSync(isolatedDir, { recursive: true, force: true });
