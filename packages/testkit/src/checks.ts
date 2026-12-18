@@ -161,6 +161,13 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     ],
     matchModule: (id) => id === "packages/ledger/test/v15-hot-read-perf.test.ts",
   },
+  {
+    id: "P3-UI",
+    description: "桌面主界面视图层（四维分组、多币种 V2 最大余数法守恒、中文缺口、设置与同步、零技术术语）",
+    location: "CI",
+    expectedModules: ["packages/host/test/p3-ui-view.test.ts"],
+    matchModule: (id) => id === "packages/host/test/p3-ui-view.test.ts",
+  },
 ];
 
 function displayWidth(text: string): number {

@@ -2,10 +2,17 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HostToMain, MainToHost } from "@chaosland/host/mcp-link";
-import { type McpSession, requestHost } from "@chaosland/host/protocol";
+import {
+  MAX_RESPONSE_FRAME_BYTES,
+  type McpSession,
+  type PortfolioOverviewParams,
+  requestHost,
+  type SettingsUpdateParams,
+} from "@chaosland/host/protocol";
 import {
   app,
   BrowserWindow,
+  type IpcMainInvokeEvent,
   ipcMain,
   Menu,
   MessageChannelMain,
@@ -166,8 +173,10 @@ function createSessionControl(hostProc: UtilityProcess): SessionControl {
 
 function createWindow(): BrowserWindow {
   const created = new BrowserWindow({
-    width: 720,
-    height: 480,
+    width: 1160,
+    height: 760,
+    minWidth: 900,
+    minHeight: 600,
     title: "chaosland",
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
@@ -203,15 +212,29 @@ function requestShowWindow(): void {
   });
 }
 
-function createTray(): Tray {
+function assertTrustedSender(event: IpcMainInvokeEvent): void {
+  if (!window || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== INDEX_URL) {
+    throw new Error("unexpected sender");
+  }
+}
+
+function createTray(socketPath: string): Tray {
   const icon = nativeImage.createFromPath(join(STATIC, "trayTemplate.png"));
   const created = new Tray(icon);
   created.setToolTip("chaosland");
   created.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Open chaosland", click: requestShowWindow },
+      { label: "打开 chaosland", click: requestShowWindow },
+      {
+        label: "立即同步",
+        click: () => {
+          void requestHost(socketPath, "sync.trigger", 15_000, MAX_RESPONSE_FRAME_BYTES).catch((error: unknown) => {
+            console.error(error);
+          });
+        },
+      },
       { type: "separator" },
-      { label: "Quit", click: () => app.quit() },
+      { label: "退出", click: () => app.quit() },
     ]),
   );
   created.on("click", requestShowWindow);
@@ -251,13 +274,36 @@ async function boot(): Promise<void> {
   }
 
   ipcMain.handle("host:health", (event) => {
-    if (!window || event.senderFrame !== window.webContents.mainFrame || event.senderFrame.url !== INDEX_URL) {
-      throw new Error("unexpected sender");
-    }
+    assertTrustedSender(event);
     return requestHost(host.ready.socketPath, "health");
   });
 
-  tray = createTray();
+  ipcMain.handle("host:portfolio-overview", (event, params?: PortfolioOverviewParams) => {
+    assertTrustedSender(event);
+    return requestHost(host.ready.socketPath, "portfolio.overview", 10_000, MAX_RESPONSE_FRAME_BYTES, params);
+  });
+
+  ipcMain.handle("host:sync-history", (event) => {
+    assertTrustedSender(event);
+    return requestHost(host.ready.socketPath, "sync.history", 10_000, MAX_RESPONSE_FRAME_BYTES);
+  });
+
+  ipcMain.handle("host:sync-trigger", (event) => {
+    assertTrustedSender(event);
+    return requestHost(host.ready.socketPath, "sync.trigger", 15_000, MAX_RESPONSE_FRAME_BYTES);
+  });
+
+  ipcMain.handle("host:settings-get", (event) => {
+    assertTrustedSender(event);
+    return requestHost(host.ready.socketPath, "settings.get", 5_000, MAX_RESPONSE_FRAME_BYTES);
+  });
+
+  ipcMain.handle("host:settings-update", (event, params: SettingsUpdateParams) => {
+    assertTrustedSender(event);
+    return requestHost(host.ready.socketPath, "settings.update", 5_000, MAX_RESPONSE_FRAME_BYTES, params);
+  });
+
+  tray = createTray(host.ready.socketPath);
   if (process.env.CHAOSLAND_SMOKE_TEST === "1") {
     (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
   }

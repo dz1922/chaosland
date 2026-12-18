@@ -1,9 +1,20 @@
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
-import { type HostCommands, type HostResponse, isHostCommand, MAX_FRAME_BYTES } from "./protocol.js";
+import {
+  type HostCommand,
+  type HostCommandParams,
+  type HostCommands,
+  type HostResponse,
+  isHostCommand,
+  MAX_FRAME_BYTES,
+} from "./protocol.js";
 
-export type HostHandlers = { [C in keyof HostCommands]: () => HostCommands[C] | Promise<HostCommands[C]> };
+export type HostHandlerMap = {
+  [C in HostCommand]: (params: HostCommandParams[C]) => HostCommands[C] | Promise<HostCommands[C]>;
+};
+
+export type HostHandlers = Pick<HostHandlerMap, "health"> & Partial<Omit<HostHandlerMap, "health">>;
 
 export type HostServerOptions = {
   readonly maxFrameBytes?: number;
@@ -173,11 +184,18 @@ async function handle(line: string, handlers: HostHandlers): Promise<HostRespons
   if (typeof parsed.cmd !== "string") {
     return { id, ok: false, error: { code: "bad-request", message: "request cmd must be a string" } };
   }
+  if ("params" in parsed && parsed.params !== undefined && !isPlainObject(parsed.params)) {
+    return { id, ok: false, error: { code: "bad-request", message: "request params must be a JSON object" } };
+  }
   if (!isHostCommand(parsed.cmd)) {
     return { id, ok: false, error: { code: "unknown-command", message: parsed.cmd } };
   }
+  const handler = handlers[parsed.cmd] as ((params: unknown) => unknown | Promise<unknown>) | undefined;
+  if (!handler) {
+    return { id, ok: false, error: { code: "unknown-command", message: parsed.cmd } };
+  }
   try {
-    return { id, ok: true, result: await handlers[parsed.cmd]() };
+    return { id, ok: true, result: await handler(parsed.params) };
   } catch (error) {
     return { id, ok: false, error: { code: "failed", message: error instanceof Error ? error.message : String(error) } };
   }

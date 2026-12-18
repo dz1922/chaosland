@@ -19,7 +19,16 @@
       "types": "./dist/mcp-link.d.ts",
       "default": "./dist/mcp-link.js"
     },
+    "./portfolio-view": {
+      "source": "./src/portfolio-view.ts",
+      "types": "./dist/portfolio-view.d.ts",
+      "default": "./dist/portfolio-view.js"
+    },
     "./process": "./dist/process.js"
+  },
+  "dependencies": {
+    "@chaosland/kernel": "workspace:*",
+    "@chaosland/ledger": "workspace:*"
   },
   "devDependencies": {
     "electron": "45.7.0"

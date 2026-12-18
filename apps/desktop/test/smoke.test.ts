@@ -187,4 +187,118 @@ describe("desktop shell", () => {
     await new Promise((resolve) => setTimeout(resolve, 200));
     expect((await post(shortLived.url, { authorization: `Bearer ${shortLived.token}` })).status).toBe(401);
   });
+
+  it("renders P3-a main UI with 4-way grouping, currency/date switching (<100ms), V2 display conservation, lineage drawer, sync & settings", async () => {
+    const page = await app.firstWindow();
+
+    // Wait for initial seeded portfolio overview to load
+    const totalEl = page.locator("#summary-total-display");
+    await expect.poll(async () => (await totalEl.textContent()) ?? "", { timeout: 15_000 }).toMatch(/^\$/);
+
+    // Gap banner should be visible on latest date 2026-06-18 (A-share timeout carried forward, never zeroed)
+    expect(await page.locator("#gaps-section").isVisible()).toBe(true);
+    expect(await page.locator("#gaps-list").textContent()).toContain("A 股证券账户");
+    expect(await page.locator("#summary-completeness").getAttribute("data-incomplete")).toBe("true");
+
+    // Verify 4 grouping modes work and preserve exact total display value
+    const initialTotalDecimal = await totalEl.getAttribute("data-decimal");
+    expect(initialTotalDecimal).toBeTruthy();
+
+    for (const mode of ["account", "market", "assetClass", "instrument"] as const) {
+      await page.locator(`button[data-group-by="${mode}"]`).click();
+      await expect
+        .poll(async () => await page.locator(`button[data-group-by="${mode}"]`).getAttribute("aria-pressed"), {
+          timeout: 5_000,
+        })
+        .toBe("true");
+      const groupCount = await page.locator("#holdings-groups .group-card").count();
+      expect(groupCount).toBeGreaterThan(0);
+      expect(await totalEl.getAttribute("data-decimal")).toBe(initialTotalDecimal);
+    }
+
+    // Switch display currency USD -> CNY and verify display-layer V2 conservation (sum of row deltas === total delta)
+    await page.locator("#currency-select").selectOption("CNY");
+    await expect.poll(async () => (await totalEl.textContent()) ?? "", { timeout: 10_000 }).toMatch(/^¥/);
+
+    const verifyDisplayedDailyChangesConservation = async () => {
+      const { rowDeltas, totalDelta, matchFlag } = await page.evaluate(() => {
+        const btns = Array.from(document.querySelectorAll<HTMLButtonElement>("#changes-list button[data-change-delta]"));
+        return {
+          rowDeltas: btns.map((b) => b.dataset.changeDelta ?? "0"),
+          totalDelta: document.getElementById("changes-total")?.dataset.decimal ?? "0",
+          matchFlag: document.getElementById("changes-match-pill")?.dataset.matched ?? "false",
+        };
+      });
+      expect(rowDeltas.length).toBeGreaterThan(0);
+      expect(matchFlag).toBe("true");
+      const toCents = (s: string) => Math.round(Number(s) * 100);
+      const sumCents = rowDeltas.reduce((acc, v) => acc + toCents(v), 0);
+      expect(sumCents).toBe(toCents(totalDelta));
+    };
+
+    await verifyDisplayedDailyChangesConservation();
+
+    // Historical date switching + hot-read UI response latency (< 100ms)
+    // Warm up one switch first, then measure switching across historical dates
+    await page.locator("#date-select").selectOption("2026-06-17");
+    await expect
+      .poll(async () => (await page.locator("#summary-date-caption").textContent()) ?? "", { timeout: 5_000 })
+      .toContain("2026-06-17");
+    await verifyDisplayedDailyChangesConservation();
+
+    const switchLatencyMs = await page.evaluate(async () => {
+      const select = document.getElementById("date-select") as HTMLSelectElement;
+      const caption = document.getElementById("summary-date-caption") as HTMLElement;
+      const start = performance.now();
+      select.value = "2026-06-16";
+      select.dispatchEvent(new Event("change"));
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (caption.textContent?.includes("2026-06-16")) {
+            resolve();
+            return;
+          }
+          requestAnimationFrame(check);
+        };
+        check();
+      });
+      return performance.now() - start;
+    });
+    expect(switchLatencyMs).toBeLessThan(100);
+    expect(await page.locator("#gaps-section").isVisible()).toBe(false);
+    await verifyDisplayedDailyChangesConservation();
+
+    // Click a displayed number to open the lineage drawer and verify full provenance fields
+    await page.locator("#holdings-groups button[data-lineage-id]").first().click();
+    await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(true);
+    expect((await page.locator("#lineage-title").textContent())?.length).toBeGreaterThan(0);
+    expect(await page.locator("#lineage-ref").textContent()).toContain("快照");
+    expect(await page.locator("#lineage-breakdown li").count()).toBeGreaterThan(0);
+    await page.locator("#lineage-close").click();
+    await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(false);
+
+    // Navigate to Sync tab and trigger a manual sync
+    await page.locator('button[data-tab="sync"]').click();
+    expect(await page.locator("#page-sync").isVisible()).toBe(true);
+    await expect
+      .poll(async () => await page.locator("#sync-runs-list .sync-run-card").count(), { timeout: 5_000 })
+      .toBeGreaterThan(0);
+    const runsBefore = await page.locator("#sync-runs-list .sync-run-card").count();
+    await page.locator("#sync-trigger-btn").click();
+    await expect
+      .poll(async () => await page.locator("#sync-runs-list .sync-run-card").count(), { timeout: 10_000 })
+      .toBe(runsBefore + 1);
+
+    // Navigate to Settings tab, save default display currency & snapshot time, and verify persistence
+    await page.locator('button[data-tab="settings"]').click();
+    expect(await page.locator("#page-settings").isVisible()).toBe(true);
+    await expect.poll(async () => await page.locator("#settings-currency").inputValue(), { timeout: 5_000 }).toBeTruthy();
+    await page.locator("#settings-currency").selectOption("HKD");
+    await page.locator("#settings-snapshot-time").fill("06:00");
+    await page.locator("#settings-save-btn").click();
+    await expect
+      .poll(async () => (await page.locator("#settings-feedback").textContent()) ?? "", { timeout: 5_000 })
+      .toContain("已保存");
+    expect(await page.locator("#currency-select").inputValue()).toBe("HKD");
+  });
 });

@@ -7,8 +7,243 @@
     <link rel="stylesheet" href="index.css" />
   </head>
   <body>
-    <h1>chaosland</h1>
-    <p>应用状态：<output id="health" data-status="pending">正在启动…</output></p>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <span class="brand-mark" aria-hidden="true">C</span>
+          <div class="brand-text">
+            <h1 class="brand-name">chaosland</h1>
+            <output id="health" class="health-badge" data-status="pending">正在启动…</output>
+          </div>
+        </div>
+
+        <div class="nav-tabs" role="tablist" aria-label="主导航">
+          <button type="button" role="tab" class="nav-tab is-active" data-tab="portfolio" aria-selected="true">持仓与变化</button>
+          <button type="button" role="tab" class="nav-tab" data-tab="sync" aria-selected="false">同步</button>
+          <button type="button" role="tab" class="nav-tab" data-tab="settings" aria-selected="false">设置</button>
+        </div>
+
+        <div class="topbar-controls">
+          <label class="control-field" for="date-select">
+            <span class="control-label">历史日期</span>
+            <select id="date-select" aria-label="选择历史日期"></select>
+          </label>
+          <label class="control-field" for="currency-select">
+            <span class="control-label">显示币种</span>
+            <select id="currency-select" aria-label="选择显示币种"></select>
+          </label>
+          <button type="button" id="top-sync-btn" class="primary-btn">立即同步</button>
+        </div>
+      </header>
+
+      <div id="global-toast" class="global-toast" role="status" aria-live="polite" hidden></div>
+
+      <main class="main-content">
+        <!-- 页面 1：持仓与变化 -->
+        <section id="page-portfolio" class="page-panel is-active" data-page="portfolio">
+          <section class="summary-grid" aria-label="资产总览">
+            <article class="card summary-card summary-card-primary">
+              <div class="card-label">总资产</div>
+              <div id="summary-total-display" class="summary-figure tabular">—</div>
+              <div id="summary-fx-note" class="card-subtext">正在加载持仓数据…</div>
+            </article>
+
+            <article class="card summary-card">
+              <div class="card-label">基准美元估值</div>
+              <div id="summary-total-usd" class="summary-figure-md tabular">—</div>
+              <div id="summary-meta" class="card-subtext">—</div>
+            </article>
+
+            <article class="card summary-card">
+              <div class="card-label">当日净变化</div>
+              <div id="summary-daily-change" class="summary-figure-md tabular">—</div>
+              <div id="summary-daily-pct" class="card-subtext">—</div>
+            </article>
+
+            <article class="card summary-card">
+              <div class="card-label">数据完整度</div>
+              <div id="summary-completeness" class="completeness-pill" data-incomplete="false">检查中…</div>
+              <div id="summary-date-caption" class="card-subtext">—</div>
+            </article>
+          </section>
+
+          <section id="gaps-section" class="gaps-banner" aria-label="数据缺口提醒" hidden>
+            <div class="gaps-header">
+              <span class="gaps-dot" aria-hidden="true"></span>
+              <h2 class="gaps-title">发现数据缺口，已明确标注原因</h2>
+              <span id="gaps-count" class="gaps-count"></span>
+            </div>
+            <div id="gaps-list" class="gaps-list"></div>
+          </section>
+
+          <section class="section-block" aria-label="合并持仓">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">合并持仓</h2>
+                <p class="section-desc">点击任意数量或金额，即可查看该数字对应的记录来源与换算明细</p>
+              </div>
+              <fieldset class="segmented-control" aria-label="持仓分组方式">
+                <button type="button" class="seg-btn is-active" data-group-by="instrument" aria-pressed="true">按标的合并</button>
+                <button type="button" class="seg-btn" data-group-by="account" aria-pressed="false">按账户</button>
+                <button type="button" class="seg-btn" data-group-by="market" aria-pressed="false">按市场</button>
+                <button type="button" class="seg-btn" data-group-by="assetClass" aria-pressed="false">按资产类别</button>
+              </fieldset>
+            </div>
+            <div id="holdings-groups" class="groups-stack"></div>
+          </section>
+
+          <section class="section-block" aria-label="每日变化">
+            <div class="section-header">
+              <div>
+                <h2 class="section-title">每日变化</h2>
+                <p id="changes-range" class="section-desc">相对上一交易日的逐项变化</p>
+              </div>
+              <div id="changes-rounding-note" class="conservation-badge">各项合计 = 总额变化（零尾差）</div>
+            </div>
+
+            <div class="card changes-card">
+              <div id="changes-list" class="changes-list"></div>
+              <div id="changes-footer" class="changes-footer">
+                <div class="changes-footer-item">
+                  <span class="footer-label">各项显示变化合计</span>
+                  <strong id="changes-sum" class="tabular">—</strong>
+                </div>
+                <div class="changes-footer-item">
+                  <span class="footer-label">显示总额变化</span>
+                  <strong id="changes-total" class="tabular">—</strong>
+                </div>
+                <div id="changes-match-pill" class="match-pill">零尾差核对通过</div>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- 页面 2：同步 -->
+        <section id="page-sync" class="page-panel" data-page="sync" hidden>
+          <section class="card sync-hero">
+            <div>
+              <h2 class="section-title">数据同步</h2>
+              <p id="sync-last-summary" class="section-desc">正在读取最近同步记录…</p>
+              <p class="hint-text">手动同步会实时写入本机账本并保留完整历史，不会占用每日定时快照位置；单个来源失败不影响其他账户，也绝不计为 0。</p>
+            </div>
+            <div class="sync-hero-actions">
+              <button type="button" id="sync-trigger-btn" class="primary-btn btn-lg">立即同步</button>
+            </div>
+          </section>
+
+          <div id="sync-feedback" class="inline-feedback" role="status" aria-live="polite" hidden></div>
+
+          <section class="section-block" aria-label="最近同步记录">
+            <div class="section-header">
+              <h3 class="section-title">最近同步任务</h3>
+            </div>
+            <div id="sync-runs-list" class="sync-runs-stack"></div>
+          </section>
+        </section>
+
+        <!-- 页面 3：设置 -->
+        <section id="page-settings" class="page-panel" data-page="settings" hidden>
+          <div class="settings-grid">
+            <form id="settings-form" class="card settings-card">
+              <h2 class="section-title">显示与每日快照</h2>
+              <p class="section-desc">账本内部统一以美元合并，界面按你选择的币种自动换算展示。</p>
+
+              <div class="form-group">
+                <label class="form-label" for="settings-currency">默认显示币种</label>
+                <select id="settings-currency" class="form-control"></select>
+                <p class="form-help">保存后立即持久化到本机账本，并同步更新主界面显示币种。</p>
+              </div>
+
+              <div class="form-group">
+                <label class="form-label" for="settings-snapshot-time">每日自动快照时间</label>
+                <div class="time-input-row">
+                  <input id="settings-snapshot-time" type="time" class="form-control" required />
+                  <button type="button" id="settings-use-recommended" class="secondary-btn">采用推荐时间</button>
+                </div>
+                <div class="recommendation-box">
+                  <div class="recommendation-head">
+                    <span>检测到持仓市场：<strong id="settings-markets">—</strong></span>
+                    <span>系统推荐：<strong id="settings-recommended-time" class="tabular">—</strong></span>
+                  </div>
+                  <p id="settings-recommendation-reason" class="form-help">—</p>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" id="settings-save-btn" class="primary-btn">保存设置</button>
+                <span id="settings-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+              </div>
+            </form>
+
+            <aside class="card settings-card">
+              <h2 id="settings-backup-title" class="section-title">本地备份与时间机器</h2>
+              <p id="settings-backup-notice" class="body-copy">—</p>
+              <div class="notice-divider"></div>
+              <h3 class="sub-heading">清除账户与历史副本说明</h3>
+              <p id="settings-purge-notice" class="body-copy">—</p>
+            </aside>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 出处抽屉 -->
+    <div id="lineage-backdrop" class="drawer-backdrop" hidden></div>
+    <aside id="lineage-drawer" class="lineage-drawer" role="dialog" aria-modal="true" aria-labelledby="lineage-title" hidden>
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-eyebrow">数字出处</div>
+          <h2 id="lineage-title" class="drawer-title">—</h2>
+        </div>
+        <button type="button" id="lineage-close" class="icon-btn" aria-label="关闭出处面板">关闭</button>
+      </div>
+
+      <div class="drawer-body">
+        <div id="lineage-summary" class="lineage-highlight tabular">—</div>
+
+        <dl class="lineage-meta">
+          <div class="meta-row">
+            <dt>快照编号</dt>
+            <dd id="lineage-ref">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt>数据来源</dt>
+            <dd id="lineage-source">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt>所属账户</dt>
+            <dd id="lineage-account">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt>记录时间</dt>
+            <dd id="lineage-recorded" class="tabular">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt>数据时间</dt>
+            <dd id="lineage-data-time" class="tabular">—</dd>
+          </div>
+          <div class="meta-row">
+            <dt>估值方式</dt>
+            <dd id="lineage-pricing">—</dd>
+          </div>
+          <div id="lineage-fx-row" class="meta-row" hidden>
+            <dt>换算汇率</dt>
+            <dd id="lineage-fx" class="tabular">—</dd>
+          </div>
+        </dl>
+
+        <div class="drawer-section">
+          <h3 class="drawer-subtitle">计算与分解明细</h3>
+          <ul id="lineage-breakdown" class="breakdown-list"></ul>
+        </div>
+
+        <div id="lineage-note-box" class="lineage-note" hidden>
+          <div class="lineage-note-title">补充说明</div>
+          <p id="lineage-note"></p>
+        </div>
+      </div>
+    </aside>
+
     <script src="renderer.js"></script>
   </body>
 </html>
