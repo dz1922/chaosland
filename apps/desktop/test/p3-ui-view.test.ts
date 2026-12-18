@@ -1808,4 +1808,30 @@ describe("P3-a desktop portfolio reader/writer services", () => {
 
     db.close();
   });
+
+  it("demo ledger has no false stale-price gaps on healthy days across UTC, Americas, and Asia-Pacific timezones", async () => {
+    const { db } = await openLedgerWriter(makeTempDbPath("demo-tz.db"));
+    ensureDemoLedgerSeeded(db);
+
+    for (const tz of [
+      "America/Los_Angeles",
+      "America/New_York",
+      "UTC",
+      "Europe/London",
+      "Asia/Shanghai",
+      "Asia/Tokyo",
+      "Australia/Sydney",
+    ]) {
+      expect(collectAvailableDates(db, tz)).toEqual(["2026-06-15", "2026-06-16", "2026-06-17", "2026-06-18"]);
+      const reader = createPortfolioReaderService(db, { ledgerMode: "demo", defaultTimeZone: tz });
+      for (const date of ["2026-06-15", "2026-06-16", "2026-06-17"]) {
+        expect(reader.getPortfolioOverview({ date }).gaps).toEqual([]);
+      }
+      const d4Gaps = reader.getPortfolioOverview({ date: "2026-06-18" }).gaps;
+      expect(d4Gaps.some((g) => g.tag === "同步失败")).toBe(true);
+      expect(d4Gaps.some((g) => g.tag === "行情偏旧")).toBe(false);
+    }
+
+    db.close();
+  });
 });

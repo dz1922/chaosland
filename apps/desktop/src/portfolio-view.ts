@@ -998,7 +998,7 @@ type ReaderQueryCache = {
   revision: string | null;
   metadata: OverviewMetadata | null;
   displayCurrency: SupportedDisplayCurrency | null;
-  snapshotTime: string | null;
+  snapshotTimeByTz: Map<string, string>;
   availableDatesByTz: Map<string, string[]>;
   captureDatesByTz: Map<string, string[]>;
   cutoffByKey: Map<string, Instant>;
@@ -1015,7 +1015,7 @@ function createReaderQueryCache(): ReaderQueryCache {
     revision: null,
     metadata: null,
     displayCurrency: null,
-    snapshotTime: null,
+    snapshotTimeByTz: new Map(),
     availableDatesByTz: new Map(),
     captureDatesByTz: new Map(),
     cutoffByKey: new Map(),
@@ -1040,7 +1040,7 @@ function syncCacheRevision(db: DatabaseSync, cache: ReaderQueryCache): void {
     cache.revision = rev;
     cache.metadata = null;
     cache.displayCurrency = null;
-    cache.snapshotTime = null;
+    cache.snapshotTimeByTz.clear();
     cache.availableDatesByTz.clear();
     cache.captureDatesByTz.clear();
     cache.cutoffByKey.clear();
@@ -1065,10 +1065,20 @@ function getCachedDisplayCurrency(db: DatabaseSync, cache?: ReaderQueryCache): S
   return cache.displayCurrency;
 }
 
-function getCachedSnapshotTime(db: DatabaseSync, fallback: string, cache?: ReaderQueryCache): string {
-  if (!cache) return readDailySnapshotTime(db, fallback);
-  if (!cache.snapshotTime) cache.snapshotTime = readDailySnapshotTime(db, fallback);
-  return cache.snapshotTime;
+function resolveEffectiveSnapshotTime(db: DatabaseSync, timeZone: string, now: Instant): string {
+  const saved = getSetting(db, SETTING_SNAPSHOT_TIME);
+  if (saved && /^([01]\d|2[0-3]):[0-5]\d$/.test(saved)) return saved;
+  return recommendSnapshotSchedule(db, timeZone, undefined, now).recommendedTime;
+}
+
+function getCachedSnapshotTime(db: DatabaseSync, timeZone: string, now: Instant, cache?: ReaderQueryCache): string {
+  if (!cache) return resolveEffectiveSnapshotTime(db, timeZone, now);
+  let snapshotTime = cache.snapshotTimeByTz.get(timeZone);
+  if (!snapshotTime) {
+    snapshotTime = resolveEffectiveSnapshotTime(db, timeZone, now);
+    cache.snapshotTimeByTz.set(timeZone, snapshotTime);
+  }
+  return snapshotTime;
 }
 
 function getCachedAvailableDates(db: DatabaseSync, timeZone: string, cache?: ReaderQueryCache): string[] {
@@ -2079,7 +2089,7 @@ function buildOverviewInternal(
   }
   const candidatePrevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
 
-  const snapshotTime = getCachedSnapshotTime(db, "21:00", cache);
+  const snapshotTime = getCachedSnapshotTime(db, timeZone, now, cache);
   const resolvedKnownAt = resolveQueryKnownAt(db, now, cache);
 
   const overviewCacheKey = cache
@@ -2596,7 +2606,7 @@ function buildTargetedLineageInternal(
   }
 
   const selectedDate = params.date ?? latestDate;
-  const snapshotTime = getCachedSnapshotTime(db, "21:00", cache);
+  const snapshotTime = getCachedSnapshotTime(db, timeZone, now, cache);
   const resolvedKnownAt = resolveQueryKnownAt(db, now, cache);
   const hidden = getCachedHiddenAccounts(db, resolvedKnownAt.knownAt, resolvedKnownAt.cacheTag, cache);
   const policy = buildViewPolicy(db, requestedCurrency, timeZone, resolvedKnownAt.knownAt, hidden);
@@ -3084,11 +3094,12 @@ export function ensureDemoLedgerSeeded(db: DatabaseSync): void {
 
   const repo = createLedgerRepository(db);
 
-  // Use 12:00:00.000Z each day so local calendar dates are identical across UTC-11 through UTC+11.
-  const d1 = mustInstant("2026-06-15T12:00:00.000Z");
-  const d2 = mustInstant("2026-06-16T12:00:00.000Z");
-  const d3 = mustInstant("2026-06-17T12:00:00.000Z");
-  const d4 = mustInstant("2026-06-18T12:00:00.000Z");
+  // Use 13:35:00.000Z each day (09:35 EDT, after US open and CN/HK close) so prices are fresh
+  // under market-calendar staleness across timezones while keeping the same local calendar date from UTC-13 through UTC+10.
+  const d1 = mustInstant("2026-06-15T13:35:00.000Z");
+  const d2 = mustInstant("2026-06-16T13:35:00.000Z");
+  const d3 = mustInstant("2026-06-17T13:35:00.000Z");
+  const d4 = mustInstant("2026-06-18T13:35:00.000Z");
 
   const usBroker = repo.insertAccount({
     source: { kind: "connector", connectorId: DEMO_CONNECTOR_BROKER, externalKey: "demo-us-01" },
