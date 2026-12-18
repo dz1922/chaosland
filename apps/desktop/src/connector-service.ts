@@ -21,7 +21,7 @@ import { HostCommandError } from "@chaosland/host/protocol";
 import { type Instant, instantFromDate } from "@chaosland/kernel";
 import type { LedgerRepository } from "@chaosland/ledger";
 import { formatLocalTime } from "./cognition-service.js";
-import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
+import { readStructuredFileState, writeStructuredFileAtomic } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 import type { SyncExecutionOutcome, SyncExecutor } from "./portfolio-view.js";
 
@@ -201,14 +201,27 @@ function maxId(ids: Iterable<number>): number {
   return m;
 }
 
-/** Reads the source list in either format; a version 1 array is upgraded in memory (never re-using any id on it). */
+export const SOURCES_FILE_DAMAGED_MESSAGE =
+  "数据来源的设置文件已损坏，无法读取。为避免数据来源编号重复，暂时不能添加或修改数据来源，也不会用它同步。请联系支持人员恢复这个文件后再试。";
+
+/** The source list file exists but cannot be read safely: nothing may be added (no number is handed out). */
+export class SourcesFileDamagedError extends HostCommandError {
+  constructor() {
+    super("notice", SOURCES_FILE_DAMAGED_MESSAGE);
+    this.name = "SourcesFileDamagedError";
+  }
+}
+
+/**
+ * Reads the source list in either format; a version 1 array is upgraded in memory (never re-using any id on it).
+ * A missing file is an empty list. A damaged file (unreadable, a link, a second name, or not the expected shape) is
+ * refused with `SourcesFileDamagedError`: it is never treated as empty, so numbering never restarts from the first id.
+ */
 export function readSourcesFile(connectorsFile: string): SourcesFile {
-  const raw = readStructuredFile<SourcesFile | StoredSource[] | null>(
-    connectorsFile,
-    null,
-    (v): v is SourcesFile | StoredSource[] | null => v === null || isSourcesFileShape(v),
-  );
-  if (raw === null) return { version: 2, nextSourceId: FIRST_SOURCE_ID, sources: [] };
+  const state = readStructuredFileState<SourcesFile | StoredSource[]>(connectorsFile, isSourcesFileShape);
+  if (state.kind === "missing") return { version: 2, nextSourceId: FIRST_SOURCE_ID, sources: [] };
+  if (state.kind === "damaged") throw new SourcesFileDamagedError();
+  const raw = state.value;
   if (Array.isArray(raw)) {
     return { version: 2, nextSourceId: maxId(raw.map((s) => s.id)) + 1, sources: raw };
   }
@@ -264,6 +277,11 @@ function permissionLabel(status: string): string {
 
 export const DANGEROUS_SOURCE_WARNING =
   "危险：重新检查时发现这把密钥带有交易或转账权限，已自动停用，不会再用它同步。请到券商或交易所后台换一把只读密钥，删除这个数据来源后重新添加。";
+
+/** A source on which trading / withdrawal rights were ever found: permanently dangerous and off. */
+export function isLockedDangerous(s: StoredSource): boolean {
+  return s.auditStatus === "dangerous";
+}
 
 function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): SourceView {
   const enabled = s.enabled !== false;
@@ -469,6 +487,10 @@ export class ConnectorHostService {
   readonly #now: () => Date;
   /** Serial write queue: add / remove / re-check / keychain writes never interleave. */
   #queue: Promise<unknown> = Promise.resolve();
+  /** Stop signals of every sync step that is currently reading from a source (per source number). */
+  readonly #inFlight = new Map<number, Set<AbortController>>();
+  /** Sources found dangerous (or removed) while this process runs: refused at once, even before the file is read. */
+  readonly #revoked = new Set<number>();
 
   constructor(options: ConnectorHostOptions) {
     this.#o = options;
@@ -653,27 +675,55 @@ export class ConnectorHostService {
           disabledReason: "检测到交易或转账权限，请换一把只读密钥",
         };
       }
+      if (isLockedDangerous(x)) {
+        // Once trading / withdrawal rights were found, the mark is permanent: a later check that looks read-only
+        // never turns it back into "read-only confirmed" and never turns the source back on. Only removing it and
+        // adding a new read-only key replaces it.
+        return {
+          ...x,
+          auditStatus: "dangerous",
+          enabled: false,
+          disabledReason: x.disabledReason ?? "检测到交易或转账权限，请换一把只读密钥",
+          lastCheckAt: checkedAt,
+          lastCheckOk: false,
+          lastMessage: "之前检测到交易或转账权限，已永久停用",
+        };
+      }
       return {
         ...x,
         capabilities: probe.ok ? probe.capabilities : x.capabilities,
         // The permission mark always follows the newest check (never keeps an older "read-only confirmed").
-        auditStatus: probe.ok
-          ? probe.permissionAudit.status === "verified_readonly"
-            ? "verified_readonly"
-            : "unverified"
-          : x.auditStatus === "dangerous"
-            ? "dangerous"
-            : "unverified",
+        auditStatus: probe.ok && probe.permissionAudit.status === "verified_readonly" ? "verified_readonly" : "unverified",
         lastCheckAt: checkedAt,
         lastCheckOk: probe.ok,
         lastMessage: view.reason ?? null,
       };
     });
+    const lockedBefore = isLockedDangerous(s);
+    if (view.dangerous || lockedBefore) {
+      // Stop any sync of this source that is still on its way, before anything else is saved.
+      this.#revoke(id);
+    }
     this.#writeFile({ version: 2, nextSourceId: latest.nextSourceId, sources: updated });
+    if (lockedBefore && !view.dangerous) {
+      // The new check looked fine, but the source stays marked dangerous and turned off.
+      return {
+        probe: {
+          ...view,
+          auditStatus: "dangerous",
+          permissionLabel: permissionLabel("dangerous"),
+          dangerous: true,
+          warnings: [DANGEROUS_SOURCE_WARNING],
+        },
+        sources: this.list(),
+        message:
+          "这个数据来源之前检测到交易或转账权限，已永久停用。即使这次检查看起来正常，也不会恢复使用。请删除后用只读密钥重新添加。",
+      };
+    }
     const message = view.dangerous
       ? DANGEROUS_SOURCE_WARNING
       : updated.find((x) => x.id === id)?.enabled === false
-        ? "连接正常，但这个数据来源之前因权限过大已停用。请删除后用只读密钥重新添加。"
+        ? "连接正常，但这个数据来源之前已停用。请删除后用只读密钥重新添加。"
         : probe.ok
           ? "连接正常"
           : "连接没有成功";
@@ -691,9 +741,88 @@ export class ConnectorHostService {
     return this.#serial(() => this.#remove(id));
   }
 
+  /** Cancels every in-flight sync step of a source and refuses its later steps. */
+  #revoke(id: number): void {
+    this.#revoked.add(id);
+    for (const controller of this.#inFlight.get(id) ?? []) controller.abort();
+  }
+
+  /** Whether a source may still be read by a sync step (checked again before and after every step). */
+  #usable(id: number): boolean {
+    if (this.#revoked.has(id)) return false;
+    try {
+      const s = this.#file().sources.find((x) => x.id === id);
+      return s !== undefined && s.enabled !== false && !isLockedDangerous(s);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Wraps a connector for one sync run: before each step (holdings, prices, splits, financials) the source must still
+   * be usable, the step gets its own stop signal (fired at once when a re-check finds trading / withdrawal rights or
+   * the source is removed), and a step that finishes after the source was revoked returns nothing to the sync.
+   */
+  guardConnector(connector: ReadOnlyConnector): ReadOnlyConnector {
+    const id = connector.id;
+    const revokedError = () => new Error("这个数据来源已停用（检测到交易或转账权限或已被删除），本次同步不再使用它");
+    // `signalAt`: position of the stop-signal argument of that read step (0 for holdings, 1 for the others).
+    const wrap = <A extends unknown[], R>(fn: ((...args: A) => Promise<R>) | undefined, signalAt: number) => {
+      if (!fn) return undefined;
+      return async (...args: A): Promise<R> => {
+        if (!this.#usable(id)) throw revokedError();
+        const controller = new AbortController();
+        // Link the sync's own stop signal (if any) to ours, then always pass ours in the signal position.
+        const outer = args[signalAt];
+        const outerSignal = outer instanceof AbortSignal ? outer : undefined;
+        const onOuterAbort = () => controller.abort();
+        if (outerSignal?.aborted) controller.abort();
+        outerSignal?.addEventListener("abort", onOuterAbort, { once: true });
+        const set = this.#inFlight.get(id) ?? new Set<AbortController>();
+        set.add(controller);
+        this.#inFlight.set(id, set);
+        try {
+          const callArgs = [...args.slice(0, signalAt)] as unknown[];
+          while (callArgs.length < signalAt) callArgs.push(undefined);
+          callArgs.push(controller.signal);
+          const result = await fn.apply(connector, callArgs as A);
+          if (controller.signal.aborted || !this.#usable(id)) throw revokedError();
+          return result;
+        } finally {
+          outerSignal?.removeEventListener("abort", onOuterAbort);
+          set.delete(controller);
+          if (set.size === 0) this.#inFlight.delete(id);
+        }
+      };
+    };
+    const guarded: ReadOnlyConnector = {
+      id: connector.id,
+      kind: connector.kind,
+      name: connector.name,
+      readOnly: true,
+      transportMode: connector.transportMode,
+      allowedOrigins: connector.allowedOrigins,
+      capabilities: connector.capabilities,
+      probe: (signal?: AbortSignal) => connector.probe(signal),
+    };
+    const out = guarded as { -readonly [K in keyof ReadOnlyConnector]: ReadOnlyConnector[K] };
+    const holdings = wrap(connector.fetchHoldings?.bind(connector), 0);
+    const prices = wrap(connector.fetchPrices?.bind(connector), 1);
+    const history = wrap(connector.fetchHistoricalPrices?.bind(connector), 1);
+    const actions = wrap(connector.fetchCorporateActions?.bind(connector), 1);
+    const fundamentals = wrap(connector.fetchFundamentals?.bind(connector), 1);
+    if (holdings) out.fetchHoldings = holdings;
+    if (prices) out.fetchPrices = prices;
+    if (history) out.fetchHistoricalPrices = history;
+    if (actions) out.fetchCorporateActions = actions;
+    if (fundamentals) out.fetchFundamentals = fundamentals;
+    return out;
+  }
+
   async #remove(id: number): Promise<SourcesListResult> {
     const s = this.#file().sources.find((x) => x.id === id);
     if (!s) throw new HostCommandError("notice", "找不到这个数据来源");
+    this.#revoke(id);
     for (const ref of Object.values(s.secretRefs)) {
       try {
         await this.#o.secretStore.delete(ref);
@@ -713,7 +842,14 @@ export class ConnectorHostService {
 
   /** Sources the sync may use: disabled ones (trading / withdrawal rights found) are always skipped. */
   syncableSources(): StoredSource[] {
-    return this.sources().filter((s) => s.enabled !== false && s.auditStatus !== "dangerous");
+    let all: StoredSource[];
+    try {
+      all = this.sources();
+    } catch {
+      // A damaged source list is never synced (the list page says why).
+      return [];
+    }
+    return all.filter((s) => s.enabled !== false && !isLockedDangerous(s) && !this.#revoked.has(s.id));
   }
 
   /** Live sync over the configured read-only sources (null when none are configured). */
@@ -721,15 +857,17 @@ export class ConnectorHostService {
     if (this.syncableSources().length === 0) return null;
     return async (db: DatabaseSync, started: Instant): Promise<SyncExecutionOutcome> => {
       const sources = this.syncableSources().map((s) => ({
-        connector: buildConnector({
-          kind: s.kind,
-          id: s.id,
-          name: s.name,
-          host: s.host,
-          port: s.port,
-          store: this.#o.secretStore,
-          refs: s.secretRefs,
-        }),
+        connector: this.guardConnector(
+          buildConnector({
+            kind: s.kind,
+            id: s.id,
+            name: s.name,
+            host: s.host,
+            port: s.port,
+            store: this.#o.secretStore,
+            refs: s.secretRefs,
+          }),
+        ),
         fetchFundamentals: s.capabilities.includes("fundamentals"),
         fetchCorporateActions: s.capabilities.includes("corporate-actions"),
       }));

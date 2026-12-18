@@ -5,11 +5,30 @@ const shot = {
   view: null,
   previewId: null,
   loadedMode: null,
+  /** `{ expectedMode, modeEpoch }` of the ledger the open draft belongs to (every draft action sends exactly this). */
+  guard: null,
+  /** `{ expectedMode, modeEpoch }` the start form (account choice / new account name) was loaded for. */
+  formGuard: null,
   /** imageId -> picture shown as a small preview (only data the writer process returned for this draft). */
   previews: new Map(),
 };
 
 const MAX_DROPPED_BYTES = 20 * 1024 * 1024;
+
+/** Parameters of an action on the open draft: always bound to the draft's own ledger and number. */
+function shotParams(extra) {
+  return { ...(shot.guard || {}), draftId: shot.draftId, ...(extra || {}) };
+}
+
+/** Snapshot of "which draft of which ledger" a multi-step action started for. */
+function shotContext() {
+  return { guard: shot.guard, draftId: shot.draftId };
+}
+
+/** True while the action's draft is still the one shown, in the same ledger (checked after every wait). */
+function shotStillOwns(ctx) {
+  return Boolean(ctx.draftId) && shot.draftId === ctx.draftId && formGuardCurrent(ctx.guard);
+}
 
 async function loadShotAccounts() {
   const epoch = currentEpoch();
@@ -28,12 +47,14 @@ async function loadShotAccounts() {
   }
   el("shot-sample-btn").hidden = features.mode !== "demo";
   shot.loadedMode = features.mode;
+  shot.formGuard = captureFormGuard();
 }
 
 function resetShotWorkspace() {
   shot.draftId = null;
   shot.view = null;
   shot.previewId = null;
+  shot.guard = null;
   shot.previews.clear();
   for (const id of [
     "shot-pages",
@@ -52,6 +73,21 @@ function resetShotWorkspace() {
   setHidden("shot-correction-preview", true);
 }
 
+/** Ledger switch: the open draft, every typed row / correction / account name and the start form are wiped. */
+function wipeShotDrafts() {
+  resetShotWorkspace();
+  shot.formGuard = null;
+  const manual = el("shot-manual-form");
+  if (manual) manual.reset();
+  for (const id of ["shot-correction-input", "shot-new-account"]) {
+    const input = el(id);
+    if (input) input.value = "";
+  }
+  setHidden("shot-result", true);
+}
+
+registerDraftWiper(wipeShotDrafts);
+
 function previewNode(imageId) {
   const box = create("div", "shot-thumb");
   const cached = shot.previews.get(imageId);
@@ -65,13 +101,12 @@ function previewNode(imageId) {
     show(cached);
   } else {
     box.textContent = "正在载入预览…";
-    const draftId = shot.draftId;
-    const epoch = currentEpoch();
+    const ctx = shotContext();
     void api.screenshot
-      .imagePreview({ draftId, imageId })
+      .imagePreview(shotParams({ imageId }))
       .then((r) => {
         // Only data: pictures returned for this draft are shown (the page allows no other picture source).
-        if (!stillCurrent(epoch) || shot.draftId !== draftId || !/^data:image\/(png|jpeg);base64,/.test(r.dataUrl)) return;
+        if (!shotStillOwns(ctx) || !/^data:image\/(png|jpeg);base64,/.test(r.dataUrl)) return;
         shot.previews.set(imageId, r.dataUrl);
         show(r.dataUrl);
       })
@@ -108,14 +143,16 @@ function renderPendingImages(view) {
     finish.disabled = !img.canFinish;
     finish.title = img.canFinish ? "" : "请先对照这张截图录入至少一行";
     finish.addEventListener("click", async () => {
-      const next = await runAction(finish, () => api.screenshot.finishImage({ draftId: shot.draftId, imageId: img.imageId }));
-      if (next) renderShotView(next);
+      const ctx = shotContext();
+      const next = await runAction(finish, () => api.screenshot.finishImage(shotParams({ imageId: img.imageId })));
+      if (next && shotStillOwns(ctx)) renderShotView(next);
     });
     const remove = create("button", "secondary-btn small-btn danger-text", "移除这张截图");
     remove.type = "button";
     remove.addEventListener("click", async () => {
-      const next = await runAction(remove, () => api.screenshot.removeImage({ draftId: shot.draftId, imageId: img.imageId }));
-      if (next) {
+      const ctx = shotContext();
+      const next = await runAction(remove, () => api.screenshot.removeImage(shotParams({ imageId: img.imageId })));
+      if (next && shotStillOwns(ctx)) {
         shot.previews.delete(img.imageId);
         renderShotView(next);
       }
@@ -159,15 +196,18 @@ function cellNode(row, cell) {
         renderShotView(shot.view);
         return;
       }
+      const ctx = shotContext();
       const view = await runAction(null, () =>
-        api.screenshot.edit({
-          draftId: shot.draftId,
-          lineNo: row.lineNo,
-          field: cell.field,
-          expectedOldValue: cell.value,
-          value: input.value.trim(),
-        }),
+        api.screenshot.edit(
+          shotParams({
+            lineNo: row.lineNo,
+            field: cell.field,
+            expectedOldValue: cell.value,
+            value: input.value.trim(),
+          }),
+        ),
       );
+      if (!shotStillOwns(ctx)) return;
       renderShotView(view ?? shot.view);
     };
     input.addEventListener("keydown", (event) => {
@@ -194,10 +234,9 @@ function codeCell(row) {
       btn.title = `${c.marketLabel}，${c.confidenceLabel}，点击确认`;
       btn.dataset.candidateKey = c.key;
       btn.addEventListener("click", async () => {
-        const view = await runAction(btn, () =>
-          api.screenshot.confirmInstrument({ draftId: shot.draftId, lineNo: row.lineNo, key: c.key }),
-        );
-        if (view) renderShotView(view);
+        const ctx = shotContext();
+        const view = await runAction(btn, () => api.screenshot.confirmInstrument(shotParams({ lineNo: row.lineNo, key: c.key })));
+        if (view && shotStillOwns(ctx)) renderShotView(view);
       });
       wrap.appendChild(btn);
     }
@@ -211,10 +250,11 @@ function codeCell(row) {
   btn.type = "button";
   btn.addEventListener("click", async () => {
     if (!input.value.trim()) return;
+    const ctx = shotContext();
     const view = await runAction(btn, () =>
-      api.screenshot.confirmInstrument({ draftId: shot.draftId, lineNo: row.lineNo, code: input.value.trim() }),
+      api.screenshot.confirmInstrument(shotParams({ lineNo: row.lineNo, code: input.value.trim() })),
     );
-    if (view) renderShotView(view);
+    if (view && shotStillOwns(ctx)) renderShotView(view);
   });
   td.append(input, btn);
   return td;
@@ -253,8 +293,9 @@ function renderShotView(view) {
       const btn = create("button", "secondary-btn small-btn", "我已核对，接受这条提醒");
       btn.type = "button";
       btn.addEventListener("click", async () => {
-        const next = await runAction(btn, () => api.screenshot.acceptChecks({ draftId: shot.draftId, checkIds: [f.checkId] }));
-        if (next) renderShotView(next);
+        const ctx = shotContext();
+        const next = await runAction(btn, () => api.screenshot.acceptChecks(shotParams({ checkIds: [f.checkId] })));
+        if (next && shotStillOwns(ctx)) renderShotView(next);
       });
       item.appendChild(btn);
     } else if (f.accepted) {
@@ -292,10 +333,11 @@ function renderShotView(view) {
       btn.disabled = row.hardErrors > 0 || !row.confirmedSymbol;
       btn.title = !row.confirmedSymbol ? "请先确认代码" : row.hardErrors > 0 ? "请先修正标红的问题" : "";
       btn.addEventListener("click", async () => {
+        const ctx = shotContext();
         const next = await runAction(btn, () =>
-          api.screenshot.confirmRow({ draftId: shot.draftId, lineNo: row.lineNo, acceptChecks: waivable }),
+          api.screenshot.confirmRow(shotParams({ lineNo: row.lineNo, acceptChecks: waivable })),
         );
-        if (next) renderShotView(next);
+        if (next && shotStillOwns(ctx)) renderShotView(next);
       });
       actionTd.appendChild(btn);
     }
@@ -325,6 +367,13 @@ function renderShotView(view) {
 }
 
 async function startShotDraft() {
+  // The start form belongs to the ledger its account list was loaded for.
+  const guard = shot.formGuard;
+  if (!formGuardCurrent(guard)) {
+    wipeShotDrafts();
+    showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+    return;
+  }
   const accountId = el("shot-account-select").value;
   const newLabel = el("shot-new-account").value.trim();
   const params = newLabel ? { newAccountLabel: newLabel } : accountId ? { accountId: Number(accountId) } : null;
@@ -332,45 +381,67 @@ async function startShotDraft() {
     showErrorBanner("请选择已有的手动账户，或填写新账户名称。");
     return;
   }
-  const view = await runAction(el("shot-start-btn"), () => api.screenshot.create(params), "正在准备…");
-  if (view) {
+  const view = await runAction(el("shot-start-btn"), () => api.screenshot.create({ ...guard, ...params }), "正在准备…");
+  if (view && formGuardCurrent(guard)) {
     el("shot-new-account").value = "";
     setHidden("shot-result", true);
+    shot.guard = guard;
     renderShotView(view);
     await loadShotAccounts().catch(() => {});
   }
 }
 
-async function addShotFiles(tokens) {
+/**
+ * Imports pictures one by one into the draft the action started for. After every wait the draft and its ledger are
+ * checked again: once the ledger was switched (or the draft closed), the remaining pictures are not sent, and no
+ * result or message of the previous draft is shown.
+ */
+async function addShotFiles(tokens, ctx) {
   for (const t of tokens) {
-    const view = await runAction(null, () => api.screenshot.addFile({ draftId: shot.draftId, fileToken: t.token }));
+    if (!shotStillOwns(ctx)) return;
+    const view = await runAction(null, () => api.screenshot.addFile({ ...ctx.guard, draftId: ctx.draftId, fileToken: t.token }));
+    if (!shotStillOwns(ctx)) return;
     if (view) renderShotView(view);
   }
 }
 
 /** Reads a dropped picture's bytes in the page (never its location) and hands only the bytes over. */
-async function dropShotFile(file) {
+async function dropShotFile(file, ctx) {
   if (!/\.(png|jpe?g)$/i.test(file.name) && !/^image\/(png|jpeg)$/.test(file.type)) {
     throw new Error("只能导入 PNG 或 JPG 格式的截图。");
   }
   if (file.size === 0 || file.size > MAX_DROPPED_BYTES) throw new Error("截图太大了（单张不超过 20MB）。");
   const bytes = new Uint8Array(await file.arrayBuffer());
-  return api.screenshot.dropImage({ name: file.name, bytes });
+  if (!shotStillOwns(ctx)) return undefined;
+  return api.screenshot.dropImage({ ...ctx.guard, name: file.name, bytes });
 }
 
 function bindShotEvents() {
   el("shot-start-btn").addEventListener("click", () => void startShotDraft());
   el("shot-sample-btn").addEventListener("click", async () => {
     const btn = el("shot-sample-btn");
-    const first = await runAction(btn, () => api.screenshot.addSample({ draftId: shot.draftId, page: 1 }), "正在载入…");
-    if (!first) return;
+    const ctx = shotContext();
+    if (!shotStillOwns(ctx)) return;
+    const first = await runAction(
+      btn,
+      () => api.screenshot.addSample({ ...ctx.guard, draftId: ctx.draftId, page: 1 }),
+      "正在载入…",
+    );
+    if (!first || !shotStillOwns(ctx)) return;
     renderShotView(first);
-    const second = await runAction(btn, () => api.screenshot.addSample({ draftId: shot.draftId, page: 2 }), "正在载入…");
-    if (second) renderShotView(second);
+    const second = await runAction(
+      btn,
+      () => api.screenshot.addSample({ ...ctx.guard, draftId: ctx.draftId, page: 2 }),
+      "正在载入…",
+    );
+    if (second && shotStillOwns(ctx)) renderShotView(second);
   });
   el("shot-pick-btn").addEventListener("click", async () => {
-    const picked = await runAction(el("shot-pick-btn"), () => api.screenshot.pickFiles());
-    if (picked && picked.files.length > 0) await addShotFiles(picked.files);
+    const ctx = shotContext();
+    if (!shotStillOwns(ctx)) return;
+    const picked = await runAction(el("shot-pick-btn"), () => api.screenshot.pickFiles({ ...ctx.guard }));
+    if (!shotStillOwns(ctx)) return;
+    if (picked && picked.files.length > 0) await addShotFiles(picked.files, ctx);
   });
   const zone = el("shot-dropzone");
   zone.addEventListener("dragover", (event) => {
@@ -381,21 +452,30 @@ function bindShotEvents() {
   zone.addEventListener("drop", async (event) => {
     event.preventDefault();
     zone.classList.remove("is-dragging");
-    if (!shot.draftId) return;
+    const ctx = shotContext();
+    if (!shotStillOwns(ctx)) return;
     const tokens = [];
     for (const file of Array.from(event.dataTransfer?.files ?? [])) {
-      const registered = await runAction(null, () => dropShotFile(file));
+      const registered = await runAction(null, () => dropShotFile(file, ctx));
+      // Switched ledger (or another draft) meanwhile: stop at once, nothing more is read or sent.
+      if (!shotStillOwns(ctx)) return;
       if (registered) tokens.push(registered);
     }
-    await addShotFiles(tokens);
+    await addShotFiles(tokens, ctx);
   });
   el("shot-manual-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const form = event.target;
     const data = Object.fromEntries(new FormData(form).entries());
+    const ctx = shotContext();
+    if (!shotStillOwns(ctx)) {
+      form.reset();
+      return;
+    }
     const view = await runAction(form.querySelector("button[type=submit]"), () =>
       api.screenshot.addManual({
-        draftId: shot.draftId,
+        ...ctx.guard,
+        draftId: ctx.draftId,
         ...(data.imageId ? { imageId: String(data.imageId) } : {}),
         name: String(data.name ?? ""),
         code: String(data.code ?? ""),
@@ -406,7 +486,7 @@ function bindShotEvents() {
         currency: String(data.currency ?? "HKD"),
       }),
     );
-    if (view) {
+    if (view && shotStillOwns(ctx)) {
       const keepImage = el("shot-manual-image").value;
       form.reset();
       renderShotView(view);
@@ -418,11 +498,12 @@ function bindShotEvents() {
   });
   el("shot-correction-preview-btn").addEventListener("click", async () => {
     const text = el("shot-correction-input").value.trim();
-    if (!text || !shot.draftId) return;
+    const ctx = shotContext();
+    if (!text || !shotStillOwns(ctx)) return;
     const preview = await runAction(el("shot-correction-preview-btn"), () =>
-      api.screenshot.previewCorrection({ draftId: shot.draftId, text }),
+      api.screenshot.previewCorrection(shotParams({ text })),
     );
-    if (!preview) return;
+    if (!preview || !shotStillOwns(ctx)) return;
     const box = el("shot-correction-preview");
     if (preview.kind === "question") {
       shot.previewId = null;
@@ -437,10 +518,13 @@ function bindShotEvents() {
     box.hidden = false;
   });
   el("shot-correction-apply-btn").addEventListener("click", async () => {
-    if (!shot.previewId) return;
+    const ctx = shotContext();
+    if (!shot.previewId || !shotStillOwns(ctx)) return;
+    const previewId = shot.previewId;
     const view = await runAction(el("shot-correction-apply-btn"), () =>
-      api.screenshot.applyCorrection({ draftId: shot.draftId, previewId: shot.previewId }),
+      api.screenshot.applyCorrection(shotParams({ previewId })),
     );
+    if (!shotStillOwns(ctx)) return;
     shot.previewId = null;
     setHidden("shot-correction-preview", true);
     if (view) {
@@ -453,15 +537,18 @@ function bindShotEvents() {
     setHidden("shot-correction-preview", true);
   });
   el("shot-discard-btn").addEventListener("click", async () => {
-    if (!shot.draftId) return;
-    await runAction(el("shot-discard-btn"), () => api.screenshot.discard({ draftId: shot.draftId }));
+    const ctx = shotContext();
+    if (!shotStillOwns(ctx)) return;
+    const result = await runAction(el("shot-discard-btn"), () => api.screenshot.discard(shotParams()));
+    if (!result || !shotStillOwns(ctx)) return;
     resetShotWorkspace();
     showToast("已放弃这次导入，账本没有任何变化");
   });
   el("shot-commit-btn").addEventListener("click", async () => {
-    if (!shot.draftId) return;
-    const result = await runAction(el("shot-commit-btn"), () => api.screenshot.commit({ draftId: shot.draftId }), "正在写入…");
-    if (!result) return;
+    const ctx = shotContext();
+    if (!shotStillOwns(ctx)) return;
+    const result = await runAction(el("shot-commit-btn"), () => api.screenshot.commit(shotParams()), "正在写入…");
+    if (!result || !shotStillOwns(ctx)) return;
     resetShotWorkspace();
     const box = el("shot-result");
     box.textContent = result.message;
@@ -478,7 +565,6 @@ document.addEventListener("chaosland:tab", (event) => {
   if (event.detail?.tab === "screenshot") void loadShotAccounts().catch((err) => showErrorBanner(extractFriendlyError(err)));
 });
 document.addEventListener("chaosland:mode-changed", () => {
-  resetShotWorkspace();
-  setHidden("shot-result", true);
+  wipeShotDrafts();
   if (isTabActive("screenshot")) void loadShotAccounts().catch(() => {});
 });

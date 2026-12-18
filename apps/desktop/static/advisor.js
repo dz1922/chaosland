@@ -2,8 +2,34 @@
 
 const advisor = {
   lastView: null,
+  /** `{ expectedMode, modeEpoch }` the shown evaluation was produced for (saving it is bound to that ledger). */
+  lastViewGuard: null,
   candidatesLoadedFor: null,
+  /** `{ expectedMode, modeEpoch }` the question / task forms were loaded for. */
+  formGuard: null,
 };
+
+/** The question and task forms (and the evaluation shown) never survive a ledger switch. */
+function wipeAdvisorDrafts() {
+  advisor.formGuard = null;
+  advisor.lastView = null;
+  advisor.lastViewGuard = null;
+  for (const id of ["qa-input", "task-question"]) {
+    const input = el(id);
+    if (input) input.value = "";
+  }
+  const saveBtn = el("lynch-save-btn");
+  if (saveBtn) saveBtn.disabled = true;
+}
+
+registerDraftWiper(wipeAdvisorDrafts);
+
+function advisorGuardOrRefuse() {
+  if (formGuardCurrent(advisor.formGuard)) return advisor.formGuard;
+  wipeAdvisorDrafts();
+  showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+  return null;
+}
 
 const OFFLINE_QA_LABEL = "本地离线规则核验（只读）";
 const ASSISTANT_QA_LABEL = "本机 AI 助手（已锁定只读）";
@@ -59,6 +85,8 @@ async function loadCandidates() {
     }
   }
   advisor.candidatesLoadedFor = features.mode;
+  // The question and task forms are bound to the ledger this list was loaded for.
+  advisor.formGuard = captureFormGuard();
   if (result.candidates.length === 0) {
     el("lynch-run-btn").disabled = true;
     el("lynch-run-btn").title = "账本里还没有股票，暂时无法评估";
@@ -70,6 +98,7 @@ async function loadCandidates() {
 
 function renderLynch(view) {
   advisor.lastView = view;
+  advisor.lastViewGuard = captureFormGuard();
   setHidden("lynch-result", false);
   const scoreBtn = el("lynch-score");
   const verified = el("lynch-verified");
@@ -79,22 +108,23 @@ function renderLynch(view) {
     scoreBtn.onclick = null;
     scoreBtn.disabled = true;
     el("lynch-score-unit").textContent = "";
-    el("lynch-verdict").textContent = view.blockedReason ?? "这份评估没有通过出处核对，已停止显示";
+    el("lynch-verdict").textContent = view.blockedReason || "这份评估没有通过出处核对，已停止显示";
     for (const id of ["lynch-category-label", "lynch-category-check", "lynch-judgment-note", "lynch-valuation-note"]) {
       el(id).textContent = "";
     }
     for (const id of ["lynch-blocks", "lynch-falsifiers", "lynch-sections"]) clear(el(id));
     verified.textContent = "出处核对未通过";
     verified.dataset.matched = "false";
-    verified.title = view.verifyIssues.join("；");
+    verified.title = (view.verifyIssues || []).join("；");
     el("lynch-save-btn").disabled = true;
-    el("lynch-footer").textContent = view.footer;
+    el("lynch-footer").textContent = view.footer || "";
     return;
   }
   scoreBtn.disabled = false;
-  scoreBtn.textContent = view.scoreText;
+  // Same value and unit as the score's source drawer (older saved reports are brought to this by the app).
+  scoreBtn.textContent = view.scoreText || "—";
   scoreBtn.onclick = () => openFactSource(view.scoreFactId, view.factDetails);
-  el("lynch-score-unit").textContent = view.scoreUnit;
+  el("lynch-score-unit").textContent = view.scoreUnit || "/ 10 分";
   el("lynch-verdict").textContent = view.verdictLabel;
   el("lynch-category-label").textContent =
     `企业分类：${view.categoryLabel}${view.categoryAuto ? "（自动判断）" : ""}。${view.categoryNote}`;
@@ -198,6 +228,8 @@ async function loadTasks() {
 }
 
 function renderTasks(result) {
+  // Each task's buttons stay bound to the ledger this list was loaded from.
+  const rendered = renderedModeGuard();
   const list = el("task-list");
   clear(list);
   if (result.tasks.length === 0) list.appendChild(create("li", "hint-text", "还没有定时任务。"));
@@ -227,7 +259,7 @@ function renderTasks(result) {
     const run = create("button", "secondary-btn small-btn task-run-btn", "立即试跑一次");
     run.type = "button";
     run.addEventListener("click", async () => {
-      const r = await runAction(run, () => api.advisor.runTask({ id: t.id }), "正在运行…");
+      const r = await runAction(run, () => api.advisor.runTask({ ...rendered, id: t.id }), "正在运行…");
       if (!r) return;
       showToast(r.message);
       renderTasks(r.tasks);
@@ -236,13 +268,13 @@ function renderTasks(result) {
     const toggle = create("button", "secondary-btn small-btn", t.enabled ? "暂停" : "启用");
     toggle.type = "button";
     toggle.addEventListener("click", async () => {
-      const r = await runAction(toggle, () => api.advisor.toggleTask({ id: t.id, enabled: !t.enabled }));
+      const r = await runAction(toggle, () => api.advisor.toggleTask({ ...rendered, id: t.id, enabled: !t.enabled }));
       if (r) renderTasks(r);
     });
     const del = create("button", "secondary-btn small-btn danger-text", "删除");
     del.type = "button";
     del.addEventListener("click", async () => {
-      const r = await runAction(del, () => api.advisor.deleteTask({ id: t.id }));
+      const r = await runAction(del, () => api.advisor.deleteTask({ ...rendered, id: t.id }));
       if (r) renderTasks(r);
     });
     actions.append(run, toggle, del);
@@ -302,9 +334,16 @@ function bindAdvisorEvents() {
   el("lynch-run-btn").addEventListener("click", () => void runLynch());
   el("lynch-save-btn").addEventListener("click", async () => {
     const view = advisor.lastView;
+    const guard = advisor.lastViewGuard;
     if (!view) return;
+    if (!formGuardCurrent(guard)) {
+      wipeAdvisorDrafts();
+      showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+      return;
+    }
     const r = await runAction(el("lynch-save-btn"), () =>
       api.advisor.saveLynch({
+        ...guard,
         instrumentId: view.instrumentId,
         category: view.categoryAuto ? null : view.category,
         knownAt: view.knownAt,
@@ -318,7 +357,9 @@ function bindAdvisorEvents() {
     event.preventDefault();
     const question = el("qa-input").value.trim();
     if (!question) return;
-    const answer = await runAction(el("qa-ask-btn"), () => api.advisor.ask({ question }), "正在核对…");
+    const guard = advisorGuardOrRefuse();
+    if (!guard) return;
+    const answer = await runAction(el("qa-ask-btn"), () => api.advisor.ask({ ...guard, question }), "正在核对…");
     if (answer) renderAnswer(el("qa-answer"), answer);
   });
   el("task-kind").addEventListener("change", () => {
@@ -328,12 +369,16 @@ function bindAdvisorEvents() {
   });
   el("task-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const guard = advisorGuardOrRefuse();
+    if (!guard) return;
     const kind = el("task-kind").value;
     const params =
       kind === "lynch"
         ? { kind, instrumentId: Number(el("task-instrument").value), time: el("task-time").value }
         : { kind, question: el("task-question").value.trim(), time: el("task-time").value };
-    const r = await runAction(event.target.querySelector("button[type=submit]"), () => api.advisor.addTask(params));
+    const r = await runAction(event.target.querySelector("button[type=submit]"), () =>
+      api.advisor.addTask({ ...guard, ...params }),
+    );
     if (r) {
       el("task-question").value = "";
       renderTasks(r);
@@ -362,7 +407,7 @@ document.addEventListener("chaosland:tab", (event) => {
 });
 document.addEventListener("chaosland:mode-changed", () => {
   // Nothing from the previous ledger stays on screen.
-  advisor.lastView = null;
+  wipeAdvisorDrafts();
   advisor.candidatesLoadedFor = null;
   for (const id of [
     "lynch-blocks",

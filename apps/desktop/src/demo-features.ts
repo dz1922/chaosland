@@ -199,7 +199,14 @@ export function seedDemoContent(options: {
     }
     setSetting(options.db, notesMarker, DEMO_FEATURES_VERSION);
   }
-  if (readSources(options.connectorsFile).length === 0) {
+  let existingSources: number;
+  try {
+    existingSources = readSources(options.connectorsFile).length;
+  } catch {
+    // A damaged demo source list is left as it is (never silently replaced); the page says it is damaged.
+    existingSources = -1;
+  }
+  if (existingSources === 0) {
     const at = instantFromDate(options.now());
     const demoSources: StoredSource[] = [
       {

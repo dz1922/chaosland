@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   linkSync,
   lstatSync,
@@ -8,14 +10,17 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { auditKeyPermissions, InMemorySecretStore, MacKeychainSecretStore } from "@chaosland/connectors";
-import { HostCommandError } from "@chaosland/host/protocol";
+import vm from "node:vm";
+import { LOCKED_ADAPTER_VERSIONS } from "@chaosland/ai";
+import { auditKeyPermissions, InMemorySecretStore, MacKeychainSecretStore, type ReadOnlyConnector } from "@chaosland/connectors";
+import { HostCommandError, requestSocket } from "@chaosland/host/protocol";
 import { instantFromDate } from "@chaosland/kernel";
 import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@chaosland/ledger";
 import { LYNCH_REPORT_SECTIONS, verifyLynchReport } from "@chaosland/lynch";
@@ -35,13 +40,23 @@ import {
   AdvisorHostService,
   CATCH_UP_WINDOW_MS,
   getReport,
+  LEGACY_REPORT_NOTICE,
+  LEGACY_REPORT_UNVERIFIABLE,
   listReports,
   listTasks,
   SimulatedCrash,
   slotReportId,
 } from "../src/advisor-service.js";
-import { type AssistantBridge, transcriptionFromReply } from "../src/ai-bridge.js";
-import { CognitionHostService, getNote, getNoteRef, listNotes, noteDiff, noteHistory } from "../src/cognition-service.js";
+import { AssistantBridge, AssistantUserError, locatePinnedAdapter, transcriptionFromReply } from "../src/ai-bridge.js";
+import {
+  CognitionHostService,
+  formatLocalTime,
+  getNote,
+  getNoteRef,
+  listNotes,
+  noteDiff,
+  noteHistory,
+} from "../src/cognition-service.js";
 import {
   ConnectorHostService,
   createSecretStoreForMode,
@@ -51,6 +66,7 @@ import {
   type ProbeFactory,
   readSources,
   readSourcesFile,
+  SourcesFileDamagedError,
 } from "../src/connector-service.js";
 import {
   assertSafeDataLayout,
@@ -58,12 +74,20 @@ import {
   type LedgerLayout,
   ledgerLayout,
   readStructuredFile,
+  readStructuredFileInside,
+  writeStructuredFileInside,
 } from "../src/data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "../src/demo-features.js";
 import { buildDemoSamplePage } from "../src/demo-screenshot.js";
 import { toFriendlyErrorMessage } from "../src/desktop-protocol.js";
 import { createHostFeatureHandlers, createReaderFeatureHandlers, type HostModeServices } from "../src/feature-handlers.js";
-import { FEATURE_CHANNELS, FEATURE_READER_COMMANDS, FEATURE_WRITER_COMMANDS } from "../src/feature-protocol.js";
+import {
+  ASSISTANT_TURN_BUDGET_MS,
+  FEATURE_CHANNELS,
+  FEATURE_READER_COMMANDS,
+  FEATURE_WRITER_COMMANDS,
+  hostTimeout,
+} from "../src/feature-protocol.js";
 import { paramsObject } from "../src/feature-validation.js";
 import { ImageFileError, readImageFileNoFollow } from "../src/image-file.js";
 import {
@@ -311,8 +335,11 @@ describe("[P7] desktop feature wiring", () => {
     expect(block).toContain("assertTrustedSender(event)");
     // Writer commands go through the mode guard; reader commands drop every routing key (mode, path, …).
     expect(block).toContain('route.target === "host" ? guardWrite(rawParams) : stripReadRoutingKeys(rawParams)');
-    expect(block).toContain("mode: activeMode");
-    expect(main).toMatch(/ipcMain\.handle\("files:pick-screenshots", async \(event\) => \{\s*assertTrustedSender\(event\)/);
+    // The ledger is fixed by main (never by the window); writes are additionally bound to the checked generation.
+    expect(block).toContain('route.target === "host" ? await forActiveEpoch(send) : await send(activeMode)');
+    expect(main).toMatch(
+      /ipcMain\.handle\("files:pick-screenshots", async \(event, rawParams\?: unknown\) => \{\s*assertTrustedSender\(event\);[\s\S]{0,200}guardWrite\(rawParams\);/,
+    );
     expect(main).toMatch(
       /ipcMain\.handle\("files:drop-screenshot", async \(event, payload: unknown\) => \{\s*assertTrustedSender\(event\)/,
     );
@@ -770,7 +797,8 @@ describe("[P7-a review] regressions", () => {
     // are dropped.
     const renderer = srcOf("static", "renderer.js");
     expect(renderer).toContain("state.settingsGuard = renderedModeGuard();");
-    expect(renderer).toContain("...(state.settingsGuard || {})");
+    expect(renderer).toContain("const guard = state.settingsGuard;");
+    expect(renderer).toContain("api.updateSettings({ displayCurrency, dailySnapshotTime, ...guard })");
     expect(renderer).toContain("sources: guardNamespace(rawApi.sources)");
     const sourcesJs = srcOf("static", "sources.js");
     expect(sourcesJs).toContain("const rendered = renderedModeGuard();");
@@ -940,10 +968,11 @@ describe("[P7-a review] regressions", () => {
     writeFileSync(secretOutside, JSON.stringify([{ id: 1, kind: "binance", name: "外部", secretRefs: {} }]));
     symlinkSync(secretOutside, demo.connectorsFile);
     expect(readStructuredFile(demo.connectorsFile, "fallback", (v): v is string => typeof v === "string")).toBe("fallback");
-    expect(readSources(demo.connectorsFile)).toEqual([]);
+    // The planted list is never followed; it counts as damaged (never as empty), so no number is handed out.
+    expect(() => readSources(demo.connectorsFile)).toThrow(SourcesFileDamagedError);
     rmSync(demo.connectorsFile);
     linkSync(secretOutside, demo.connectorsFile);
-    expect(readSources(demo.connectorsFile)).toEqual([]);
+    expect(() => readSources(demo.connectorsFile)).toThrow(SourcesFileDamagedError);
   });
 
   it("P1-4: a failed source check is blocked on the server; history uses the thesis as known then and opens the cited version", async () => {
@@ -1363,5 +1392,855 @@ describe("[P7-a review] regressions", () => {
     }
     expectPlainLanguage({ ...answer, factDetails: Object.values(answer.factDetails) });
     expectPlainLanguage({ ...view, factDetails: Object.values(view.factDetails) });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Second review round: regressions for the seven findings (P1-1, P1-2, P1-3, P1-5, P2-1, P2-2, P2-3).
+// ---------------------------------------------------------------------------------------------------------------
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** True once the process is gone (a stopped assistant must never keep running). */
+async function processGone(pid: number, withinMs = 5_000): Promise<boolean> {
+  const end = Date.now() + withinMs;
+  while (Date.now() < end) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return true;
+    }
+    await sleep(50);
+  }
+  return false;
+}
+
+/** A very small stand-in for the page's document: enough for the page scripts' form and draft logic. */
+class FakeNode {
+  tag: string;
+  hidden = false;
+  disabled = false;
+  value = "";
+  textContent = "";
+  type = "";
+  name = "";
+  className = "";
+  dataset: Record<string, string> = {};
+  children: FakeNode[] = [];
+  #listeners = new Map<string, ((event: unknown) => unknown)[]>();
+  classList = { add: () => {}, remove: () => {}, toggle: () => {}, contains: () => false };
+  constructor(tag: string) {
+    this.tag = tag;
+  }
+  get options(): FakeNode[] {
+    return this.children.filter((c) => c.tag === "option");
+  }
+  appendChild(child: FakeNode): FakeNode {
+    this.children.push(child);
+    return child;
+  }
+  append(...nodes: FakeNode[]): void {
+    for (const n of nodes) this.appendChild(n);
+  }
+  prepend(node: FakeNode): void {
+    this.children.unshift(node);
+  }
+  replaceChildren(...nodes: FakeNode[]): void {
+    this.children = [...nodes];
+  }
+  setAttribute(): void {}
+  focus(): void {}
+  reset(): void {
+    for (const n of this.all()) if (n.tag === "input" || n.tag === "textarea") n.value = "";
+  }
+  all(): FakeNode[] {
+    return this.children.flatMap((c) => [c, ...c.all()]);
+  }
+  addEventListener(type: string, fn: (event: unknown) => unknown): void {
+    this.#listeners.set(type, [...(this.#listeners.get(type) ?? []), fn]);
+  }
+  removeEventListener(): void {}
+  async fire(type: string, event: Record<string, unknown> = {}): Promise<void> {
+    for (const fn of this.#listeners.get(type) ?? []) await fn({ preventDefault: () => {}, target: this, ...event });
+  }
+}
+
+type PageApiCall = { readonly method: string; readonly params: Record<string, unknown> };
+
+/** Loads the shared page helpers plus the data-source and screenshot pages into an isolated page context. */
+function loadPages(api: Record<string, Record<string, (params?: Record<string, unknown>) => Promise<unknown>>>) {
+  const nodes = new Map<string, FakeNode>();
+  const docListeners = new Map<string, ((event: { detail?: unknown }) => void)[]>();
+  const banners: string[] = [];
+  const el = (id: string) => {
+    let n = nodes.get(id);
+    if (!n) {
+      n = new FakeNode(id.endsWith("-form") ? "form" : "div");
+      nodes.set(id, n);
+    }
+    return n;
+  };
+  const document = {
+    createElement: (tag: string) => new FakeNode(tag),
+    createTextNode: (text: string) => Object.assign(new FakeNode("#text"), { textContent: text }),
+    addEventListener: (type: string, fn: (event: { detail?: unknown }) => void) =>
+      docListeners.set(type, [...(docListeners.get(type) ?? []), fn]),
+    dispatchEvent: (event: { type: string; detail?: unknown }) => {
+      for (const fn of docListeners.get(event.type) ?? []) fn(event);
+      return true;
+    },
+    querySelectorAll: (selector: string) => {
+      const [scope, ...rest] = selector.split(" ");
+      const root = el((scope ?? "").replace(/^#/, ""));
+      const inputs = root.all().filter((n) => n.tag === "input");
+      const filter = rest.join(" ");
+      if (filter.includes("[data-credential]")) return inputs.filter((n) => n.dataset.credential !== undefined);
+      const named = /\[name=(\w+)\]/.exec(filter);
+      return named ? inputs.filter((n) => n.name === named[1]) : inputs;
+    },
+    querySelector: (selector: string) => document.querySelectorAll(selector)[0] ?? null,
+  };
+  class CustomEvent {
+    type: string;
+    detail: unknown;
+    constructor(type: string, init?: { detail?: unknown }) {
+      this.type = type;
+      this.detail = init?.detail;
+    }
+  }
+  const context = vm.createContext({
+    document,
+    CustomEvent,
+    api,
+    state: { activeTab: "none" },
+    el,
+    create: (tag: string, cls = "", text = "") => Object.assign(new FakeNode(tag), { className: cls, textContent: text }),
+    clear: (node: FakeNode | null) => {
+      if (node) node.children = [];
+    },
+    showErrorBanner: (text: string) => banners.push(text),
+    hideErrorBanner: () => {},
+    showToast: () => {},
+    extractFriendlyError: (err: unknown) => String((err as Error)?.message ?? err),
+    openLineageDrawer: () => {},
+    renderedModeGuard: () => ({}),
+    refreshPortfolio: async () => {},
+    Uint8Array,
+    Map,
+  });
+  for (const file of ["feature-common.js", "sources.js", "screenshot.js"]) {
+    vm.runInContext(readFileSync(join(APP_DIR, "static", file), "utf8"), context, { filename: file });
+  }
+  const emit = (type: string, detail: unknown) => document.dispatchEvent(new CustomEvent(type, { detail }) as never);
+  return {
+    el,
+    banners,
+    context,
+    run: <T>(code: string) => vm.runInContext(code, context) as T,
+    switchTo: (mode: "live" | "demo", epoch: number) => {
+      emit("chaosland:mode-switching", {});
+      emit("chaosland:mode", { mode, epoch });
+    },
+    show: (mode: "live" | "demo", epoch: number) => emit("chaosland:mode", { mode, epoch }),
+  };
+}
+
+describe("[P7-a review 2] regressions", () => {
+  it("P1-1: ledger switch wipes every draft; forms send the ledger captured when opened; multi-picture imports stop", async () => {
+    const calls: PageApiCall[] = [];
+    const record =
+      (method: string, result: (params: Record<string, unknown>) => unknown = () => undefined) =>
+      async (params: Record<string, unknown> = {}) => {
+        calls.push({ method, params });
+        return result(params);
+      };
+    let onAddFile: (() => void) | null = null;
+    const page = loadPages({
+      sources: {
+        list: record("sources.list", () => ({ kinds: [], sources: [], readOnlyNotice: "", isDemo: false })),
+        add: record("sources.add", () => ({
+          message: "已保存",
+          saved: true,
+          probe: { capabilitiesLabel: "", permissionLabel: "", warnings: [], dangerous: false, ok: true },
+          sources: { kinds: [], sources: [], readOnlyNotice: "", isDemo: false },
+        })),
+      },
+      screenshot: {
+        accounts: record("screenshot.accounts", () => ({ accounts: [] })),
+        addFile: record("screenshot.addFile", (params) => {
+          onAddFile?.();
+          return { draftId: params.draftId };
+        }),
+        pickFiles: record("screenshot.pickFiles", () => ({ files: [{ token: "t1" }, { token: "t2" }, { token: "t3" }] })),
+      },
+    });
+    page.el("sources-form").hidden = true;
+    page.show("live", 1);
+
+    // The add-source form is opened for the formal ledger (generation 1) and filled in.
+    const fillSourceForm = () => {
+      const secret = Object.assign(new FakeNode("input"), { value: "typed-secret" });
+      secret.dataset.credential = "apiKey";
+      page.el("sources-fields").appendChild(secret);
+      page.el("sources-name").value = "我的券商";
+      page.el("sources-kind").value = "binance";
+      return secret;
+    };
+    await page.el("sources-add-toggle").fire("click");
+    expect(page.el("sources-form").hidden).toBe(false);
+    const secret = fillSourceForm();
+
+    // Ledger switch: the form is emptied and closed at once (typed credentials included).
+    page.switchTo("demo", 2);
+    expect(page.el("sources-form").hidden).toBe(true);
+    expect(page.el("sources-name").value).toBe("");
+    expect(secret.value).toBe("");
+    expect(page.run("sources.formGuard")).toBeNull();
+    // Submitting the old form anyway sends nothing.
+    fillSourceForm();
+    await page.el("sources-form").fire("submit");
+    expect(calls.filter((c) => c.method === "sources.add")).toHaveLength(0);
+    expect(page.banners.at(-1)).toContain("账本模式刚刚切换");
+
+    // A form opened now belongs to the demo ledger (generation 2) and sends exactly that pair.
+    await page.el("sources-add-toggle").fire("click");
+    fillSourceForm();
+    await page.el("sources-form").fire("submit");
+    const added = calls.filter((c) => c.method === "sources.add");
+    expect(added).toHaveLength(1);
+    expect(added[0]?.params).toMatchObject({ expectedMode: "demo", modeEpoch: 2, kind: "binance", name: "我的券商" });
+    // A form opened before a switch that skipped the "switching" notice is still refused (generation changed).
+    await page.el("sources-add-toggle").fire("click");
+    fillSourceForm();
+    page.show("live", 3);
+    await page.el("sources-form").fire("submit");
+    expect(calls.filter((c) => c.method === "sources.add")).toHaveLength(1);
+
+    // Screenshot draft of the formal ledger (generation 3) importing three pictures; the ledger is switched while
+    // the first one is on its way → the other two are never sent, and the draft is gone.
+    page.run<void>("renderShotView = (view) => { if (view) { shot.view = view; shot.draftId = view.draftId; } };");
+    page.run<void>('shot.guard = { expectedMode: "live", modeEpoch: 3 }; shot.draftId = "draft-1";');
+    onAddFile = () => page.switchTo("demo", 4);
+    await page.el("shot-pick-btn").fire("click");
+    const picks = calls.filter((c) => c.method === "screenshot.pickFiles");
+    expect(picks).toHaveLength(1);
+    expect(picks[0]?.params).toMatchObject({ expectedMode: "live", modeEpoch: 3 });
+    const files = calls.filter((c) => c.method === "screenshot.addFile");
+    expect(files).toHaveLength(1);
+    expect(files[0]?.params).toMatchObject({ expectedMode: "live", modeEpoch: 3, draftId: "draft-1", fileToken: "t1" });
+    expect(page.run("shot.draftId")).toBeNull();
+    expect(page.run("shot.guard")).toBeNull();
+    // Without a switch, every picture goes to the same draft with the same captured pair.
+    onAddFile = null;
+    page.run<void>('shot.guard = { expectedMode: "demo", modeEpoch: 4 }; shot.draftId = "draft-2";');
+    await page.el("shot-pick-btn").fire("click");
+    const later = calls.filter((c) => c.method === "screenshot.addFile").slice(1);
+    expect(later.map((c) => c.params.fileToken)).toEqual(["t1", "t2", "t3"]);
+    for (const c of later) expect(c.params).toMatchObject({ expectedMode: "demo", modeEpoch: 4, draftId: "draft-2" });
+
+    // The main process checks the pair on every write, on picking and on dropping files, and drops a picked file
+    // of the other ledger.
+    const main = srcOf("src", "main.ts");
+    expect(main).toContain('route.target === "host" ? await forActiveEpoch(send) : await send(activeMode)');
+    expect(main).toContain("const image = validateDroppedImage(guardWrite(payload));");
+    expect(main).toMatch(/if \(picked\.epoch !== activeModeEpoch\) \{[\s\S]{0,120}throw new ModeSwitchedError\(\);/);
+    expect(main).toMatch(
+      /showOpenDialog[\s\S]{0,200}if \(modeSwitchInFlight \|\| activeModeEpoch !== epoch\) throw new ModeSwitchedError\(\);/,
+    );
+    // Every page method except plain reads carries the pair (picking and dropping pictures included).
+    const renderer = srcOf("static", "renderer.js");
+    expect(renderer).toMatch(/const READ_METHODS = new Set\(\[/);
+    expect(renderer).not.toContain("UNGUARDED_METHODS");
+    const preload = srcOf("src", "preload.cts");
+    expect(preload).toContain('guarded("files:pick-screenshots", params)');
+    expect(preload).toMatch(/guarded\("files:drop-screenshot"/);
+  });
+
+  it("P1-2: a dangerous source stays locked forever, a re-check stops its running sync, and a damaged list refuses adds", async () => {
+    let dangerousNow = false;
+    const toggling: ProbeFactory = async (input) => {
+      const base = await demoProbeFactory(input);
+      return dangerousNow && base.ok
+        ? { ...base, permissionAudit: auditKeyPermissions(input.kind, ["read", "trade", "withdraw"]) }
+        : base;
+    };
+    const env = await liveEnv(toggling);
+    const svc = env.services.connectors;
+    const added = await svc.add({
+      kind: "binance",
+      name: "交易所",
+      host: null,
+      port: null,
+      credentials: { apiKey: "k", secretKey: "s" },
+    });
+    const id = added.sources.sources[0]?.id as number;
+
+    // A sync step already on its way when the re-check runs is stopped at once; later steps are refused.
+    const seenSignals: (AbortSignal | undefined)[] = [];
+    let holdingsStarted: () => void = () => {};
+    const started = new Promise<void>((r) => {
+      holdingsStarted = r;
+    });
+    const fake = {
+      id,
+      kind: "binance",
+      name: "交易所",
+      readOnly: true,
+      transportMode: "direct",
+      allowedOrigins: [],
+      capabilities: ["holdings", "prices"],
+      probe: async () => ({ ok: true }),
+      fetchHoldings: (signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          seenSignals.push(signal);
+          holdingsStarted();
+          signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+        }),
+      fetchPrices: async (_requests: unknown, signal?: AbortSignal) => {
+        seenSignals.push(signal);
+        return { quotes: [] };
+      },
+    } as unknown as ReadOnlyConnector;
+    const guarded = svc.guardConnector(fake);
+    // A step called with an explicit empty signal still gets a real stop signal in the right place.
+    await guarded.fetchPrices?.([], undefined);
+    expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
+    const inFlight = guarded.fetchHoldings?.() as Promise<unknown>;
+    const inFlightResult = inFlight.then(
+      () => "finished",
+      (e: Error) => e.message,
+    );
+    await started;
+    dangerousNow = true;
+    const checked = await svc.test(id);
+    expect(checked.probe.dangerous).toBe(true);
+    expect(seenSignals[1]?.aborted).toBe(true);
+    expect(await inFlightResult).toMatch(/停用|stopped/);
+    await expect(guarded.fetchPrices?.([])).rejects.toThrow(/停用/);
+    expect(svc.syncableSources().map((s) => s.id)).not.toContain(id);
+
+    // Locked for good: a later clean check keeps it dangerous and off, and says so.
+    dangerousNow = false;
+    const again = await svc.test(id);
+    expect(again.probe.dangerous).toBe(true);
+    expect(again.message).toContain("永久停用");
+    const stored = readSources(env.layout.connectorsFile).find((s) => s.id === id);
+    expect(stored?.auditStatus).toBe("dangerous");
+    expect(stored?.enabled).toBe(false);
+    // A fresh service (app restart) still refuses to read it.
+    const restarted = new ConnectorHostService({
+      mode: "live",
+      connectorsFile: env.layout.connectorsFile,
+      ledgerDb: env.writer.db,
+      secretStore: env.secretStore,
+      probeFactory: demoProbeFactory,
+      timeZone: TZ,
+    });
+    expect(restarted.syncableSources().map((s) => s.id)).not.toContain(id);
+    await expect(restarted.guardConnector(fake).fetchPrices?.([])).rejects.toThrow(/停用/);
+
+    // A damaged list is never treated as empty: adding is refused (no number 1 handed out again), nothing is
+    // overwritten, the list says so and syncing reads nothing.
+    writeFileSync(env.layout.connectorsFile, "{ damaged");
+    const damagedBytes = readFileSync(env.layout.connectorsFile);
+    await expect(
+      svc.add({ kind: "binance", name: "新的", host: null, port: null, credentials: { apiKey: "k2", secretKey: "s2" } }),
+    ).rejects.toBeInstanceOf(SourcesFileDamagedError);
+    expect(readFileSync(env.layout.connectorsFile)).toEqual(damagedBytes);
+    expect(() => svc.list()).toThrow(SourcesFileDamagedError);
+    expect(svc.syncableSources()).toEqual([]);
+    expect(() => readSourcesFile(env.layout.connectorsFile)).toThrow(SourcesFileDamagedError);
+    expectPlainLanguage({ message: new SourcesFileDamagedError().message });
+  });
+
+  it("P1-3: picture files are re-checked after reading, and the evidence folder is isolated and never followed", async () => {
+    // Picture reading checks the opened file again after reading and compares it with the live location.
+    const image = srcOf("src", "image-file.ts");
+    const afterRead = image.slice(image.indexOf("readSync("));
+    expect(afterRead).toMatch(/fstatSync\(/);
+    expect(afterRead).toMatch(/nlink !== 1/);
+    expect(afterRead).toMatch(/realpathSync\(/);
+
+    const env = await liveEnv(demoProbeFactory);
+    const shot = env.services.screenshot;
+    // The host prepares the ledger's screenshot folder; the evidence folder below it is created on first use.
+    mkdirSync(env.layout.screenshotsDir, { recursive: true, mode: 0o700 });
+    const evidenceDir = env.layout.screenshotEvidenceDir;
+    expect(evidenceDir).toBe(join(env.layout.screenshotsDir, "evidence"));
+    const record = { images: [{ sha256: "a".repeat(64) }] };
+
+    // Normal case: written and read back inside the verified folder.
+    writeStructuredFileInside(env.layout.screenshotsDir, join(evidenceDir, "capture-1.json"), record);
+    expect(shot.evidenceFor(1)).toEqual(["a".repeat(64)]);
+    expect(statSync(join(evidenceDir, "capture-1.json")).mode & 0o777).toBe(0o600);
+
+    // A hard-linked evidence file (a second name somewhere else) is neither read nor overwritten.
+    const outside = tempDir();
+    const foreign = join(outside, "foreign.json");
+    writeFileSync(foreign, JSON.stringify({ images: [{ sha256: "b".repeat(64) }] }));
+    linkSync(foreign, join(evidenceDir, "capture-2.json"));
+    expect(shot.evidenceFor(2)).toEqual([]);
+    expect(() => writeStructuredFileInside(env.layout.screenshotsDir, join(evidenceDir, "capture-2.json"), record)).toThrow(
+      DataLayoutError,
+    );
+    expect(JSON.parse(readFileSync(foreign, "utf8")).images[0].sha256).toBe("b".repeat(64));
+
+    // The evidence folder replaced by a link to another place: the layout check fails, nothing is read through it
+    // and nothing is written there.
+    rmSync(evidenceDir, { recursive: true });
+    symlinkSync(outside, evidenceDir);
+    expect(() => assertSafeDataLayout(env.dataDir)).toThrow(DataLayoutError);
+    expect(shot.evidenceFor(1)).toEqual([]);
+    expect(() => writeStructuredFileInside(env.layout.screenshotsDir, join(evidenceDir, "capture-3.json"), record)).toThrow(
+      DataLayoutError,
+    );
+    expect(readdirSync(outside)).toEqual(["foreign.json"]);
+    expect(
+      readStructuredFileInside(env.layout.screenshotsDir, join(evidenceDir, "foreign.json"), null, (v): v is null => true),
+    ).toBeNull();
+
+    // The demo ledger's evidence lives in its own folder, never inside the formal one.
+    const demoLayout = ledgerLayout(env.dataDir, "demo");
+    expect(demoLayout.screenshotEvidenceDir.startsWith(env.layout.screenshotsDir)).toBe(false);
+    // A screenshot service pointed at the other ledger's folder refuses to touch evidence.
+    const wrong = new ScreenshotHostService({
+      mode: "demo",
+      db: env.writer.db,
+      repo: env.writer.repo,
+      screenshotsDir: env.layout.screenshotsDir,
+    });
+    expect(wrong.evidenceFor(1)).toEqual([]);
+  });
+
+  it("P1-5: the pinned adapter is found and checked; picture turns need picture support, see no tools, and stop on time", async () => {
+    // The real installed adapter: exact pinned version, its own start script, a plain system runtime (never the app).
+    const pinned = LOCKED_ADAPTER_VERSIONS.claude;
+    expect(pinned.packageOrBinary).toBe("@agentclientprotocol/claude-agent-acp");
+    expect(pinned.exactVersion).toBe("0.118.1");
+    const appPkg = JSON.parse(readFileSync(join(APP_DIR, "package.json"), "utf8"));
+    expect(appPkg.dependencies["@agentclientprotocol/claude-agent-acp"]).toBe("0.118.1");
+    const located = locatePinnedAdapter("claude");
+    if (located) {
+      expect(located.adapterVersion).toBe("0.118.1");
+      expect(located.adapterEntryPath).toMatch(/claude-agent-acp[/\\]dist[/\\]index\.js$/);
+      expect(located.bundledNodePath).toBeTruthy();
+      expect(located.bundledNodePath).not.toMatch(/electron|\.app\/Contents\//i);
+    }
+    // Another version or another package is never used.
+    const fakePkgDir = tempDir();
+    mkdirSync(join(fakePkgDir, "dist"));
+    writeFileSync(join(fakePkgDir, "dist", "index.js"), "");
+    const fakePkg = (pkg: Record<string, unknown>) => {
+      writeFileSync(join(fakePkgDir, "package.json"), JSON.stringify(pkg));
+      return locatePinnedAdapter("claude", { resolve: () => join(fakePkgDir, "package.json"), findNode: () => "/usr/bin/true" });
+    };
+    const good = { name: pinned.packageOrBinary, version: "0.118.1", bin: { "claude-agent-acp": "dist/index.js" } };
+    expect(fakePkg(good)?.adapterVersion).toBe("0.118.1");
+    expect(fakePkg({ ...good, version: "0.118.2" })).toBeNull();
+    expect(fakePkg({ ...good, version: "^0.118.1" })).toBeNull();
+    expect(fakePkg({ ...good, name: "@zed-industries/claude-code-acp" })).toBeNull();
+    expect(fakePkg({ ...good, bin: { "claude-agent-acp": "../elsewhere.js" } })).toBeNull();
+    expect(locatePinnedAdapter("claude", { resolve: () => join(fakePkgDir, "package.json"), findNode: () => null })).toBeNull();
+
+    // The window waits longer than the assistant's own budget (the assistant is stopped first, never the window).
+    expect(hostTimeout("screenshot.file")).toBeGreaterThan(ASSISTANT_TURN_BUDGET_MS.transcribe);
+    expect(hostTimeout("advisor.ask")).toBeGreaterThan(ASSISTANT_TURN_BUDGET_MS.ask);
+    expect(hostTimeout("notes.suggest")).toBeGreaterThan(ASSISTANT_TURN_BUDGET_MS.suggest);
+    expect(
+      FEATURE_CHANNELS["chaosland:screenshot.file" as keyof typeof FEATURE_CHANNELS]?.timeoutMs ?? hostTimeout("screenshot.file"),
+    ).toBe(hostTimeout("screenshot.file"));
+
+    // Strict reading of the picture reply: nothing is guessed, nothing is silently dropped.
+    const at = instantFromDate(new Date());
+    const sha = "c".repeat(64);
+    const page = (positions: unknown[]) => JSON.stringify({ broker: null, account: null, positions });
+    const row = { market: "US", name: "苹果", currency: "USD", qty: "10", price: "190.00", marketValue: "1,900.00" };
+    expect(transcriptionFromReply(page([row]), { sha256: sha, at })).toBeNull(); // no 「legible」
+    expect(transcriptionFromReply(page([{ ...row, legible: "yes" }]), { sha256: sha, at })).toBeNull();
+    expect(transcriptionFromReply(page([{ ...row, legible: true, qty: { value: 10 } }]), { sha256: sha, at })).toBeNull();
+    expect(transcriptionFromReply(page([{ ...row, legible: true }, "oops"]), { sha256: sha, at })).toBeNull();
+    expect(transcriptionFromReply(page([{ ...row, legible: true, market: 5 }]), { sha256: sha, at })).toBeNull();
+    expect(
+      transcriptionFromReply(page(Array.from({ length: 201 }, () => ({ ...row, legible: true }))), { sha256: sha, at }),
+    ).toBeNull();
+    const mixed = transcriptionFromReply(
+      page([
+        { ...row, legible: true, price: null },
+        { ...row, name: null, legible: false, qty: null, marketValue: "9,9" },
+      ]),
+      { sha256: sha, at },
+    );
+    // Readable row: a null column means "not shown on screen".
+    expect(mixed?.positions[0]?.fields.price).toBeUndefined();
+    expect(mixed?.positions[0]?.nameLegible).toBe(true);
+    // Unreadable row: every figure is unreadable (missing ones too), the name is unreadable.
+    expect(mixed?.positions[1]?.fields.qty).toEqual({
+      raw: null,
+      parsed: null,
+      decimals: null,
+      source: "screen",
+      legible: false,
+    });
+    expect(mixed?.positions[1]?.fields.marketValue?.legible).toBe(false);
+    expect(mixed?.positions[1]?.nameLegible).toBe(false);
+    // Through a draft: the unreadable row blocks committing and can never be waived.
+    const env = await liveEnv(demoProbeFactory);
+    const shot = env.services.screenshot;
+    const png = samplePng();
+    const pngSha = createHash("sha256").update(png).digest("hex");
+    const draft = shot.createDraft({ newAccountLabel: "我的手动账户" });
+    const view = await shot.addImage(draft.draftId, png, "持仓.png", {
+      kind: "ready",
+      label: "本机 AI 助手",
+      transcribe: async (input) => {
+        const t = transcriptionFromReply(
+          page([
+            { ...row, legible: true },
+            { ...row, name: "微软", legible: false, qty: null },
+          ]),
+          { sha256: pngSha, at: input.at },
+        );
+        if (!t) throw new Error("unusable");
+        return t;
+      },
+    });
+    expect(view.canCommit).toBe(false);
+    expect(view.rows.flatMap((r) => r.findings).some((f) => !f.waivable)).toBe(true);
+
+    // Turns against a stand-in adapter (started through the lock, same rules as the real one).
+    const work = tempDir();
+    const logFile = join(work, "adapter.log");
+    const stub = join(APP_DIR, "test", "stub-acp-adapter.mjs");
+    const reply = page([{ ...row, legible: true }]);
+    const toolSets: (readonly string[])[] = [];
+    const bridges: AssistantBridge[] = [];
+    const bridgeFor = (scenario: string, promptTimeoutMs?: number) => {
+      const bridge = new AssistantBridge({
+        mode: "live",
+        ledgerPath: env.layout.dbPath,
+        workDir: work,
+        timeZone: TZ,
+        displayCurrency: () => "USD" as never,
+        sourceEnv: { PATH: "/usr/bin:/bin", HOME: work },
+        locateAdapter: () => ({ adapterEntryPath: stub, bundledNodePath: process.execPath }),
+        launchOverride: (config) => {
+          toolSets.push(config.allowedMcpTools);
+          expect(config.args).not.toContain("--hide-claude-auth");
+          expect(Object.keys(config.env).some((k) => /ANTHROPIC|CLAUDE|TOKEN|KEY|SECRET/i.test(k))).toBe(false);
+          return { ...config, args: [...config.args, "--scenario", scenario, "--log", logFile, "--reply", reply] };
+        },
+        ...(promptTimeoutMs ? { promptTimeoutMs } : {}),
+      });
+      bridges.push(bridge);
+      return bridge;
+    };
+    const logged = () =>
+      existsSync(logFile)
+        ? readFileSync(logFile, "utf8")
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l) as { event: string; pid?: number; method?: string })
+        : [];
+    const lastPid = () =>
+      logged()
+        .filter((e) => e.event === "start")
+        .at(-1)?.pid as number;
+    const picture = (signal?: AbortSignal) => ({
+      bytes: png,
+      sha256: pngSha,
+      mediaType: "image/png" as const,
+      at: instantFromDate(new Date()),
+      ...(signal ? { signal } : {}),
+    });
+    try {
+      // Normal picture turn: the reply is used, and the picture session had no ledger tools at all.
+      const ok = await bridgeFor("ok").transcribe(picture());
+      expect(ok.positions).toHaveLength(1);
+      expect(ok.source.fileSha256).toBe(pngSha);
+      expect(toolSets.at(-1)).toEqual([]);
+      expect(await processGone(lastPid())).toBe(true);
+      // A question turn does get the read-only ledger tools.
+      await bridgeFor("ok").ask("我持有哪些股票？");
+      expect(toolSets.at(-1)?.length).toBeGreaterThan(0);
+
+      // No declared picture support → plain refusal, no prompt is ever sent.
+      const before = logged().length;
+      const noImage = await bridgeFor("no-image")
+        .transcribe(picture())
+        .catch((e: unknown) => e);
+      expect(noImage).toBeInstanceOf(AssistantUserError);
+      expect((noImage as AssistantUserError).userMessage).toContain("不支持读取图片");
+      expect(
+        logged()
+          .slice(before)
+          .some((e) => e.method === "session/prompt"),
+      ).toBe(false);
+
+      // A turn that did not end normally, or updates of another session, are refused.
+      await expect(bridgeFor("refusal").transcribe(picture())).rejects.toThrow(/did not end normally/);
+      await expect(bridgeFor("foreign-session").transcribe(picture())).rejects.toThrow(/another session/);
+
+      // A stuck assistant: the turn ends at its budget and the process is stopped.
+      const t0 = Date.now();
+      const hung = await bridgeFor("hang", 1_500)
+        .transcribe(picture())
+        .catch((e: unknown) => e);
+      expect(hung).toBeInstanceOf(AssistantUserError);
+      expect(Date.now() - t0).toBeLessThan(5_000);
+      expect(await processGone(lastPid())).toBe(true);
+
+      // Cancelled by the caller while waiting for an assistant that ignores the polite stop → forced stop.
+      const controller = new AbortController();
+      const pending = bridgeFor("stubborn").transcribe(picture(controller.signal));
+      const pendingResult = pending.catch((e: unknown) => e);
+      const waitStart = Date.now();
+      while (!logged().some((e) => e.method === "session/prompt") && Date.now() - waitStart < 5_000) await sleep(25);
+      const stubbornPid = lastPid();
+      controller.abort();
+      const cancelled = await pendingResult;
+      expect(cancelled).toBeInstanceOf(AssistantUserError);
+      expect((cancelled as AssistantUserError).userMessage).toContain("已取消");
+      expect(await processGone(stubbornPid, 6_000)).toBe(true);
+    } finally {
+      for (const b of bridges) await b.close();
+    }
+  }, 60_000);
+
+  it.skipIf(locatePinnedAdapter("claude") === null)(
+    "P1-5: the real pinned adapter starts through the lock and declares picture support (handshake only, no login data)",
+    async () => {
+      const { buildAdapterLaunchConfig, LockedAcpSession } = await import("@chaosland/ai");
+      const located = locatePinnedAdapter("claude");
+      if (!located) return;
+      const config = buildAdapterLaunchConfig({
+        provider: "claude",
+        mcpUrl: "http://127.0.0.1:9/mcp",
+        sessionToken: "x".repeat(32),
+        sourceEnv: { PATH: "/usr/bin:/bin", HOME: tempDir() },
+        adapterEntryPath: located.adapterEntryPath,
+        ...(located.bundledNodePath ? { bundledNodePath: located.bundledNodePath } : {}),
+        allowedMcpTools: [],
+      });
+      expect(config.args).not.toContain("--hide-claude-auth");
+      const acp = LockedAcpSession.spawn(config, { allowedMcpTools: [] });
+      try {
+        const init = await acp.initialize(20_000);
+        const caps = init.agentCapabilities as { promptCapabilities?: { image?: unknown } } | undefined;
+        expect(caps?.promptCapabilities?.image).toBe(true);
+      } finally {
+        await acp.close();
+      }
+    },
+    30_000,
+  );
+
+  it("P2-1: the reader process starts without creating folders, changing permissions or adding database side files", async () => {
+    expect(srcOf("src", "reader-entry.ts")).toContain("verifyDirOnly: true");
+    // The host prepares everything: data folder, ledger in WAL mode (kept open), and the private run folder.
+    const dataDir = tempDir();
+    const live = ledgerLayout(dataDir, "live");
+    const writer = await openLedgerWriter(live.dbPath);
+    openHandles.push({ close: () => writer.close() });
+    const runDir = join(dataDir, "run");
+    mkdirSync(runDir, { mode: 0o700 });
+    chmodSync(runDir, 0o750);
+    const snapshot = () =>
+      readdirSync(dataDir, { recursive: true })
+        .map(String)
+        .sort()
+        .map((f) => `${f}:${(lstatSync(join(dataDir, f)).mode & 0o7777).toString(8)}`);
+    const before = snapshot();
+    expect(before.some((f) => f.includes("-wal:"))).toBe(true);
+
+    const entry = join(APP_DIR, "dist", "reader-entry.js");
+    // Plain node stands in for the app's helper process: its "parent port" just prints the messages.
+    const parentPortShim =
+      'data:text/javascript,process.parentPort={postMessage(m){process.stdout.write(JSON.stringify(m)+"\\n")},on(){}};';
+    const startReader = (dir: string) =>
+      spawn(process.execPath, ["--no-warnings", "--import", parentPortShim, entry, dir], {
+        env: { PATH: "/usr/bin:/bin", CHAOSLAND_IPC_TOKEN: "t".repeat(43) },
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+    const exited = (c: ReturnType<typeof spawn>) =>
+      c.exitCode !== null || c.signalCode !== null
+        ? Promise.resolve(c.exitCode)
+        : new Promise<number | null>((r) => c.once("exit", (code) => r(code)));
+    const child = startReader(dataDir);
+    let stderr = "";
+    child.stderr?.on("data", (d: Buffer) => {
+      stderr += d.toString("utf8");
+    });
+    const socketPath = join(runDir, "reader.sock");
+    try {
+      const startedAt = Date.now();
+      while (!existsSync(socketPath) && Date.now() - startedAt < 15_000 && child.exitCode === null) await sleep(50);
+      expect({ started: existsSync(socketPath), stderr }).toEqual({ started: true, stderr: "" });
+      const health = await requestSocket<{ role: string; readOnly: boolean }>(socketPath, "health", {
+        validate: (r) => r as never,
+      });
+      expect(health).toMatchObject({ role: "reader", readOnly: true });
+      // Only the reader's own socket is new; the run folder keeps 0750; no new database side files appeared.
+      const after = snapshot();
+      expect(after.filter((f) => !before.includes(f))).toEqual([
+        `run/reader.sock:${(lstatSync(socketPath).mode & 0o7777).toString(8)}`,
+      ]);
+      expect(statSync(runDir).mode & 0o777).toBe(0o750);
+    } finally {
+      child.kill("SIGKILL");
+      await exited(child);
+    }
+
+    // A run folder that does not exist (host not ready) is never created by the reader.
+    const empty = tempDir();
+    const emptyLayout = ledgerLayout(empty, "live");
+    const writer2 = await openLedgerWriter(emptyLayout.dbPath);
+    openHandles.push({ close: () => writer2.close() });
+    const failing = startReader(empty);
+    const code = await exited(failing);
+    expect(code).not.toBe(0);
+    expect(existsSync(join(empty, "run"))).toBe(false);
+  }, 40_000);
+
+  it("P2-2: every planned run reads the ledger as of its planned time (on time or late); only a manual run uses now", async () => {
+    const env = await demoEnv();
+    const aapl = instrumentIdOf(env.reader, "AAPL");
+    const d0 = shanghaiDate(Date.now() + 2 * DAY_MS);
+    const base = Date.parse(`${d0}T04:00:00.000Z`); // 12:00 in Shanghai on day d0
+    const planned = Date.parse(`${shanghaiDate(base + DAY_MS)}T01:00:00.000Z`); // 09:00 on d0+1
+    const dir = tempDir();
+    const clock = { now: base };
+    const advisor = new AdvisorHostService({
+      mode: "demo",
+      db: env.writer.db,
+      openReadOnly: () => {
+        const db = openLedgerReader(env.layout.dbPath);
+        openHandles.push(db);
+        return db;
+      },
+      reportsDir: join(dir, "reports"),
+      tasksFile: join(dir, "tasks.json"),
+      taskRunsFile: join(dir, "task-runs.json"),
+      timeZone: TZ,
+      displayCurrency: () => "USD" as never,
+      now: () => new Date(clock.now),
+    });
+    const lynch = advisor.addTask({ kind: "lynch", instrumentId: aapl, category: null, question: null, time: "09:00" }).tasks[0];
+    const question = advisor
+      .addTask({
+        kind: "question",
+        instrumentId: null,
+        category: null,
+        question: "我现在一共有多少钱？",
+        time: "09:00",
+      })
+      .tasks.find((t) => t.kind === "question");
+    if (!lynch || !question) throw new Error("no tasks");
+
+    // The timer fires four minutes late (not a catch-up): both reports still use exactly 09:00.
+    clock.now = planned + 4 * 60_000;
+    expect(await advisor.runDueTasks()).toBe(2);
+    const date = shanghaiDate(planned);
+    const plannedInstant = instantFromDate(new Date(planned));
+    const lynchReport = getReport(join(dir, "reports"), slotReportId(lynch.id, date));
+    const questionReport = getReport(join(dir, "reports"), slotReportId(question.id, date));
+    expect(lynchReport.slot).toEqual({ date, catchUp: false });
+    expect(lynchReport.knownAt).toBe(plannedInstant);
+    expect(questionReport.knownAt).toBe(plannedInstant);
+    if (questionReport.kind !== "question" || lynchReport.kind !== "lynch") throw new Error("wrong kinds");
+    expect(questionReport.answer.footer).toContain(formatLocalTime(plannedInstant, TZ));
+    expect(lynchReport.view.knownAt).toBe(plannedInstant);
+
+    // 「立即试跑」 is the only run that reads the ledger as of now.
+    clock.now = planned + 3 * 60 * 60_000;
+    const manual = await advisor.runTask(question.id);
+    expect(manual.report).not.toBeNull();
+    const manualReport = getReport(join(dir, "reports"), manual.report?.id as string);
+    expect(manualReport.knownAt).toBe(instantFromDate(new Date(clock.now)));
+  });
+
+  it("P2-3: reports saved by older versions show one scale (/ 10 分) and plain-Chinese formulas, or ask to re-evaluate", async () => {
+    const env = await demoEnv();
+    const view = evaluateLynchView(env.reader, {
+      mode: "demo",
+      instrumentId: instrumentIdOf(env.reader, "AAPL"),
+      knownAt: instantFromDate(new Date()),
+      category: null,
+      timeZone: TZ,
+    });
+    expect(view.blocked).toBe(false);
+    // Turn the current view into the shape older versions saved: 0–100 score, no unit, 「倍」, English formulas.
+    const legacy = JSON.parse(JSON.stringify(view)) as Record<string, unknown> & {
+      factDetails: Record<string, { summary: string; breakdown: { label: string; value: string }[] }>;
+      blocks: { scoreText: string; scoreFactId: string }[];
+    };
+    legacy.score100 = String(Math.round(Number(view.scoreText) * 10));
+    delete legacy.scoreText;
+    delete legacy.scoreUnit;
+    const composite = legacy.factDetails[view.scoreFactId];
+    if (!composite) throw new Error("no composite");
+    composite.summary = `${view.scoreText} 倍`;
+    composite.breakdown = [
+      ...composite.breakdown.filter((b) => b.label !== "计算方式"),
+      { label: "计算方式", value: "round(clamp(0.90*financial + 0.10*K_sub, 0, 10), 1)" },
+    ];
+    for (const b of legacy.blocks) b.scoreText = b.scoreText.replace(/\s*\/\s*10\s*分$/, "");
+    const reportsDir = join(tempDir(), "reports");
+    mkdirSync(reportsDir, { recursive: true });
+    const saved = (id: string, v: unknown) =>
+      writeFileSync(
+        join(reportsDir, `${id}.json`),
+        JSON.stringify({
+          kind: "lynch",
+          id,
+          title: "彼得·林奇评估：苹果",
+          savedAt: instantFromDate(new Date()),
+          knownAt: view.knownAt,
+          taskId: null,
+          slot: null,
+          view: v,
+        }),
+      );
+    saved("legacy1", legacy);
+
+    const listed = listReports("demo", reportsDir, TZ).reports.find((r) => r.id === "legacy1");
+    expect(listed?.headline).toBe(`总分 ${view.scoreText} / 10 分 · ${view.verdictLabel}`);
+    const detail = getReport(reportsDir, "legacy1");
+    if (detail.kind !== "lynch") throw new Error("wrong kind");
+    expect(detail.view.scoreText).toBe(view.scoreText);
+    expect(detail.view.scoreUnit).toBe("/ 10 分");
+    expect(detail.view.legacy).toBe("migrated");
+    expect(detail.view.footer).toContain(LEGACY_REPORT_NOTICE);
+    expect(detail.view.factDetails[view.scoreFactId]?.summary).toBe(`${view.scoreText} / 10 分`);
+    for (const b of detail.view.blocks) {
+      expect(b.scoreText).toMatch(/^\d+(\.\d)? \/ 10 分$/);
+      expect(detail.view.factDetails[b.scoreFactId]?.summary).toBe(b.scoreText);
+    }
+    for (const d of Object.values(detail.view.factDetails))
+      for (const b of d.breakdown.filter((x) => x.label === "计算方式")) expect(b.value).not.toMatch(/[A-Za-z_]/);
+    expect(JSON.stringify(detail)).not.toContain("undefined");
+    expect("score100" in detail.view).toBe(false);
+    expectPlainLanguage({ ...detail.view, factDetails: Object.values(detail.view.factDetails) });
+
+    // A legacy report whose headline disagrees with its own source cannot be checked: nothing unchecked is shown.
+    const mismatched = JSON.parse(JSON.stringify(legacy)) as typeof legacy;
+    const badComposite = mismatched.factDetails[view.scoreFactId];
+    if (badComposite) badComposite.summary = "9.9 倍";
+    mismatched.score100 = Number(view.scoreText) === 9.9 ? "10" : legacy.score100;
+    saved("legacy2", mismatched);
+    const blocked = getReport(reportsDir, "legacy2");
+    if (blocked.kind !== "lynch") throw new Error("wrong kind");
+    expect(blocked.view.blocked).toBe(true);
+    expect(blocked.view.blockedReason).toBe(LEGACY_REPORT_UNVERIFIABLE);
+    expect(blocked.view.blocks).toEqual([]);
+    expect(blocked.view.factDetails).toEqual({});
+    const blockedListed = listReports("demo", reportsDir, TZ).reports.find((r) => r.id === "legacy2");
+    expect(blockedListed?.headline).not.toMatch(/—|undefined|倍/);
+    expect(blockedListed?.headline).toContain("旧报告无法核对出处");
+    // A report missing its score source entirely is treated the same way.
+    const noSource = JSON.parse(JSON.stringify(legacy)) as typeof legacy;
+    delete noSource.factDetails[view.scoreFactId];
+    saved("legacy3", noSource);
+    const noSourceView = getReport(reportsDir, "legacy3");
+    expect(noSourceView.kind === "lynch" && noSourceView.view.blocked).toBe(true);
   });
 });

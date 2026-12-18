@@ -6,7 +6,45 @@ const notes = {
   latestRevision: 0,
   viewRevision: null,
   searchTimer: null,
+  /** `{ expectedMode, modeEpoch }` of the ledger the open thesis (form, versions, suggestions) was loaded from. */
+  guard: null,
 };
+
+/** Every write on the open thesis is bound to the ledger it was loaded from (never the page's newer one). */
+function noteGuardOrRefuse() {
+  if (formGuardCurrent(notes.guard)) return notes.guard;
+  wipeNoteDraft();
+  showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+  return null;
+}
+
+/** Empties and closes the thesis form and everything opened with it (nothing typed survives a ledger switch). */
+function wipeNoteDraft() {
+  notes.guard = null;
+  notes.instrument = null;
+  notes.archived = false;
+  notes.latestRevision = 0;
+  notes.viewRevision = null;
+  const form = el("note-form");
+  if (form) form.reset();
+  for (const id of ["note-instrument", "note-review-by", "note-buy", "note-assumptions", "note-sell"]) {
+    const input = el(id);
+    if (input) input.value = "";
+  }
+  for (const id of ["note-falsifiers", "note-history-list", "note-version-lines", "note-proposals-list", "note-diff"]) {
+    const node = el(id);
+    if (node) clear(node);
+  }
+  const feedback = el("note-feedback");
+  if (feedback) feedback.textContent = "";
+  setHidden("note-version-view", true);
+  setHidden("note-form", true);
+  setHidden("note-history", true);
+  setHidden("note-proposals", true);
+  setHidden("note-empty", false);
+}
+
+registerDraftWiper(wipeNoteDraft);
 
 function noteFormValues() {
   const falsifiers = Array.from(document.querySelectorAll("#note-falsifiers input"))
@@ -37,6 +75,8 @@ function addFalsifierInput(value) {
 }
 
 function fillNoteForm(detail) {
+  // The form is bound to the ledger shown at the moment it is filled.
+  notes.guard = captureFormGuard();
   const form = detail?.form ?? null;
   el("note-instrument").value = detail?.instrument ?? "";
   el("note-instrument").readOnly = Boolean(detail?.found);
@@ -172,8 +212,10 @@ function renderDiffLines(container, lines) {
 }
 
 async function loadNoteProposals() {
-  const result = await api.notes.proposals({ instrument: notes.instrument });
-  renderNoteProposals(result);
+  const guard = notes.guard;
+  if (!formGuardCurrent(guard)) return;
+  const result = await api.notes.proposals({ ...guard, instrument: notes.instrument });
+  if (formGuardCurrent(guard)) renderNoteProposals(result);
 }
 
 function renderNoteProposals(result) {
@@ -192,7 +234,9 @@ function renderNoteProposals(result) {
     const accept = create("button", "primary-btn small-btn", "接受并保存");
     accept.type = "button";
     accept.addEventListener("click", async () => {
-      const saved = await runAction(accept, () => api.notes.acceptProposal({ proposalId: p.proposalId }));
+      const guard = noteGuardOrRefuse();
+      if (!guard) return;
+      const saved = await runAction(accept, () => api.notes.acceptProposal({ ...guard, proposalId: p.proposalId }));
       if (saved) {
         showToast(saved.message);
         await openNote(notes.instrument, false);
@@ -201,7 +245,9 @@ function renderNoteProposals(result) {
     const reject = create("button", "secondary-btn small-btn", "忽略");
     reject.type = "button";
     reject.addEventListener("click", async () => {
-      const r = await runAction(reject, () => api.notes.rejectProposal({ proposalId: p.proposalId }));
+      const guard = noteGuardOrRefuse();
+      if (!guard) return;
+      const r = await runAction(reject, () => api.notes.rejectProposal({ ...guard, proposalId: p.proposalId }));
       if (r) {
         showToast(r.message);
         await loadNoteProposals();
@@ -291,13 +337,15 @@ function bindNoteEvents() {
   el("note-add-falsifier").addEventListener("click", () => addFalsifierInput(""));
   el("note-form").addEventListener("submit", async (event) => {
     event.preventDefault();
+    const guard = noteGuardOrRefuse();
+    if (!guard) return;
     const values = noteFormValues();
     if (!values.instrument) {
       showErrorBanner("请填写标的代码。");
       return;
     }
     const result = await runAction(el("note-save-btn"), () =>
-      api.notes.save({ ...values, expectedBaseRevision: notes.latestRevision }),
+      api.notes.save({ ...guard, ...values, expectedBaseRevision: notes.latestRevision }),
     );
     if (!result) return;
     el("note-feedback").textContent = result.message;
@@ -306,12 +354,16 @@ function bindNoteEvents() {
   });
   el("note-suggest-btn").addEventListener("click", async () => {
     if (!notes.instrument) return;
-    const result = await runAction(el("note-suggest-btn"), () => api.notes.suggest({ instrument: notes.instrument }));
-    if (result) renderNoteProposals(result);
+    const guard = noteGuardOrRefuse();
+    if (!guard) return;
+    const result = await runAction(el("note-suggest-btn"), () => api.notes.suggest({ ...guard, instrument: notes.instrument }));
+    if (result && formGuardCurrent(guard)) renderNoteProposals(result);
   });
   el("note-archive-btn").addEventListener("click", async () => {
     if (!notes.instrument) return;
-    const result = await runAction(el("note-archive-btn"), () => api.notes.archive({ instrument: notes.instrument }));
+    const guard = noteGuardOrRefuse();
+    if (!guard) return;
+    const result = await runAction(el("note-archive-btn"), () => api.notes.archive({ ...guard, instrument: notes.instrument }));
     if (!result) return;
     showToast(result.message);
     notes.instrument = null;
@@ -345,8 +397,11 @@ function bindNoteEvents() {
   });
   el("note-version-restore-btn").addEventListener("click", async () => {
     if (!notes.viewRevision) return;
+    const guard = noteGuardOrRefuse();
+    if (!guard) return;
     const result = await runAction(el("note-version-restore-btn"), () =>
       api.notes.restore({
+        ...guard,
         instrument: notes.instrument,
         revision: notes.viewRevision,
         expectedBaseRevision: notes.latestRevision,
@@ -376,18 +431,9 @@ document.addEventListener("chaosland:tab", (event) => {
 });
 document.addEventListener("chaosland:mode-changed", () => {
   // Nothing from the previous ledger stays on screen.
-  notes.instrument = null;
-  notes.archived = false;
-  notes.viewRevision = null;
-  for (const id of ["notes-list", "note-history-list", "note-version-lines", "note-proposals-list"]) {
-    const node = el(id);
-    if (node) clear(node);
-  }
-  setHidden("note-version-view", true);
-  setHidden("note-form", true);
-  setHidden("note-history", true);
-  setHidden("note-proposals", true);
-  setHidden("note-empty", false);
+  wipeNoteDraft();
+  const list = el("notes-list");
+  if (list) clear(list);
   if (isTabActive("notes")) {
     void loadNotesHealth();
     void loadNotesList().catch(() => {});

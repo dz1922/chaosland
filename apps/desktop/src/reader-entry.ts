@@ -23,8 +23,9 @@ delete process.env.CHAOSLAND_IPC_TOKEN;
 if (!ipcAuthToken) throw new Error("missing CHAOSLAND_IPC_TOKEN");
 
 /**
- * The reader never creates folders or files: the host (the only writer) prepares the data folder. Here we only check
- * that the folders exist, are real folders (not links) and belong to the current user.
+ * The reader never creates folders or files: the host (the only writer) prepares the data folder and keeps the
+ * ledger open in WAL mode (so its `-wal` / `-shm` companions already exist) before the reader is started. Here we only
+ * check that the folders exist, are real folders (not links) and belong to the current user.
  */
 function assertExistingPrivateDir(path: string): void {
   const st = lstatSync(path);
@@ -137,6 +138,8 @@ await startSocketServer(
   {
     authToken: ipcAuthToken,
     publicCommands: new Set(["health"]),
+    // The host prepared `run/`; the reader only checks it (never creates it or changes its permissions).
+    verifyDirOnly: true,
   },
 );
 

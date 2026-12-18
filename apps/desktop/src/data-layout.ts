@@ -15,7 +15,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { LedgerMode } from "./desktop-protocol.js";
 
 /**
@@ -28,6 +28,10 @@ export type LedgerLayout = {
   readonly notesDir: string;
   /** Content-addressed screenshot store (`blobs/<sha256>` lives inside). */
   readonly screenshotsDir: string;
+  /** `screenshotsDir/blobs`: the kept original pictures. */
+  readonly screenshotBlobsDir: string;
+  /** `screenshotsDir/evidence`: which original pictures belong to which committed snapshot. */
+  readonly screenshotEvidenceDir: string;
   /** Non-secret data-source list. Secrets live only in the system keychain (live) or process memory (demo). */
   readonly connectorsFile: string;
   readonly reportsDir: string;
@@ -43,6 +47,8 @@ export function ledgerLayout(dataDir: string, mode: LedgerMode): LedgerLayout {
       dbPath: join(dataDir, "demo-ledger.db"),
       notesDir: join(dataDir, "demo-notes"),
       screenshotsDir: join(dataDir, "demo-screenshots"),
+      screenshotBlobsDir: join(dataDir, "demo-screenshots", "blobs"),
+      screenshotEvidenceDir: join(dataDir, "demo-screenshots", "evidence"),
       connectorsFile: join(dataDir, "demo-connectors.json"),
       reportsDir: join(dataDir, "demo-reports"),
       tasksFile: join(dataDir, "demo-analysis-tasks.json"),
@@ -54,6 +60,8 @@ export function ledgerLayout(dataDir: string, mode: LedgerMode): LedgerLayout {
     dbPath: join(dataDir, "chaosland.db"),
     notesDir: join(dataDir, "notes"),
     screenshotsDir: join(dataDir, "screenshots"),
+    screenshotBlobsDir: join(dataDir, "screenshots", "blobs"),
+    screenshotEvidenceDir: join(dataDir, "screenshots", "evidence"),
     connectorsFile: join(dataDir, "connectors.json"),
     reportsDir: join(dataDir, "reports"),
     tasksFile: join(dataDir, "analysis-tasks.json"),
@@ -72,6 +80,8 @@ const LAYOUT_KEYS = [
   "dbPath",
   "notesDir",
   "screenshotsDir",
+  "screenshotBlobsDir",
+  "screenshotEvidenceDir",
   "connectorsFile",
   "reportsDir",
   "tasksFile",
@@ -162,6 +172,37 @@ export function assertSafeDataLayout(dataDir: string): void {
   }
 }
 
+export type StructuredFileState<T> =
+  | { readonly kind: "missing" }
+  | { readonly kind: "ok"; readonly value: T }
+  /** Present but unusable: not a plain single-name file, unreadable, not valid, or not the expected shape. */
+  | { readonly kind: "damaged" };
+
+/**
+ * Read-only helper that tells "not there yet" apart from "there but damaged" (callers that hand out numbers must
+ * never treat a damaged file as an empty one). Links are never followed and a file with a second name is refused.
+ */
+export function readStructuredFileState<T>(path: string, guard: (value: unknown) => value is T): StructuredFileState<T> {
+  try {
+    lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "missing" };
+    return { kind: "damaged" };
+  }
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1) return { kind: "damaged" };
+    const parsed: unknown = JSON.parse(readFileSync(fd, "utf8"));
+    return guard(parsed) ? { kind: "ok", value: parsed } : { kind: "damaged" };
+  } catch {
+    return { kind: "damaged" };
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
 /** Read-only helper: parses a small structured file, or returns `fallback` when it does not exist or is damaged. */
 export function readStructuredFile<T>(path: string, fallback: T, guard: (value: unknown) => value is T): T {
   if (!existsSync(path)) return fallback;
@@ -210,4 +251,128 @@ export function writeStructuredFileAtomic(path: string, value: unknown): void {
     }
     throw error;
   }
+}
+
+/** Folder name of the screenshot store of each ledger (live / demo). */
+export function screenshotsFolderName(mode: LedgerMode): string {
+  return basename(ledgerLayout("/", mode).screenshotsDir);
+}
+
+/**
+ * Verifies (and, when `create` is set, creates one plain private folder at a time) the folder chain from `root` down
+ * to `dir`: every component is a real folder owned by this user, never a link, and the real location of `dir` is
+ * exactly inside the real location of `root`. Returns the verified real folder (null when it does not exist and
+ * `create` is not set).
+ */
+export function verifiedFolderInside(root: string, dir: string, create: boolean): string | null {
+  if (!isAbsolute(root) || !isAbsolute(dir)) throw new DataLayoutError("数据文件夹位置不正确");
+  let rootStat: ReturnType<typeof lstatSync>;
+  try {
+    rootStat = lstatSync(root);
+  } catch {
+    throw new DataLayoutError("找不到应用的数据文件夹");
+  }
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) throw new DataLayoutError("应用的数据文件夹位置不正确");
+  const realRoot = realpathSync(root);
+  const rel = relative(resolve(root), resolve(dir));
+  if (rel.startsWith("..") || isAbsolute(rel)) throw new DataLayoutError("数据文件不在应用的数据文件夹里");
+  const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  let current = resolve(root);
+  for (const part of rel === "" ? [] : rel.split(sep)) {
+    current = join(current, part);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!create) return null;
+      try {
+        mkdirSync(current, { mode: 0o700 });
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== "EEXIST") throw mkdirError;
+      }
+      st = lstatSync(current);
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new DataLayoutError("数据文件夹里有指向别处的快捷方式，为保护账本已停止写入");
+    }
+    if (uid !== undefined && st.uid !== uid) throw new DataLayoutError("数据文件夹不属于当前用户");
+  }
+  const realDir = realpathSync(dir);
+  if (realDir !== (rel === "" ? realRoot : join(realRoot, rel))) {
+    throw new DataLayoutError("数据文件夹指向了别的位置，为保护账本已停止写入");
+  }
+  return realDir;
+}
+
+/**
+ * Host-only: like `writeStructuredFileAtomic`, anchored to a verified folder below `root`. The folder chain is
+ * checked (no link anywhere, real location inside `root`), the temporary file is created without following links,
+ * an existing target must be a plain single-name file, and after the rename the target is reopened without
+ * following links and must be exactly the file just written.
+ */
+export function writeStructuredFileInside(root: string, path: string, value: unknown): void {
+  const realDir = verifiedFolderInside(root, dirname(path), true);
+  if (realDir === null) throw new DataLayoutError("数据文件夹位置不正确");
+  const target = join(realDir, basename(path));
+  try {
+    const existing = lstatSync(target);
+    if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1) {
+      throw new DataLayoutError("数据文件被替换成了快捷方式或文件别名，为保护账本已停止写入");
+    }
+  } catch (error) {
+    if (error instanceof DataLayoutError) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const temp = join(realDir, `.${randomBytes(8).toString("hex")}.tmp`);
+  const data = Buffer.from(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+  let fd: number | null = openSync(temp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+  let renamed = false;
+  try {
+    const tempStat = fstatSync(fd);
+    if (!tempStat.isFile()) throw new DataLayoutError("临时文件不是普通文件");
+    let offset = 0;
+    while (offset < data.length) offset += writeSync(fd, data, offset, data.length - offset);
+    fsyncSync(fd);
+    closeSync(fd);
+    fd = null;
+    renameSync(temp, target);
+    renamed = true;
+    const check = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const st = fstatSync(check);
+      if (!st.isFile() || st.nlink !== 1 || st.ino !== tempStat.ino || st.dev !== tempStat.dev) {
+        throw new DataLayoutError("数据文件写入后被替换了，为保护账本已停止");
+      }
+    } finally {
+      closeSync(check);
+    }
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    if (!renamed) {
+      try {
+        unlinkSync(temp);
+      } catch {
+        // temp already gone
+      }
+    }
+  }
+}
+
+/** Read-only twin of `writeStructuredFileInside`: the folder chain is verified first (nothing is created). */
+export function readStructuredFileInside<T>(root: string, path: string, fallback: T, guard: (value: unknown) => value is T): T {
+  let realDir: string | null;
+  try {
+    realDir = verifiedFolderInside(root, dirname(path), false);
+  } catch {
+    return fallback;
+  }
+  if (realDir === null) return fallback;
+  return readStructuredFile(join(realDir, basename(path)), fallback, guard);
 }

@@ -4,7 +4,7 @@
  * on any failure, and reads back through an `O_NOFOLLOW` descriptor with a hash check.
  * `node:fs` is wrapped so short writes, a full disk and a failing fsync can be simulated.
  */
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -139,5 +139,30 @@ describe("[V6] screenshot blob store hardening (review #8)", () => {
     // A directory under the right name.
     mkdirSync(path.join(blobDir, sha));
     expect(() => readScreenshotBlob(blobDir, sha)).toThrow(/不是普通文件/);
+  });
+
+  it("refuses a stored picture that has a second name (hard link), for both reading and storing", () => {
+    const base = root();
+    const blobDir = path.join(base, "blobs");
+    const bytes = bytesOf(128, 9);
+    const stored = storeScreenshotBlob(blobDir, bytes);
+    expect(readScreenshotBlob(blobDir, stored.sha256)).toEqual(bytes);
+    // A second name outside the store now points at the very same file.
+    const alias = path.join(base, "alias.png");
+    linkSync(stored.absolutePath, alias);
+    expect(statSync(stored.absolutePath).nlink).toBe(2);
+    let readError: unknown;
+    try {
+      readScreenshotBlob(blobDir, stored.sha256);
+    } catch (error) {
+      readError = error;
+    }
+    expect(readError).toBeInstanceOf(BlobStoreError);
+    expect((readError as InstanceType<typeof BlobStoreError>).code).toBe("path-escape");
+    expect(() => storeScreenshotBlob(blobDir, bytes)).toThrow(/别的位置/);
+    // Once the alias is gone the stored picture is usable again.
+    rmSync(alias);
+    expect(readScreenshotBlob(blobDir, stored.sha256)).toEqual(bytes);
+    expect(storeScreenshotBlob(blobDir, bytes).created).toBe(false);
   });
 });

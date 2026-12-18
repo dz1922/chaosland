@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { type Currency, type Instant, instantFromDate } from "@chaosland/kernel";
@@ -31,7 +31,13 @@ import {
   sha256Hex,
   storeScreenshotBlob,
 } from "@chaosland/screenshot";
-import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
+import {
+  assertSafeDataLayout,
+  DataLayoutError,
+  readStructuredFileInside,
+  screenshotsFolderName,
+  writeStructuredFileInside,
+} from "./data-layout.js";
 import { buildDemoSamplePage, demoSamplePageBySha } from "./demo-screenshot.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 import { ImageFileError, readImageFileNoFollow } from "./image-file.js";
@@ -335,6 +341,8 @@ export type ScreenshotServiceOptions = {
   readonly db: DatabaseSync;
   readonly repo: LedgerRepository;
   readonly screenshotsDir: string;
+  /** The app's data folder (defaults to the folder that holds `screenshotsDir`). */
+  readonly dataDir?: string;
   readonly now?: () => Date;
   /** Not configured by default: real pictures are then kept and typed in by the user next to the preview. */
   readonly transcriber?: ScreenshotTranscriber | null;
@@ -360,6 +368,7 @@ export class ScreenshotHostService {
   readonly #pendingImages = new Map<string, PendingImage[]>();
   readonly #blobDir: string;
   readonly #screenshotsDir: string;
+  readonly #dataDir: string;
   readonly #transcriber: ScreenshotTranscriber | null;
 
   constructor(options: ScreenshotServiceOptions) {
@@ -368,6 +377,7 @@ export class ScreenshotHostService {
     this.#repo = options.repo;
     this.#now = options.now ?? (() => new Date());
     this.#screenshotsDir = options.screenshotsDir;
+    this.#dataDir = options.dataDir ?? dirname(options.screenshotsDir);
     this.#blobDir = join(options.screenshotsDir, BLOB_DIR_NAME);
     this.#transcriber = options.transcriber ?? null;
     this.#workspace = new ScreenshotDraftWorkspace({ now: this.#now, blobDir: this.#blobDir });
@@ -575,8 +585,13 @@ export class ScreenshotHostService {
       let transcription: B2PageTranscription | null = null;
       try {
         transcription = await effective.transcribe({ bytes, sha256: sha, mediaType: mediaTypeOf(bytes), at: this.#nowInstant() });
-      } catch {
-        fallbackNotice = `${effective.label}这次没能识别这张截图（可能暂时没有响应或没有登录）。`;
+      } catch (error) {
+        // A plain refusal from the reader (e.g. it cannot read pictures, or ran out of time) is shown as it is.
+        const userMessage = (error as { userMessage?: unknown } | null)?.userMessage;
+        fallbackNotice =
+          typeof userMessage === "string" && userMessage.length > 0
+            ? userMessage
+            : `${effective.label}这次没能识别这张截图（可能暂时没有响应或没有登录）。`;
       }
       if (transcription) {
         if (transcription?.source?.fileSha256 !== sha) {
@@ -858,7 +873,7 @@ export class ScreenshotHostService {
     let linked = "";
     if (images.length > 0) {
       try {
-        writeStructuredFileAtomic(join(this.#screenshotsDir, "evidence", `capture-${result.captureId}.json`), {
+        this.#writeEvidence(result.captureId, {
           captureId: result.captureId,
           draftId,
           accountId: state.accountId,
@@ -879,11 +894,27 @@ export class ScreenshotHostService {
     };
   }
 
+  /**
+   * The evidence folder of this ledger, after checking the isolation of both ledgers' folders and that the folder
+   * chain (data folder → screenshot folder → evidence) is made of plain folders of this ledger only.
+   */
+  #evidencePath(captureId: number): string {
+    if (!Number.isSafeInteger(captureId) || captureId < 1) throw new DataLayoutError("快照编号不正确");
+    if (basename(this.#screenshotsDir) !== screenshotsFolderName(this.mode) || dirname(this.#screenshotsDir) !== this.#dataDir) {
+      throw new DataLayoutError("截图文件夹和账本模式对不上，为保护账本已停止");
+    }
+    assertSafeDataLayout(this.#dataDir);
+    return join(this.#screenshotsDir, "evidence", `capture-${captureId}.json`);
+  }
+
+  #writeEvidence(captureId: number, record: unknown): void {
+    writeStructuredFileInside(this.#screenshotsDir, this.#evidencePath(captureId), record);
+  }
+
   /** Fingerprints of the original pictures linked to a committed snapshot (empty when none). */
   evidenceFor(captureId: number): readonly string[] {
     try {
-      const raw = readScreenshotEvidence(join(this.#screenshotsDir, "evidence", `capture-${captureId}.json`));
-      return raw;
+      return readScreenshotEvidence(this.#screenshotsDir, this.#evidencePath(captureId));
     } catch {
       return [];
     }
@@ -909,8 +940,9 @@ function manualFields(input: ManualRowInput): Partial<Record<PositionField, Cell
   return fields;
 }
 
-function readScreenshotEvidence(path: string): readonly string[] {
-  const parsed = readStructuredFile<{ images?: { sha256?: unknown }[] } | null>(
+function readScreenshotEvidence(root: string, path: string): readonly string[] {
+  const parsed = readStructuredFileInside<{ images?: { sha256?: unknown }[] } | null>(
+    root,
     path,
     null,
     (v): v is { images?: { sha256?: unknown }[] } | null => v === null || (typeof v === "object" && !Array.isArray(v)),

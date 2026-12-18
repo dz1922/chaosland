@@ -30,7 +30,13 @@ import {
 } from "./desktop-protocol.js";
 import { FEATURE_CHANNELS, requestFeature } from "./feature-protocol.js";
 import { readImageFileNoFollow } from "./image-file.js";
-import { checkWriteModeGuard, stripReadRoutingKeys, validateDroppedImage } from "./mode-guard.js";
+import {
+  checkWriteModeGuard,
+  MODE_SWITCHED_MESSAGE,
+  ModeSwitchedError,
+  stripReadRoutingKeys,
+  validateDroppedImage,
+} from "./mode-guard.js";
 
 // Main owns the tray, the window and the child processes. It never opens the ledger.
 
@@ -62,7 +68,8 @@ const NAVIGATE_SYMBOL = Symbol.for("chaosland.desktop.navigate");
 // file location is ever accepted from the window or forwarded to another process.
 const MAX_PICKED_FILES = 20;
 const MAX_PICKED_TOTAL_BYTES = 200 * 1024 * 1024;
-type PickedImage = { readonly bytes: Uint8Array; readonly name: string };
+/** `epoch`: the ledger generation the picture was chosen for; it can only be used while that generation is active. */
+type PickedImage = { readonly bytes: Uint8Array; readonly name: string; readonly epoch: number };
 const pickedFiles = new Map<string, PickedImage>();
 
 function rememberImage(image: PickedImage): string {
@@ -80,7 +87,7 @@ function rememberImage(image: PickedImage): string {
 }
 
 /** Reads one file the user chose in the system dialog shown by main; returns null (skipped) when it is refused. */
-function registerPickedFile(filePath: string): { token: string; name: string } | null {
+function registerPickedFile(filePath: string, epoch: number): { token: string; name: string } | null {
   let bytes: Uint8Array;
   try {
     bytes = readImageFileNoFollow(filePath);
@@ -88,7 +95,7 @@ function registerPickedFile(filePath: string): { token: string; name: string } |
     return null;
   }
   const name = basename(filePath);
-  return { token: rememberImage({ bytes, name }), name };
+  return { token: rememberImage({ bytes, name, epoch }), name };
 }
 
 const children: UtilityProcess[] = [];
@@ -109,8 +116,21 @@ function modeResult(): AppModeResult {
 
 /** Write guard: refuses while a switch is running, or when the page acted on a different mode / epoch. */
 function guardWrite(rawParams: unknown): Record<string, unknown> {
-  if (modeSwitchInFlight) throw new Error("账本模式刚刚切换，请刷新后再操作");
+  if (modeSwitchInFlight) throw new Error(MODE_SWITCHED_MESSAGE);
   return checkWriteModeGuard(rawParams, { mode: activeMode, epoch: activeModeEpoch });
+}
+
+/**
+ * Runs one write for the ledger generation that was checked by `guardWrite`. The mode forwarded to the writer is
+ * fixed before anything is awaited; if the ledger was switched while the write was on its way, its result belongs to
+ * the previous ledger and is not handed to the (already switched) page.
+ */
+async function forActiveEpoch<T>(run: (mode: LedgerMode) => Promise<T>): Promise<T> {
+  const epoch = activeModeEpoch;
+  const mode = activeMode;
+  const result = await run(mode);
+  if (modeSwitchInFlight || activeModeEpoch !== epoch) throw new ModeSwitchedError();
+  return result;
 }
 
 function start<T>(
@@ -451,10 +471,13 @@ async function boot(): Promise<void> {
     assertTrustedSender(event);
     guardWrite(rawParams);
     try {
-      const result = await requestDesktopWriter(hostSocket, "sync.trigger", { mode: activeMode }, 15_000, ipcAuthToken);
-      maybeNotifySyncResult(result);
-      return result;
+      return await forActiveEpoch(async (mode) => {
+        const result = await requestDesktopWriter(hostSocket, "sync.trigger", { mode }, 15_000, ipcAuthToken);
+        maybeNotifySyncResult(result);
+        return result;
+      });
     } catch (error) {
+      if (error instanceof ModeSwitchedError) throw error;
       wrapIpcError(error, "host-unavailable");
     }
   });
@@ -464,8 +487,11 @@ async function boot(): Promise<void> {
     // The renderer can never pick the ledger: any `mode` it sends is dropped and main's own mode is used.
     const params = guardWrite(rawParams) as SettingsUpdateParams;
     try {
-      return await requestDesktopWriter(hostSocket, "settings.update", { ...params, mode: activeMode }, 5_000, ipcAuthToken);
+      return await forActiveEpoch((mode) =>
+        requestDesktopWriter(hostSocket, "settings.update", { ...params, mode }, 5_000, ipcAuthToken),
+      );
     } catch (error) {
+      if (error instanceof ModeSwitchedError) throw error;
       wrapIpcError(error, "host-unavailable");
     }
   });
@@ -511,42 +537,49 @@ async function boot(): Promise<void> {
         delete params.fileToken;
         const picked = typeof token === "string" ? pickedFiles.get(token) : undefined;
         if (!picked) throw new Error("找不到这张图片，请重新选择。");
+        // A picture chosen for the other ledger (before a switch) can never be imported into this one.
+        if (picked.epoch !== activeModeEpoch) {
+          if (typeof token === "string") pickedFiles.delete(token);
+          throw new ModeSwitchedError();
+        }
         params.imageBase64 = Buffer.from(picked.bytes).toString("base64");
         params.name = picked.name;
       }
+      const socket = route.target === "reader" ? readerSocket : hostSocket;
+      const send = (mode: LedgerMode) =>
+        requestFeature(socket, route.cmd, { ...params, mode }, route.timeoutMs, ipcAuthToken, route.maxResponseBytes);
       try {
-        return await requestFeature(
-          route.target === "reader" ? readerSocket : hostSocket,
-          route.cmd,
-          { ...params, mode: activeMode },
-          route.timeoutMs,
-          ipcAuthToken,
-          route.maxResponseBytes,
-        );
+        return route.target === "host" ? await forActiveEpoch(send) : await send(activeMode);
       } catch (error) {
+        if (error instanceof ModeSwitchedError) throw error;
         wrapIpcError(error, route.target === "reader" ? "reader-unavailable" : "host-unavailable");
       }
     });
   }
 
-  ipcMain.handle("files:pick-screenshots", async (event) => {
+  ipcMain.handle("files:pick-screenshots", async (event, rawParams?: unknown) => {
     assertTrustedSender(event);
+    // Bound to the ledger the page showed when the user clicked; refused if it was switched meanwhile.
+    guardWrite(rawParams);
+    const epoch = activeModeEpoch;
     const options = {
       title: "选择持仓截图",
       properties: ["openFile", "multiSelections"] as ("openFile" | "multiSelections")[],
       filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg"] }],
     };
     const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+    if (modeSwitchInFlight || activeModeEpoch !== epoch) throw new ModeSwitchedError();
     if (picked.canceled) return { files: [] };
-    return { files: picked.filePaths.map(registerPickedFile).filter((f) => f !== null) };
+    return { files: picked.filePaths.map((p) => registerPickedFile(p, epoch)).filter((f) => f !== null) };
   });
 
   // Dropped images: the page reads the dropped picture's bytes itself and hands over only those bytes. There is no
   // channel that accepts a file location from the window.
   ipcMain.handle("files:drop-screenshot", async (event, payload: unknown) => {
     assertTrustedSender(event);
-    const image = validateDroppedImage(payload);
-    return { token: rememberImage({ bytes: image.bytes, name: image.name }), name: image.name };
+    // `{ name, bytes, expectedMode, modeEpoch }`: the guard is checked and removed, then only name + bytes remain.
+    const image = validateDroppedImage(guardWrite(payload));
+    return { token: rememberImage({ bytes: image.bytes, name: image.name, epoch: activeModeEpoch }), name: image.name };
   });
 
   if (process.env.CHAOSLAND_SMOKE_TEST === "1") {

@@ -16,12 +16,25 @@ function renderedModeGuard() {
   return state.modeEpoch > 0 ? { expectedMode: state.ledgerMode, modeEpoch: state.modeEpoch } : {};
 }
 
-const UNGUARDED_METHODS = new Set(["pickFiles", "dropImage"]);
+// Every write method (including picking or dropping screenshots) carries the ledger guard.
+const READ_METHODS = new Set([
+  "list",
+  "get",
+  "ref",
+  "history",
+  "diff",
+  "accounts",
+  "candidates",
+  "lynch",
+  "reports",
+  "report",
+  "tasks",
+]);
 
 function guardNamespace(ns) {
   const out = {};
   for (const [name, fn] of Object.entries(ns || {})) {
-    out[name] = UNGUARDED_METHODS.has(name) ? fn : (params) => fn(withPageMode(params));
+    out[name] = READ_METHODS.has(name) ? fn : (params) => fn(withPageMode(params));
   }
   return Object.freeze(out);
 }
@@ -156,6 +169,10 @@ function applyModeState(result) {
 /** Locks the whole window while the ledger switches: no action can start, and in-flight results are dropped. */
 function beginModeSwitch() {
   state.modeSwitching = true;
+  // The settings form loaded for the previous ledger can no longer be saved (it is reloaded for the new one).
+  state.settingsGuard = null;
+  const settingsFeedback = el("settings-feedback");
+  if (settingsFeedback) settingsFeedback.textContent = "";
   state.overviewRequestSeq += 1;
   state.lineageRequestSeq += 1;
   state.syncHistoryRequestSeq += 1;
@@ -1237,11 +1254,17 @@ function bindEvents() {
     const feedback = el("settings-feedback");
     const displayCurrency = el("settings-currency").value;
     const dailySnapshotTime = el("settings-snapshot-time").value;
+    // Only a form loaded for the ledger shown now can be saved (never with the page's newer pair).
+    const guard = state.settingsGuard;
+    if (!guard) {
+      feedback.textContent = "账本模式刚刚切换，请刷新后再操作";
+      return;
+    }
     feedback.textContent = "正在保存…";
     const startedEpoch = state.modeEpoch;
     try {
       hideErrorBanner();
-      const updated = await api.updateSettings({ displayCurrency, dailySnapshotTime, ...(state.settingsGuard || {}) });
+      const updated = await api.updateSettings({ displayCurrency, dailySnapshotTime, ...guard });
       if (startedEpoch !== state.modeEpoch) return;
       renderSettings(updated);
       state.displayCurrency = updated.displayCurrency;

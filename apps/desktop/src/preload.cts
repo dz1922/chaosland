@@ -108,15 +108,21 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     applyCorrection: host("screenshot.applyCorrection"),
     discard: host("screenshot.discard"),
     commit: host("screenshot.commit"),
-    pickFiles: () => electron.ipcRenderer.invoke("files:pick-screenshots"),
+    // Both are bound to the ledger the page showed (`{ expectedMode, modeEpoch }`), like every other write.
+    pickFiles: (params?: Record<string, unknown>) => guarded("files:pick-screenshots", params),
     // Only the picture's bytes are handed over (read by the page from the dropped picture); never a file location.
-    dropImage: (payload: { name?: unknown; bytes?: unknown }) => {
+    dropImage: (payload: { name?: unknown; bytes?: unknown; expectedMode?: unknown; modeEpoch?: unknown }) => {
       const bytes = payload?.bytes;
       if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_DROPPED_IMAGE_BYTES) {
         return Promise.reject(new Error("只能导入 PNG 或 JPG 格式的截图（单张不超过 20MB）。"));
       }
       const name = typeof payload.name === "string" ? payload.name.slice(0, 120) : "";
-      return electron.ipcRenderer.invoke("files:drop-screenshot", { name, bytes });
+      return guarded("files:drop-screenshot", {
+        name,
+        bytes,
+        ...(payload.expectedMode !== undefined ? { expectedMode: payload.expectedMode } : {}),
+        ...(payload.modeEpoch !== undefined ? { modeEpoch: payload.modeEpoch } : {}),
+      });
     },
   },
   advisor: {

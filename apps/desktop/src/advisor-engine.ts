@@ -609,6 +609,11 @@ export type LynchView = {
   readonly verifyIssues: readonly string[];
   readonly factDetails: Readonly<Record<string, FactDrawerDetail>>;
   readonly footer: string;
+  /**
+   * Only on reports saved by an older version: "migrated" = shown in the current presentation; "unverifiable" = the
+   * sources cannot be matched any more, so only the "please evaluate again" reason is shown.
+   */
+  readonly legacy?: "migrated" | "unverifiable";
 };
 
 export const LYNCH_BLOCKED_REASON =

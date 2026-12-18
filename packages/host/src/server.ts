@@ -18,6 +18,11 @@ export type HostServerOptions = {
   readonly readTimeoutMs?: number;
   readonly authToken?: string;
   readonly publicCommands?: ReadonlySet<string>;
+  /**
+   * Read-only callers (e.g. the reader process): only verify that the socket's folder already exists, is a real
+   * folder owned by this user and not writable by anyone else. Nothing is created and no permission is changed.
+   */
+  readonly verifyDirOnly?: boolean;
 };
 
 const ALLOWED_REQUEST_KEYS = new Set(["id", "cmd", "params", "auth"]);
@@ -47,6 +52,28 @@ export function ensurePrivateDir(dirPath: string): void {
     throw new Error(`refusing to use directory not owned by current user: ${dirPath}`);
   }
   chmodSync(dirPath, 0o700);
+}
+
+/**
+ * Verifies, without changing anything, that a runtime directory already exists, is a real directory (not a symlink),
+ * belongs to the current user and cannot be written by group or others. Never creates it and never changes its mode.
+ */
+export function verifyPrivateDir(dirPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(dirPath);
+  } catch {
+    throw new Error(`refusing to use missing runtime directory: ${dirPath}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`refusing to use non-directory or symlink path: ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`refusing to use directory not owned by current user: ${dirPath}`);
+  }
+  if ((stat.mode & 0o022) !== 0) {
+    throw new Error(`refusing to use directory writable by group or others: ${dirPath}`);
+  }
 }
 
 function removeStaleSocket(socketPath: string): void {
@@ -81,7 +108,8 @@ export async function startSocketServer(
     publicCommands: options?.publicCommands ?? DEFAULT_PUBLIC_COMMANDS,
   };
 
-  ensurePrivateDir(dirname(socketPath));
+  if (options?.verifyDirOnly) verifyPrivateDir(dirname(socketPath));
+  else ensurePrivateDir(dirname(socketPath));
   removeStaleSocket(socketPath);
 
   const server = createServer((socket) => serve(socket, handlers, maxFrameBytes, readTimeoutMs, authConfig));

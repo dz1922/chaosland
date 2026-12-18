@@ -1,11 +1,21 @@
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSessionCoordinator, type HostToMcp } from "../src/mcp-link.js";
 import { type Health, type HostResponse, requestHost, requestSocket } from "../src/protocol.js";
-import { ensurePrivateDir, startHostServer } from "../src/server.js";
+import { ensurePrivateDir, startHostServer, startSocketServer, verifyPrivateDir } from "../src/server.js";
 
 const tempDirs: string[] = [];
 const servers: Server[] = [];
@@ -417,5 +427,45 @@ describe("host socket server and protocol validation", () => {
     // Valid token succeeds.
     const authed = await requestSocket<{ ok: boolean }>(socketPath, "portfolio.overview", { authToken: token });
     expect(authed).toEqual({ ok: true });
+  });
+
+  it("verify-only mode (read-only callers) never creates the folder or changes its permissions", async () => {
+    const base = createTempDir();
+    // Missing folder: refused, and nothing is created.
+    const missing = join(base, "missing-run");
+    await expect(
+      startSocketServer(join(missing, "reader.sock"), { health: () => sampleHealth }, { verifyDirOnly: true }),
+    ).rejects.toThrow(/missing runtime directory/);
+    expect(existsSync(missing)).toBe(false);
+
+    // Existing 0750 folder (group may read, nobody else may write): used as it is, mode untouched.
+    const runDir = join(base, "run");
+    mkdirSync(runDir);
+    chmodSync(runDir, 0o750);
+    const before = readdirSync(runDir);
+    const server = await startSocketServer(join(runDir, "reader.sock"), { health: () => sampleHealth }, { verifyDirOnly: true });
+    servers.push(server);
+    expect(statSync(runDir).mode & 0o777).toBe(0o750);
+    expect(readdirSync(runDir).filter((f) => !before.includes(f))).toEqual(["reader.sock"]);
+    const health = await requestHost(join(runDir, "reader.sock"), "health");
+    expect(health.status).toBe("ok");
+    expect(statSync(runDir).mode & 0o777).toBe(0o750);
+
+    // A folder others can write to, or a link, is refused without being changed.
+    const openDir = join(base, "open-run");
+    mkdirSync(openDir);
+    chmodSync(openDir, 0o770);
+    expect(() => verifyPrivateDir(openDir)).toThrow(/writable by group or others/);
+    expect(statSync(openDir).mode & 0o777).toBe(0o770);
+    const linked = join(base, "linked-run");
+    symlinkSync(runDir, linked);
+    expect(() => verifyPrivateDir(linked)).toThrow(/symlink/);
+
+    // The writer mode (default) still prepares and tightens its own folder.
+    const hostDir = join(base, "host-run");
+    mkdirSync(hostDir);
+    chmodSync(hostDir, 0o750);
+    servers.push(await startSocketServer(join(hostDir, "host.sock"), { health: () => sampleHealth }));
+    expect(statSync(hostDir).mode & 0o777).toBe(0o700);
   });
 });

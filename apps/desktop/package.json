@@ -5,6 +5,7 @@
   "type": "module",
   "main": "dist/main.js",
   "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.118.1",
     "@chaosland/ai": "workspace:*",
     "@chaosland/cognition": "workspace:*",
     "@chaosland/connectors": "workspace:*",

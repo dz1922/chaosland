@@ -9,8 +9,48 @@ const features = {
   noteOpeners: [],
 };
 
+/**
+ * Draft forms (P1-1). Every form that collects input for the ledger registers a wipe function here. The moment a
+ * ledger switch starts — and again when it is done — every open draft is emptied and closed, so nothing typed for the
+ * previous ledger (names, credentials, notes, questions, corrections) can be sent to the other one.
+ */
+const draftWipers = [];
+
+// biome-ignore lint/correctness/noUnusedVariables: shared with the other page scripts
+function registerDraftWiper(wipe) {
+  draftWipers.push(wipe);
+}
+
+function wipeAllDrafts() {
+  for (const wipe of draftWipers) {
+    try {
+      wipe();
+    } catch {
+      // One broken page never keeps the other drafts alive.
+    }
+  }
+}
+
+/**
+ * The ledger a form belongs to, captured when the form is opened / rendered. The form's action sends exactly this
+ * pair (never the page's newer one), so a form left over from before a switch is refused by the main process.
+ * Returns null while the ledger is unknown or switching (the form then cannot be used).
+ */
+// biome-ignore lint/correctness/noUnusedVariables: shared with the other page scripts
+function captureFormGuard() {
+  if (features.switching || !(features.epoch > 0)) return null;
+  return { expectedMode: features.mode, modeEpoch: features.epoch };
+}
+
+/** True when a captured form guard still matches the ledger shown now. */
+// biome-ignore lint/correctness/noUnusedVariables: shared with the other page scripts
+function formGuardCurrent(guard) {
+  return Boolean(guard) && !features.switching && guard.expectedMode === features.mode && guard.modeEpoch === features.epoch;
+}
+
 document.addEventListener("chaosland:mode-switching", () => {
   features.switching = true;
+  wipeAllDrafts();
 });
 
 document.addEventListener("chaosland:mode", (event) => {
@@ -20,8 +60,10 @@ document.addEventListener("chaosland:mode", (event) => {
   if (mode !== "live" && mode !== "demo") return;
   features.switching = switching;
   if (features.mode === mode && features.epoch === epoch) return;
+  const firstLoad = features.epoch === 0;
   features.mode = mode;
   features.epoch = epoch;
+  if (!firstLoad) wipeAllDrafts();
   // Pages clear everything rendered for the previous ledger right away (before any new request returns).
   document.dispatchEvent(new CustomEvent("chaosland:mode-changed", { detail: { mode, epoch } }));
 });

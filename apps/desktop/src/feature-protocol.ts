@@ -70,10 +70,24 @@ export const MAX_IMAGE_RESPONSE_BYTES = 30 * 1024 * 1024;
 /** Largest request the writer accepts (a dropped screenshot travels as its bytes, at most 20 MB). */
 export const MAX_HOST_REQUEST_BYTES = 30 * 1024 * 1024;
 
-function hostTimeout(cmd: string): number {
-  if (cmd === "advisor.ask" || cmd === "notes.suggest") return 150_000;
-  if (cmd.startsWith("sources.") || cmd === "advisor.tasks.run" || cmd === "screenshot.file") return 60_000;
-  if (cmd === "advisor.providers") return 20_000;
+/**
+ * How long one local-assistant turn may take in total (start, handshake, session, answer), per kind of request. The
+ * writer stops the assistant process when its budget runs out; the window always waits a margin longer, so the
+ * assistant is never left running after the window gave up.
+ */
+export const ASSISTANT_TURN_BUDGET_MS = Object.freeze({
+  ask: 120_000,
+  suggest: 120_000,
+  transcribe: 90_000,
+});
+/** Extra time the window waits on top of an assistant turn budget (the fallback answer and the reply travel). */
+export const ASSISTANT_OUTER_MARGIN_MS = 15_000;
+
+export function hostTimeout(cmd: string): number {
+  if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "screenshot.file") return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd.startsWith("sources.") || cmd === "advisor.tasks.run") return 60_000;
   return 20_000;
 }
 

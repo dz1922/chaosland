@@ -11,6 +11,8 @@ import { extname, isAbsolute, join, parse, resolve, sep } from "node:path";
 // - the file has more than one name (a hard-link alias of a file that lives somewhere else);
 // - the opened handle is not the very same regular file (device + inode) that was checked, or its real location
 //   differs from the chosen one;
+// - after reading, the handle changed (size, change time, second name) or the chosen location no longer leads to the
+//   very same file through plain folders (modified or swapped while being read);
 // - it is not a PNG / JPEG of 1 byte … 20 MB.
 
 export const MAX_IMAGE_FILE_BYTES = 20 * 1024 * 1024;
@@ -68,6 +70,10 @@ function systemResolved(filePath: string): string {
   }
 }
 
+function sameFile(a: { dev: number; ino: number }, b: { dev: number; ino: number }): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
 /** Reads a picked picture through one opened handle, refusing every kind of alias (see the header). */
 export function readImageFileNoFollow(filePath: string): Uint8Array {
   if (typeof filePath !== "string" || !isAbsolute(filePath) || filePath.includes("\u0000")) {
@@ -112,6 +118,33 @@ export function readImageFileNoFollow(filePath: string): Uint8Array {
       if (n <= 0) break;
       off += n;
     }
+    // Nothing more than what was measured (a file that grew while being read is refused).
+    if (off !== fst.size || readSync(fd, Buffer.alloc(1), 0, 1, off) !== 0) {
+      throw new ImageFileError("截图文件在读取时被修改了，请重新选择");
+    }
+    // After reading: the opened handle must still be the same single-name file, unchanged (same size and change
+    // time), and the chosen location must still lead to exactly that file through plain folders.
+    const after = fstatSync(fd);
+    if (!sameFile(fst, after) || after.size !== fst.size || after.mtimeMs !== fst.mtimeMs || after.nlink !== 1) {
+      throw new ImageFileError("截图文件在读取时被修改了，请重新选择");
+    }
+    assertNoLinkComponents(parse(filePath).dir);
+    let live: ReturnType<typeof lstatSync>;
+    try {
+      live = lstatSync(filePath);
+    } catch {
+      throw new ImageFileError("截图文件在读取时被移动了，请重新选择");
+    }
+    if (live.isSymbolicLink() || !live.isFile() || !sameFile(live, fst) || live.nlink !== 1) {
+      throw new ImageFileError("截图文件在读取时被替换了，请重新选择");
+    }
+    let realAfter: string;
+    try {
+      realAfter = realpathSync(filePath);
+    } catch {
+      throw new ImageFileError("截图文件在读取时被移动了，请重新选择");
+    }
+    if (realAfter !== real) throw new ImageFileError("截图文件在读取时被替换了，请重新选择");
     const bytes = new Uint8Array(buf.subarray(0, off));
     if (bytes.byteLength === 0) throw new ImageFileError("截图文件为空或超过 20 MB");
     if (!looksLikePngOrJpeg(bytes)) throw new ImageFileError("这个文件不是有效的 PNG 或 JPG 图片");

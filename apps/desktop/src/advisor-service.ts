@@ -5,7 +5,16 @@ import type { DatabaseSync } from "node:sqlite";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { type Currency, type Instant, instantFromDate } from "@chaosland/kernel";
 import type { LynchCategory } from "@chaosland/lynch";
-import { evaluateLynchView, formatAmount, type LynchView, type QaAnswer, QaEngine } from "./advisor-engine.js";
+import {
+  describeFormula,
+  evaluateLynchView,
+  type FactDrawerDetail,
+  formatAmount,
+  type LynchBlockView,
+  type LynchView,
+  type QaAnswer,
+  QaEngine,
+} from "./advisor-engine.js";
 import { formatLocalTime, localDate } from "./cognition-service.js";
 import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
@@ -168,6 +177,11 @@ export function localSlotInstant(slotDate: string, time: string, timeZone: strin
   return guess;
 }
 
+/** The data cut-off of a planned run: its planned time (milliseconds), as a ledger instant. */
+export function scheduledKnownAt(plannedMs: number): Instant {
+  return instantFromDate(new Date(plannedMs));
+}
+
 export type TaskListResult = { readonly ledgerMode: LedgerMode; readonly tasks: readonly TaskView[] };
 
 const REPORT_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
@@ -222,12 +236,215 @@ function toTaskView(t: AnalysisTask, timeZone: string, runs: readonly TaskRunRec
   };
 }
 
-/** Headline score of a saved Lynch report on the 10-point scale (older reports stored a 100-point figure). */
+/** Headline score of a saved Lynch report on the 10-point scale (always read from the migrated view). */
 function lynchHeadlineScore(view: LynchView): string {
-  if (typeof view.scoreText === "string" && view.scoreText.length > 0) return view.scoreText;
-  const legacy = (view as { score100?: unknown }).score100;
-  if (typeof legacy === "string" && /^\d+$/.test(legacy)) return formatAmount(String(Number(legacy) / 10), 1);
-  return "—";
+  return typeof view.scoreText === "string" && view.scoreText.length > 0 ? view.scoreText : "—";
+}
+
+export const LEGACY_REPORT_NOTICE = "这是旧版本保存的报告，已按现在的口径（满分 10 分、中文计算说明）显示。";
+export const LEGACY_REPORT_UNVERIFIABLE =
+  "这是旧版本保存的报告，缺少核对出处所需的信息，评分和明细已停止显示。请重新评估这只标的，生成一份新的报告。";
+
+const TEN_POINT_RE = /^(\d+(?:\.\d+)?)$/;
+
+function str(v: unknown, fallback = ""): string {
+  return typeof v === "string" ? v : fallback;
+}
+
+function arr<T>(v: unknown): T[] {
+  return Array.isArray(v) ? (v as T[]) : [];
+}
+
+/** First plain number in a text ("4.9 倍" → 4.9), or null. */
+function leadingNumber(text: unknown): number | null {
+  if (typeof text !== "string") return null;
+  const m = /-?\d+(?:\.\d+)?/.exec(text.replace(/,/g, ""));
+  return m ? Number(m[0]) : null;
+}
+
+/** A score on the 10-point scale as it is shown everywhere now ("4.9"), from any older form; null if unknown. */
+function tenPointText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const t = value.replace(/\s*\/\s*10\s*分\s*$/, "").trim();
+  return TEN_POINT_RE.test(t) ? formatAmount(t, 1) : null;
+}
+
+/** Rewrites one source drawer's breakdown into the current wording (formulas always as plain Chinese text). */
+function migrateFactDetail(detail: unknown): FactDrawerDetail | null {
+  if (typeof detail !== "object" || detail === null) return null;
+  const d = detail as Record<string, unknown>;
+  if (typeof d.title !== "string" || typeof d.summary !== "string") return null;
+  const breakdown = arr<Record<string, unknown>>(d.breakdown)
+    .filter((b) => typeof b === "object" && b !== null && typeof b.label === "string" && typeof b.value === "string")
+    .map((b) => ({
+      label: b.label as string,
+      value:
+        b.label === "计算方式" && /[A-Za-z_]/.test(b.value as string) ? describeFormula(b.value as string) : (b.value as string),
+    }));
+  return {
+    title: d.title,
+    summary: d.summary,
+    refLabel: str(d.refLabel),
+    sourceLabel: str(d.sourceLabel, "账本数据"),
+    accountName: str(d.accountName),
+    recordedTime: str(d.recordedTime, "—"),
+    dataTime: str(d.dataTime, "—"),
+    pricingLabel: str(d.pricingLabel),
+    fxLabel: null,
+    accounts: arr(d.accounts),
+    breakdown,
+    note: typeof d.note === "string" ? d.note : null,
+    inputFactIds: arr<unknown>(d.inputFactIds).filter((x): x is string => typeof x === "string"),
+  };
+}
+
+function migrateFactDetails(raw: unknown): { details: Record<string, FactDrawerDetail>; broken: boolean } {
+  const details: Record<string, FactDrawerDetail> = {};
+  let broken = typeof raw !== "object" || raw === null;
+  for (const [id, detail] of Object.entries((raw ?? {}) as Record<string, unknown>)) {
+    const migrated = migrateFactDetail(detail);
+    if (migrated) details[id] = migrated;
+    else broken = true;
+  }
+  return { details, broken };
+}
+
+/** A legacy view whose sources cannot be checked: only the reason is shown (nothing unchecked). */
+function unverifiableLegacyView(v: Record<string, unknown>): LynchView {
+  return {
+    ledgerMode: (v.ledgerMode === "demo" ? "demo" : "live") as LedgerMode,
+    instrumentId: typeof v.instrumentId === "number" ? v.instrumentId : 0,
+    symbol: str(v.symbol),
+    displayName: str(v.displayName, str(v.symbol, "未知标的")),
+    knownAt: str(v.knownAt),
+    knownTime: str(v.knownTime, "—"),
+    scoreText: "—",
+    scoreUnit: "/ 10 分",
+    scoreFactId: "",
+    verdictLabel: "旧报告无法核对出处",
+    category: (typeof v.category === "string" ? v.category : "stalwart") as LynchCategory,
+    categoryLabel: str(v.categoryLabel),
+    categoryAuto: v.categoryAuto === true,
+    categoryNote: "",
+    categoryCheckLabel: "",
+    judgmentNote: "",
+    blocks: [],
+    valuationNote: "",
+    sections: [],
+    falsifiers: [],
+    hasThesis: v.hasThesis === true,
+    thesisRevision: null,
+    missing: [],
+    verified: false,
+    blocked: true,
+    blockedReason: LEGACY_REPORT_UNVERIFIABLE,
+    verifyIssues: ["旧版本报告缺少核对出处所需的信息"],
+    factDetails: {},
+    footer: str(v.footer),
+    legacy: "unverifiable",
+  };
+}
+
+/**
+ * Brings a saved Lynch evaluation to the current presentation, for the list and the detail alike: the headline and
+ * every block score read "x / 10 分", the score drawers show the very same value and unit, and every 计算方式 is plain
+ * Chinese. A report saved before these rules whose sources cannot be matched reliably (no score source, a score that
+ * disagrees with its source, damaged source entries) is shown only as "please evaluate again".
+ */
+export function migrateLynchView(raw: unknown): LynchView {
+  const v = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  if (v.blocked === true) {
+    const { score100: _dropped, ...rest } = v;
+    return {
+      ...(rest as unknown as LynchView),
+      scoreText: "—",
+      scoreUnit: "/ 10 分",
+      blocks: [],
+      sections: [],
+      falsifiers: [],
+      factDetails: {},
+      verifyIssues: arr<unknown>(v.verifyIssues).filter((x): x is string => typeof x === "string"),
+      blockedReason: str(v.blockedReason, "这份评估没有通过出处核对，已停止显示"),
+      footer: str(v.footer),
+    };
+  }
+  const legacyScore100 = typeof v.score100 === "string" && /^\d+$/.test(v.score100) ? v.score100 : null;
+  const isLegacy =
+    legacyScore100 !== null ||
+    typeof v.scoreText !== "string" ||
+    v.scoreUnit !== "/ 10 分" ||
+    arr<Record<string, unknown>>(v.blocks).some(
+      (b) => typeof b?.scoreText !== "string" || !/\/ 10 分$/.test(b.scoreText as string),
+    );
+  const { details, broken } = migrateFactDetails(v.factDetails);
+  // Saved in the current format: only the drawer wording is refreshed.
+  if (!isLegacy && !broken) return { ...(v as unknown as LynchView), factDetails: details };
+  const scoreText =
+    tenPointText(v.scoreText) ?? (legacyScore100 !== null ? formatAmount(String(Number(legacyScore100) / 10), 1) : null);
+  const scoreFactId = str(v.scoreFactId);
+  const composite = scoreFactId ? details[scoreFactId] : undefined;
+  // The headline must be backed by its own source, with the same value.
+  if (scoreText === null || !composite || broken || leadingNumber(composite.summary) === null) {
+    return unverifiableLegacyView(v);
+  }
+  if (Math.abs((leadingNumber(composite.summary) as number) - Number(scoreText)) > 0.05) return unverifiableLegacyView(v);
+  details[scoreFactId] = { ...composite, summary: `${scoreText} / 10 分` };
+  const blocks: LynchBlockView[] = [];
+  for (const b of arr<Record<string, unknown>>(v.blocks)) {
+    const text = tenPointText(b?.scoreText);
+    const factId = str(b?.scoreFactId);
+    const detail = factId ? details[factId] : undefined;
+    if (text === null || !detail || leadingNumber(detail.summary) === null) return unverifiableLegacyView(v);
+    if (Math.abs((leadingNumber(detail.summary) as number) - Number(text)) > 0.05) return unverifiableLegacyView(v);
+    details[factId] = { ...detail, summary: `${text} / 10 分` };
+    blocks.push({
+      title: str(b.title),
+      scoreText: `${text} / 10 分`,
+      scoreFactId: factId,
+      items: arr<Record<string, unknown>>(b.items).map((i) => ({
+        label: str(i?.label),
+        markLabel: str(i?.markLabel, str(i?.mark)),
+        mark: str(i?.mark),
+        reason: str(i?.reason),
+        sourceLabel: str(i?.sourceLabel, "账本数据"),
+        factIds: arr<unknown>(i?.factIds).filter((x): x is string => typeof x === "string" && x in details),
+      })),
+    });
+  }
+  const view: LynchView = {
+    ...(v as unknown as LynchView),
+    scoreText,
+    scoreUnit: "/ 10 分",
+    scoreFactId,
+    blocks,
+    factDetails: details,
+    categoryNote: str(v.categoryNote),
+    categoryCheckLabel: str(v.categoryCheckLabel),
+    judgmentNote: str(v.judgmentNote),
+    valuationNote: str(v.valuationNote),
+    sections: arr(v.sections),
+    falsifiers: arr(v.falsifiers),
+    missing: arr(v.missing),
+    verifyIssues: arr<unknown>(v.verifyIssues).filter((x): x is string => typeof x === "string"),
+    verified: v.verified === true,
+    blocked: false,
+    blockedReason: null,
+    footer: isLegacy ? `${str(v.footer)} · ${LEGACY_REPORT_NOTICE}` : str(v.footer),
+    ...(isLegacy ? { legacy: "migrated" as const } : {}),
+  };
+  delete (view as { score100?: unknown }).score100;
+  return view;
+}
+
+/** Saved answers: every source drawer is brought to the current wording (formulas as plain Chinese). */
+export function migrateQaAnswer(raw: QaAnswer): QaAnswer {
+  const { details } = migrateFactDetails(raw.factDetails);
+  return { ...raw, factDetails: details };
+}
+
+/** Every saved report is shown in the current presentation, in the list and in the detail alike. */
+export function migrateSavedReport(r: SavedReport): SavedReport {
+  return r.kind === "lynch" ? { ...r, view: migrateLynchView(r.view) } : { ...r, answer: migrateQaAnswer(r.answer) };
 }
 
 function summarize(r: SavedReport, timeZone: string): ReportSummary {
@@ -239,7 +456,9 @@ function summarize(r: SavedReport, timeZone: string): ReportSummary {
     knownTime: formatLocalTime(r.knownAt, timeZone),
     headline:
       r.kind === "lynch"
-        ? `总分 ${lynchHeadlineScore(r.view)} / 10 分 · ${r.view.verdictLabel}`
+        ? r.view.blocked
+          ? `评分未显示 · ${r.view.verdictLabel}`
+          : `总分 ${lynchHeadlineScore(r.view)} / 10 分 · ${r.view.verdictLabel}`
         : r.answer.answered
           ? "已回答"
           : "未能回答",
@@ -273,7 +492,7 @@ function readReportFile(reportsDir: string, id: string): SavedReport | null {
     return null;
   }
   const r = readStructuredFile<SavedReport | null>(path, null, (v): v is SavedReport | null => v === null || isSavedReport(v));
-  return r && r.id === id ? r : null;
+  return r && r.id === id ? migrateSavedReport(r) : null;
 }
 
 export function getReportOrNull(reportsDir: string, id: string): SavedReport | null {
@@ -396,8 +615,9 @@ export class AdvisorHostService {
     question: string,
     taskId: string | null = null,
     slot: { readonly date: string; readonly catchUp: boolean; readonly reportId: string } | null = null,
+    requestedKnownAt: string | null = null,
   ): Promise<ReportSummary> {
-    const knownAt = this.#nowInstant();
+    const knownAt = this.#knownAt(requestedKnownAt);
     const engine = new QaEngine({
       db: this.#ro(),
       mode: this.#o.mode,
@@ -604,19 +824,17 @@ export class AdvisorHostService {
         let message = catchUp ? "补跑完成，报告已保存到历史列表" : "已完成，报告已保存到历史列表";
         try {
           const slot = { date: slotDate, catchUp, reportId };
+          // Every planned run reads the ledger exactly as it was at its planned time — on time, a few minutes late or
+          // caught up days later — so it never sees data recorded afterwards. (Only 「立即试跑」 uses the current time.)
+          const plannedAt = scheduledKnownAt(planned);
           if (task.kind === "lynch") {
-            // A late run evaluates the ledger as it was at the planned time (never data recorded afterwards).
             this.saveLynchReport(
-              {
-                instrumentId: task.instrumentId ?? -1,
-                category: task.category,
-                knownAt: catchUp ? instantFromDate(new Date(planned)) : null,
-              },
+              { instrumentId: task.instrumentId ?? -1, category: task.category, knownAt: plannedAt },
               task.id,
               slot,
             );
           } else {
-            await this.saveQuestionReport(task.question ?? "", task.id, slot);
+            await this.saveQuestionReport(task.question ?? "", task.id, slot, plannedAt);
           }
           this.#o.afterSlotReportSaved?.(key);
         } catch (error) {

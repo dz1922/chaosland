@@ -3,7 +3,27 @@
 
 const sources = {
   kinds: [],
+  /** `{ expectedMode, modeEpoch }` captured when the add form was opened; the form only ever saves to that ledger. */
+  formGuard: null,
 };
+
+/** Empties and closes the add form (typed names and credentials never survive a ledger switch). */
+function wipeSourceForm() {
+  sources.formGuard = null;
+  const form = el("sources-form");
+  if (form) {
+    form.reset();
+    form.hidden = true;
+  }
+  for (const input of document.querySelectorAll("#sources-fields input")) input.value = "";
+  const name = el("sources-name");
+  if (name) name.value = "";
+  const feedback = el("sources-feedback");
+  if (feedback) feedback.textContent = "";
+  if (sources.kinds.length > 0) renderKindFields();
+}
+
+registerDraftWiper(wipeSourceForm);
 
 function renderKindFields() {
   const kind = sources.kinds.find((k) => k.kind === el("sources-kind").value);
@@ -136,7 +156,19 @@ async function loadSources() {
 function bindSourceEvents() {
   el("sources-add-toggle").addEventListener("click", () => {
     const form = el("sources-form");
-    form.hidden = !form.hidden;
+    if (!form.hidden) {
+      wipeSourceForm();
+      return;
+    }
+    const guard = captureFormGuard();
+    if (!guard) {
+      showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+      return;
+    }
+    // The form belongs to the ledger shown now; it is wiped and closed if the ledger is switched.
+    sources.formGuard = guard;
+    form.dataset.modeEpoch = String(guard.modeEpoch);
+    form.hidden = false;
   });
   el("sources-kind").addEventListener("change", renderKindFields);
   el("sources-form").addEventListener("submit", async (event) => {
@@ -147,7 +179,15 @@ function bindSourceEvents() {
     }
     const hostInput = document.querySelector("#sources-fields input[name=host]");
     const portInput = document.querySelector("#sources-fields input[name=port]");
+    const guard = sources.formGuard;
+    if (!formGuardCurrent(guard)) {
+      // Opened for another ledger (or never opened properly): never sent anywhere.
+      wipeSourceForm();
+      showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+      return;
+    }
     const params = {
+      ...guard,
       kind: el("sources-kind").value,
       name: el("sources-name").value.trim(),
       credentials,
