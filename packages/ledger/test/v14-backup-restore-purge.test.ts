@@ -181,6 +181,8 @@ function snapshotRetainedAccountState(
       fundamental_point: sortRows(db.prepare("SELECT * FROM fundamental_point").all() as Record<string, unknown>[]),
       run: sortRows(db.prepare("SELECT * FROM run").all() as Record<string, unknown>[]),
       setting: sortRows(db.prepare("SELECT * FROM setting").all() as Record<string, unknown>[]),
+      // The user's thesis history is not account data: purging an account must keep every note revision
+      note_revision: sortRows(db.prepare("SELECT * FROM note_revision").all() as Record<string, unknown>[]),
     };
   } finally {
     db.close();
@@ -358,6 +360,23 @@ async function seedTwoAccountLedger(dbPath: string): Promise<{
     });
     repo.setSetting("display_currency", "USD");
 
+    // v3 note_revision history (04 §8-Q): the user's thesis versions must ride along with every backup/restore/rollback
+    repo.insertNoteRevision({
+      notePath: "theses/AAPL.md",
+      content:
+        "---\ninstrument: AAPL\nstatus: holding\nsince: 2026-06-01\nreview_by: null\nfalsifiers: []\n---\n## 为什么买\n第一版\n",
+      source: "user",
+      recordedAt: inst("2026-06-05T00:00:00.000Z"),
+    });
+    repo.insertNoteRevision({
+      notePath: "theses/AAPL.md",
+      content:
+        "---\ninstrument: AAPL\nstatus: holding\nsince: 2026-06-01\nreview_by: null\nfalsifiers: []\n---\n## 为什么买\n第二版\n",
+      source: "proposal_accepted",
+      summary: "确认修改建议",
+      recordedAt: inst("2026-06-06T00:00:00.000Z"),
+    });
+
     // Flush main DB pages so the .db file itself holds every ledger canary before any WAL test
     writer.db.prepare("PRAGMA wal_checkpoint(FULL)").get();
 
@@ -461,7 +480,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     });
     expect(existsSync(backupRes.backupPath)).toBe(true);
     expect(existsSync(backupRes.metaPath)).toBe(true);
-    expect(backupRes.schemaVersion).toBe(2);
+    expect(backupRes.schemaVersion).toBe(3);
     expect(backupRes.pagesCopied).toBeGreaterThan(0);
     expect(backupRes.sha256).toMatch(/^[0-9a-f]{64}$/);
     expect(statSync(backupDir).mode & 0o777).toBe(0o700);
@@ -470,7 +489,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
 
     const parsedMeta = JSON.parse(readFileSync(backupRes.metaPath, "utf8")) as Record<string, unknown>;
     expect(parsedMeta.createdAt).toBe("2026-06-12T00:00:00.000Z");
-    expect(parsedMeta.schemaVersion).toBe(2);
+    expect(parsedMeta.schemaVersion).toBe(3);
     expect(parsedMeta.sha256).toBe(backupRes.sha256);
     expect(parsedMeta.reason).toBe("v14-drill");
 
@@ -484,7 +503,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     const restoreRes = await restoreLedger(backupRes.backupPath, dbPath, {
       now: () => inst("2026-06-12T00:05:00.000Z"),
     });
-    expect(restoreRes.schemaVersion).toBe(2);
+    expect(restoreRes.schemaVersion).toBe(3);
     expect(restoreRes.preservedBackupPath).toBeNull();
     expect(existsSync(`${dbPath}-wal`)).toBe(false);
     expect(existsSync(`${dbPath}-shm`)).toBe(false);
@@ -492,6 +511,19 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
 
     const afterSnapshot = snapshotDatabase(dbPath);
     expect(afterSnapshot).toEqual(beforeSnapshot);
+    // note_revision (v3) is part of the parity check and is non-empty, with its append-only triggers restored
+    expect(afterSnapshot.tables.note_revision?.length).toBe(2);
+    expect(afterSnapshot.schemaObjects.map((o) => o.name)).toEqual(
+      expect.arrayContaining([
+        "note_revision",
+        "note_revision_no_update",
+        "note_revision_no_delete",
+        "note_revision_no_replace_pk",
+        "note_revision_no_replace_unique",
+        "note_revision_monotonic_revision",
+        "idx_note_revision_path_rev",
+      ]),
+    );
 
     const readerAfter = openLedgerReader(dbPath);
     try {
@@ -633,6 +665,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     // Table-by-table 100% parity for retained account across every table
     const retainedAfter = snapshotRetainedAccountState(dbPath, seeded.keepAccountId, seeded.targetAccountId);
     expect(retainedAfter).toEqual(retainedBefore);
+    expect(retainedAfter.note_revision?.length).toBe(2);
 
     // Verify fresh backup integrity and SQL state
     const freshBackupDb = openLedgerReader(purgeRes.freshBackupPath);
@@ -1006,11 +1039,13 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     const brokenAfterCommit: readonly Migration[] = [
       ...LEDGER_MIGRATIONS,
       {
-        version: 3,
-        name: "0003_broken_after_commit",
+        version: 4,
+        name: "0004_broken_after_commit",
         sql: `
-          CREATE TABLE rogue_v3_table (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
-          INSERT INTO rogue_v3_table (id, payload) VALUES (1, 'leaked-before-failure');
+          CREATE TABLE rogue_v4_table (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+          INSERT INTO rogue_v4_table (id, payload) VALUES (1, 'leaked-before-failure');
+          INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content)
+            VALUES ('theses/AAPL.md', 3, '2026-06-20T00:00:00.000Z', 'user', '${"f".repeat(64)}', 'leaked-before-failure');
           COMMIT;
           INSERT INTO setting (key, value) VALUES ('broken_flag', 'should_be_rolled_back');
           THIS_IS_INTENTIONALLY_INVALID_SQL_TO_TRIGGER_ROLLBACK;
@@ -1032,23 +1067,24 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     expect(caughtWriterErr).toBeInstanceOf(LedgerMigrationRollbackError);
     const writerRollbackErr = caughtWriterErr as LedgerMigrationRollbackError;
     expect(writerRollbackErr.rolledBack).toBe(true);
-    expect(writerRollbackErr.fromVersion).toBe(2);
-    expect(writerRollbackErr.targetVersion).toBe(3);
+    expect(writerRollbackErr.fromVersion).toBe(3);
+    expect(writerRollbackErr.targetVersion).toBe(4);
     expect(writerRollbackErr.cause).toBeTruthy();
     expect(snapshotDatabase(dbPath)).toEqual(beforeSnapshot);
+    expect(beforeSnapshot.tables.note_revision?.length).toBe(2);
 
     // 6b. When pre-migration backup is corrupted before rollback runs, preserve original migration error & report rolledBack: false
     const corruptBackupDir = join(dir, "corrupt-rollback-backups");
     const twoStepBroken: readonly Migration[] = [
       ...LEDGER_MIGRATIONS,
       {
-        version: 3,
-        name: "0003_step_one",
-        sql: `CREATE TABLE temp_v3_ok (id INTEGER PRIMARY KEY);`,
+        version: 4,
+        name: "0004_step_one",
+        sql: `CREATE TABLE temp_v4_ok (id INTEGER PRIMARY KEY);`,
       },
       {
-        version: 4,
-        name: "0004_step_two_fails",
+        version: 5,
+        name: "0005_step_two_fails",
         sql: `INVALID_SQL_STEP_FOUR_ORIGINAL_CAUSE;`,
       },
     ];
@@ -1060,7 +1096,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
         migrations: twoStepBroken,
         now: () => {
           nowCallCount += 1;
-          // 1st call: pre-migration backup timestamp; 2nd call: right after v3 succeeds, corrupt backup on disk before v4 fails
+          // 1st call: pre-migration backup timestamp; 2nd call: right after v4 succeeds, corrupt backup on disk before v5 fails
           if (nowCallCount === 2 && existsSync(corruptBackupDir)) {
             for (const f of readdirSync(corruptBackupDir)) {
               if (f.endsWith(".db")) {
@@ -1771,6 +1807,58 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     expect(existsSync(targetDb)).toBe(false);
   });
 
+  // P6-a review blocker #2: a backup whose columns are intact but whose append-only guards were removed (or whose
+  // constraints/objects were tampered with) must never be restored, otherwise history could be rewritten afterwards.
+  it("rejects restoring a backup with a dropped append-only trigger, a loosened constraint, or an unexpected schema object", async () => {
+    const dir = createTempDir();
+    const sourceDb = join(dir, "guards-source.db");
+    await seedTwoAccountLedger(sourceDb);
+
+    const tamper = async (label: string, sql: string) => {
+      const backupPath = join(dir, `${label}-backup.db`);
+      const snap = await backupLedger(sourceDb, {
+        backupPath,
+        reason: `tamper-${label}`,
+        now: () => inst("2026-06-18T04:00:00.000Z"),
+      });
+      rmSync(snap.metaPath, { force: true });
+      const mut = new DatabaseSync(backupPath);
+      try {
+        mut.exec(sql);
+      } finally {
+        mut.close();
+      }
+      const target = join(dir, `${label}-target.db`);
+      await expect(restoreLedger(backupPath, target), label).rejects.toMatchObject({
+        name: "LedgerMaintenanceError",
+        code: "INVALID_TABLE_SCHEMA",
+      });
+      expect(existsSync(target), label).toBe(false);
+    };
+
+    // An untouched backup still restores (the check compares against the trusted schema, not a hard-coded list).
+    const okBackup = join(dir, "ok-backup.db");
+    const okSnap = await backupLedger(sourceDb, {
+      backupPath: okBackup,
+      reason: "tamper-baseline",
+      now: () => inst("2026-06-18T04:00:00.000Z"),
+    });
+    rmSync(okSnap.metaPath, { force: true });
+    await expect(restoreLedger(okBackup, join(dir, "ok-target.db"))).resolves.toBeDefined();
+
+    await tamper("drop-note-no-update", "DROP TRIGGER note_revision_no_update;");
+    await tamper("drop-note-no-delete", "DROP TRIGGER note_revision_no_delete;");
+    await tamper("drop-v1-guard", "DROP TRIGGER capture_no_update;");
+    await tamper(
+      "neutered-trigger",
+      "DROP TRIGGER note_revision_no_delete; CREATE TRIGGER note_revision_no_delete BEFORE DELETE ON note_revision WHEN 0 BEGIN SELECT 1; END;",
+    );
+    await tamper("drop-index", "DROP INDEX idx_note_revision_path_rev;");
+    await tamper("extra-trigger", "CREATE TRIGGER sneaky AFTER INSERT ON setting BEGIN SELECT 1; END;");
+    await tamper("extra-view", "CREATE VIEW v_sneaky AS SELECT 1;");
+    await tamper("extra-table", "CREATE TABLE sneaky (x TEXT);");
+  });
+
   // Review Round 3 Regression #4 (Important 2):
   // Overwriting a backup whose prior `.meta.json` is a symlink restores that exact symlink if DB rename fails with EPERM.
   it("restores a symlink-form prior .meta.json when backupLedger overwrite fails on DB rename", async () => {
@@ -2085,7 +2173,7 @@ describe("[V14] online backup, restore, migration rollback & §8-G account purge
     symlinkSync("sub\\real.db", aliasWithBackslashTarget);
 
     const restored = await restoreLedger(walNamedBackup, aliasWithBackslashTarget);
-    expect(restored.schemaVersion).toBe(2);
+    expect(restored.schemaVersion).toBe(3);
     expect(existsSync(walNamedBackup)).toBe(true);
     expect(existsSync(aliasWithBackslashTarget)).toBe(true);
     const reader = openLedgerReader(aliasWithBackslashTarget);

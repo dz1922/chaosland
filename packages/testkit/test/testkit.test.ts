@@ -86,6 +86,23 @@ const V12_REQUIRED_TESTS = [
   "[V12] strict read-only connector audit & outbound network domain whitelist > blocks unconfigured domains, unconfigured loopback/localhost ports, and non-GET methods while keeping sanitized outbound audit logs",
 ] as const;
 
+const V13_REQUIRED_TESTS = [
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > exposes only read-only tools; note_propose writes nothing, rejection changes nothing, confirmation appends exactly one revision, and stale baseRevision is refused",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > survives repeated real SIGKILLs mid-save: integrity_check ok, zero lost revisions, startup check recovers, and later saves succeed",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > records outside edits on startup as external_edit, restores any revision by number or knownAt, and diffs any two revisions line by line",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > searches Chinese and English with FTS5 trigram, falls back to a line scan for 1–2 character queries, and rebuilds the index after deletion",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > reminds about due review_by dates for holding theses only, in plain language, and keeps exited/archived theses out",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > rejects path traversal, absolute/hidden paths and symlink escapes at every entry point",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > archives as one recoverable move: real SIGKILLs at every archive step converge to exactly one archived file and complete history",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > expires suggestions after their lifetime and never silently overwrites an outside edit made before or during confirmation",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > note_propose only sees what was saved up to the turn's knownAt, and such a suggestion is refused once newer content exists",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > notes_search never writes: read-only folders, a missing, stale, damaged or redirected index and a writer holding the index lock all fall back to a line scan",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > matches note files by their exact name on case-insensitive disks: a case-only outside rename is put back and recorded the same way for reading, the startup check and search",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > records an emptied (0-byte) file as an empty version, never as a deletion, and only a missing file as a removal",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > keeps two saves within the same millisecond at the real time and makes the second one visible immediately",
+  "[V13] AI cannot directly change theses: note_propose boundary, crash-safe history & search > parses inline lists with '#' inside quotes, explains format problems in plain language, and refuses to write an unreadable header",
+] as const;
+
 const V14_REQUIRED_TESTS = [
   "[V14] online backup, restore, migration rollback & §8-G account purge > backs up online, deletes DB and WAL/SHM, restores atomically, and preserves every table, trigger, index, and query result",
   "[V14] online backup, restore, migration rollback & §8-G account purge > automatically rolls back database file from pre-migration backup on migration failure with 100% table parity",
@@ -223,6 +240,11 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: V12_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
     },
     {
+      relativeModuleId: "packages/cognition/test/v13-cognition-notes.test.ts",
+      ok: true,
+      tests: V13_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
       relativeModuleId: "packages/ledger/test/v14-backup-restore-purge.test.ts",
       ok: true,
       tests: V14_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
@@ -265,7 +287,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 20 checks including V1-V8, V10-V12, V14, V15, and P3-UI with zero stubs", () => {
+  it("reports PASS for all 21 checks including V1-V8, V10-V15, and P3-UI with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -287,6 +309,7 @@ describe("check reporter evaluation and formatting", () => {
       ["V10", "PASS", "CI"],
       ["V11", "PASS", "CI"],
       ["V12", "PASS", "CI"],
+      ["V13", "PASS", "CI"],
       ["V14", "PASS", "CI"],
       ["V15", "PASS", "CI"],
       ["P3-UI", "PASS", "CI"],
@@ -306,10 +329,11 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V10");
     expect(table).toContain("V11");
     expect(table).toContain("V12");
+    expect(table).toContain("V13");
     expect(table).toContain("V14");
     expect(table).toContain("V15");
     expect(table).toContain("P3-UI");
-    expect(table).toContain("汇总：PASS 20 | FAIL 0 | STUB 0");
+    expect(table).toContain("汇总：PASS 21 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -447,6 +471,39 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(v8MissingRequiredTest.hasFailure).toBe(true);
     expect(v8MissingRequiredTest.rows.find((row) => row.id === "V8")?.status).toBe("FAIL");
+
+    // V13: the SIGKILL drill (or any other required V13 test) can never be silently skipped or dropped
+    const v13MissingCrashDrill = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/cognition/test/v13-cognition-notes.test.ts"
+          ? {
+              ...mod,
+              tests: V13_REQUIRED_TESTS.filter((name) => !name.includes("SIGKILL")).map((fullName) => ({
+                fullName,
+                state: "passed" as const,
+              })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v13MissingCrashDrill.hasFailure).toBe(true);
+    expect(v13MissingCrashDrill.rows.find((row) => row.id === "V13")?.status).toBe("FAIL");
+    const v13SkippedCrashDrill = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/cognition/test/v13-cognition-notes.test.ts"
+          ? {
+              ...mod,
+              tests: V13_REQUIRED_TESTS.map((fullName) => ({
+                fullName,
+                state: fullName.includes("SIGKILL") ? ("skipped" as const) : ("passed" as const),
+              })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v13SkippedCrashDrill.rows.find((row) => row.id === "V13")?.status).toBe("FAIL");
 
     const v14MissingRequiredPurgeTest = evaluateChecks(
       createAllPassingModules().map((mod) =>

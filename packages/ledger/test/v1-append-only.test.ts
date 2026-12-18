@@ -39,6 +39,7 @@ type SeedIds = {
   readonly priceFetchId: number;
   readonly corpActionId: number;
   readonly purgeLogId: number;
+  readonly noteRevId: number;
 };
 
 async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string; ids: SeedIds }> {
@@ -365,6 +366,31 @@ async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string;
       .lastInsertRowid,
   );
 
+  // v3 note_revision: two revisions of one thesis (04 §8-Q)
+  const insertNoteRevision = db.prepare(
+    "INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+  );
+  const noteRevId = Number(
+    insertNoteRevision.run(
+      "theses/NVDA.md",
+      1,
+      "2026-12-01T02:00:00.000Z",
+      "user",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "第一版",
+      null,
+    ).lastInsertRowid,
+  );
+  insertNoteRevision.run(
+    "theses/NVDA.md",
+    2,
+    "2026-12-02T02:00:00.000Z",
+    "proposal_accepted",
+    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "第二版",
+    "确认修改建议",
+  );
+
   return {
     db,
     dbPath,
@@ -386,6 +412,7 @@ async function createSeededLedger(): Promise<{ db: DatabaseSync; dbPath: string;
       priceFetchId,
       corpActionId,
       purgeLogId,
+      noteRevId,
     },
   };
 }
@@ -551,6 +578,18 @@ describe("[V1] append-only ledger invariants", () => {
           replacePkErr: /instrument_name_history: primary key already exists/,
           upsertPkSql: `INSERT INTO instrument_name_history (instrument_id, recorded_at, name) VALUES (${ids.eqId}, '0000-01-01T00:00:00.000Z', 'hacked') ON CONFLICT(instrument_id, recorded_at) DO UPDATE SET name = 'hacked'`,
           upsertPkErr: /instrument_name_history: primary key already exists/,
+        },
+        // v3 note_revision (04 §8-Q)
+        {
+          table: "note_revision",
+          updateSql: `UPDATE note_revision SET content = 'tampered' WHERE id = ${ids.noteRevId}`,
+          updateErr: /note_revision: append-only, update forbidden/,
+          deleteSql: `DELETE FROM note_revision WHERE id = ${ids.noteRevId}`,
+          deleteErr: /note_revision: append-only, delete forbidden/,
+          replacePkSql: `INSERT OR REPLACE INTO note_revision (id, note_path, revision, recorded_at, source, content_sha256, content) VALUES (${ids.noteRevId}, 'theses/MSFT.md', 1, '2026-12-03T00:00:00.000Z', 'user', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'replaced')`,
+          replacePkErr: /note_revision: primary key already exists/,
+          upsertPkSql: `INSERT INTO note_revision (id, note_path, revision, recorded_at, source, content_sha256, content) VALUES (${ids.noteRevId}, 'theses/MSFT.md', 1, '2026-12-03T00:00:00.000Z', 'user', 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'replaced') ON CONFLICT(id) DO UPDATE SET content = 'upserted'`,
+          upsertPkErr: /note_revision: primary key already exists/,
         },
         // 3 restricted-mutable tables
         {
@@ -745,6 +784,107 @@ describe("[V1] append-only ledger invariants", () => {
             ON CONFLICT(instrument_id, effective_date, kind, connector_id, recorded_at) DO UPDATE SET ratio_num = '10'`,
           ),
         ).toThrow(/corporate_action: duplicate \(instrument_id, effective_date, kind, connector_id, recorded_at\)/);
+
+        // 10. note_revision(note_path, revision): an old revision can never be silently replaced (04 §8-Q)
+        expect(() =>
+          conn.exec(
+            `INSERT OR REPLACE INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content) VALUES ('theses/NVDA.md', 1, '2026-12-05T00:00:00.000Z', 'user', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'rewritten history')`,
+          ),
+        ).toThrow(/note_revision: duplicate \(note_path, revision\)/);
+        expect(() =>
+          conn.exec(
+            `INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content) VALUES ('theses/NVDA.md', 2, '2026-12-05T00:00:00.000Z', 'user', 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd', 'rewritten history') ON CONFLICT(note_path, revision) DO UPDATE SET content = 'upserted'`,
+          ),
+        ).toThrow(/note_revision: duplicate \(note_path, revision\)/);
+        expect(
+          conn.prepare("SELECT revision, content FROM note_revision WHERE note_path = 'theses/NVDA.md' ORDER BY revision").all(),
+        ).toEqual([
+          { revision: 1, content: "第一版" },
+          { revision: 2, content: "第二版" },
+        ]);
+      } finally {
+        conn.close();
+      }
+    }
+  });
+
+  it("enforces note_revision monotonic revision numbers (no gaps, no reuse), non-decreasing recorded_at, and strict path/source/hash CHECKs", async () => {
+    const { db, dbPath } = await createSeededLedger();
+    db.close();
+    for (const recursiveTriggers of ["ON", "OFF"] as const) {
+      const conn = new DatabaseSync(dbPath, { enableForeignKeyConstraints: true });
+      conn.exec(`PRAGMA recursive_triggers = ${recursiveTriggers};`);
+      try {
+        const ins = conn.prepare(
+          "INSERT INTO note_revision (note_path, revision, recorded_at, source, content_sha256, content, summary) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        );
+        const sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        const maxRev = (path: string) =>
+          Number(
+            (
+              conn.prepare("SELECT COALESCE(MAX(revision), 0) AS m FROM note_revision WHERE note_path = ?").get(path) as {
+                m: number;
+              }
+            ).m,
+          );
+        const next = maxRev("theses/NVDA.md") + 1;
+        // Skipping a number (next + 1 is a gap), reusing an old number, and starting a new path at 2 are all rejected
+        expect(() => ins.run("theses/NVDA.md", next + 1, "2026-12-09T00:00:00.000Z", "user", sha, "跳号", null)).toThrow(
+          /note_revision: revision must be exactly previous max \+ 1 for this note_path/,
+        );
+        expect(() => ins.run("theses/AAPL.md", 2, "2026-12-09T00:00:00.000Z", "user", sha, "跳号", null)).toThrow(
+          /note_revision: revision must be exactly previous max \+ 1 for this note_path/,
+        );
+        expect(() => ins.run("theses/NVDA.md", 1, "2026-12-09T00:00:00.000Z", "user", sha, "重用", null)).toThrow(
+          /note_revision: duplicate \(note_path, revision\)/,
+        );
+        expect(() => ins.run("theses/NVDA.md", 0, "2026-12-09T00:00:00.000Z", "user", sha, "零", null)).toThrow();
+        expect(() => ins.run("theses/ZERO.md", 0, "2026-12-09T00:00:00.000Z", "user", sha, "零", null)).toThrow();
+        expect(() => ins.run("theses/NVDA.md", 3.5, "2026-12-09T00:00:00.000Z", "user", sha, "小数", null)).toThrow();
+        // recorded_at may not go backwards for the same path
+        expect(() => ins.run("theses/NVDA.md", next, "2026-12-01T00:00:00.000Z", "user", sha, "倒退", null)).toThrow(
+          /note_revision: recorded_at must not go backwards for this note_path/,
+        );
+        // Path canonicalisation CHECK (relative to notes/): leading '/', '..', '.', NUL, backslash, control chars, non-.md
+        for (const badPath of [
+          "/theses/NVDA.md",
+          "theses/../NVDA.md",
+          "../NVDA.md",
+          "theses/./NVDA.md",
+          "theses//NVDA.md",
+          "theses/NVDA.md/",
+          "theses\\NVDA.md",
+          "theses/NV\u0000DA.md",
+          "theses/NV\nDA.md",
+          ".index/x.md",
+          "theses/NVDA.txt",
+          ".md",
+        ]) {
+          expect(() => ins.run(badPath, 1, "2026-12-09T00:00:00.000Z", "user", sha, "x", null), badPath).toThrow(/CHECK/);
+        }
+        // source enum, sha256 format, Instant format
+        expect(() => ins.run("theses/MSFT.md", 1, "2026-12-09T00:00:00.000Z", "ai", sha, "x", null)).toThrow(/CHECK/);
+        expect(() => ins.run("theses/MSFT.md", 1, "2026-12-09T00:00:00.000Z", "user", "ABC", "x", null)).toThrow(/CHECK/);
+        expect(() => ins.run("theses/MSFT.md", 1, "2026-12-09T00:00:00.000Z", "user", sha.toUpperCase(), "x", null)).toThrow(
+          /CHECK/,
+        );
+        expect(() => ins.run("theses/MSFT.md", 1, "2026-12-09 00:00:00", "user", sha, "x", null)).toThrow(/CHECK/);
+        // Valid next revisions succeed for every allowed source
+        let rev = next;
+        for (const source of ["user", "proposal_accepted", "external_edit", "migration"]) {
+          ins.run("theses/NVDA.md", rev, "2026-12-09T00:00:00.000Z", source, sha, `v${rev}`, null);
+          rev += 1;
+        }
+        expect(maxRev("theses/NVDA.md")).toBe(next + 3);
+        ins.run(
+          "archive/theses/AAPL.md",
+          maxRev("archive/theses/AAPL.md") + 1,
+          "2026-12-09T00:00:00.000Z",
+          "user",
+          sha,
+          "归档",
+          null,
+        );
       } finally {
         conn.close();
       }
