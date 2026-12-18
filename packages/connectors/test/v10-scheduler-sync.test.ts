@@ -3580,4 +3580,125 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       ledger.close();
     }
   });
+
+  it("handles both silent RAISE(IGNORE) on setting write and SecretRedactor colliding with 'Overflow' marker without sealing succeeded", async () => {
+    for (const variant of ["raise-ignore", "redacted-overflow"] as const) {
+      const dir = createTempDir();
+      dirsToCleanup.push(dir);
+      const ledger = await openLedgerWriter(join(dir, `v10-round9-${variant}.db`));
+      try {
+        const redactor = new SecretRedactor();
+        if (variant === "redacted-overflow") {
+          redactor.register("Overflow");
+        }
+        const clock = createFakeClock("2026-03-27T02:00:00.000Z");
+
+        const settingAction =
+          variant === "raise-ignore" ? "SELECT RAISE(IGNORE);" : "SELECT RAISE(ABORT, 'simulated setting write failure');";
+        ledger.db.exec(`
+          CREATE TRIGGER block_48_fail_r9
+          BEFORE INSERT ON account
+          WHEN NEW.external_key LIKE 'fail-%'
+          BEGIN
+            SELECT RAISE(ABORT, 'simulated 48-source account insert failure');
+          END;
+          CREATE TRIGGER block_setting_48_r9
+          BEFORE INSERT ON setting
+          WHEN NEW.key LIKE 'sync.retry.unpersisted.run.%'
+          BEGIN
+            ${settingAction}
+          END;
+        `);
+
+        let round = 0;
+        const sources = Array.from({ length: 48 }, (_, idx) => {
+          const connectorId = 400 + idx;
+          const okKey = `ok-${idx}`;
+          const failKey = `fail-${idx}`;
+          const connector: ReadOnlyConnector = {
+            id: connectorId,
+            kind: "snaptrade",
+            name: `Source-${idx}`,
+            readOnly: true,
+            transportMode: "replay",
+            allowedOrigins: ["https://api.snaptrade.com"],
+            capabilities: ["holdings"],
+            probe: async () => ({
+              ok: true,
+              connectorId,
+              kind: "snaptrade",
+              capabilities: ["holdings"],
+              permissionAudit: {
+                status: "verified_readonly",
+                safe: true,
+                grantedPermissions: ["read_only"],
+                dangerousPermissions: [],
+                warnings: [],
+              },
+              checkedAt: clock.now(),
+            }),
+            fetchHoldings: async () => {
+              const okAcc = {
+                externalKey: okKey,
+                label: `OK ${idx}`,
+                asOf: clock.now(),
+                sourceAsOf: clock.now(),
+                status: "ok" as const,
+                lines: [],
+              };
+              const targetKey = round === 2 && idx === 47 ? "unrelated-X" : failKey;
+              return {
+                accounts: [
+                  okAcc,
+                  {
+                    externalKey: targetKey,
+                    label: targetKey,
+                    asOf: clock.now(),
+                    sourceAsOf: clock.now(),
+                    status: "ok" as const,
+                    lines: [],
+                  },
+                ],
+              };
+            },
+          };
+          return { connector };
+        });
+
+        const engine = new SyncEngine({
+          db: ledger.db,
+          repo: ledger.repo,
+          sources,
+          redactor,
+          clock,
+        });
+
+        round = 1;
+        const att1 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+        expect(att1.state).toBe("partial");
+        const att1Row = ledger.db.prepare("SELECT error_json FROM run WHERE id = ?").get(att1.runId) as {
+          readonly error_json: string;
+        };
+        if (variant === "raise-ignore") {
+          expect(att1Row.error_json).toContain("retryOverflow=y;");
+        } else {
+          expect(att1Row.error_json).not.toContain("Overflow");
+          expect(att1Row.error_json).toContain("[redacted]");
+        }
+
+        ledger.db.exec("DROP TRIGGER block_48_fail_r9; DROP TRIGGER block_setting_48_r9;");
+
+        round = 2;
+        const att2 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+        expect(att2.state).toBe("partial");
+        expect(att2.skipped).toBe(false);
+        const att2Row = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(att2.runId) as {
+          readonly state: string;
+        };
+        expect(att2Row.state).toBe("failed");
+      } finally {
+        ledger.close();
+      }
+    }
+  });
 });

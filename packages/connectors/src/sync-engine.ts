@@ -1874,13 +1874,19 @@ export class SyncEngine {
       targetHashes: Map<number, Set<string>>,
       targetCounts: Map<number, number>,
       targetOverflow: Set<number>,
-    ): { readonly found: boolean; readonly redacted: boolean; readonly slotOverflow: boolean } => {
-      if (!rawJson) return { found: false, redacted: false, slotOverflow: false };
+    ): {
+      readonly found: boolean;
+      readonly redacted: boolean;
+      readonly retryCauseRedacted: boolean;
+      readonly slotOverflow: boolean;
+    } => {
+      if (!rawJson) return { found: false, redacted: false, retryCauseRedacted: false, slotOverflow: false };
       try {
         type ErrorNode = { readonly message?: unknown; readonly cause?: ErrorNode };
         let node: ErrorNode | undefined = JSON.parse(rawJson) as ErrorNode;
         let found = false;
         let redacted = false;
+        let retryCauseRedacted = false;
         let nodeSlotOverflow = false;
         let depth = 0;
         while (node && depth < 8) {
@@ -1889,13 +1895,16 @@ export class SyncEngine {
             found = found || r.foundMarker;
             redacted = redacted || r.redactedMarker;
             nodeSlotOverflow = nodeSlotOverflow || r.slotOverflow;
+            if (depth >= 1 && node.message.includes("[redacted]")) {
+              retryCauseRedacted = true;
+            }
           }
           node = node.cause;
           depth += 1;
         }
-        return { found, redacted, slotOverflow: nodeSlotOverflow };
+        return { found, redacted, retryCauseRedacted, slotOverflow: nodeSlotOverflow };
       } catch {
-        return { found: false, redacted: false, slotOverflow: false };
+        return { found: false, redacted: false, retryCauseRedacted: false, slotOverflow: false };
       }
     };
 
@@ -1915,10 +1924,11 @@ export class SyncEngine {
         unpersistedFailedAccountCounts,
         unpersistedOverflowSources,
       );
-      if (loadedSetting.slotOverflow || latestParsed.slotOverflow) {
+      const unrecoverableRedaction = !loadedSetting.loadedAny && (latestParsed.redacted || latestParsed.retryCauseRedacted);
+      if (loadedSetting.slotOverflow || latestParsed.slotOverflow || unrecoverableRedaction) {
         slotOverflow = true;
       }
-      if (latestParsed.redacted || (!latestParsed.found && !loadedSetting.loadedAny)) {
+      if (latestParsed.redacted || latestParsed.retryCauseRedacted || (!latestParsed.found && !loadedSetting.loadedAny)) {
         forceRerunAllSources = true;
       }
     } else if (latest) {
@@ -1953,11 +1963,13 @@ export class SyncEngine {
                   unpersistedFailedAccountCounts,
                   unpersistedOverflowSources,
                 )
-              : { found: false, redacted: false, slotOverflow: false };
-          if (loadedPrevSetting.slotOverflow || parsedPrevError.slotOverflow) {
+              : { found: false, redacted: false, retryCauseRedacted: false, slotOverflow: false };
+          const prevUnrecoverableRedaction =
+            !loadedPrevSetting.loadedAny && (parsedPrevError.redacted || parsedPrevError.retryCauseRedacted);
+          if (loadedPrevSetting.slotOverflow || parsedPrevError.slotOverflow || prevUnrecoverableRedaction) {
             slotOverflow = true;
           }
-          if (loadedPrevSetting.loadedAny || parsedPrevError.found) {
+          if (loadedPrevSetting.loadedAny || parsedPrevError.found || parsedPrevError.retryCauseRedacted) {
             break;
           }
         }
@@ -1965,8 +1977,8 @@ export class SyncEngine {
     }
 
     // Overflow is a monotone fail-closed property of the slot: once any earlier failed/abandoned attempt
-    // lost unpersisted account fingerprints (overflowSourceIds or slotOverflow), ALWAYS propagate it across
-    // subsequent abandoned/failed runs so a later attempt with a writable `setting` can never drop prior overflow.
+    // lost unpersisted account fingerprints (overflowSourceIds, slotOverflow, or redacted retryCause without setting),
+    // ALWAYS propagate it across subsequent abandoned/failed runs so a later attempt can never drop prior overflow.
     for (const row of rows.slice(1)) {
       const dummyFailed = new Set<number>();
       const dummyHashes = new Map<number, Set<string>>();
@@ -1976,12 +1988,12 @@ export class SyncEngine {
       const e =
         row.state === "failed"
           ? extractFromErrorJson(row.error_json, dummyFailed, dummyHashes, dummyCounts, rowOverflow)
-          : { found: false, redacted: false, slotOverflow: false };
+          : { found: false, redacted: false, retryCauseRedacted: false, slotOverflow: false };
       for (const srcId of rowOverflow) {
         failedSourceIds.add(srcId);
         unpersistedOverflowSources.add(srcId);
       }
-      if (s.slotOverflow || e.slotOverflow) {
+      if (s.slotOverflow || e.slotOverflow || (!s.loadedAny && (e.redacted || e.retryCauseRedacted))) {
         slotOverflow = true;
       }
     }
@@ -2787,8 +2799,13 @@ export class SyncEngine {
           slotOverflow: priorRetryMeta.slotOverflow,
         });
         if (serializedRetryMeta !== null) {
+          const settingKey = retryUnpersistedSettingKey(ctx.runId);
           try {
-            this.#repo.setSetting(retryUnpersistedSettingKey(ctx.runId), serializedRetryMeta);
+            this.#repo.setSetting(settingKey, serializedRetryMeta);
+            // Read-back verification catches silent write suppression (e.g. SQLite RAISE(IGNORE) triggers).
+            if (this.#repo.getSetting(settingKey) !== serializedRetryMeta) {
+              settingPersisted = false;
+            }
           } catch {
             settingPersisted = false;
           }
