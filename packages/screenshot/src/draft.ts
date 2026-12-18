@@ -511,10 +511,16 @@ function freezeMap<K, V>(source: Map<K, V>): ReadonlyMap<K, V> {
   const blocked = () => {
     throw new TypeError("Cannot mutate a frozen snapshot Map");
   };
-  return Object.freeze(
+  const proxy: ReadonlyMap<K, V> = Object.freeze(
     new Proxy(inner, {
-      get(target, prop) {
+      get(target, prop, receiver) {
         if (prop === "set" || prop === "delete" || prop === "clear") return blocked;
+        if (prop === "valueOf") return () => receiver;
+        if (prop === "forEach") {
+          return (cb: (v: V, k: K, m: ReadonlyMap<K, V>) => void, thisArg?: unknown) => {
+            for (const [k, v] of target.entries()) cb.call(thisArg, v, k, receiver);
+          };
+        }
         const val = Reflect.get(target, prop, target);
         return typeof val === "function" ? val.bind(target) : val;
       },
@@ -529,6 +535,7 @@ function freezeMap<K, V>(source: Map<K, V>): ReadonlyMap<K, V> {
       },
     }),
   );
+  return proxy;
 }
 
 /** Recursively freezes a freshly cloned value (never a caller's object), wrapping Maps as immutable proxies. */

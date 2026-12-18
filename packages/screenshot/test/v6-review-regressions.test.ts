@@ -304,6 +304,35 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
     expect(fixed.ok).toBe(true);
     expect(ids(mergedConflict.view().findings, 1)).not.toContain("error:currency_conflict");
 
+    // Cross-page merge also never swallows a zero-quantity/non-zero-value error on a merged page.
+    const mergedZero = draftOf(
+      page([
+        {
+          name: "微尘跨页",
+          market: "CRYPTO",
+          currency: "USDT",
+          fields: { qty: "0.000", price: "1000.00", marketValue: "0.00" },
+        },
+      ]),
+      page([
+        {
+          name: "微尘跨页",
+          market: "CRYPTO",
+          currency: "USDT",
+          fields: { qty: "0.000", price: "1000.00", marketValue: "0.10" },
+        },
+      ]),
+    );
+    expect(rowFindings(mergedZero.view().findings, 1).find((f) => f.checkId === "qty_zero_with_value")).toMatchObject({
+      severity: "error",
+      waivable: false,
+    });
+    expect(() =>
+      mergedZero.ws.confirmRow(mergedZero.draftId, 1, {
+        acceptChecks: ["qty_zero_with_value", "cross_page_duplicate_merged", "currency_differs_from_page"],
+      }),
+    ).toThrow(DraftActionError);
+
     // User edits survive a rebuild; user-deleted rows stay deleted.
     const e = draftOf(
       page([
@@ -447,6 +476,12 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
     expect(() => {
       Map.prototype.set.call(v.rowStatus, 1, "confirmed");
     }).toThrow(TypeError);
+    expect(() => {
+      (v.rowStatus.valueOf() as Map<number, string>).set(1, "confirmed");
+    }).toThrow(TypeError);
+    v.rowStatus.forEach((_val, _k, m) => {
+      expect(() => (m as Map<number, string>).set(1, "confirmed")).toThrow(TypeError);
+    });
     expect(v.rowStatus.get(1)).toBe("pending");
 
     const list = d.ws.listDrafts();

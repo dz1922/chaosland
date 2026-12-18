@@ -403,11 +403,28 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       }
     }
 
-    // Rule 2b: zero quantity with a non-zero market value is always a non-waivable contradiction.
+    // Rule 2b: zero quantity with a non-zero market value is always a non-waivable contradiction
+    // (checked on the merged row AND on every merged source page unless the user explicitly edited qty/marketValue).
     if (qty !== null && isZeroDecimal(qty) && mv !== null && !isZeroDecimal(mv)) {
       findings.push(
         finding("qty_zero_with_value", "error", scope("qty"), `${label}：数量是 0，市值却是 ${mv}，两者矛盾，待确认`),
       );
+    } else if (row.sources.length > 1 && row.fields.qty?.source !== "user" && row.fields.marketValue?.source !== "user") {
+      for (const src of row.sources.slice(1)) {
+        const otherPos = pagesByNo.get(src.pageNo)?.positions[src.rowIndex];
+        const oq = otherPos?.fields.qty?.parsed ?? null;
+        const omv = otherPos?.fields.marketValue?.parsed ?? null;
+        if (oq !== null && isZeroDecimal(oq) && omv !== null && !isZeroDecimal(omv)) {
+          findings.push(
+            finding(
+              "qty_zero_with_value",
+              "error",
+              scope("qty"),
+              `第 ${src.pageNo} 张截图里${label}：数量是 0，市值却是 ${omv}，两者矛盾，待确认`,
+            ),
+          );
+        }
+      }
     }
 
     // Rule 4: available ≤ qty.
