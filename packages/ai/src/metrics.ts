@@ -14,11 +14,12 @@ import type { FactRecord, SessionFactRegistry } from "./fact-registry.js";
 const HUNDRED = "100" as Decimal;
 const ZERO = "0" as Decimal;
 const METRIC_DIVISION_SCALE = 8;
+const SENTINEL_RECORDED_AT = "0000-01-01T00:00:00.000Z";
 
 type InstrumentRow = {
   readonly id: number;
   readonly symbol: string;
-  readonly name: string;
+  readonly name: string | null;
   readonly market: string;
   readonly currency: string;
 };
@@ -81,7 +82,7 @@ export type ComputedMetricEntry =
 export type InstrumentMetricsResult = {
   readonly instrumentId: number;
   readonly symbol: string;
-  readonly name: string;
+  readonly name: string | null;
   readonly currency: string;
   readonly knownAt: Instant | null;
   readonly priceFact: FactRecord | null;
@@ -143,46 +144,99 @@ export function parseMonetaryUnit(rawUnit: string): ParsedMonetaryUnit | null {
   return null;
 }
 
-function isAnnualizedOrTtmPeriod(metricName: string, period: string): boolean {
+export type PeriodType = "annual" | "ttm" | "quarterly" | "semiannual" | "unknown";
+
+export function classifyPeriodType(metricName: string, period: string): PeriodType {
   const trimmed = period.trim().toUpperCase();
-  const isTtmMetric = metricName.toLowerCase().endsWith("_ttm");
-  if (isTtmMetric) {
-    // TTM metric (e.g. eps_ttm with period "2026Q1" = TTM ending 2026Q1) is annualized unless explicitly standalone quarter
-    return !/(?:SINGLE_Q|STANDALONE_Q|Q_ONLY|QUARTER_ONLY)/.test(trimmed);
+  const isStandaloneQuarter = /(?:SINGLE_Q|STANDALONE_Q|Q_ONLY|QUARTER_ONLY)/.test(trimmed);
+  if (isStandaloneQuarter) return "quarterly";
+
+  if (metricName.toLowerCase().endsWith("_ttm") || /(?:^|[^A-Z0-9])(?:TTM|LTM|12M)(?:$|[^A-Z0-9])/.test(trimmed)) {
+    return "ttm";
   }
-  // Non-TTM metric name (e.g. "eps", "net_income", "ebitda"): require annual or explicit TTM/LTM period.
-  if (trimmed.includes("TTM") || trimmed.includes("LTM") || trimmed.includes("ANNUAL") || trimmed === "12M") {
-    return true;
+  if (/^(?:FY\d{4}|\d{4}FY|\d{4})$/.test(trimmed) || /(?:^|[^A-Z0-9])(?:ANNUAL|FULL_YEAR|FY)(?:$|[^A-Z0-9])/.test(trimmed)) {
+    return "annual";
   }
-  if (/^(?:FY\d{4}|\d{4}FY|\d{4})$/.test(trimmed)) {
-    return true;
+  if (/(?:^|[^A-Z])Q[1-4](?:$|[^0-9A-Z])/.test(trimmed) || trimmed.includes("QUARTER")) {
+    return "quarterly";
   }
-  return false;
+  if (/(?:^|[^A-Z])H[12](?:$|[^0-9A-Z])/.test(trimmed) || trimmed.includes("SEMI") || trimmed.includes("HALF")) {
+    return "semiannual";
+  }
+  return "unknown";
+}
+
+function isAnnualizedOrTtmPeriod(metricName: string, period: string): boolean {
+  const periodType = classifyPeriodType(metricName, period);
+  return periodType === "annual" || periodType === "ttm";
 }
 
 function queryInstrument(db: DatabaseSync, instrumentId: number, knownAt: Instant | null): InstrumentRow | undefined {
   const row = db
     .prepare(
       `SELECT i.id, i.symbol, i.market, i.currency,
-              COALESCE(
-                (SELECT h.name FROM instrument_name_history h
-                 WHERE h.instrument_id = i.id AND (? IS NULL OR h.recorded_at <= ?)
-                 ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1),
-                i.name
-              ) AS name
+              (SELECT h.name FROM instrument_name_history h
+               WHERE h.instrument_id = i.id AND (? IS NULL OR h.recorded_at <= ?)
+               ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1) AS hist_name,
+              i.name AS current_name
        FROM instrument i
        WHERE i.id = ?
          AND (
            ? IS NULL
-           OR EXISTS (SELECT 1 FROM instrument_name_history h WHERE h.instrument_id = i.id AND h.recorded_at <= ?)
+           OR EXISTS (
+             SELECT 1 FROM instrument_name_history h
+             WHERE h.instrument_id = i.id
+               AND h.recorded_at > ?
+               AND h.recorded_at <= ?
+           )
            OR EXISTS (SELECT 1 FROM alias_binding b WHERE b.instrument_id = i.id AND b.recorded_at <= ?)
+           OR EXISTS (
+             SELECT 1 FROM position_line pl
+             JOIN capture cap ON cap.id = pl.capture_id
+             WHERE cap.recorded_at <= ?
+               AND (
+                 SELECT ab2.instrument_id FROM alias_binding ab2
+                 WHERE ab2.alias_id = pl.alias_id AND ab2.recorded_at <= ?
+                 ORDER BY ab2.recorded_at DESC LIMIT 1
+               ) = i.id
+           )
            OR EXISTS (SELECT 1 FROM price_point p WHERE p.instrument_id = i.id AND p.recorded_at <= ?)
            OR EXISTS (SELECT 1 FROM fundamental_point f WHERE f.instrument_id = i.id AND f.recorded_at <= ?)
            OR EXISTS (SELECT 1 FROM corporate_action c WHERE c.instrument_id = i.id AND c.recorded_at <= ?)
          )`,
     )
-    .get(knownAt, knownAt, instrumentId, knownAt, knownAt, knownAt, knownAt, knownAt, knownAt) as InstrumentRow | undefined;
-  return row;
+    .get(
+      knownAt,
+      knownAt,
+      instrumentId,
+      knownAt,
+      SENTINEL_RECORDED_AT,
+      knownAt,
+      knownAt,
+      knownAt,
+      knownAt,
+      knownAt,
+      knownAt,
+      knownAt,
+    ) as
+    | {
+        readonly id: number;
+        readonly symbol: string;
+        readonly market: string;
+        readonly currency: string;
+        readonly hist_name: string | null;
+        readonly current_name: string;
+      }
+    | undefined;
+  if (!row) return undefined;
+  return {
+    id: row.id,
+    symbol: row.symbol,
+    market: row.market,
+    currency: row.currency,
+    // Never fall back to future instrument.name when querying at a fixed knownAt.
+    name: knownAt !== null ? row.hist_name : (row.hist_name ?? row.current_name),
+  };
 }
 
 function queryLatestPrice(
@@ -268,6 +322,8 @@ export type ComputeMetricsInput = {
   readonly db: DatabaseSync;
   readonly instrumentId: number;
   readonly sessionId: string;
+  readonly turnId?: string | null;
+  readonly turnIndex?: number | null;
   readonly toolCallId: string;
   readonly knownAt: Instant | null;
   readonly asOf?: Instant | null;
@@ -275,8 +331,12 @@ export type ComputeMetricsInput = {
 };
 
 export function computeInstrumentMetrics(input: ComputeMetricsInput): InstrumentMetricsResult {
-  const { db, instrumentId, sessionId, toolCallId, knownAt, registry } = input;
+  const { db, instrumentId, sessionId, turnId, turnIndex, toolCallId, knownAt, registry } = input;
   const asOfCutoff = input.asOf ?? knownAt;
+  const turnMeta = {
+    ...(turnId !== undefined ? { turnId } : {}),
+    ...(turnIndex !== undefined ? { turnIndex } : {}),
+  };
 
   const instrument = queryInstrument(db, instrumentId, knownAt);
   if (!instrument) {
@@ -290,6 +350,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: latestPrice.price_ccy,
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -317,6 +378,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
       unit: row.unit,
       precision: row.unit === "percent" || row.unit === "%" ? 2 : 4,
       sessionId,
+      ...turnMeta,
       toolCallId,
       toolName: "metrics_get",
       knownAt,
@@ -415,6 +477,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: "ratio",
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -441,14 +504,14 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
     const mcUnit = parseMonetaryUnit(marketCapRow.unit);
     const niUnit = parseMonetaryUnit(netIncomeRow.unit);
 
-    if (!mcUnit || !niUnit || mcUnit.currency !== niUnit.currency) {
+    if (!mcUnit || !niUnit || mcUnit.currency !== niUnit.currency || mcUnit.isPerShare || niUnit.isPerShare) {
       peEntry = {
         metric: "pe",
         status: "incompatible_unit",
         formula: "market_cap / net_income_ttm",
         missingFields: [],
         inputFactIds: [marketCapFact.factId, netIncomeFact.factId],
-        reason: `市值单位（${marketCapRow.unit}）与净利润单位（${netIncomeRow.unit}）币种或格式不兼容，拒绝计算市盈率`,
+        reason: `市值单位（${marketCapRow.unit}）与净利润单位（${netIncomeRow.unit}）币种或总额量纲不兼容，拒绝计算市盈率`,
       };
     } else if (!isAnnualizedOrTtmPeriod(netIncomeRow.metric, netIncomeRow.period)) {
       peEntry = {
@@ -480,6 +543,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: "ratio",
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -546,6 +610,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: "percent",
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -570,14 +635,25 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
   } else if (epsTtmFact && epsRow && epsPrevFact && epsPrevRow) {
     const curUnit = parseMonetaryUnit(epsRow.unit);
     const prevUnit = parseMonetaryUnit(epsPrevRow.unit);
-    if (!curUnit || !prevUnit || curUnit.currency !== prevUnit.currency) {
+    const curPeriodType = classifyPeriodType(epsRow.metric, epsRow.period);
+    const prevPeriodType = classifyPeriodType(epsPrevRow.metric, epsPrevRow.period);
+    if (!curUnit || !prevUnit || curUnit.currency !== prevUnit.currency || curUnit.isPerShare !== prevUnit.isPerShare) {
       growthEntry = {
         metric: "earnings_growth",
         status: "incompatible_unit",
         formula: "(eps_ttm - eps_prev_year) / abs(eps_prev_year) * 100",
         missingFields: [],
         inputFactIds: [epsTtmFact.factId, epsPrevFact.factId],
-        reason: `当期每股收益单位（${epsRow.unit}）与上年同期单位（${epsPrevRow.unit}）币种不一致，无法计算盈利增速`,
+        reason: `当期每股收益单位（${epsRow.unit}）与上年同期单位（${epsPrevRow.unit}）币种或量纲不一致，无法计算盈利增速`,
+      };
+    } else if (curPeriodType === "unknown" || prevPeriodType === "unknown" || curPeriodType !== prevPeriodType) {
+      growthEntry = {
+        metric: "earnings_growth",
+        status: "incompatible_unit",
+        formula: "(eps_ttm - eps_prev_year) / abs(eps_prev_year) * 100",
+        missingFields: [],
+        inputFactIds: [epsTtmFact.factId, epsPrevFact.factId],
+        reason: `当期期间类型（${epsRow.period} -> ${curPeriodType}）与基期期间类型（${epsPrevRow.period} -> ${prevPeriodType}）不兼容，拒绝混算盈利增速`,
       };
     } else if (isZeroDecimal(epsPrevFact.value)) {
       growthEntry = {
@@ -600,6 +676,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: "percent",
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -655,6 +732,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: "ratio",
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -731,6 +809,8 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
     const parsedNd = parseMonetaryUnit(directNetDebtRow.unit);
     if (!parsedNd) {
       netDebtIncompatibleReason = `净负债单位（${directNetDebtRow.unit}）无法识别，拒绝计算净负债/EBITDA`;
+    } else if (parsedNd.isPerShare) {
+      netDebtIncompatibleReason = `净负债单位（${directNetDebtRow.unit}）为每股量纲，必须使用总金额量纲（currency_total）`;
     } else {
       netDebtBaseValue = mulDecimal(directNetDebt.value, parsedNd.multiplier);
       netDebtCurrency = parsedNd.currency;
@@ -742,6 +822,8 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
     const parsedCash = parseMonetaryUnit(cashRow.unit);
     if (!parsedDebt || !parsedCash) {
       netDebtIncompatibleReason = `总负债单位（${totalDebtRow.unit}）或现金单位（${cashRow.unit}）无法识别，拒绝计算净负债`;
+    } else if (parsedDebt.isPerShare || parsedCash.isPerShare) {
+      netDebtIncompatibleReason = `总负债单位（${totalDebtRow.unit}）或现金单位（${cashRow.unit}）为每股量纲，必须使用总金额量纲（currency_total）`;
     } else if (parsedDebt.currency !== parsedCash.currency) {
       netDebtIncompatibleReason = `总负债币种（${parsedDebt.currency}）与现金币种（${parsedCash.currency}）不一致，无法相减计算净负债`;
     } else {
@@ -754,6 +836,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: netDebtCurrency,
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,
@@ -786,6 +869,15 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         missingFields: [],
         inputFactIds: [netDebtFact.factId, ebitda.factId],
         reason: `EBITDA 单位（${ebitdaRow.unit}）无法识别，拒绝计算净负债/EBITDA`,
+      };
+    } else if (parsedEbitda.isPerShare) {
+      netDebtToEbitdaEntry = {
+        metric: "net_debt_to_ebitda",
+        status: "incompatible_unit",
+        formula: netDebtFormula,
+        missingFields: [],
+        inputFactIds: [netDebtFact.factId, ebitda.factId],
+        reason: `EBITDA 单位（${ebitdaRow.unit}）为每股量纲，必须使用总金额量纲（currency_total）`,
       };
     } else if (parsedEbitda.currency !== netDebtCurrency) {
       netDebtToEbitdaEntry = {
@@ -823,6 +915,7 @@ export function computeInstrumentMetrics(input: ComputeMetricsInput): Instrument
         unit: "ratio",
         precision: 2,
         sessionId,
+        ...turnMeta,
         toolCallId,
         toolName: "metrics_get",
         knownAt,

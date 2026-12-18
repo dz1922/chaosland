@@ -1,5 +1,12 @@
 import { type Decimal, type Instant, parseDecimal, type RoundingMode } from "@chaosland/kernel";
-import { type DerivedConstantRef, type FactRecord, MAX_LINEAGE_DEPTH, type SessionFactRegistry } from "./fact-registry.js";
+import {
+  type DerivedConstantRef,
+  type FactDimension,
+  type FactRecord,
+  MAX_LINEAGE_DEPTH,
+  type SessionFactRegistry,
+} from "./fact-registry.js";
+import { parseMonetaryUnit } from "./metrics.js";
 import { type MethodConstantDeclaration, normalizeMethodUri } from "./provenance-verifier.js";
 
 export const MAX_CALC_EXPRESSION_LENGTH = 512;
@@ -9,8 +16,27 @@ export const DEFAULT_CALC_DIVISION_SCALE = 12;
 export const MAX_CALC_INPUT_DIGITS = 64;
 export const MAX_CALC_RATIONAL_BITS = 2048;
 export const MAX_CALC_DERIVATION_DEPTH = MAX_LINEAGE_DEPTH;
+export const MAX_CALC_LITERALS = 2;
 
-export const ALLOWED_CALC_LITERALS: ReadonlySet<string> = new Set(["0", "1", "2", "100"]);
+export const ALLOWED_CALC_LITERALS: ReadonlySet<string> = new Set([
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6",
+  "7",
+  "8",
+  "9",
+  "10",
+  "12",
+  "24",
+  "52",
+  "100",
+  "252",
+  "365",
+  "1000",
+]);
 
 export type CalcErrorCode =
   | "expression_too_long"
@@ -26,6 +52,8 @@ export type CalcErrorCode =
   | "no_fact_referenced"
   | "invalid_precision"
   | "unprovenanced_literal"
+  | "zero_elimination"
+  | "dimension_mismatch"
   | "undeclared_method_constant"
   | "bit_width_exceeded"
   | "derivation_depth_exceeded";
@@ -315,19 +343,265 @@ function tokenize(expression: string): readonly Token[] {
   return tokens;
 }
 
+type DimensionVector = Readonly<Record<string, number>>;
+
+type CalcDimension = {
+  readonly exponents: DimensionVector;
+  readonly semantic: "ratio" | "percent" | "quantity";
+};
+
+type EvalNode = {
+  readonly rational: Rational;
+  readonly dimension: CalcDimension;
+  readonly hasSource: boolean;
+  readonly isLiteralZero: boolean;
+  readonly literalValue?: Decimal;
+};
+
+const DIMENSIONLESS_RATIO: CalcDimension = Object.freeze({ exponents: Object.freeze({}), semantic: "ratio" });
+const DIMENSIONLESS_PERCENT: CalcDimension = Object.freeze({ exponents: Object.freeze({}), semantic: "percent" });
+
+function isDimensionless(dim: CalcDimension): boolean {
+  return Object.keys(dim.exponents).length === 0;
+}
+
+function formatDimensionVector(dim: CalcDimension): string {
+  const keys = Object.keys(dim.exponents).sort();
+  if (keys.length === 0) {
+    return dim.semantic === "percent" ? "percent" : "dimensionless";
+  }
+  const numParts: string[] = [];
+  const denParts: string[] = [];
+  for (const key of keys) {
+    const exp = dim.exponents[key] ?? 0;
+    const label = key.startsWith("currency:")
+      ? key.slice("currency:".length)
+      : key.startsWith("other:")
+        ? key.slice("other:".length)
+        : key;
+    if (exp > 0) {
+      numParts.push(exp === 1 ? label : `${label}^${exp}`);
+    } else if (exp < 0) {
+      const absExp = -exp;
+      denParts.push(absExp === 1 ? label : `${label}^${absExp}`);
+    }
+  }
+  const numStr = numParts.length > 0 ? numParts.join("*") : "1";
+  return denParts.length > 0 ? `${numStr}/${denParts.join("*")}` : numStr;
+}
+
+function dimensionsEqual(a: CalcDimension, b: CalcDimension): boolean {
+  const aKeys = Object.keys(a.exponents);
+  const bKeys = Object.keys(b.exponents);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (a.exponents[k] !== b.exponents[k]) return false;
+  }
+  return true;
+}
+
+function combineDimensions(a: CalcDimension, b: CalcDimension, op: "*" | "/"): CalcDimension {
+  const sign = op === "*" ? 1 : -1;
+  const next: Record<string, number> = { ...a.exponents };
+  for (const [k, exp] of Object.entries(b.exponents)) {
+    const sum = (next[k] ?? 0) + sign * exp;
+    if (sum === 0) {
+      delete next[k];
+    } else {
+      next[k] = sum;
+    }
+  }
+  const nextKeys = Object.keys(next);
+  if (nextKeys.length > 0) {
+    return { exponents: Object.freeze(next), semantic: "quantity" };
+  }
+  if (isDimensionless(a) && isDimensionless(b)) {
+    if (a.semantic === "percent" && b.semantic === "ratio") return DIMENSIONLESS_PERCENT;
+    if (a.semantic === "ratio" && b.semantic === "percent" && op === "*") return DIMENSIONLESS_PERCENT;
+  }
+  return DIMENSIONLESS_RATIO;
+}
+
+function factToCalcDimension(fact: FactRecord): CalcDimension {
+  const monetary = parseMonetaryUnit(fact.unit);
+  if (monetary) {
+    if (monetary.isPerShare) {
+      return {
+        exponents: Object.freeze({ [`currency:${monetary.currency}`]: 1, shares: -1 }),
+        semantic: "quantity",
+      };
+    }
+    if (monetary.multiplier === "1") {
+      return {
+        exponents: Object.freeze({ [`currency:${monetary.currency}`]: 1 }),
+        semantic: "quantity",
+      };
+    }
+    return {
+      exponents: Object.freeze({ [`other:${fact.unit.trim()}`]: 1 }),
+      semantic: "quantity",
+    };
+  }
+  switch (fact.dimension.kind) {
+    case "currency":
+      return {
+        exponents: Object.freeze({ [`currency:${fact.dimension.currency}`]: 1 }),
+        semantic: "quantity",
+      };
+    case "shares":
+      return { exponents: Object.freeze({ shares: 1 }), semantic: "quantity" };
+    case "count":
+      return { exponents: Object.freeze({ count: 1 }), semantic: "quantity" };
+    case "percent":
+      return DIMENSIONLESS_PERCENT;
+    case "ratio":
+    case "method_threshold":
+      return DIMENSIONLESS_RATIO;
+    case "other": {
+      const lower = fact.dimension.unit.trim().toLowerCase();
+      if (lower === "index" || lower === "bps") {
+        return DIMENSIONLESS_RATIO;
+      }
+      return { exponents: Object.freeze({ [`other:${fact.dimension.unit.trim()}`]: 1 }), semantic: "quantity" };
+    }
+  }
+}
+
+function methodConstantToCalcDimension(decl: MethodConstantDeclaration): CalcDimension {
+  if (decl.dimension?.kind === "percent") return DIMENSIONLESS_PERCENT;
+  return DIMENSIONLESS_RATIO;
+}
+
+function deriveCanonicalUnitAndDimension(dim: CalcDimension): { readonly unit: string; readonly dimension: FactDimension } {
+  const entries = Object.entries(dim.exponents);
+  if (entries.length === 0) {
+    if (dim.semantic === "percent") {
+      return { unit: "percent", dimension: { kind: "percent" } };
+    }
+    return { unit: "ratio", dimension: { kind: "ratio" } };
+  }
+  if (entries.length === 1 && entries[0]) {
+    const [key, exp] = entries[0];
+    if (exp === 1) {
+      if (key.startsWith("currency:")) {
+        const ccy = key.slice("currency:".length);
+        return { unit: ccy, dimension: { kind: "currency", currency: ccy } };
+      }
+      if (key === "shares") {
+        return { unit: "shares", dimension: { kind: "shares" } };
+      }
+      if (key === "count") {
+        return { unit: "count", dimension: { kind: "count" } };
+      }
+      if (key.startsWith("other:")) {
+        const raw = key.slice("other:".length);
+        return { unit: raw, dimension: { kind: "other", unit: raw } };
+      }
+    }
+  }
+  if (entries.length === 2) {
+    const ccyEntry = entries.find(([k, exp]) => k.startsWith("currency:") && exp === 1);
+    const sharesEntry = entries.find(([k, exp]) => k === "shares" && exp === -1);
+    if (ccyEntry && sharesEntry) {
+      const ccy = ccyEntry[0].slice("currency:".length);
+      return {
+        unit: `${ccy}/share`,
+        dimension: { kind: "other", unit: `currency_per_share:${ccy}` },
+      };
+    }
+  }
+  const canonical = formatDimensionVector(dim);
+  return { unit: canonical, dimension: { kind: "other", unit: canonical } };
+}
+
+function resolveRequestedUnit(
+  dim: CalcDimension,
+  requestedUnit: string | undefined,
+): { readonly unit: string; readonly dimension: FactDimension } {
+  const derived = deriveCanonicalUnitAndDimension(dim);
+  if (requestedUnit === undefined) {
+    return derived;
+  }
+  const trimmed = requestedUnit.trim();
+  if (trimmed.length === 0) {
+    throw new CalcError("dimension_mismatch", "Requested unit must not be empty");
+  }
+  const lower = trimmed.toLowerCase();
+
+  // Dimensionless result: allow only dimensionless presentation units (ratio, percent, index, bps, etc.)
+  if (isDimensionless(dim)) {
+    if (lower === "percent" || trimmed === "%" || lower === "pct") {
+      return { unit: "percent", dimension: { kind: "percent" } };
+    }
+    if (lower === "ratio" || lower === "multiple" || lower === "decimal" || lower === "index" || lower === "bps") {
+      return { unit: trimmed, dimension: { kind: "ratio" } };
+    }
+    throw new CalcError("dimension_mismatch", `Cannot relabel dimensionless calc result (${derived.unit}) as '${trimmed}'`);
+  }
+
+  // Single currency result: must match exact currency (non-per-share, multiplier 1)
+  const entries = Object.entries(dim.exponents);
+  if (entries.length === 1 && entries[0]) {
+    const [key, exp] = entries[0];
+    if (exp === 1 && key.startsWith("currency:")) {
+      const ccy = key.slice("currency:".length);
+      const parsedReq = parseMonetaryUnit(trimmed);
+      if (parsedReq && !parsedReq.isPerShare && parsedReq.multiplier === "1" && parsedReq.currency === ccy) {
+        return { unit: ccy, dimension: { kind: "currency", currency: ccy } };
+      }
+      throw new CalcError("dimension_mismatch", `Cannot relabel currency calc result (${ccy}) as '${trimmed}'`);
+    }
+    if (exp === 1 && key === "shares") {
+      if (lower === "shares" || lower === "share" || trimmed === "股") {
+        return { unit: "shares", dimension: { kind: "shares" } };
+      }
+      throw new CalcError("dimension_mismatch", `Cannot relabel shares calc result (shares) as '${trimmed}'`);
+    }
+    if (exp === 1 && key === "count") {
+      if (lower === "count") {
+        return { unit: "count", dimension: { kind: "count" } };
+      }
+      throw new CalcError("dimension_mismatch", `Cannot relabel count calc result (count) as '${trimmed}'`);
+    }
+  }
+
+  // currency_per_share:CCC
+  if (entries.length === 2) {
+    const ccyEntry = entries.find(([k, exp]) => k.startsWith("currency:") && exp === 1);
+    const sharesEntry = entries.find(([k, exp]) => k === "shares" && exp === -1);
+    if (ccyEntry && sharesEntry) {
+      const ccy = ccyEntry[0].slice("currency:".length);
+      const parsedReq = parseMonetaryUnit(trimmed);
+      if ((parsedReq?.isPerShare && parsedReq.currency === ccy) || lower === `currency_per_share:${ccy.toLowerCase()}`) {
+        return { unit: `${ccy}/share`, dimension: { kind: "other", unit: `currency_per_share:${ccy}` } };
+      }
+      throw new CalcError("dimension_mismatch", `Cannot relabel per-share calc result (${ccy}/share) as '${trimmed}'`);
+    }
+  }
+
+  if (lower === derived.unit.toLowerCase()) {
+    return derived;
+  }
+  throw new CalcError("dimension_mismatch", `Cannot relabel calc result of dimension '${derived.unit}' as '${trimmed}'`);
+}
+
 class RationalExpressionParser {
   private pos = 0;
   private depth = 0;
+  private literalCount = 0;
   readonly usedFactIds = new Set<string>();
   readonly usedConstants = new Map<string, DerivedConstantRef>();
 
   constructor(
     private readonly tokens: readonly Token[],
-    private readonly factValues: ReadonlyMap<string, Rational>,
-    private readonly constantValues: ReadonlyMap<string, { readonly rational: Rational; readonly ref: DerivedConstantRef }>,
+    private readonly factValues: ReadonlyMap<string, { readonly rational: Rational; readonly dimension: CalcDimension }>,
+    private readonly constantValues: ReadonlyMap<
+      string,
+      { readonly rational: Rational; readonly dimension: CalcDimension; readonly ref: DerivedConstantRef }
+    >,
   ) {}
 
-  parse(): Rational {
+  parse(): EvalNode {
     const result = this.parseAdditive();
     if (this.pos < this.tokens.length) {
       throw new CalcError("syntax_error", `Unexpected token at position ${this.pos}`);
@@ -348,14 +622,44 @@ class RationalExpressionParser {
     return token;
   }
 
-  private parseAdditive(): Rational {
+  private parseAdditive(): EvalNode {
     let left = this.parseMultiplicative();
     while (true) {
       const token = this.peek();
       if (token?.type === "op" && (token.op === "+" || token.op === "-")) {
         this.consume();
         const right = this.parseMultiplicative();
-        left = token.op === "+" ? addRational(left, right) : subRational(left, right);
+        // Forbid pure-literal addition/subtraction (blocks synthesizing arbitrary constants like 2+2+2+2+2 or 100-1)
+        if (!left.hasSource && !right.hasSource) {
+          throw new CalcError(
+            "unprovenanced_literal",
+            "Pure numeric literal addition/subtraction is forbidden to prevent synthesizing arbitrary constants",
+          );
+        }
+        // Strict dimensional equality for + / -
+        if (!dimensionsEqual(left.dimension, right.dimension)) {
+          throw new CalcError(
+            "dimension_mismatch",
+            `Incompatible dimensions for '${token.op}': '${formatDimensionVector(left.dimension)}' and '${formatDimensionVector(right.dimension)}'`,
+          );
+        }
+        // Even on dimensionless values, forbid adding/subtracting arbitrary numeric literals other than unit offset 1
+        if ((!left.hasSource && left.literalValue !== "1") || (!right.hasSource && right.literalValue !== "1")) {
+          throw new CalcError(
+            "unprovenanced_literal",
+            "Numeric literals other than 1 cannot be added or subtracted; use literals only as dimensionless scaling factors",
+          );
+        }
+        const rational =
+          token.op === "+" ? addRational(left.rational, right.rational) : subRational(left.rational, right.rational);
+        const semantic =
+          left.dimension.semantic === "percent" || right.dimension.semantic === "percent" ? "percent" : left.dimension.semantic;
+        left = {
+          rational,
+          dimension: { exponents: left.dimension.exponents, semantic },
+          hasSource: left.hasSource || right.hasSource,
+          isLiteralZero: false,
+        };
       } else {
         break;
       }
@@ -363,14 +667,49 @@ class RationalExpressionParser {
     return left;
   }
 
-  private parseMultiplicative(): Rational {
+  private parseMultiplicative(): EvalNode {
     let left = this.parseUnary();
     while (true) {
       const token = this.peek();
       if (token?.type === "op" && (token.op === "*" || token.op === "/")) {
         this.consume();
         const right = this.parseUnary();
-        left = token.op === "*" ? mulRational(left, right) : divRational(left, right);
+        if (token.op === "/") {
+          if (right.rational.num === 0n) {
+            throw new CalcError("division_by_zero", "Division by zero in calc expression");
+          }
+          if (!left.hasSource && !right.hasSource) {
+            throw new CalcError(
+              "unprovenanced_literal",
+              "Pure numeric literal division is forbidden to prevent synthesizing arbitrary constants",
+            );
+          }
+          if (left.isLiteralZero) {
+            throw new CalcError("zero_elimination", "Dividing literal 0 by a fact eliminates provenance and is forbidden");
+          }
+          left = {
+            rational: divRational(left.rational, right.rational),
+            dimension: combineDimensions(left.dimension, right.dimension, "/"),
+            hasSource: left.hasSource || right.hasSource,
+            isLiteralZero: false,
+          };
+        } else {
+          if (left.isLiteralZero || right.isLiteralZero) {
+            throw new CalcError("zero_elimination", "Multiplying by literal 0 eliminates fact provenance and is forbidden");
+          }
+          if (!left.hasSource && !right.hasSource) {
+            throw new CalcError(
+              "unprovenanced_literal",
+              "Pure numeric literal multiplication is forbidden to prevent synthesizing arbitrary constants",
+            );
+          }
+          left = {
+            rational: mulRational(left.rational, right.rational),
+            dimension: combineDimensions(left.dimension, right.dimension, "*"),
+            hasSource: left.hasSource || right.hasSource,
+            isLiteralZero: false,
+          };
+        }
       } else {
         break;
       }
@@ -378,17 +717,20 @@ class RationalExpressionParser {
     return left;
   }
 
-  private parseUnary(): Rational {
+  private parseUnary(): EvalNode {
     const token = this.peek();
     if (token?.type === "op" && (token.op === "+" || token.op === "-")) {
       this.consume();
       const operand = this.parseUnary();
-      return token.op === "-" ? negateRational(operand) : operand;
+      return {
+        ...operand,
+        rational: token.op === "-" ? negateRational(operand.rational) : operand.rational,
+      };
     }
     return this.parsePrimary();
   }
 
-  private parsePrimary(): Rational {
+  private parsePrimary(): EvalNode {
     const token = this.peek();
     if (!token) {
       throw new CalcError("syntax_error", "Expected operand before end of expression");
@@ -396,6 +738,22 @@ class RationalExpressionParser {
 
     if (token.type === "number") {
       this.consume();
+      this.literalCount += 1;
+      if (this.literalCount > MAX_CALC_LITERALS) {
+        throw new CalcError(
+          "unprovenanced_literal",
+          `Expression contains more than ${MAX_CALC_LITERALS} numeric literals; bind domain constants via method:// declarations`,
+        );
+      }
+      if (token.value === "0") {
+        return {
+          rational: { num: 0n, den: 1n },
+          dimension: DIMENSIONLESS_RATIO,
+          hasSource: false,
+          isLiteralZero: true,
+          literalValue: token.value,
+        };
+      }
       if (!ALLOWED_CALC_LITERALS.has(token.value)) {
         throw new CalcError(
           "unprovenanced_literal",
@@ -403,7 +761,13 @@ class RationalExpressionParser {
         );
       }
       this.usedConstants.set(`literal:${token.value}`, { name: token.raw, value: token.value });
-      return decimalToRational(token.value, token.raw);
+      return {
+        rational: decimalToRational(token.value, token.raw),
+        dimension: DIMENSIONLESS_RATIO,
+        hasSource: false,
+        isLiteralZero: false,
+        literalValue: token.value,
+      };
     }
 
     if (token.type === "ident") {
@@ -411,15 +775,25 @@ class RationalExpressionParser {
       if (this.peek()?.type === "lparen") {
         throw new CalcError("syntax_error", `Function calls are not permitted: '${token.name}(...)'`);
       }
-      const factVal = this.factValues.get(token.name);
-      if (factVal !== undefined) {
+      const factEntry = this.factValues.get(token.name);
+      if (factEntry !== undefined) {
         this.usedFactIds.add(token.name);
-        return factVal;
+        return {
+          rational: factEntry.rational,
+          dimension: factEntry.dimension,
+          hasSource: true,
+          isLiteralZero: false,
+        };
       }
       const constEntry = this.constantValues.get(token.name);
       if (constEntry !== undefined) {
         this.usedConstants.set(`const:${token.name}`, constEntry.ref);
-        return constEntry.rational;
+        return {
+          rational: constEntry.rational,
+          dimension: constEntry.dimension,
+          hasSource: true,
+          isLiteralZero: false,
+        };
       }
       throw new CalcError("undeclared_variable", `Variable '${token.name}' is not declared in factIds or constants`);
     }
@@ -469,6 +843,8 @@ export type EvaluateCalcInput = {
   readonly constants?: Readonly<Record<string, string>>;
   readonly declaredMethodConstants?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[];
   readonly sessionId: string;
+  readonly turnId?: string | null;
+  readonly turnIndex?: number | null;
   readonly toolCallId: string;
   readonly knownAt: Instant | null;
   readonly registry: SessionFactRegistry;
@@ -501,7 +877,7 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
   }
   const rounding: RoundingMode = input.rounding ?? "half-up";
 
-  const factValues = new Map<string, Rational>();
+  const factValues = new Map<string, { readonly rational: Rational; readonly dimension: CalcDimension }>();
   for (const factId of input.factIds) {
     // Use session-scoped lookup so nonexistent and cross-session factIds return identical errors (zero info leak).
     const existing = input.registry.getForSession(input.sessionId, factId);
@@ -511,6 +887,15 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
     if (input.knownAt !== null && (existing.knownAt === null || existing.knownAt > input.knownAt)) {
       throw new CalcError("future_fact", `Fact '${factId}' is not visible at current turn knownAt`);
     }
+    if (
+      input.turnIndex !== undefined &&
+      input.turnIndex !== null &&
+      existing.turnIndex !== undefined &&
+      existing.turnIndex !== null &&
+      existing.turnIndex > input.turnIndex
+    ) {
+      throw new CalcError("future_fact", `Fact '${factId}' belongs to a later turn and is not visible`);
+    }
     const existingDepth = input.registry.getDerivationDepth(factId, input.sessionId, MAX_CALC_DERIVATION_DEPTH);
     if (existingDepth + 1 > MAX_CALC_DERIVATION_DEPTH) {
       throw new CalcError(
@@ -518,10 +903,16 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
         `Derivation lineage depth for '${factId}' exceeds maximum allowed ${MAX_CALC_DERIVATION_DEPTH}`,
       );
     }
-    factValues.set(factId, decimalToRational(existing.value, factId));
+    factValues.set(factId, {
+      rational: decimalToRational(existing.value, factId),
+      dimension: factToCalcDimension(existing),
+    });
   }
 
-  const constantValues = new Map<string, { readonly rational: Rational; readonly ref: DerivedConstantRef }>();
+  const constantValues = new Map<
+    string,
+    { readonly rational: Rational; readonly dimension: CalcDimension; readonly ref: DerivedConstantRef }
+  >();
   if (input.constants) {
     const methodMap = buildMethodConstantMap(input.declaredMethodConstants);
     for (const [alias, rawUri] of Object.entries(input.constants)) {
@@ -541,6 +932,7 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
       }
       constantValues.set(alias, {
         rational: decimalToRational(decl.value, normalizedUri),
+        dimension: methodConstantToCalcDimension(decl),
         ref: { name: alias, uri: normalizedUri, value: decl.value },
       });
     }
@@ -548,8 +940,8 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
 
   const tokens = tokenize(input.expression);
   const parser = new RationalExpressionParser(tokens, factValues, constantValues);
-  const rationalResult = parser.parse();
-  const value = rationalToDecimal(rationalResult, divisionScale, rounding);
+  const evalResult = parser.parse();
+  const value = rationalToDecimal(evalResult.rational, divisionScale, rounding);
 
   const usedFactIds = Array.from(parser.usedFactIds);
   const usedConstants = Array.from(parser.usedConstants.values());
@@ -557,12 +949,15 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
     throw new CalcError("no_fact_referenced", "calc expression must reference at least one declared factId");
   }
 
-  const unit = input.unit ?? "ratio";
+  const resolvedUnit = resolveRequestedUnit(evalResult.dimension, input.unit);
   const fact = input.registry.register({
     value,
-    unit,
+    unit: resolvedUnit.unit,
+    dimension: resolvedUnit.dimension,
     precision,
     sessionId: input.sessionId,
+    ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+    ...(input.turnIndex !== undefined ? { turnIndex: input.turnIndex } : {}),
     toolCallId: input.toolCallId,
     toolName: "calc",
     knownAt: input.knownAt,
@@ -579,7 +974,7 @@ export function evaluateSafeCalc(input: EvaluateCalcInput): EvaluateCalcOutput {
     fact,
     expression: input.expression.trim(),
     value,
-    unit,
+    unit: resolvedUnit.unit,
     precision,
     inputFactIds: usedFactIds,
     constants: usedConstants,

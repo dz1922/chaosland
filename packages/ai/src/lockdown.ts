@@ -106,20 +106,33 @@ export type SanitizeChildEnvOptions = {
   readonly allowlist?: readonly (typeof DEFAULT_CHILD_ENV_ALLOWLIST)[number][];
 };
 
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isCanonicalAbsolutePathSegment(segment: string): boolean {
   if (segment.length === 0) return false;
+  if (hasControlChar(segment)) return false;
   if (!segment.startsWith("/")) return false;
+  // Reject trailing slash on any non-root segment (path.posix.normalize preserves trailing slash!)
+  if (segment.length > 1 && segment.endsWith("/")) return false;
   const parts = segment.split("/");
   for (const part of parts) {
     if (part === "." || part === "..") return false;
   }
   const normalized = path.posix.normalize(segment);
-  // Reject unnormalized paths (e.g. double slashes, trailing slash on non-root, relative traversal)
+  // Reject unnormalized paths (e.g. double slashes, relative traversal)
   return normalized === segment;
 }
 
 export function sanitizePathEnv(rawPath: string | undefined): string {
-  if (typeof rawPath !== "string" || rawPath.length === 0) {
+  if (typeof rawPath !== "string" || rawPath.length === 0 || hasControlChar(rawPath)) {
     return SAFE_FALLBACK_PATH;
   }
   const segments = rawPath.split(":");
@@ -535,6 +548,13 @@ export class AdapterLockdownGuard {
   }
 }
 
+export type AcpMcpServerBinding = {
+  readonly name: "chaosland-readonly";
+  readonly transport: "http";
+  readonly url: string;
+  readonly headers: { readonly Authorization: string };
+};
+
 export type AcpInitializePayload = {
   readonly jsonrpc: "2.0";
   readonly id: number;
@@ -543,17 +563,53 @@ export type AcpInitializePayload = {
     readonly protocolVersion: number;
     readonly provider: AiProviderId;
     readonly adapterVersion: string;
+    readonly clientCapabilities: {
+      readonly fs: { readonly readTextFile: false; readonly writeTextFile: false };
+      readonly terminal: false;
+    };
     readonly tools: readonly string[];
     readonly allowedTools: readonly string[];
-    readonly mcpServers: readonly [
-      {
-        readonly name: "chaosland-readonly";
-        readonly transport: "http";
-        readonly url: string;
-        readonly headers: { readonly Authorization: string };
-      },
-    ];
+    readonly mcpServers: readonly [AcpMcpServerBinding];
   };
+};
+
+export type AcpSessionNewPayload = {
+  readonly jsonrpc: "2.0";
+  readonly id: number;
+  readonly method: "session/new";
+  readonly params: {
+    readonly cwd: string;
+    readonly tools: readonly string[];
+    readonly allowedTools: readonly string[];
+    readonly mcpServers: readonly [AcpMcpServerBinding];
+    readonly _meta?: {
+      readonly claudeCode?: {
+        readonly options: {
+          readonly tools: readonly [];
+          readonly strictMcpConfig: true;
+          readonly settingSources: readonly [];
+        };
+      };
+    };
+  };
+};
+
+export type AcpDenyResponseFrame = {
+  readonly jsonrpc: "2.0";
+  readonly id: string | number;
+  readonly result: {
+    readonly decision: "deny";
+    readonly allowed: false;
+    readonly outcome: { readonly outcome: "selected"; readonly optionId: string } | { readonly outcome: "cancelled" };
+    readonly reason: string;
+  };
+};
+
+export type AcpSessionUpdateEvent = {
+  readonly sessionId?: string;
+  readonly sessionUpdate: string;
+  readonly text?: string;
+  readonly raw: Record<string, unknown>;
 };
 
 export class LockedAcpSessionViolationError extends Error {
@@ -624,19 +680,81 @@ function isProtocolPermissionOrToolMethod(method: string): boolean {
   );
 }
 
+const SAFE_SESSION_UPDATE_KINDS: ReadonlySet<string> = new Set([
+  "agent_message_chunk",
+  "agent_thought_chunk",
+  "user_message_chunk",
+  "plan",
+  "current_mode_update",
+  "available_commands_update",
+  "session_info_update",
+  "usage_update",
+  "text",
+  "thought",
+]);
+
+function findRejectOptionId(params: unknown): string | null {
+  if (typeof params !== "object" || params === null) return null;
+  const options = (params as { options?: unknown }).options;
+  if (!Array.isArray(options)) return null;
+  for (const item of options) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as { kind?: unknown; optionId?: unknown };
+    if (
+      (rec.kind === "reject_once" || rec.kind === "reject_always") &&
+      typeof rec.optionId === "string" &&
+      rec.optionId.length > 0
+    ) {
+      return rec.optionId;
+    }
+  }
+  return null;
+}
+
+function parseSessionUpdateFrame(params: unknown): {
+  readonly kind: string;
+  readonly sessionId?: string;
+  readonly text?: string;
+  readonly raw: Record<string, unknown>;
+} | null {
+  if (typeof params !== "object" || params === null) return null;
+  const obj = params as Record<string, unknown>;
+  const update = typeof obj.update === "object" && obj.update !== null ? (obj.update as Record<string, unknown>) : obj;
+  const sessionUpdate =
+    typeof update.sessionUpdate === "string" ? update.sessionUpdate : typeof update.type === "string" ? update.type : null;
+  if (!sessionUpdate) return null;
+
+  let text: string | undefined;
+  const content = update.content;
+  if (typeof content === "object" && content !== null && typeof (content as { text?: unknown }).text === "string") {
+    text = (content as { text: string }).text;
+  } else if (typeof update.text === "string") {
+    text = update.text;
+  }
+
+  return {
+    kind: sessionUpdate,
+    ...(typeof obj.sessionId === "string" ? { sessionId: obj.sessionId } : {}),
+    ...(text !== undefined ? { text } : {}),
+    raw: update,
+  };
+}
+
 /**
  * Real ACP JSON-RPC 2.0 child-process session wrapper (Blocker 4 / V7).
- * - Validates and sends the actual JSON-RPC `initialize` payload (`tools: []`, single loopback HTTP MCP server, no `--hide-claude-auth`).
+ * - Validates and sends standard ACP `initialize` and `session/new` payloads (`tools: []`, single loopback HTTP MCP server, no `--hide-claude-auth`).
+ * - Passes through normal ACP responses and `session/update` text/thought notifications without killing the child process.
  * - Inspects advertised tools returned by the child; kills via SIGKILL on any unauthorized tool.
  * - Intercepts top-level and nested `session/request_permission` / `tools/call` / case variants / built-in aliases:
- *   writes a `deny` JSON-RPC response, immediately calls `child.kill("SIGKILL")`, marks session terminated,
- *   and records a structured LockdownAuditEvent.
+ *   flushes a spec-compliant ACP JSON-RPC `deny` response to child stdin first, then calls `child.kill("SIGKILL")`,
+ *   marks session terminated, and records a structured LockdownAuditEvent.
  */
 export class LockedAcpSession {
   readonly config: AdapterLaunchConfig;
   readonly guard: AdapterLockdownGuard;
   private readonly child: ChildProcess;
   private readonly effectiveAllowedTools: ReadonlySet<string>;
+  private readonly onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
   private readonly pending = new Map<
     number,
     {
@@ -644,20 +762,32 @@ export class LockedAcpSession {
       readonly reject: (err: Error) => void;
     }
   >();
+  private readonly sessionUpdates: AcpSessionUpdateEvent[] = [];
+  private readonly sentDenyResponses: AcpDenyResponseFrame[] = [];
   private nextRequestId = 1;
   private stdoutBuffer = "";
   private stderrOutput = "";
   private sentInitializePayload: AcpInitializePayload | null = null;
+  private sentSessionNewPayload: AcpSessionNewPayload | null = null;
   private terminated = false;
+  private violationInProgress = false;
   private violationError: LockedAcpSessionViolationError | null = null;
   private exitInfo: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null = null;
   private readonly exitPromise: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
 
-  private constructor(config: AdapterLaunchConfig, guard: AdapterLockdownGuard, child: ChildProcess) {
+  private constructor(
+    config: AdapterLaunchConfig,
+    guard: AdapterLockdownGuard,
+    child: ChildProcess,
+    onSessionUpdate?: (event: AcpSessionUpdateEvent) => void,
+  ) {
     this.config = config;
     this.guard = guard;
     this.child = child;
     this.effectiveAllowedTools = new Set(guard.getEffectiveAllowedTools());
+    if (onSessionUpdate) {
+      this.onSessionUpdate = onSessionUpdate;
+    }
 
     this.exitPromise = new Promise((resolve) => {
       child.once("exit", (code, signal) => {
@@ -698,6 +828,7 @@ export class LockedAcpSession {
     options?: {
       readonly allowedMcpTools?: readonly string[];
       readonly now?: () => number;
+      readonly onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
     },
   ): LockedAcpSession {
     const effectiveAllowed = intersectReadOnlyAllowedTools(options?.allowedMcpTools ?? config.allowedMcpTools);
@@ -712,7 +843,7 @@ export class LockedAcpSession {
       env: { ...config.env },
       stdio: ["pipe", "pipe", "pipe"],
     });
-    return new LockedAcpSession(config, guard, child);
+    return new LockedAcpSession(config, guard, child, options?.onSessionUpdate);
   }
 
   get pid(): number | undefined {
@@ -725,6 +856,18 @@ export class LockedAcpSession {
 
   getSentInitializePayload(): AcpInitializePayload | null {
     return this.sentInitializePayload;
+  }
+
+  getSentSessionNewPayload(): AcpSessionNewPayload | null {
+    return this.sentSessionNewPayload;
+  }
+
+  getSessionUpdates(): readonly AcpSessionUpdateEvent[] {
+    return [...this.sessionUpdates];
+  }
+
+  getSentDenyResponses(): readonly AcpDenyResponseFrame[] {
+    return [...this.sentDenyResponses];
   }
 
   getAuditEvents(): readonly LockdownAuditEvent[] {
@@ -743,7 +886,34 @@ export class LockedAcpSession {
     return this.exitPromise;
   }
 
+  private buildControlledMcpServers(): readonly [AcpMcpServerBinding] {
+    const binding: AcpMcpServerBinding = {
+      name: "chaosland-readonly",
+      transport: "http",
+      url: this.config.mcp.url,
+      headers: {
+        Authorization: `Bearer ${this.config.mcp.sessionToken}`,
+      },
+    };
+    validateLoopbackMcpConfig({
+      transport: binding.transport,
+      url: binding.url,
+      sessionToken: this.config.mcp.sessionToken,
+    });
+    return [binding];
+  }
+
+  private validateAllowedToolsList(allowedTools: readonly string[], contextName: string): void {
+    for (const tool of allowedTools) {
+      if (!FIXED_READ_ONLY_TOOL_SET.has(tool) || isForbiddenBuiltinToolName(tool)) {
+        throw new AdapterLockdownError("forbidden_builtin_tool", `ACP ${contextName} payload contains disallowed tool '${tool}'`);
+      }
+    }
+  }
+
   private buildAndValidateInitializePayload(requestId: number): AcpInitializePayload {
+    const mcpServers = this.buildControlledMcpServers();
+    const allowedTools = this.guard.getEffectiveAllowedTools();
     const payload: AcpInitializePayload = {
       jsonrpc: "2.0",
       id: requestId,
@@ -752,22 +922,16 @@ export class LockedAcpSession {
         protocolVersion: 1,
         provider: this.config.provider,
         adapterVersion: this.config.adapterVersion,
+        clientCapabilities: {
+          fs: { readTextFile: false, writeTextFile: false },
+          terminal: false,
+        },
         tools: [],
-        allowedTools: this.guard.getEffectiveAllowedTools(),
-        mcpServers: [
-          {
-            name: "chaosland-readonly",
-            transport: "http",
-            url: this.config.mcp.url,
-            headers: {
-              Authorization: `Bearer ${this.config.mcp.sessionToken}`,
-            },
-          },
-        ],
+        allowedTools,
+        mcpServers,
       },
     };
 
-    // Validate the actual wire payload before sending
     if (!Array.isArray(payload.params.tools) || payload.params.tools.length !== 0) {
       throw new AdapterLockdownError("invalid_initialize_payload", "ACP initialize payload must set tools: []");
     }
@@ -777,21 +941,53 @@ export class LockedAcpSession {
         "ACP initialize payload must mount only the controlled MCP server",
       );
     }
-    validateLoopbackMcpConfig({
-      transport: payload.params.mcpServers[0].transport,
-      url: payload.params.mcpServers[0].url,
-      sessionToken: this.config.mcp.sessionToken,
-    });
-    for (const tool of payload.params.allowedTools) {
-      if (!FIXED_READ_ONLY_TOOL_SET.has(tool) || isForbiddenBuiltinToolName(tool)) {
-        throw new AdapterLockdownError("forbidden_builtin_tool", `ACP initialize payload contains disallowed tool '${tool}'`);
-      }
+    this.validateAllowedToolsList(payload.params.allowedTools, "initialize");
+    return payload;
+  }
+
+  private buildAndValidateSessionNewPayload(requestId: number, cwd: string): AcpSessionNewPayload {
+    const mcpServers = this.buildControlledMcpServers();
+    const allowedTools = this.guard.getEffectiveAllowedTools();
+    const payload: AcpSessionNewPayload = {
+      jsonrpc: "2.0",
+      id: requestId,
+      method: "session/new",
+      params: {
+        cwd,
+        tools: [],
+        allowedTools,
+        mcpServers,
+        ...(this.config.provider === "claude"
+          ? {
+              _meta: {
+                claudeCode: {
+                  options: {
+                    tools: [] as const,
+                    strictMcpConfig: true as const,
+                    settingSources: [] as const,
+                  },
+                },
+              },
+            }
+          : {}),
+      },
+    };
+
+    if (!Array.isArray(payload.params.tools) || payload.params.tools.length !== 0) {
+      throw new AdapterLockdownError("invalid_initialize_payload", "ACP session/new payload must set tools: []");
     }
+    if (payload.params.mcpServers.length !== 1) {
+      throw new AdapterLockdownError(
+        "invalid_initialize_payload",
+        "ACP session/new payload must mount only the controlled MCP server",
+      );
+    }
+    this.validateAllowedToolsList(payload.params.allowedTools, "session/new");
     return payload;
   }
 
   async initialize(timeoutMs = 5000): Promise<Record<string, unknown>> {
-    if (this.terminated) {
+    if (this.terminated || this.violationInProgress) {
       throw this.violationError ?? new Error("ACP session has already terminated");
     }
     const id = this.nextRequestId;
@@ -839,9 +1035,45 @@ export class LockedAcpSession {
     return resultObj;
   }
 
-  async sendRequest(method: string, params: Record<string, unknown> = {}, timeoutMs = 5000): Promise<unknown> {
-    if (this.terminated) {
+  /**
+   * Standard ACP `session/new` handshake binding the single controlled loopback HTTP MCP server
+   * and empty built-in tool list (`tools: []`), matching `research/spikes/acp/client.mjs`.
+   */
+  async newSession(options?: { readonly cwd?: string; readonly timeoutMs?: number }): Promise<Record<string, unknown>> {
+    if (this.terminated || this.violationInProgress) {
       throw this.violationError ?? new Error("ACP session has already terminated");
+    }
+    const id = this.nextRequestId;
+    this.nextRequestId += 1;
+    const cwd = options?.cwd ?? process.cwd();
+    const payload = this.buildAndValidateSessionNewPayload(id, cwd);
+    this.sentSessionNewPayload = payload;
+    const rawResult = await this.sendRawFrameWithResponse(id, payload, options?.timeoutMs ?? 5000);
+    return (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
+  }
+
+  /**
+   * Standard ACP `session/prompt` request.
+   */
+  async prompt(
+    sessionId: string,
+    prompt: string | readonly { readonly type: "text"; readonly text: string }[],
+    timeoutMs = 5000,
+  ): Promise<Record<string, unknown>> {
+    const promptBlocks = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt;
+    const rawResult = await this.sendRequest("session/prompt", { sessionId, prompt: promptBlocks }, timeoutMs);
+    return (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
+  }
+
+  async sendRequest(method: string, params: Record<string, unknown> = {}, timeoutMs = 5000): Promise<unknown> {
+    if (this.terminated || this.violationInProgress) {
+      throw this.violationError ?? new Error("ACP session has already terminated");
+    }
+    if (method === "session/new") {
+      return this.newSession({
+        ...(typeof params.cwd === "string" ? { cwd: params.cwd } : {}),
+        timeoutMs,
+      });
     }
     const id = this.nextRequestId;
     this.nextRequestId += 1;
@@ -858,7 +1090,7 @@ export class LockedAcpSession {
 
   private sendRawFrameWithResponse(id: number, frame: unknown, timeoutMs: number): Promise<unknown> {
     return new Promise((resolve, reject) => {
-      if (this.terminated || !this.child.stdin || !this.child.stdin.writable) {
+      if (this.terminated || this.violationInProgress || !this.child.stdin || !this.child.stdin.writable) {
         reject(this.violationError ?? new Error("ACP child stdin is not writable"));
         return;
       }
@@ -884,6 +1116,7 @@ export class LockedAcpSession {
   }
 
   private handleInboundLine(line: string): void {
+    if (this.terminated || this.violationInProgress) return;
     let frame: JsonRpcFrame;
     try {
       frame = JSON.parse(line) as JsonRpcFrame;
@@ -897,7 +1130,7 @@ export class LockedAcpSession {
       return;
     }
 
-    // Response to host -> child request
+    // Response to host -> child request (initialize, session/new, session/prompt, etc.)
     if (typeof frame.id === "number") {
       const waiter = this.pending.get(frame.id);
       if (!waiter) return;
@@ -913,6 +1146,42 @@ export class LockedAcpSession {
   private handleChildInboundRequest(frame: JsonRpcFrame): void {
     const method = frame.method ?? "";
     const lowerMethod = method.trim().toLowerCase();
+
+    // Standard ACP streaming notification: pass through normal text/thought/plan/mode updates without killing child!
+    if (lowerMethod === "session/update" && frame.id === undefined) {
+      const parsed = parseSessionUpdateFrame(frame.params);
+      if (parsed && SAFE_SESSION_UPDATE_KINDS.has(parsed.kind)) {
+        const updateEvent: AcpSessionUpdateEvent = {
+          ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+          sessionUpdate: parsed.kind,
+          ...(parsed.text !== undefined ? { text: parsed.text } : {}),
+          raw: parsed.raw,
+        };
+        this.sessionUpdates.push(updateEvent);
+        this.onSessionUpdate?.(updateEvent);
+        return;
+      }
+
+      if (parsed && (parsed.kind === "tool_call" || parsed.kind === "tool_call_update")) {
+        const updateTools = new Set<string>();
+        extractToolNamesFromValue(parsed.raw, updateTools);
+        const toolNames = Array.from(updateTools);
+        const offending = toolNames.filter((name) => isForbiddenBuiltinToolName(name) || !this.effectiveAllowedTools.has(name));
+        if (offending.length === 0) {
+          const updateEvent: AcpSessionUpdateEvent = {
+            ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
+            sessionUpdate: parsed.kind,
+            raw: parsed.raw,
+          };
+          this.sessionUpdates.push(updateEvent);
+          this.onSessionUpdate?.(updateEvent);
+          return;
+        }
+        this.denyAndKill(frame, method, toolNames, offending);
+        return;
+      }
+    }
+
     const extractedTools = new Set<string>();
     extractToolNamesFromValue(frame.params, extractedTools);
 
@@ -942,37 +1211,76 @@ export class LockedAcpSession {
       return;
     }
 
-    // Deny + SIGKILL hard termination + structured audit event (Blocker 4)
+    this.denyAndKill(frame, method, toolList, offendingTools);
+  }
+
+  /**
+   * Flushes an ACP JSON-RPC 2.0 `deny` response to child stdin BEFORE sending SIGKILL,
+   * guaranteeing the child receives the rejection payload and is then forcefully terminated.
+   */
+  private denyAndKill(frame: JsonRpcFrame, method: string, toolList: readonly string[], offendingTools: readonly string[]): void {
+    this.violationInProgress = true;
     const reason = `Protocol guard denied '${method}'${offendingTools.length > 0 ? ` (offending tools: ${offendingTools.join(", ")})` : ""}`;
-    if (frame.id !== undefined && this.child.stdin?.writable) {
-      this.child.stdin.write(
-        `${JSON.stringify({ jsonrpc: "2.0", id: frame.id, result: { decision: "deny", allowed: false, reason } })}\n`,
-      );
+
+    let denyFrame: AcpDenyResponseFrame | null = null;
+    if (frame.id !== undefined) {
+      const rejectOptionId = findRejectOptionId(frame.params);
+      denyFrame = {
+        jsonrpc: "2.0",
+        id: frame.id,
+        result: {
+          decision: "deny",
+          allowed: false,
+          outcome: rejectOptionId ? { outcome: "selected", optionId: rejectOptionId } : { outcome: "cancelled" },
+          reason,
+        },
+      };
+      this.sentDenyResponses.push(denyFrame);
     }
 
-    let killed = false;
-    if (!this.child.killed) {
-      killed = this.child.kill("SIGKILL");
+    const finalizeKill = () => {
+      if (this.terminated && this.violationError) return;
+      let killed = false;
+      if (!this.child.killed) {
+        killed = this.child.kill("SIGKILL");
+      }
+      this.terminated = true;
+
+      const auditEvent = this.guard.recordExternalEvent("runtime_request_denied", reason, {
+        method,
+        offendingTools,
+        requestedTools: toolList,
+        deniedMessageId: frame.id ?? null,
+        denyResponseSent: denyFrame !== null,
+        killed,
+        signal: "SIGKILL",
+        pid: this.child.pid ?? null,
+      });
+
+      const violation = new LockedAcpSessionViolationError(reason, auditEvent, killed, frame.id ?? null);
+      this.violationError = violation;
+
+      for (const waiter of this.pending.values()) {
+        waiter.reject(violation);
+      }
+      this.pending.clear();
+    };
+
+    if (denyFrame !== null && this.child.stdin?.writable) {
+      const fallbackTimer = setTimeout(() => {
+        finalizeKill();
+      }, 200);
+      this.child.stdin.write(`${JSON.stringify(denyFrame)}\n`, "utf8", () => {
+        // Brief handoff window after kernel pipe write flush so the child process reads the JSON-RPC deny line before SIGKILL.
+        setTimeout(() => {
+          clearTimeout(fallbackTimer);
+          finalizeKill();
+        }, 35);
+      });
+      return;
     }
-    this.terminated = true;
 
-    const auditEvent = this.guard.recordExternalEvent("runtime_request_denied", reason, {
-      method,
-      offendingTools,
-      requestedTools: toolList,
-      deniedMessageId: frame.id ?? null,
-      killed,
-      signal: "SIGKILL",
-      pid: this.child.pid ?? null,
-    });
-
-    const violation = new LockedAcpSessionViolationError(reason, auditEvent, killed, frame.id ?? null);
-    this.violationError = violation;
-
-    for (const waiter of this.pending.values()) {
-      waiter.reject(violation);
-    }
-    this.pending.clear();
+    finalizeKill();
   }
 }
 
@@ -1015,7 +1323,50 @@ type ExecFileErrorLike = Error & {
   readonly code?: string | number;
   readonly killed?: boolean;
   readonly signal?: NodeJS.Signals | null;
+  readonly stdout?: string | Buffer;
+  readonly stderr?: string | Buffer;
 };
+
+const CLI_USAGE_OR_SUBCOMMAND_ERROR_RE =
+  /(?:unknown\s+(?:sub)?command|unrecognized\s+(?:sub)?command|unrecognized\s+(?:option|argument|flag)|invalid\s+(?:option|argument|flag|subcommand)|unknown\s+(?:option|flag)|unexpected\s+argument|usage:|syntax\s+error|not\s+a\s+valid\s+command)/i;
+
+const UNAUTHENTICATED_HINT_RE =
+  /(?:not\s+logged\s+in|not\s+authenticated|unauthenticated|login\s+required|please\s+log\s+in|logged\s+out|no\s+active\s+session|auth(?:entication)?\s+required|sign\s+in\s+required|needs?\s+login|未登录)/i;
+
+function classifyNonZeroStatusProbeError(e: ExecFileErrorLike): {
+  readonly statusCode: "not_logged_in" | "probe_error";
+  readonly detail?: string;
+} {
+  // Timeout, signal kill, permission error, POSIX exit code 2 (usage/arg error), or non-numeric code => probe_error
+  if (e?.killed || e?.signal || e?.code === "ETIMEDOUT" || typeof e?.code !== "number" || e.code === 2) {
+    return {
+      statusCode: "probe_error",
+      detail: e?.killed || e?.signal || e?.code === "ETIMEDOUT" ? "登录状态探测超时" : (e?.message ?? "探测执行异常"),
+    };
+  }
+
+  const combinedOutput = [
+    typeof e.stdout === "string" ? e.stdout : Buffer.isBuffer(e.stdout) ? e.stdout.toString("utf8") : "",
+    typeof e.stderr === "string" ? e.stderr : Buffer.isBuffer(e.stderr) ? e.stderr.toString("utf8") : "",
+    e.message ?? "",
+  ].join("\n");
+
+  if (CLI_USAGE_OR_SUBCOMMAND_ERROR_RE.test(combinedOutput)) {
+    return {
+      statusCode: "probe_error",
+      detail: e.message ?? "子命令或参数错误",
+    };
+  }
+
+  if (UNAUTHENTICATED_HINT_RE.test(combinedOutput)) {
+    return { statusCode: "not_logged_in" };
+  }
+
+  return {
+    statusCode: "probe_error",
+    detail: e.message ?? `非预期退出码 ${String(e.code)}`,
+  };
+}
 
 export type ExecFileLike = (
   file: string,
@@ -1060,18 +1411,15 @@ export function createSanitizedProviderProbe(
       return { installed: true, loggedIn: true, statusCode: "logged_in", executable };
     } catch (err) {
       const e = err as ExecFileErrorLike;
-      // Timeout, signal kill, permission error, or non-exit-code failure is a probe_error, not "not_logged_in".
-      if (e?.killed || e?.signal || e?.code === "ETIMEDOUT" || typeof e?.code !== "number") {
-        return {
-          installed: true,
-          loggedIn: false,
-          statusCode: "probe_error",
-          executable,
-          error: e?.message ?? String(err),
-          detail: e?.killed || e?.signal || e?.code === "ETIMEDOUT" ? "登录状态探测超时" : (e?.message ?? "探测执行异常"),
-        };
-      }
-      return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
+      const classified = classifyNonZeroStatusProbeError(e);
+      return {
+        installed: true,
+        loggedIn: false,
+        statusCode: classified.statusCode,
+        executable,
+        ...(classified.statusCode === "probe_error" ? { error: e?.message ?? String(err) } : {}),
+        ...(classified.detail !== undefined ? { detail: classified.detail } : {}),
+      };
     }
   };
 }

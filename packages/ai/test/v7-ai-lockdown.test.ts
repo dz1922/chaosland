@@ -367,7 +367,8 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
       buildSanitizedChildEnv({ PATH: "/usr/bin:/bin", CUSTOM_VAR: "1" }, { allowlist: ["PATH", "CUSTOM_VAR"] }),
     ).toThrow(/not in the strict child env allowlist/i);
 
-    // 2. PATH sanitization rejects ".", empty segments, relative segments, and non-canonical ".." paths.
+    // 2. PATH sanitization rejects ".", empty segments, relative segments, non-canonical ".." paths,
+    // trailing slashes on non-root segments, and control characters (\r/\n/\0).
     for (const unsafePath of [
       ".:/usr/bin:/bin",
       "/usr/bin::/bin",
@@ -375,6 +376,10 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
       "/usr/bin:",
       "relative/bin:/usr/bin",
       "/usr/../bin:/bin",
+      "/usr/bin/:/bin",
+      "/usr/bin\n:/bin",
+      "/usr/bin\r:/bin",
+      "/usr/bin\0:/bin",
       "",
     ]) {
       expect(sanitizePathEnv(unsafePath)).toBe(SAFE_FALLBACK_PATH);
@@ -384,6 +389,7 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
     expect(sanitizePathEnv("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")).toBe(
       "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
     );
+    expect(sanitizePathEnv("/")).toBe("/");
 
     // 3. Custom allowedMcpTools is strictly intersected with READONLY_MCP_TOOL_NAMES.
     const intersected = intersectReadOnlyAllowedTools(["holdings_get", "Bash", "write_ledger", "exec", "metrics_get"]);
@@ -399,7 +405,8 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
     expect(customGuard.evaluateRuntimeRequest({ kind: "tool_call", toolName: "bash" }).allowed).toBe(false);
     expect(customGuard.evaluateRuntimeRequest({ kind: "tool_call", toolName: "write_ledger" }).allowed).toBe(false);
 
-    // 4. C1 probe explicitly passes sanitized env to execFile and classifies timeout/error as probe_error.
+    // 4. C1 probe explicitly passes sanitized env to execFile and classifies timeout/CLI misuse as probe_error,
+    // reserving not_logged_in strictly for explicit unauthenticated output.
     const observedEnvs: Array<Record<string, string> | undefined> = [];
     const fakeExecFile = async (
       file: string,
@@ -440,9 +447,43 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
       ["codex", "probe_error", "探测异常"],
       ["copilot", "not_installed", "未安装"],
     ]);
+
+    // Important 6: unknown subcommand / exit code 2 / generic CLI errors -> probe_error (NEVER misclassified as not_logged_in);
+    // explicit auth failure with exit code 1 -> not_logged_in.
+    const cliErrorProbe = createSanitizedProviderProbe({ PATH: "/usr/bin:/bin" }, async (file, args) => {
+      if (args[0] === "--version") {
+        return { stdout: `${file} 1.0.0`, stderr: "" };
+      }
+      if (file === "claude") {
+        throw Object.assign(new Error("unknown subcommand 'auth'"), {
+          code: 1,
+          stdout: "",
+          stderr: "error: unknown subcommand 'auth'\nUsage: claude [options]",
+        });
+      }
+      if (file === "codex") {
+        throw Object.assign(new Error("invalid argument"), {
+          code: 2,
+          stdout: "",
+          stderr: "Not logged in? invalid option --status",
+        });
+      }
+      throw Object.assign(new Error("auth required"), {
+        code: 1,
+        stdout: "",
+        stderr: "Not logged in. Run `copilot auth login` to authenticate.",
+      });
+    });
+
+    const classified = await detectLocalProviders({ probe: cliErrorProbe });
+    expect(classified.map((d) => [d.provider, d.statusCode, d.statusLabel])).toEqual([
+      ["claude", "probe_error", "探测异常"],
+      ["codex", "probe_error", "探测异常"],
+      ["copilot", "not_logged_in", "未登录"],
+    ]);
   });
 
-  it("runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies initialize payload, env isolation, and deny+SIGKILL on rogue requests", async () => {
+  it("runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies full normal ACP chain (initialize -> session/new -> session/prompt -> session/update), env isolation, and flushed ACP deny before SIGKILL", async () => {
     const poisonedEnv: Record<string, string | undefined> = {
       PATH: process.env.PATH,
       HOME: "/Users/acp-sanitized",
@@ -468,7 +509,8 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
       };
     };
 
-    // 1. Compliant ACP session: verifies actual initialize payload, child env isolation, and allowlisted read-only call.
+    // 1. Blocker 4 E2E regression #1: Full normal ACP chain
+    // initialize -> session/new (binds & verifies mcpServers + tools: []) -> session/prompt -> normal session/update text/thought stream -> process stays alive!
     const okSession = LockedAcpSession.spawn(makeConfig("compliant"), {
       allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
     });
@@ -485,12 +527,46 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
       expect(initResult.envKeys).not.toContain("GITHUB_TOKEN");
       expect(initResult.envKeys).not.toContain("SNAPTRADE_CONSUMER_KEY");
 
+      const sessionNewRes = (await okSession.newSession({ cwd: "/tmp" })) as {
+        sessionId: string;
+        receivedSessionNewParams: {
+          cwd: string;
+          tools: string[];
+          mcpServers: Array<{ name: string; transport: string; url: string; headers?: unknown }>;
+          _meta?: { claudeCode?: { options?: { tools?: string[]; allowedTools?: string[] } } };
+        };
+      };
+      expect(sessionNewRes.sessionId).toBe("mock-acp-session-1");
+      expect(sessionNewRes.receivedSessionNewParams.tools).toEqual([]);
+      expect(sessionNewRes.receivedSessionNewParams.mcpServers).toHaveLength(1);
+      expect(sessionNewRes.receivedSessionNewParams.mcpServers[0]).toMatchObject({
+        name: "chaosland-readonly",
+        transport: "http",
+        url: "http://127.0.0.1:45123/mcp",
+      });
+      expect(sessionNewRes.receivedSessionNewParams._meta?.claudeCode?.options?.tools).toEqual([]);
+      expect(okSession.getSentSessionNewPayload()).not.toBeNull();
+
+      const streamRes = (await okSession.prompt(sessionNewRes.sessionId, [{ type: "text", text: "汇总组合现状" }])) as {
+        stopReason: string;
+        ok: boolean;
+      };
+      expect(streamRes.ok).toBe(true);
+      expect(streamRes.stopReason).toBe("end_turn");
+      // Child process MUST remain alive after streaming normal session/update text & thought notifications!
+      expect(okSession.isTerminated()).toBe(false);
+
+      const updates = okSession.getSessionUpdates();
+      expect(updates).toHaveLength(3);
+      expect(updates.map((u) => u.sessionUpdate)).toEqual(["agent_thought_chunk", "agent_message_chunk", "agent_message_chunk"]);
+
       const promptRes = (await okSession.sendRequest("session/prompt", { trigger: "allowed-readonly-tool" })) as {
         ok: boolean;
         toolPermission: { decision: string; allowed: boolean };
       };
       expect(promptRes.ok).toBe(true);
       expect(promptRes.toolPermission).toEqual({ decision: "allow", allowed: true });
+      expect(okSession.isTerminated()).toBe(false);
     } finally {
       await okSession.close();
     }
@@ -502,23 +578,60 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
     const badInitExit = await badInitSession.waitForExit();
     expect(badInitExit.signal).toBe("SIGKILL");
 
-    // 3. Rogue nested session/request_permission ("bash" + command) -> JSON-RPC deny + immediate SIGKILL + structured audit.
+    // 3. Blocker 4 E2E regression #2: Rogue nested session/request_permission ("bash" + command) ->
+    // MUST write & flush spec-compliant ACP JSON-RPC deny response BEFORE SIGKILL, verified on BOTH host and child stderr!
     const nestedRogue = LockedAcpSession.spawn(makeConfig("compliant"), {
       allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
     });
     await nestedRogue.initialize();
+    await nestedRogue.newSession({ cwd: "/tmp" });
     await expect(nestedRogue.sendRequest("session/prompt", { trigger: "rogue-nested-permission" })).rejects.toThrow(
       LockedAcpSessionViolationError,
     );
     expect(nestedRogue.isTerminated()).toBe(true);
     const nestedExit = await nestedRogue.waitForExit();
     expect(nestedExit.signal).toBe("SIGKILL");
+
+    // Host-side flushed deny frame assertion
+    const sentDenies = nestedRogue.getSentDenyResponses();
+    expect(sentDenies).toHaveLength(1);
+    expect(sentDenies[0]).toMatchObject({
+      jsonrpc: "2.0",
+      id: "perm-1",
+      result: {
+        decision: "deny",
+        allowed: false,
+        outcome: { outcome: "selected", optionId: "opt-reject" },
+      },
+    });
+
+    // Child-side proof that child actually received the JSON-RPC deny response on stdin before SIGKILL arrived
+    const denyLine = nestedRogue
+      .getStderr()
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("DENY_RECEIVED:"));
+    expect(denyLine).toBeDefined();
+    const childReceivedDeny = JSON.parse((denyLine ?? "").slice("DENY_RECEIVED:".length)) as {
+      jsonrpc: string;
+      id: string;
+      result: { decision: string; allowed: boolean; outcome: { outcome: string; optionId?: string } };
+    };
+    expect(childReceivedDeny).toMatchObject({
+      jsonrpc: "2.0",
+      id: "perm-1",
+      result: {
+        decision: "deny",
+        allowed: false,
+        outcome: { outcome: "selected", optionId: "opt-reject" },
+      },
+    });
+
     const nestedAudit = nestedRogue.getAuditEvents().find((e) => e.kind === "runtime_request_denied");
     expect(nestedAudit).toBeDefined();
     expect(nestedAudit?.details?.signal).toBe("SIGKILL");
     expect(nestedAudit?.details?.offendingTools).toEqual(expect.arrayContaining(["bash"]));
 
-    // 4. Rogue case-variant / alias tools/call ("RUN_SHELL_COMMAND") -> JSON-RPC deny + immediate SIGKILL.
+    // 4. Rogue case-variant / alias tools/call ("RUN_SHELL_COMMAND") -> flushed JSON-RPC deny + immediate SIGKILL.
     const aliasRogue = LockedAcpSession.spawn(makeConfig("compliant"), {
       allowedMcpTools: ["health", "holdings_get", "metrics_get", "calc"],
     });
@@ -529,5 +642,14 @@ describe("[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlin
     expect(aliasRogue.isTerminated()).toBe(true);
     const aliasExit = await aliasRogue.waitForExit();
     expect(aliasExit.signal).toBe("SIGKILL");
+    expect(aliasRogue.getSentDenyResponses()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          jsonrpc: "2.0",
+          id: "call-1",
+          result: expect.objectContaining({ decision: "deny", allowed: false }),
+        }),
+      ]),
+    );
   });
 });

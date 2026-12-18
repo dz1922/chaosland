@@ -9,6 +9,7 @@ export {
   MAX_CALC_DERIVATION_DEPTH,
   MAX_CALC_EXPRESSION_LENGTH,
   MAX_CALC_INPUT_DIGITS,
+  MAX_CALC_LITERALS,
   MAX_CALC_PAREN_DEPTH,
   MAX_CALC_RATIONAL_BITS,
   MAX_CALC_TOKEN_COUNT,
@@ -26,7 +27,11 @@ export {
   SessionFactRegistry,
 } from "./fact-registry.js";
 export {
+  type AcpDenyResponseFrame,
   type AcpInitializePayload,
+  type AcpMcpServerBinding,
+  type AcpSessionNewPayload,
+  type AcpSessionUpdateEvent,
   type AdapterLaunchConfig,
   AdapterLockdownError,
   AdapterLockdownGuard,
@@ -100,6 +105,7 @@ export {
   type ProvenanceExemptionKind,
   type ProvenanceVerificationResult,
   type VerifyProvenanceOptions,
+  type VerifyProvenanceTurnContext,
   verifyNumericProvenance,
 } from "./provenance-verifier.js";
 export {

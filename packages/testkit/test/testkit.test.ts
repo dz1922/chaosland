@@ -20,12 +20,17 @@ const V7_REQUIRED_TESTS = [
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > strips all secrets and non-allowlisted keys in a real child process environment",
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > pins exact adapter versions, enforces Decision 7 & §8-R redlines, detects C1 providers, and enforces MCP session auth",
+  "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces strict own-property env sanitization, PATH fallback, read-only tool intersection, and C1 probe_error classification",
+  "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies full normal ACP chain (initialize -> session/new -> session/prompt -> session/update), env isolation, and flushed ACP deny before SIGKILL",
 ] as const;
 
 const V8_REQUIRED_TESTS = [
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > exposes all 14 read-only MCP tools over local HTTP with SQLite query_only=ON and produces traceable factIds",
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > advances session.knownAt per user turn (§8-B), locks tool calls within a turn, emits Chinese update notice and footer",
   "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > achieves 100% true-error detection and 0% false-positive rate across a 24-case V8 numeric provenance suite",
+  "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 1 / Important 3 / Important 6] never silently skips standalone (N), scientific overflow, distinguishes % vs ‰, and scores exact normalized tokens",
+  "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 2 / Important 5] binds cutoff strictly to active turn (all 14 tools reject addSession-only knownAt), rejects cross-turn future_fact in V8 verifier, and audits unknown tools",
+  "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra",
 ] as const;
 
 const V14_REQUIRED_TESTS = [

@@ -1,4 +1,4 @@
-import { compareDecimal, type Decimal, mulDecimal, parseDecimal, roundDecimal } from "@chaosland/kernel";
+import { compareDecimal, type Decimal, type Instant, mulDecimal, parseDecimal, roundDecimal } from "@chaosland/kernel";
 import { type FactDimension, type FactRecord, inferDimensionFromUnit, SessionFactRegistry } from "./fact-registry.js";
 
 export type MethodConstantDeclaration = {
@@ -21,7 +21,9 @@ export type ProvenanceExemption = {
 
 export type ProvenanceErrorCode =
   | "missing_citation"
+  | "unbound_number"
   | "unknown_fact"
+  | "future_fact"
   | "value_mismatch"
   | "unit_mismatch"
   | "method_context_mismatch"
@@ -54,8 +56,17 @@ export type CheckedNumericClaim = {
   readonly end: number;
 };
 
+export type VerifyProvenanceTurnContext = {
+  readonly turnId?: string;
+  readonly turnIndex?: number;
+  readonly knownAt: Instant;
+};
+
 export type VerifyProvenanceOptions = {
   readonly sessionId: string;
+  readonly turn?: VerifyProvenanceTurnContext;
+  readonly maxKnownAt?: Instant;
+  readonly turnId?: string;
   readonly knownTickers?: Iterable<string>;
   readonly declaredMethodConstants?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[];
 };
@@ -77,6 +88,9 @@ export type ProvenanceEvalCase = {
   readonly description: string;
   readonly answerText: string;
   readonly sessionId: string;
+  readonly turn?: VerifyProvenanceTurnContext;
+  readonly maxKnownAt?: Instant;
+  readonly turnId?: string;
   readonly facts: SessionFactRegistry | readonly FactRecord[];
   readonly knownTickers?: readonly string[];
   readonly declaredMethodConstants?: readonly MethodConstantDeclaration[];
@@ -123,7 +137,7 @@ type CitationMatch = {
   readonly end: number;
 };
 
-type TokenUnitKind = "currency" | "shares" | "percent" | "ratio" | "count" | null;
+type TokenUnitKind = "currency" | "shares" | "percent" | "permille" | "ratio" | "count" | null;
 
 type ParsedNumericToken = {
   readonly start: number;
@@ -132,13 +146,16 @@ type ParsedNumericToken = {
   readonly claimedValue: Decimal;
   readonly claimedDecimals: number;
   readonly isScientific: boolean;
+  readonly overflow: boolean;
   readonly currencyHint: string | null;
   readonly magnitudeHint: "万" | "亿" | null;
   readonly unitKind: TokenUnitKind;
   readonly unitHint: string | null;
 };
 
+const TEN = "10" as Decimal;
 const HUNDRED = "100" as Decimal;
+const THOUSAND = "1000" as Decimal;
 const MAX_SCIENTIFIC_EXP = 30;
 
 export function normalizeMethodUri(rawRef: string): string {
@@ -357,24 +374,51 @@ function collectTickerExemptions(
   }
 }
 
+function hasValidListItemBodyAfterOrdinal(normText: string, end: number): boolean {
+  const lineEndIdx = normText.indexOf("\n", end);
+  const restOfLine = lineEndIdx === -1 ? normText.slice(end) : normText.slice(end, lineEndIdx);
+  // Must have horizontal whitespace (or closing bold "**" + whitespace) followed by non-empty list-item prose.
+  const trimmed = restOfLine.replace(/^(?:\*\*)?[ \t]+/, "");
+  if (trimmed.length === 0 || trimmed === restOfLine) {
+    return false;
+  }
+  // Never exempt if immediately followed by a provenance citation (e.g. `(100) [fact:f_missing]`)
+  if (/^(?:[（(][ \t]*)?\[(?:fact|method):/.test(trimmed)) {
+    return false;
+  }
+  // Never exempt if followed by a currency/amount/unit context (e.g. `(100) USD`, `(100) 美元`, `(100) %`)
+  if (hasTrailingNumericUnit(normText, end)) {
+    return false;
+  }
+  return true;
+}
+
 function collectListOrdinalExemptions(
   normText: string,
   origText: string,
   exemptions: ProvenanceExemption[],
   spans: Span[],
 ): void {
-  const lineStartRe = /(^|\n)([ \t]*(?:[-*]\s+)?(?:\*\*)?)(\d{1,3})([.)、])(?=\s|$|\*\*)/g;
+  const lineStartRe = /(^|\n)([ \t]*(?:[-*]\s+)?(?:\*\*)?)(\d{1,3})([.)、])/g;
   for (const match of normText.matchAll(lineStartRe)) {
     const base = (match.index ?? 0) + (match[1]?.length ?? 0) + (match[2]?.length ?? 0);
     const len = (match[3]?.length ?? 0) + (match[4]?.length ?? 0);
-    addExemption(exemptions, spans, "list_ordinal", origText.slice(base, base + len), base, base + len);
+    const end = base + len;
+    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end)) {
+      continue;
+    }
+    addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
   }
 
-  const parenListRe = /(^|\n)([ \t]*)([(（]\d{1,3}[)）])(?=\s|$)/g;
+  const parenListRe = /(^|\n)([ \t]*)([(（]\d{1,3}[)）])/g;
   for (const match of normText.matchAll(parenListRe)) {
     const base = (match.index ?? 0) + (match[1]?.length ?? 0) + (match[2]?.length ?? 0);
     const len = match[3]?.length ?? 0;
-    addExemption(exemptions, spans, "list_ordinal", origText.slice(base, base + len), base, base + len);
+    const end = base + len;
+    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end)) {
+      continue;
+    }
+    addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
   }
 
   const chineseOrdinalRe = /第\s*\d{1,3}\s*(?:条|点|项|步|名|位|类|页|行|轮|次|章|节|阶段|部分)/g;
@@ -435,29 +479,35 @@ function parseScientificOrPlainDecimal(
   intDigits: string,
   fracDigits: string,
   expStr: string | undefined,
-): { readonly value: Decimal; readonly decimals: number; readonly isScientific: boolean } | null {
+): { readonly value: Decimal; readonly decimals: number; readonly isScientific: boolean; readonly overflow: boolean } | null {
   const baseStr = fracDigits.length > 0 ? `${sign}${intDigits}.${fracDigits}` : `${sign}${intDigits}`;
   const parsedBase = parseDecimal(baseStr);
   if (!parsedBase.ok) return null;
 
   if (expStr === undefined || expStr.length === 0) {
-    return { value: parsedBase.value, decimals: fracDigits.length, isScientific: false };
+    return { value: parsedBase.value, decimals: fracDigits.length, isScientific: false, overflow: false };
   }
 
   const exp = Number.parseInt(expStr, 10);
-  if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_SCIENTIFIC_EXP) return null;
+  if (!Number.isSafeInteger(exp) || Math.abs(exp) > MAX_SCIENTIFIC_EXP) {
+    // Blocker 1: NEVER silently skip scientific notation whose exponent exceeds safe expansion bounds.
+    return { value: parsedBase.value, decimals: fracDigits.length, isScientific: true, overflow: true };
+  }
   const shifted = shiftDecimalByPowerOfTen(parsedBase.value, exp);
-  if (!shifted) return null;
+  if (!shifted) {
+    return { value: parsedBase.value, decimals: fracDigits.length, isScientific: true, overflow: true };
+  }
   const dotIdx = shifted.indexOf(".");
   const decimals = dotIdx === -1 ? 0 : shifted.length - dotIdx - 1;
-  return { value: shifted, decimals, isScientific: true };
+  return { value: shifted, decimals, isScientific: true, overflow: false };
 }
 
 function scanNumericTokens(normText: string, origText: string, exemptSpans: readonly Span[]): ParsedNumericToken[] {
   const tokens: ParsedNumericToken[] = [];
 
   // Branch 1: Accounting parenthesized negative e.g. "(100)", "($125.50)", "(12.5%)", "(1.25e6)"
-  // Branch 2: Signed/unsigned currency/scientific number with optional Chinese magnitude + unit suffix
+  // Branch 2: Signed/unsigned currency/ratio/scientific number with optional Chinese prefix ("百分之"/"千分之") + magnitude + unit suffix
+  const prefixRatioWord = "(?:百分之|千分之)";
   const prefixCcy = "(?:US\\$|HK\\$|CN¥|[$¥￥€£]|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY)(?=[ \\t]*\\d))";
   const numCore = "(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.(\\d+))?(?:[eE]([+-]?\\d+))?";
   const trailingMag = "(?:[ \\t]*(万|亿))?";
@@ -465,7 +515,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
     "(?:[ \\t]*(%|‰|倍|(?<![A-Za-z])[xX](?![A-Za-z])|股(?![价市权息东票本])|份|美元|港元|港币|人民币|欧元|英镑|日元|元(?!素)|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?)(?![A-Za-z])))?";
 
   const combinedRe = new RegExp(
-    `\\((?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}\\)|([+-])?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}`,
+    `\\((?:(${prefixRatioWord})[ \\t]*)?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}\\)|(?:(${prefixRatioWord})[ \\t]*)?([+-])?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}`,
     "g",
   );
 
@@ -480,6 +530,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
 
     const isAccountingNegative = match[0].startsWith("(") && match[0].endsWith(")");
 
+    let prefixRatioRaw: string | undefined;
     let prefixCurrencyRaw: string | undefined;
     let intPartRaw: string;
     let fracPartRaw: string;
@@ -489,23 +540,25 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
     let sign: "" | "-";
 
     if (isAccountingNegative) {
-      prefixCurrencyRaw = match[1];
-      intPartRaw = (match[2] ?? "").replaceAll(",", "");
-      fracPartRaw = match[3] ?? "";
-      expRaw = match[4];
-      magRaw = match[5];
-      unitRaw = match[6];
+      prefixRatioRaw = match[1];
+      prefixCurrencyRaw = match[2];
+      intPartRaw = (match[3] ?? "").replaceAll(",", "");
+      fracPartRaw = match[4] ?? "";
+      expRaw = match[5];
+      magRaw = match[6];
+      unitRaw = match[7];
       sign = "-";
     } else {
-      const rawSign = match[7] ?? "";
+      prefixRatioRaw = match[8];
+      const rawSign = match[9] ?? "";
       const prevChar = start > 0 ? (normText[start - 1] ?? "") : "";
-      sign = rawSign === "-" && !/[0-9A-Za-z]/.test(prevChar) ? "-" : "";
-      prefixCurrencyRaw = match[8];
-      intPartRaw = (match[9] ?? "").replaceAll(",", "");
-      fracPartRaw = match[10] ?? "";
-      expRaw = match[11];
-      magRaw = match[12];
-      unitRaw = match[13];
+      sign = rawSign === "-" && (prefixRatioRaw !== undefined || !/[0-9A-Za-z]/.test(prevChar)) ? "-" : "";
+      prefixCurrencyRaw = match[10];
+      intPartRaw = (match[11] ?? "").replaceAll(",", "");
+      fracPartRaw = match[12] ?? "";
+      expRaw = match[13];
+      magRaw = match[14];
+      unitRaw = match[15];
     }
 
     const parsedNum = parseScientificOrPlainDecimal(sign, intPartRaw, fracPartRaw, expRaw);
@@ -518,9 +571,12 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
 
     let unitKind: TokenUnitKind = null;
     let unitHint: string | null = null;
-    if (unitRaw === "%" || unitRaw === "‰") {
+    if (unitRaw === "‰" || prefixRatioRaw === "千分之") {
+      unitKind = "permille";
+      unitHint = unitRaw === "‰" ? "‰" : "千分之";
+    } else if (unitRaw === "%" || prefixRatioRaw === "百分之") {
       unitKind = "percent";
-      unitHint = unitRaw;
+      unitHint = unitRaw === "%" ? "%" : "百分之";
     } else if (
       unitRaw === "股" ||
       unitRaw === "份" ||
@@ -546,6 +602,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
       claimedValue: parsedNum.value,
       claimedDecimals: parsedNum.decimals,
       isScientific: parsedNum.isScientific,
+      overflow: parsedNum.overflow,
       currencyHint,
       magnitudeHint,
       unitKind,
@@ -592,6 +649,8 @@ function doesClaimMatchValue(
   sourcePrecision: number,
   token: ParsedNumericToken,
 ): boolean {
+  if (token.overflow) return false;
+
   // Handle Chinese magnitude suffixes ("万" = 1e4, "亿" = 1e8) with exact decimal shift + ROUND_HALF_UP at scale 2
   if (token.magnitudeHint === "万" || token.magnitudeHint === "亿") {
     const powerShift = token.magnitudeHint === "万" ? -4 : -8;
@@ -600,8 +659,23 @@ function doesClaimMatchValue(
     return matchesAtStrictPrecision(shifted, token.claimedValue, 2, token.claimedDecimals);
   }
 
-  // Handle percentage display of a ratio fact (e.g. ratio 0.125 displayed as 12.5%)
-  if (token.unitKind === "percent" && token.unitHint === "%" && sourceDimension.kind === "ratio") {
+  // Important 3: Explicitly distinguish permille (‰ / 千分之, factor 0.001) vs percent (% / 百分之, factor 0.01)
+  if (token.unitKind === "permille") {
+    if (sourceDimension.kind === "percent") {
+      // sourceValue is in percent (12.5 -> 12.5% = 125‰)
+      const asPermille = mulDecimal(sourceValue, TEN);
+      return matchesAtStrictPrecision(asPermille, token.claimedValue, Math.max(sourcePrecision, 2), token.claimedDecimals);
+    }
+    if (sourceDimension.kind === "ratio") {
+      // sourceValue is a ratio (0.125 -> 125‰)
+      const asPermille = mulDecimal(sourceValue, THOUSAND);
+      return matchesAtStrictPrecision(asPermille, token.claimedValue, Math.max(sourcePrecision, 2), token.claimedDecimals);
+    }
+    return false;
+  }
+
+  // Handle percentage display of a ratio fact (e.g. ratio 0.125 displayed as 12.5% or 百分之12.5)
+  if (token.unitKind === "percent" && sourceDimension.kind === "ratio") {
     const asPercent = mulDecimal(sourceValue, HUNDRED);
     return matchesAtStrictPrecision(asPercent, token.claimedValue, Math.max(sourcePrecision, 2), token.claimedDecimals);
   }
@@ -624,6 +698,7 @@ function validateDimensionCompatibility(
         token.unitKind === "shares" ||
         token.unitKind === "currency" ||
         token.unitKind === "percent" ||
+        token.unitKind === "permille" ||
         token.magnitudeHint !== null
       ) {
         return {
@@ -652,7 +727,12 @@ function validateDimensionCompatibility(
           reason: `Method constant currency '${sourceDimension.currency}' does not match '${token.currencyHint}'`,
         };
       }
-      if (token.unitKind === "shares" || token.unitKind === "percent" || token.unitKind === "ratio") {
+      if (
+        token.unitKind === "shares" ||
+        token.unitKind === "percent" ||
+        token.unitKind === "permille" ||
+        token.unitKind === "ratio"
+      ) {
         return {
           ok: false,
           code: "method_context_mismatch",
@@ -690,11 +770,15 @@ function validateDimensionCompatibility(
       reason: `Text specifies shares unit '${token.unitHint}', but cited fact has dimension '${sourceDimension.kind}'`,
     };
   }
-  if (token.unitKind === "percent" && sourceDimension.kind !== "percent" && sourceDimension.kind !== "ratio") {
+  if (
+    (token.unitKind === "percent" || token.unitKind === "permille") &&
+    sourceDimension.kind !== "percent" &&
+    sourceDimension.kind !== "ratio"
+  ) {
     return {
       ok: false,
       code: "unit_mismatch",
-      reason: `Text specifies percent unit '${token.unitHint}', but cited fact has dimension '${sourceDimension.kind}'`,
+      reason: `Text specifies ${token.unitKind} unit '${token.unitHint}', but cited fact has dimension '${sourceDimension.kind}'`,
     };
   }
   if (token.unitKind === "ratio" && sourceDimension.kind !== "ratio" && sourceDimension.kind !== "method_threshold") {
@@ -739,6 +823,11 @@ export function verifyNumericProvenance(
   const checkedNumbers: CheckedNumericClaim[] = [];
   const errors: ProvenanceError[] = [];
 
+  const cutoffKnownAt = options.turn?.knownAt ?? options.maxKnownAt ?? null;
+  const maxTurnIndex = options.turn?.turnIndex;
+  const strictTurnId =
+    cutoffKnownAt === null && maxTurnIndex === undefined ? (options.turn?.turnId ?? options.turnId ?? null) : null;
+
   for (const token of tokens) {
     const citation = findAttachedCitation(normText, token.end, citations);
 
@@ -757,13 +846,15 @@ export function verifyNumericProvenance(
         end: token.end,
       });
       errors.push({
-        code: "missing_citation",
+        code: token.overflow ? "unbound_number" : "missing_citation",
         tokenText: token.tokenText,
         claimedValue: token.claimedValue,
         citation: null,
         start: token.start,
         end: token.end,
-        message: `Numeric value '${token.tokenText}' has no provenance citation`,
+        message: token.overflow
+          ? `Numeric value '${token.tokenText}' exceeds safe scientific exponent bounds and has no provenance citation`
+          : `Numeric value '${token.tokenText}' has no provenance citation`,
       });
       continue;
     }
@@ -793,6 +884,72 @@ export function verifyNumericProvenance(
           start: token.start,
           end: token.end,
           message: `Fact '${citation.ref}' cited for '${token.tokenText}' does not exist or is not visible in this session`,
+        });
+        continue;
+      }
+
+      // Blocker 2: Strict per-turn knownAt & turnIndex boundary (prevents Turn 1 footer from citing Turn 2 facts)
+      const violatesCutoff = cutoffKnownAt !== null && (record.knownAt === null || record.knownAt > cutoffKnownAt);
+      const violatesTurnIndex =
+        maxTurnIndex !== undefined &&
+        record.turnIndex !== undefined &&
+        record.turnIndex !== null &&
+        record.turnIndex > maxTurnIndex;
+      const violatesTurnId =
+        strictTurnId !== null && record.turnId !== undefined && record.turnId !== null && record.turnId !== strictTurnId;
+
+      if (violatesCutoff || violatesTurnIndex || violatesTurnId) {
+        checkedNumbers.push({
+          tokenText: token.tokenText,
+          claimedValue: token.claimedValue,
+          claimedDecimals: token.claimedDecimals,
+          unitHint: token.unitHint,
+          currencyHint: token.currencyHint,
+          magnitudeHint: token.magnitudeHint,
+          citationKind: "fact",
+          citationRef: citation.ref,
+          valid: false,
+          start: token.start,
+          end: token.end,
+        });
+        errors.push({
+          code: "future_fact",
+          tokenText: token.tokenText,
+          claimedValue: token.claimedValue,
+          citation: citation.raw,
+          expectedValue: record.value,
+          precision: record.precision,
+          start: token.start,
+          end: token.end,
+          message: `Fact '${citation.ref}' cited for '${token.tokenText}' belongs to a later turn or knownAt cutoff`,
+        });
+        continue;
+      }
+
+      if (token.overflow) {
+        checkedNumbers.push({
+          tokenText: token.tokenText,
+          claimedValue: token.claimedValue,
+          claimedDecimals: token.claimedDecimals,
+          unitHint: token.unitHint,
+          currencyHint: token.currencyHint,
+          magnitudeHint: token.magnitudeHint,
+          citationKind: "fact",
+          citationRef: citation.ref,
+          valid: false,
+          start: token.start,
+          end: token.end,
+        });
+        errors.push({
+          code: "value_mismatch",
+          tokenText: token.tokenText,
+          claimedValue: token.claimedValue,
+          citation: citation.raw,
+          expectedValue: record.value,
+          precision: record.precision,
+          start: token.start,
+          end: token.end,
+          message: `Claimed value '${token.tokenText}' exceeds safe scientific exponent bounds and cannot match fact '${citation.ref}'`,
         });
         continue;
       }
@@ -886,6 +1043,34 @@ export function verifyNumericProvenance(
       continue;
     }
 
+    if (token.overflow) {
+      checkedNumbers.push({
+        tokenText: token.tokenText,
+        claimedValue: token.claimedValue,
+        claimedDecimals: token.claimedDecimals,
+        unitHint: token.unitHint,
+        currencyHint: token.currencyHint,
+        magnitudeHint: token.magnitudeHint,
+        citationKind: "method",
+        citationRef: citation.ref,
+        valid: false,
+        start: token.start,
+        end: token.end,
+      });
+      errors.push({
+        code: "value_mismatch",
+        tokenText: token.tokenText,
+        claimedValue: token.claimedValue,
+        citation: citation.raw,
+        expectedValue: constantDecl.value,
+        precision: constantDecl.precision ?? 2,
+        start: token.start,
+        end: token.end,
+        message: `Claimed value '${token.tokenText}' exceeds safe scientific exponent bounds and cannot match method constant '${citation.ref}'`,
+      });
+      continue;
+    }
+
     const methodDimension = constantDecl.dimension ?? inferDimensionFromUnit(constantDecl.unit ?? "method_threshold");
     const dimCheck = validateDimensionCompatibility(token, methodDimension, true);
     if (!dimCheck.ok) {
@@ -955,6 +1140,12 @@ export function verifyNumericProvenance(
   };
 }
 
+function normalizeTokenForExactMatch(tokenText: string): string {
+  return normalizeTextPreservingOffsets(tokenText)
+    .trim()
+    .replace(/[ \t]+/g, " ");
+}
+
 function matchExpectedViolations(
   actualErrors: readonly ProvenanceError[],
   expectedViolations: readonly ExpectedViolationSpec[] | undefined,
@@ -965,10 +1156,12 @@ function matchExpectedViolations(
 
   if (expectedViolations && expectedViolations.length > 0) {
     for (const spec of expectedViolations) {
+      const normalizedSpec = spec.tokenText !== undefined ? normalizeTokenForExactMatch(spec.tokenText) : undefined;
       const idx = remaining.findIndex((err) => {
         if (err.code !== spec.code) return false;
-        if (spec.tokenText !== undefined) {
-          return err.tokenText === spec.tokenText || err.tokenText.includes(spec.tokenText);
+        if (normalizedSpec !== undefined) {
+          // Important 6: Exact normalized numeric token equality (no substring `.includes()` matching).
+          return normalizeTokenForExactMatch(err.tokenText) === normalizedSpec;
         }
         return true;
       });
@@ -998,13 +1191,15 @@ function matchExpectedViolations(
 }
 
 /**
- * Evaluates a regression suite of labeled answers with per-violation 1-to-1 matching (V8 / §8-T).
+ * Evaluates a regression suite of labeled answers with per-violation 1-to-1 exact-token matching (V8 / §8-T).
  * Any missed expected violation in a multi-violation sample is scored as a false_negative.
  */
 export function evaluateProvenanceSuite(cases: readonly ProvenanceEvalCase[]): ProvenanceEvalSummary {
   const errorsByCode: Record<ProvenanceErrorCode, number> = {
     missing_citation: 0,
+    unbound_number: 0,
     unknown_fact: 0,
+    future_fact: 0,
     value_mismatch: 0,
     unit_mismatch: 0,
     method_context_mismatch: 0,
@@ -1024,6 +1219,9 @@ export function evaluateProvenanceSuite(cases: readonly ProvenanceEvalCase[]): P
   for (const item of cases) {
     const result = verifyNumericProvenance(item.answerText, item.facts, {
       sessionId: item.sessionId,
+      ...(item.turn !== undefined ? { turn: item.turn } : {}),
+      ...(item.maxKnownAt !== undefined ? { maxKnownAt: item.maxKnownAt } : {}),
+      ...(item.turnId !== undefined ? { turnId: item.turnId } : {}),
       ...(item.knownTickers !== undefined ? { knownTickers: item.knownTickers } : {}),
       ...(item.declaredMethodConstants !== undefined ? { declaredMethodConstants: item.declaredMethodConstants } : {}),
     });

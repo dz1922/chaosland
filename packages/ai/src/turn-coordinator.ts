@@ -44,11 +44,16 @@ export type RecordedToolCall = {
   readonly errorCode?: string;
 };
 
+export type TurnCoordinatorMcpSync =
+  | Pick<McpHttpServer, "setSessionTurn">
+  | Pick<McpHttpServer, "updateSessionKnownAt">
+  | Pick<McpHttpServer, "setSessionTurn" | "updateSessionKnownAt">;
+
 export type TurnCoordinatorOptions = {
   readonly db: DatabaseSync;
   readonly now?: () => Date;
   readonly timeZone?: string;
-  readonly mcpServer?: Pick<McpHttpServer, "updateSessionKnownAt">;
+  readonly mcpServer?: TurnCoordinatorMcpSync;
 };
 
 type SessionTurnState = {
@@ -258,7 +263,7 @@ export class TurnCoordinator {
   private readonly db: DatabaseSync;
   private readonly now: () => Date;
   private readonly timeZone: string;
-  private readonly mcpServer: Pick<McpHttpServer, "updateSessionKnownAt"> | undefined;
+  private readonly mcpServer: TurnCoordinatorMcpSync | undefined;
   private readonly sessions = new Map<string, SessionTurnState>();
   private readonly turnsById = new Map<string, TurnHandle>();
   private readonly toolCallLog: RecordedToolCall[] = [];
@@ -285,11 +290,15 @@ export class TurnCoordinator {
     const dataCutoffFooter = formatDataCutoffFooter(knownAt, this.timeZone);
     const turnId = `turn_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 
-    // Atomically synchronize MCP session knownAt; roll back and throw on any failure.
+    // Atomically synchronize MCP session active turn (turnId + knownAt); roll back and throw on any failure.
     if (this.mcpServer) {
       let updated = false;
       try {
-        updated = this.mcpServer.updateSessionKnownAt(sessionId, knownAt);
+        if ("setSessionTurn" in this.mcpServer && typeof this.mcpServer.setSessionTurn === "function") {
+          updated = this.mcpServer.setSessionTurn(sessionId, { turnId, knownAt, turnIndex });
+        } else if ("updateSessionKnownAt" in this.mcpServer && typeof this.mcpServer.updateSessionKnownAt === "function") {
+          updated = this.mcpServer.updateSessionKnownAt(sessionId, knownAt);
+        }
       } catch (err) {
         if (previous) {
           this.sessions.set(sessionId, previous);
@@ -305,7 +314,7 @@ export class TurnCoordinator {
           this.sessions.delete(sessionId);
         }
         throw new Error(
-          `Failed to synchronize MCP session '${sessionId}' knownAt to '${knownAt}'; session does not exist or has expired`,
+          `Failed to synchronize MCP session '${sessionId}' turn '${turnId}' (${knownAt}); session does not exist or has expired`,
         );
       }
     }
@@ -356,6 +365,7 @@ export class TurnCoordinator {
     readonly sessionId: string;
     readonly toolCallId: string;
     readonly toolName: string;
+    readonly turnId?: string | null;
     readonly knownAt?: Instant | null;
     readonly factIds?: readonly string[];
     readonly isError?: boolean;
@@ -370,7 +380,7 @@ export class TurnCoordinator {
       throw new Error(`TurnHandle '${boundTurn.turnId}' does not belong to session '${input.sessionId}'`);
     }
 
-    const effectiveTurnId = boundTurn?.turnId ?? state?.turnId ?? null;
+    const effectiveTurnId = boundTurn?.turnId ?? (input.turnId !== undefined ? input.turnId : (state?.turnId ?? null));
     const effectiveTurnIndex = boundTurn?.turnIndex ?? state?.turnIndex ?? 0;
     const effectiveKnownAt = boundTurn?.knownAt ?? state?.knownAt ?? input.knownAt ?? null;
 

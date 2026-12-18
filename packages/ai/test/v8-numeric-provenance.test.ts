@@ -337,7 +337,8 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
     expect(() => runtime.db.exec("INSERT INTO setting(key, value) VALUES ('bad', '1')")).toThrow(/readonly/i);
 
     const knownAt = "2026-06-17T08:00:00.000Z";
-    runtime.server.addSession("sess-main", "tok-main", { knownAt });
+    runtime.server.addSession("sess-main", "tok-main");
+    runtime.server.setSessionTurn("sess-main", { turnId: "sess-main:turn:1", knownAt, turnIndex: 1 });
 
     const client = new Client({ name: "v8-client", version: "0" });
     await client.connect(
@@ -479,7 +480,8 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       }
 
       // Cross-session factId isolation
-      runtime.server.addSession("sess-other", "tok-other", { knownAt });
+      runtime.server.addSession("sess-other", "tok-other");
+      runtime.server.setSessionTurn("sess-other", { turnId: "sess-other:turn:1", knownAt, turnIndex: 1 });
       const otherClient = new Client({ name: "v8-other", version: "0" });
       await otherClient.connect(
         new StreamableHTTPClientTransport(new URL(runtime.server.url), {
@@ -1159,8 +1161,14 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       const lateMetrics = await callJsonTool(client, "metrics_get", { instrumentId: ids.aapl });
       const latePeFactId = (lateMetrics.metrics as { pe: { factId: string } }).pe.factId;
 
-      // Simulate querying at an earlier knownAt (Turn 1) -> lineage and calc MUST reject the late-turn fact!
-      expect(runtime.server.updateSessionKnownAt("sess-no-turn", turn1.knownAt)).toBe(true);
+      // Simulate querying at an earlier turn (Turn 1) -> lineage and calc MUST reject the late-turn fact!
+      expect(
+        runtime.server.setSessionTurn("sess-no-turn", {
+          turnId: turn1.turnId,
+          knownAt: turn1.knownAt,
+          turnIndex: turn1.turnIndex,
+        }),
+      ).toBe(true);
       const earlyLineage = await client.callTool({ name: "lineage", arguments: { factId: latePeFactId } });
       expect(earlyLineage.isError).toBe(true);
       const earlyCalc = await client.callTool({
@@ -1320,7 +1328,8 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
     });
     runtimes.push(runtime);
 
-    runtime.server.addSession("sess-b3", "tok-b3", { knownAt: tEarly });
+    runtime.server.addSession("sess-b3", "tok-b3");
+    runtime.server.setSessionTurn("sess-b3", { turnId: "sess-b3:turn:1", knownAt: tEarly, turnIndex: 1 });
     const client = new Client({ name: "v8-b3", version: "0" });
     await client.connect(
       new StreamableHTTPClientTransport(new URL(runtime.server.url), {
@@ -1378,8 +1387,8 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       const earlyMetrics = await callJsonTool(client, "metrics_get", { instrumentId: acmeId });
       expect((earlyMetrics.metrics as { pe: { value: string } }).pe.value).toBe("10");
 
-      // Advance knownAt to tLate: now sees 2-for-1 split between 2026-03-31 EPS and 2026-06-18 price -> adjusted EPS = 5, P/E = 100 / 5 = 20!
-      runtime.server.updateSessionKnownAt("sess-b3", tLate);
+      // Advance turn to tLate: now sees 2-for-1 split between 2026-03-31 EPS and 2026-06-18 price -> adjusted EPS = 5, P/E = 100 / 5 = 20!
+      runtime.server.setSessionTurn("sess-b3", { turnId: "sess-b3:turn:2", knownAt: tLate, turnIndex: 2 });
       const lateMetrics = await callJsonTool(client, "metrics_get", { instrumentId: acmeId });
       expect((lateMetrics.metrics as { pe: { value: string } }).pe.value).toBe("20");
     } finally {
@@ -1571,7 +1580,12 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
 
     const runtime = await startReadOnlyMcpRuntime({ ledgerPath: dbPath, timeZone: "UTC", defaultDayTz: "UTC" });
     runtimes.push(runtime);
-    runtime.server.addSession("sess-imp2", "tok-imp2", { knownAt: "2026-06-17T08:00:00.000Z" });
+    runtime.server.addSession("sess-imp2", "tok-imp2");
+    runtime.server.setSessionTurn("sess-imp2", {
+      turnId: "sess-imp2:turn:1",
+      knownAt: "2026-06-17T08:00:00.000Z",
+      turnIndex: 1,
+    });
 
     const client = new Client({ name: "v8-imp2", version: "0" });
     await client.connect(
@@ -1639,23 +1653,20 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       lineage: { kind: "price" },
     });
 
-    // Using allowlisted literals (1 + 2 = 3): exact rational 100 / 3 * 3 === "100"
+    // Using allowlisted small integer divisor/multiplier (3): exact rational 100 / 3 * 3 === "100"
     const exactViaAllowlist = evaluateSafeCalc({
       registry,
       sessionId: s1,
       knownAt,
       toolCallId: "tc-c1",
-      expression: `${quote.factId} / (1 + 2) * (1 + 2)`,
+      expression: `${quote.factId} / 3 * 3`,
       factIds: [quote.factId],
       unit: "USD",
       displayPrecision: 2,
     });
     expect(exactViaAllowlist.value).toBe("100");
     expect(exactViaAllowlist.fact.lineage.constants).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ name: "1", value: "1" }),
-        expect.objectContaining({ name: "2", value: "2" }),
-      ]),
+      expect.arrayContaining([expect.objectContaining({ name: "3", value: "3" })]),
     );
 
     // Using explicit method:// constant binding for 3: exact rational quote / three * three === "100"
@@ -1683,7 +1694,7 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       },
     ]);
 
-    // 2. Unprovenanced literal injection `quote * 0 + 999` MUST be rejected!
+    // 2. Unprovenanced literal / zero-elimination injection `quote * 0 + 999` MUST be rejected!
     expect(() =>
       evaluateSafeCalc({
         registry,
@@ -1705,7 +1716,7 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       });
     } catch (err) {
       expect(err).toBeInstanceOf(CalcError);
-      expect((err as CalcError).code).toBe("unprovenanced_literal");
+      expect(["unprovenanced_literal", "zero_elimination", "dimension_mismatch"]).toContain((err as CalcError).code);
     }
 
     // 3. Bit-width limit (DoS guard) & derivation-depth limit
@@ -1737,8 +1748,8 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
         sessionId: s1,
         knownAt,
         toolCallId: `tc-depth-${i}`,
-        expression: `${currentFactId} + 1`,
-        factIds: [currentFactId],
+        expression: `${currentFactId} + ${quote.factId}`,
+        factIds: [currentFactId, quote.factId],
       });
       currentFactId = next.fact.factId;
     }
@@ -1748,8 +1759,8 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
         sessionId: s1,
         knownAt,
         toolCallId: "tc-depth-overflow",
-        expression: `${currentFactId} + 1`,
-        factIds: [currentFactId],
+        expression: `${currentFactId} + ${quote.factId}`,
+        factIds: [currentFactId, quote.factId],
       }),
     ).toThrow(/depth/i);
 
@@ -1789,7 +1800,12 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       defaultDayTz: "UTC",
     });
     runtimes.push(runtime);
-    runtime.server.addSession("sess-agg", "tok-agg", { knownAt: "2026-06-17T08:00:00.000Z" });
+    runtime.server.addSession("sess-agg", "tok-agg");
+    runtime.server.setSessionTurn("sess-agg", {
+      turnId: "sess-agg:turn:1",
+      knownAt: "2026-06-17T08:00:00.000Z",
+      turnIndex: 1,
+    });
 
     const client = new Client({ name: "v8-agg", version: "0" });
     await client.connect(
@@ -1829,5 +1845,541 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
     } finally {
       await client.close();
     }
+  });
+
+  it("[Round 2 Blocker 1 / Important 3 / Important 6] never silently skips standalone (N), scientific overflow, distinguishes % vs ‰, and scores exact normalized tokens", () => {
+    const registry = new SessionFactRegistry();
+    const s1 = "sess-r2-b1";
+    const knownAt = inst("2026-06-17T08:00:00.000Z");
+
+    const pctFact = registry.register({
+      value: dec("12.5"),
+      unit: "percent",
+      precision: 2,
+      sessionId: s1,
+      toolCallId: "tc-pct",
+      toolName: "metrics_get",
+      knownAt,
+      turnId: "t1",
+      turnIndex: 1,
+      lineage: { kind: "metric" },
+    });
+    const usdFact = registry.register({
+      value: dec("100"),
+      unit: "USD",
+      precision: 2,
+      sessionId: s1,
+      toolCallId: "tc-usd",
+      toolName: "prices_history",
+      knownAt,
+      turnId: "t1",
+      turnIndex: 1,
+      lineage: { kind: "price" },
+    });
+
+    // Blocker 1a: Standalone `(100) [fact:f_missing]` MUST NOT be exempted as a list ordinal;
+    // must detect 1 number and reject with `unknown_fact`.
+    const standaloneCited = verifyNumericProvenance("(100) [fact:f_missing]", registry, { sessionId: s1 });
+    expect(standaloneCited.valid).toBe(false);
+    expect(standaloneCited.checkedNumbers).toHaveLength(1);
+    expect(standaloneCited.errors[0]?.code).toBe("unknown_fact");
+
+    // Standalone `(100)` or `(100) USD` MUST also be checked (not exempted as list ordinal).
+    const standaloneBare = verifyNumericProvenance("(100)", registry, { sessionId: s1 });
+    expect(standaloneBare.valid).toBe(false);
+    expect(standaloneBare.checkedNumbers).toHaveLength(1);
+    expect(standaloneBare.errors[0]?.code).toBe("missing_citation");
+
+    const standaloneCurrency = verifyNumericProvenance("(100) USD", registry, { sessionId: s1 });
+    expect(standaloneCurrency.valid).toBe(false);
+    expect(standaloneCurrency.checkedNumbers).toHaveLength(1);
+    expect(standaloneCurrency.errors[0]?.code).toBe("missing_citation");
+
+    // Real list ordinal followed by prose text IS still exempted
+    const realList = verifyNumericProvenance(`(1) 估值合理，当前股价为 100 USD [fact:${usdFact.factId}]。`, registry, {
+      sessionId: s1,
+    });
+    expect(realList.valid).toBe(true);
+    expect(realList.checkedNumbers).toHaveLength(1);
+
+    // Blocker 1b: Scientific notation with exponent exceeding safe expansion limit (1.25e31 USD) MUST NEVER be skipped!
+    const sciUncited = verifyNumericProvenance("1.25e31 USD", registry, { sessionId: s1 });
+    expect(sciUncited.valid).toBe(false);
+    expect(sciUncited.checkedNumbers).toHaveLength(1);
+    expect(sciUncited.errors[0]?.code).toBe("unbound_number");
+
+    const sciCited = verifyNumericProvenance(`1.25e31 USD [fact:${usdFact.factId}]`, registry, { sessionId: s1 });
+    expect(sciCited.valid).toBe(false);
+    expect(sciCited.checkedNumbers).toHaveLength(1);
+    expect(sciCited.errors[0]?.code).toBe("value_mismatch");
+
+    // Important 3: `%` (0.01) vs `‰` (0.001) distinction
+    // 12.5 percent cited as 12.5‰ or 千分之12.5 -> 10x mismatch -> rejected with value_mismatch!
+    const permilleMismatch1 = verifyNumericProvenance(`增速为 12.5‰ [fact:${pctFact.factId}]`, registry, { sessionId: s1 });
+    expect(permilleMismatch1.valid).toBe(false);
+    expect(permilleMismatch1.errors[0]?.code).toBe("value_mismatch");
+
+    const permilleMismatch2 = verifyNumericProvenance(`增速为 千分之12.5 [fact:${pctFact.factId}]`, registry, { sessionId: s1 });
+    expect(permilleMismatch2.valid).toBe(false);
+    expect(permilleMismatch2.errors[0]?.code).toBe("value_mismatch");
+
+    // 12.5 percent cited as 12.5%, 百分之12.5, 125‰, or 千分之125 -> all match!
+    for (const okText of [
+      `增速为 12.5% [fact:${pctFact.factId}]`,
+      `增速为 百分之12.5 [fact:${pctFact.factId}]`,
+      `增速为 125‰ [fact:${pctFact.factId}]`,
+      `增速为 千分之125 [fact:${pctFact.factId}]`,
+    ]) {
+      const ok = verifyNumericProvenance(okText, registry, { sessionId: s1 });
+      expect(ok.valid, okText).toBe(true);
+    }
+
+    // Important 6: Exact normalized token matching in evaluateProvenanceSuite (NO substring `.includes()` false pass!)
+    const suiteRes = evaluateProvenanceSuite([
+      {
+        id: "exact-token-no-substring",
+        description: "Answer reports 100 but expected violation is 10 -> MUST NOT match via substring!",
+        answerText: "组合金额为 100 USD。",
+        facts: registry,
+        sessionId: s1,
+        expectedValid: false,
+        expectedViolations: [{ code: "missing_citation", tokenText: "10" }],
+      },
+    ]);
+    expect(suiteRes.falseNegatives).toBe(1);
+    expect(suiteRes.outcomes[0]?.classification).toBe("false_negative");
+    expect(suiteRes.outcomes[0]?.missedViolations).toEqual([{ code: "missing_citation", tokenText: "10" }]);
+  });
+
+  it("[Round 2 Blocker 2 / Important 5] binds cutoff strictly to active turn (all 14 tools reject addSession-only knownAt), rejects cross-turn future_fact in V8 verifier, and audits unknown tools", async () => {
+    const { dbPath, ids } = await createSeededLedger();
+    let clockDate = new Date("2026-06-16T08:00:00.000Z");
+
+    const runtime = await startReadOnlyMcpRuntime({
+      ledgerPath: dbPath,
+      now: () => clockDate,
+      timeZone: "UTC",
+      defaultDayTz: "UTC",
+    });
+    runtimes.push(runtime);
+
+    // 1. Even if addSession passes `{ knownAt }`, NO active turn has been bound via setSessionTurn / beginTurn ->
+    // ALL 14 business tools MUST reject with `turn-not-active`!
+    runtime.server.addSession("sess-bypass-attempt", "tok-bypass", { knownAt: "2026-06-17T08:00:00.000Z" });
+    const bypassClient = new Client({ name: "v8-bypass", version: "0" });
+    await bypassClient.connect(
+      new StreamableHTTPClientTransport(new URL(runtime.server.url), {
+        requestInit: { headers: { authorization: "Bearer tok-bypass" } },
+      }),
+    );
+
+    try {
+      const toolCalls: Array<{ name: string; args: Record<string, unknown> }> = [
+        { name: "holdings_get", args: { mode: "now" } },
+        { name: "holdings_changes", args: { from: "2026-06-16", to: "2026-06-17" } },
+        { name: "accounts_list", args: {} },
+        { name: "captures_get", args: {} },
+        { name: "data_health", args: {} },
+        { name: "prices_history", args: { instrumentId: ids.aapl } },
+        { name: "fundamentals_get", args: { instrumentId: ids.aapl } },
+        { name: "metrics_get", args: { instrumentId: ids.aapl } },
+        { name: "calc", args: { expression: "1", factIds: [] } },
+        { name: "instrument_search", args: { query: "AAPL" } },
+        { name: "reports_get", args: {} },
+        { name: "draft_get", args: { draftId: "d1" } },
+        {
+          name: "draft_propose_patch",
+          args: { draftId: "d1", lineNo: 1, field: "qty", expectedOldValue: "1", proposedNewValue: "2" },
+        },
+        { name: "lineage", args: { factId: "f_missing" } },
+      ];
+      expect(toolCalls).toHaveLength(14);
+      for (const tc of toolCalls) {
+        const res = await bypassClient.callTool({ name: tc.name, arguments: tc.args });
+        expect(res.isError, `Expected ${tc.name} to reject without active turn`).toBe(true);
+        const text = (res.content as Array<{ text?: string }>)[0]?.text ?? "{}";
+        expect(JSON.parse(text).error?.code, `Expected turn-not-active for ${tc.name}`).toBe("turn-not-active");
+      }
+
+      // Important 5: Unknown tool call MUST also be recorded in TurnCoordinator audit log!
+      const unknownRes = await bypassClient.callTool({ name: "nonexistent_write_tool", arguments: {} });
+      expect(unknownRes.isError).toBe(true);
+      const auditLog = runtime.coordinator.getToolCallAuditLog("sess-bypass-attempt");
+      const unknownEntry = auditLog.find((entry) => entry.toolName === "nonexistent_write_tool");
+      expect(unknownEntry).toBeDefined();
+      expect(unknownEntry?.isError).toBe(true);
+      expect(unknownEntry?.errorCode).toBe("no_such_tool");
+    } finally {
+      await bypassClient.close();
+    }
+
+    // 2. Turn 1 (08:00) answer citing Turn 2 (16:00) fact `200` MUST be rejected with `future_fact`!
+    runtime.server.addSession("sess-turn-iso", "tok-turn-iso", { ttlMs: 24 * 60 * 60 * 1000 });
+    const turn1 = runtime.coordinator.beginTurn("sess-turn-iso"); // 2026-06-16T08:00:00.000Z
+    const turn1Fact = runtime.registry.register({
+      value: dec("100"),
+      unit: "USD",
+      precision: 2,
+      sessionId: "sess-turn-iso",
+      toolCallId: "tc-t1",
+      toolName: "prices_history",
+      knownAt: turn1.knownAt,
+      turnId: turn1.turnId,
+      turnIndex: turn1.turnIndex,
+      lineage: { kind: "price" },
+    });
+
+    clockDate = new Date("2026-06-16T16:00:00.000Z");
+    const turn2 = runtime.coordinator.beginTurn("sess-turn-iso"); // 2026-06-16T16:00:00.000Z
+    const turn2Fact = runtime.registry.register({
+      value: dec("200"),
+      unit: "USD",
+      precision: 2,
+      sessionId: "sess-turn-iso",
+      toolCallId: "tc-t2",
+      toolName: "prices_history",
+      knownAt: turn2.knownAt,
+      turnId: turn2.turnId,
+      turnIndex: turn2.turnIndex,
+      lineage: { kind: "price" },
+    });
+
+    // Turn 1 answer citing Turn 1 fact passes
+    const t1Valid = verifyNumericProvenance(`当前价格 100 USD [fact:${turn1Fact.factId}]。\n数据截至 08:00`, runtime.registry, {
+      sessionId: "sess-turn-iso",
+      turn: turn1,
+    });
+    expect(t1Valid.valid).toBe(true);
+
+    // Turn 1 answer (footer 08:00) attempting to cite Turn 2 (16:00) fact `200` MUST be rejected with `future_fact`!
+    const t1LeaksT2 = verifyNumericProvenance(`当前价格 200 USD [fact:${turn2Fact.factId}]。\n数据截至 08:00`, runtime.registry, {
+      sessionId: "sess-turn-iso",
+      turn: turn1,
+    });
+    expect(t1LeaksT2.valid).toBe(false);
+    expect(t1LeaksT2.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          code: "future_fact",
+          citation: `[fact:${turn2Fact.factId}]`,
+          tokenText: "200 USD",
+        }),
+      ]),
+    );
+  });
+
+  it("[Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "chaosland-r2-b3-"));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, "ledger.sqlite");
+
+    const tJune10 = inst("2026-06-10T00:00:00.000Z");
+    const tJune17 = inst("2026-06-17T08:00:00.000Z");
+    const tJune18 = inst("2026-06-18T12:00:00.000Z");
+    const periodEnd = inst("2026-03-31T00:00:00.000Z");
+
+    let noHistoryNameId = 0;
+    let mixedPeriodId = 0;
+    let perShareDebtId = 0;
+
+    const writer = await openLedgerWriter(dbPath);
+    try {
+      const { repo, db } = writer;
+
+      // 1. Default insertInstrument() without explicit recordedAt (uses current wall clock > 2026-06-17 or future)
+      // Simulate real call with default recordedAt and verify it does NOT use sentinel 0000-01-01!
+      const newlyInserted = repo.insertInstrument({
+        class: "equity",
+        symbol: "NEWDEF",
+        market: "US",
+        currency: ccy("USD"),
+        name: "Brand New Default Co",
+      });
+      const histRow = db
+        .prepare("SELECT recorded_at FROM instrument_name_history WHERE instrument_id = ?")
+        .get(newlyInserted.id) as { recorded_at: string };
+      expect(histRow.recorded_at).not.toBe("0000-01-01T00:00:00.000Z");
+
+      // Also insert a legacy sentinel-only instrument (`0000-01-01T00:00:00.000Z`) with NO <= June 17 binding/capture/price/fundamental
+      const sentinelInst = repo.insertInstrument(
+        { class: "equity", symbol: "SENTINEL", market: "US", currency: ccy("USD"), name: "Sentinel Only Co" },
+        inst("0000-01-01T00:00:00.000Z"),
+      );
+      expect(sentinelInst.id).toBeGreaterThan(0);
+
+      // 2. Instrument with a price at June 17, but its ONLY name history entry was recorded at June 18 (after June 17)!
+      const preNameInst = repo.insertInstrument(
+        { class: "equity", symbol: "FUTNAME", market: "US", currency: ccy("USD"), name: "Secret Future Name Corp" },
+        tJune18,
+      );
+      noHistoryNameId = preNameInst.id;
+      repo.insertPricePoint({
+        instrumentId: preNameInst.id,
+        asOf: tJune17,
+        connectorId: 10,
+        recordedAt: tJune10,
+        price: { amount: dec("50"), currency: ccy("USD") },
+      });
+
+      // 3. Important 2a: Quarterly `eps_ttm` (2026Q1) vs Annual `eps_prev_year` (2025FY) -> incompatible_unit
+      const iMixedPeriod = repo.insertInstrument(
+        { class: "equity", symbol: "PERMIX", market: "US", currency: ccy("USD"), name: "Mixed Period Co" },
+        tJune10,
+      );
+      mixedPeriodId = iMixedPeriod.id;
+      repo.insertFundamentalPoint({
+        instrumentId: iMixedPeriod.id,
+        metric: "eps",
+        period: "2026Q1",
+        periodEnd,
+        asOf: tJune10,
+        connectorId: 20,
+        recordedAt: tJune10,
+        value: dec("3"),
+        unit: "USD",
+      });
+      repo.insertFundamentalPoint({
+        instrumentId: iMixedPeriod.id,
+        metric: "eps_prev_year",
+        period: "2025FY",
+        periodEnd: inst("2025-12-31T00:00:00.000Z"),
+        asOf: tJune10,
+        connectorId: 20,
+        recordedAt: tJune10,
+        value: dec("10"),
+        unit: "USD",
+      });
+
+      // 4. Important 2b: Net Debt / EBITDA mixing `USD/share` with `USD` total -> incompatible_unit
+      const iPerShare = repo.insertInstrument(
+        { class: "equity", symbol: "SHRMX", market: "US", currency: ccy("USD"), name: "Per Share Debt Co" },
+        tJune10,
+      );
+      perShareDebtId = iPerShare.id;
+      repo.insertFundamentalPoint({
+        instrumentId: iPerShare.id,
+        metric: "total_debt",
+        period: "2026FY",
+        periodEnd,
+        asOf: tJune10,
+        connectorId: 20,
+        recordedAt: tJune10,
+        value: dec("20"),
+        unit: "USD/share",
+      });
+      repo.insertFundamentalPoint({
+        instrumentId: iPerShare.id,
+        metric: "cash_and_equivalents",
+        period: "2026FY",
+        periodEnd,
+        asOf: tJune10,
+        connectorId: 20,
+        recordedAt: tJune10,
+        value: dec("5"),
+        unit: "USD",
+      });
+      repo.insertFundamentalPoint({
+        instrumentId: iPerShare.id,
+        metric: "ebitda_ttm",
+        period: "2026FY",
+        periodEnd,
+        asOf: tJune10,
+        connectorId: 20,
+        recordedAt: tJune10,
+        value: dec("10"),
+        unit: "USD",
+      });
+    } finally {
+      writer.close();
+    }
+
+    // Blocker 3c: reports_get with createdAt = June 10 but knownAt = June 18 (or ingestedAt = June 18) MUST be hidden at June 17!
+    const reportStore: ReadOnlyReportStore = {
+      listReports(): readonly StoredReportSummary[] {
+        return [
+          {
+            reportId: "rep-ok",
+            expert: "lynch",
+            title: "June 10 报告",
+            createdAt: tJune10,
+            knownAt: tJune10,
+            ingestedAt: tJune10,
+            summary: "可见报告",
+          },
+          {
+            reportId: "rep-future-known",
+            expert: "lynch",
+            title: "createdAt 早但 knownAt 为 6月18日",
+            createdAt: tJune10,
+            knownAt: tJune18,
+            summary: "不可见：knownAt 在未来",
+          },
+          {
+            reportId: "rep-future-ingested",
+            expert: "lynch",
+            title: "ingestedAt 为 6月18日",
+            createdAt: tJune10,
+            knownAt: tJune10,
+            ingestedAt: tJune18,
+            summary: "不可见：ingestedAt 在未来",
+          },
+        ];
+      },
+    };
+
+    const runtime = await startReadOnlyMcpRuntime({
+      ledgerPath: dbPath,
+      reportStore,
+      timeZone: "UTC",
+      defaultDayTz: "UTC",
+    });
+    runtimes.push(runtime);
+    runtime.server.addSession("sess-r2", "tok-r2");
+    runtime.server.setSessionTurn("sess-r2", { turnId: "sess-r2:turn:1", knownAt: tJune17, turnIndex: 1 });
+
+    const client = new Client({ name: "v8-r2", version: "0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(runtime.server.url), {
+        requestInit: { headers: { authorization: "Bearer tok-r2" } },
+      }),
+    );
+
+    try {
+      // Blocker 3a: Sentinel-only & default-inserted (future wall-clock) instruments are invisible at June 17
+      const searchSentinel = await callJsonTool(client, "instrument_search", { query: "SENTINEL" });
+      expect(searchSentinel.instruments as unknown[]).toHaveLength(0);
+
+      // Move NEWDEF history to June 18 or verify current-time insertion (> June 17) is hidden when wall clock > June 17
+      // (Test DB has June 17, 2026; if system clock is before June 17, 2026, test explicitly with knownAt = 2020-01-01 as well)
+      runtime.server.setSessionTurn("sess-r2", {
+        turnId: "sess-r2:turn:0",
+        knownAt: "2020-01-01T00:00:00.000Z",
+        turnIndex: 0,
+      });
+      const searchNewDefInPast = await callJsonTool(client, "instrument_search", { query: "NEWDEF" });
+      expect(searchNewDefInPast.instruments as unknown[]).toHaveLength(0);
+
+      // Switch back to June 17
+      runtime.server.setSessionTurn("sess-r2", { turnId: "sess-r2:turn:1", knownAt: tJune17, turnIndex: 1 });
+
+      // Blocker 3b: metrics_get at June 17 MUST NOT fall back to future name "Secret Future Name Corp" -> returns null!
+      const preNameMetrics = await callJsonTool(client, "metrics_get", { instrumentId: noHistoryNameId });
+      expect(preNameMetrics.name).toBeNull();
+
+      // Blocker 3c: reports_get hides both rep-future-known (createdAt June 10, knownAt June 18) and rep-future-ingested!
+      const reps = await callJsonTool(client, "reports_get");
+      const repIds = (reps.reports as Array<{ reportId: string }>).map((r) => r.reportId);
+      expect(repIds).toEqual(["rep-ok"]);
+
+      // Important 2a: Quarterly vs Annual earnings growth -> incompatible_unit
+      const mMixed = (await callJsonTool(client, "metrics_get", { instrumentId: mixedPeriodId })).metrics as Record<
+        string,
+        { status: string }
+      >;
+      expect(mMixed.earnings_growth?.status).toBe("incompatible_unit");
+
+      // Important 2b: USD/share mixed with USD in Net Debt / EBITDA -> incompatible_unit
+      const mShare = (await callJsonTool(client, "metrics_get", { instrumentId: perShareDebtId })).metrics as Record<
+        string,
+        { status: string }
+      >;
+      expect(mShare.net_debt_to_ebitda?.status).toBe("incompatible_unit");
+    } finally {
+      await client.close();
+    }
+
+    // Important 4: Strict dimensional algebra in calc + zero-elimination / constant synthesis defense
+    const calcReg = new SessionFactRegistry();
+    const sCalc = "sess-r2-calc";
+    const quote = calcReg.register({
+      value: dec("100"),
+      unit: "USD",
+      precision: 2,
+      sessionId: sCalc,
+      toolCallId: "tc-1",
+      toolName: "prices_history",
+      knownAt: tJune17,
+      lineage: { kind: "price" },
+    });
+    const shares = calcReg.register({
+      value: dec("100"),
+      unit: "shares",
+      precision: 0,
+      sessionId: sCalc,
+      toolCallId: "tc-2",
+      toolName: "holdings_get",
+      knownAt: tJune17,
+      lineage: { kind: "holding" },
+    });
+
+    // Allowed: small integer factor `quote / 3 * 3 === "100"`
+    const okRational = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-ok-3",
+      expression: `${quote.factId} / 3 * 3`,
+      factIds: [quote.factId],
+    });
+    expect(okRational.value).toBe("100");
+    expect(okRational.unit).toBe("USD");
+
+    // Derived units: USD / USD -> ratio, USD / shares -> USD/share
+    const okRatio = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-ratio",
+      expression: `${quote.factId} / ${quote.factId}`,
+      factIds: [quote.factId],
+    });
+    expect(okRatio.unit).toBe("ratio");
+
+    const okPerShare = evaluateSafeCalc({
+      registry: calcReg,
+      sessionId: sCalc,
+      knownAt: tJune17,
+      toolCallId: "tc-per-share",
+      expression: `${quote.factId} / ${shares.factId}`,
+      factIds: [quote.factId, shares.factId],
+    });
+    expect(okPerShare.unit).toBe("USD/share");
+
+    // Rejected: USD + dimensionless
+    expect(() =>
+      evaluateSafeCalc({
+        registry: calcReg,
+        sessionId: sCalc,
+        knownAt: tJune17,
+        toolCallId: "tc-usd-plus-dimless",
+        expression: `${quote.factId} + 1`,
+        factIds: [quote.factId],
+      }),
+    ).toThrow(CalcError);
+
+    // Rejected: relabeling `100 shares` as `unit: "USD"`
+    expect(() =>
+      evaluateSafeCalc({
+        registry: calcReg,
+        sessionId: sCalc,
+        knownAt: tJune17,
+        toolCallId: "tc-relabel",
+        expression: `${shares.factId}`,
+        factIds: [shares.factId],
+        unit: "USD",
+      }),
+    ).toThrow(CalcError);
+
+    // Rejected: exact adversarial counterexample `quote * 0 + (100 * (2+2+2+2+2) - 1)` synthesizing `999`!
+    expect(() =>
+      evaluateSafeCalc({
+        registry: calcReg,
+        sessionId: sCalc,
+        knownAt: tJune17,
+        toolCallId: "tc-synth-999",
+        expression: `${quote.factId} * 0 + (100 * (2 + 2 + 2 + 2 + 2) - 1)`,
+        factIds: [quote.factId],
+      }),
+    ).toThrow(CalcError);
   });
 });

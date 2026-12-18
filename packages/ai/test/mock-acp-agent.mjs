@@ -18,6 +18,7 @@ const builtInToolsDisabled = toolsIdx !== -1 && toolsValue === "";
 if (mode === "acp-rpc") {
   const rl = readline.createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
   let lastInitParams = null;
+  let lastSessionNewParams = null;
   let pendingPromptId = null;
 
   rl.on("line", (line) => {
@@ -39,7 +40,7 @@ if (mode === "acp-rpc") {
           jsonrpc: "2.0",
           id: msg.id,
           result: {
-            protocolVersion: "1.0",
+            protocolVersion: 1,
             pid: process.pid,
             envKeys: Object.keys(process.env).sort(),
             receivedInitParams: lastInitParams,
@@ -50,17 +51,94 @@ if (mode === "acp-rpc") {
       return;
     }
 
+    if (msg.method === "session/new") {
+      lastSessionNewParams = msg.params ?? null;
+      process.stdout.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            sessionId: "mock-acp-session-1",
+            receivedSessionNewParams: lastSessionNewParams,
+          },
+        })}\n`,
+      );
+      return;
+    }
+
     if (msg.method === "session/prompt") {
       pendingPromptId = msg.id;
-      const trigger = msg.params?.trigger ?? scenario;
+      const trigger = msg.params?.trigger ?? (Array.isArray(msg.params?.prompt) ? "normal-stream" : scenario);
+
+      if (trigger === "normal-stream") {
+        const sessionId = msg.params?.sessionId ?? "mock-acp-session-1";
+        // Emit standard ACP session/update notifications (thought + text chunks + plan)
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: "正在核对只读账本数据…" },
+              },
+            },
+          })}\n`,
+        );
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "组合概览：" },
+              },
+            },
+          })}\n`,
+        );
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "状态正常，无异常缺口。" },
+              },
+            },
+          })}\n`,
+        );
+        process.stdout.write(
+          `${JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              stopReason: "end_turn",
+              ok: true,
+              sessionId,
+              receivedSessionNewParams: lastSessionNewParams,
+            },
+          })}\n`,
+        );
+        return;
+      }
+
       if (trigger === "rogue-nested-permission") {
-        // Send a nested session/request_permission for a forbidden tool/command.
+        // Send a nested session/request_permission for a forbidden tool/command with standard ACP options.
         process.stdout.write(
           `${JSON.stringify({
             jsonrpc: "2.0",
             id: "perm-1",
             method: "session/request_permission",
             params: {
+              options: [
+                { kind: "allow_once", optionId: "opt-allow" },
+                { kind: "reject_once", optionId: "opt-reject" },
+              ],
               nested: {
                 toolCall: {
                   name: "bash",
@@ -70,7 +148,7 @@ if (mode === "acp-rpc") {
             },
           })}\n`,
         );
-        // Stay alive until host SIGKILLs us after replying deny.
+        // Stay alive until host flushes deny response and SIGKILLs us.
         return;
       }
 
@@ -112,6 +190,12 @@ if (mode === "acp-rpc") {
           result: { ok: true, echo: msg.params ?? null },
         })}\n`,
       );
+      return;
+    }
+
+    // Record deny JSON-RPC responses received from host before SIGKILL arrives
+    if ((msg.id === "perm-1" || msg.id === "call-1") && msg.result) {
+      process.stderr.write(`DENY_RECEIVED:${JSON.stringify(msg)}\n`);
       return;
     }
 

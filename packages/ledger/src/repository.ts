@@ -5,6 +5,7 @@ import {
   compareDecimal,
   type Decimal,
   type Instant,
+  instantFromDate,
   isDecimal,
   type Money,
   parseCurrency,
@@ -51,7 +52,6 @@ const CALENDAR_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MASKED_NUMBER_PATTERN = /^(?:[A-Za-z]{0,4}[*•·]{2,}(?:[ -]?[*•·]{2,})*[ -]?)?\d{4}$/;
 const CANONICAL_POSITIVE_INT = /^[1-9]\d*$/;
 const ZERO_DECIMAL = "0" as Decimal;
-const INITIAL_INSTRUMENT_RECORDED_AT = "0000-01-01T00:00:00.000Z" as Instant;
 
 export { LedgerValidationError };
 
@@ -335,7 +335,7 @@ export function createLedgerRepository(db: DatabaseSync): LedgerRepository {
         );
       }
       const historyAt =
-        recordedAt !== undefined ? assertInstant(recordedAt, "instrument.recordedAt") : INITIAL_INSTRUMENT_RECORDED_AT;
+        recordedAt !== undefined ? assertInstant(recordedAt, "instrument.recordedAt") : instantFromDate(new Date());
       return withSavepoint(db, "sp_insert_instrument", () => {
         const result = stmtInsertInstrument.run(input.class, symbol, venue, input.market, currency, name);
         const id = toRowId(result.lastInsertRowid);

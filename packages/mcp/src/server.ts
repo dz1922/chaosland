@@ -18,9 +18,19 @@ export type McpToolCallResult = {
   readonly isError?: boolean;
 };
 
+export type McpActiveTurn = {
+  readonly turnId: string;
+  readonly knownAt: string;
+  readonly turnIndex?: number;
+};
+
+export type McpSessionInactiveReason = "session-revoked" | "session-expired";
+
 export type McpToolCallContext = {
   readonly sessionId: string;
   readonly knownAt: string | null;
+  readonly turnId: string | null;
+  readonly turnIndex?: number;
   readonly toolCallId: string;
   readonly isSessionActive: () => boolean;
   readonly metadata?: Readonly<Record<string, unknown>>;
@@ -47,8 +57,20 @@ export type McpToolDefinition = {
 export type McpSessionContext = {
   readonly sessionId: string;
   readonly knownAt: string | null;
+  readonly activeTurn: McpActiveTurn | null;
   readonly allowedTools?: readonly string[];
   readonly metadata?: Readonly<Record<string, unknown>>;
+};
+
+export type McpToolCallAuditEvent = {
+  readonly sessionId: string;
+  readonly toolCallId: string;
+  readonly toolName: string;
+  readonly turnId: string | null;
+  readonly knownAt: string | null;
+  readonly isError: boolean;
+  readonly errorCode?: string;
+  readonly timestamp: number;
 };
 
 export type AddSessionOptions = {
@@ -58,15 +80,7 @@ export type AddSessionOptions = {
   readonly tools?: readonly McpToolDefinition[];
   readonly includeHealthTool?: boolean;
   readonly metadata?: Readonly<Record<string, unknown>>;
-};
-
-export type McpToolCallAuditEvent = {
-  readonly sessionId: string;
-  readonly toolCallId: string;
-  readonly toolName: string;
-  readonly knownAt: string | null;
-  readonly isError: boolean;
-  readonly timestamp: number;
+  readonly onToolCallAudit?: (event: McpToolCallAuditEvent) => void;
 };
 
 export type McpServerOptions = {
@@ -76,12 +90,14 @@ export type McpServerOptions = {
   readonly resolveSessionTools?: (context: McpSessionContext) => readonly McpToolDefinition[];
   readonly includeHealthTool?: boolean;
   readonly onToolCall?: (event: McpToolCallAuditEvent) => void;
+  readonly onToolCallAudit?: (event: McpToolCallAuditEvent) => void;
 };
 
 export type McpHttpServer = {
   readonly url: string;
   addSession(sessionId: string, token: string, ttlOrOptions?: number | AddSessionOptions): number;
   removeSession(sessionId: string): boolean;
+  setSessionTurn(sessionId: string, turn: McpActiveTurn | null): boolean;
   updateSessionKnownAt(sessionId: string, knownAt: string | null): boolean;
   getSessionContext(sessionId: string): McpSessionContext | undefined;
   close(): Promise<void>;
@@ -93,10 +109,12 @@ type SessionEntry = {
   readonly tokenHash: Buffer;
   readonly expiresAt: number;
   knownAt: string | null;
+  activeTurn: McpActiveTurn | null;
   readonly allowedTools?: readonly string[];
   readonly tools?: readonly McpToolDefinition[];
   readonly includeHealthTool?: boolean;
   readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly onToolCallAudit?: (event: McpToolCallAuditEvent) => void;
 };
 
 const digest = (token: string) => createHash("sha256").update(token, "utf8").digest();
@@ -124,9 +142,47 @@ function toSessionContext(entry: SessionEntry): McpSessionContext {
   return {
     sessionId: entry.sessionId,
     knownAt: entry.knownAt,
+    activeTurn: entry.activeTurn ? { ...entry.activeTurn } : null,
     ...(entry.allowedTools !== undefined ? { allowedTools: entry.allowedTools } : {}),
     ...(entry.metadata !== undefined ? { metadata: entry.metadata } : {}),
   };
+}
+
+function makeInactiveSessionResult(reason: McpSessionInactiveReason): {
+  isError: true;
+  content: { type: "text"; text: string }[];
+} {
+  return {
+    isError: true,
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify({
+          error: {
+            code: reason,
+            message: `${reason}: session expired or revoked`,
+          },
+        }),
+      },
+    ],
+  };
+}
+
+function extractResultErrorCode(result: McpToolCallResult): string | undefined {
+  if (!result.isError) return undefined;
+  const raw = result.content[0]?.text;
+  if (!raw) return "tool_error";
+  try {
+    const parsed = JSON.parse(raw) as { error?: { code?: unknown } | string };
+    if (parsed && typeof parsed === "object" && parsed.error && typeof parsed.error === "object") {
+      if (typeof parsed.error.code === "string" && parsed.error.code.length > 0) {
+        return parsed.error.code;
+      }
+    }
+  } catch {
+    // Non-JSON error text
+  }
+  return "tool_error";
 }
 
 /**
@@ -145,19 +201,20 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
   }
   const now = options?.now ?? Date.now;
   const sessions = new Map<string, SessionEntry>();
-  const isSessionInstanceActive = (entry: SessionEntry): boolean => {
+  const getSessionInactiveReason = (entry: SessionEntry): McpSessionInactiveReason | null => {
     const current = sessions.get(entry.sessionId);
     if (!current || current !== entry || current.instanceNonce !== entry.instanceNonce) {
-      return false;
+      return "session-revoked";
     }
     if (current.expiresAt <= now()) {
       if (sessions.get(entry.sessionId) === current) {
         sessions.delete(entry.sessionId);
       }
-      return false;
+      return "session-expired";
     }
-    return true;
+    return null;
   };
+  const isSessionInstanceActive = (entry: SessionEntry): boolean => getSessionInactiveReason(entry) === null;
   let host = "";
   const http = createServer((req, res) => {
     if (req.headers.host !== host) {
@@ -172,13 +229,16 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
     const hasCustomTools = Boolean(
       options?.tools ||
         options?.resolveSessionTools ||
+        options?.onToolCall ||
+        options?.onToolCallAudit ||
         entry.tools ||
         entry.allowedTools ||
+        entry.onToolCallAudit ||
         entry.includeHealthTool === false ||
         options?.includeHealthTool === false,
     );
     const handlerPromise = hasCustomTools
-      ? serveMcpWithTools(req, res, entry, isSessionInstanceActive, readLedger, options, now)
+      ? serveMcpWithTools(req, res, entry, getSessionInactiveReason, readLedger, options, now)
       : serveMcp(req, res, entry, isSessionInstanceActive, readLedger);
     handlerPromise.catch(() => {
       if (!res.headersSent) res.writeHead(500).end();
@@ -201,21 +261,50 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
         }
       }
       const expiresAt = now() + effectiveTtl;
+      // Credentials and active turn binding are strictly separated: addSession never activates a turn.
       sessions.set(sessionId, {
         sessionId,
         instanceNonce: randomUUID(),
         tokenHash: digest(token),
         expiresAt,
         knownAt: sessionOpts.knownAt ?? null,
+        activeTurn: null,
         ...(sessionOpts.allowedTools !== undefined ? { allowedTools: [...sessionOpts.allowedTools] } : {}),
         ...(sessionOpts.tools !== undefined ? { tools: [...sessionOpts.tools] } : {}),
         ...(sessionOpts.includeHealthTool !== undefined ? { includeHealthTool: sessionOpts.includeHealthTool } : {}),
         ...(sessionOpts.metadata !== undefined ? { metadata: sessionOpts.metadata } : {}),
+        ...(sessionOpts.onToolCallAudit !== undefined ? { onToolCallAudit: sessionOpts.onToolCallAudit } : {}),
       });
       return expiresAt;
     },
     removeSession(sessionId) {
       return sessions.delete(sessionId);
+    },
+    setSessionTurn(sessionId, turn) {
+      const entry = sessions.get(sessionId);
+      if (!entry) return false;
+      if (entry.expiresAt <= now()) {
+        sessions.delete(sessionId);
+        return false;
+      }
+      if (turn === null) {
+        entry.activeTurn = null;
+        entry.knownAt = null;
+        return true;
+      }
+      if (typeof turn.turnId !== "string" || turn.turnId.trim().length === 0) {
+        throw new RangeError("turn.turnId must be a non-empty string");
+      }
+      if (typeof turn.knownAt !== "string" || turn.knownAt.trim().length === 0) {
+        throw new RangeError("turn.knownAt must be a non-empty string");
+      }
+      entry.activeTurn = {
+        turnId: turn.turnId,
+        knownAt: turn.knownAt,
+        ...(turn.turnIndex !== undefined ? { turnIndex: turn.turnIndex } : {}),
+      };
+      entry.knownAt = turn.knownAt;
+      return true;
     },
     updateSessionKnownAt(sessionId, knownAt) {
       const entry = sessions.get(sessionId);
@@ -225,6 +314,8 @@ export async function startMcpServer(readLedger: () => unknown, options?: McpSer
         return false;
       }
       entry.knownAt = knownAt;
+      // Direct knownAt mutation does not establish or preserve an active turn binding.
+      entry.activeTurn = null;
       return true;
     },
     getSessionContext(sessionId) {
@@ -303,11 +394,17 @@ async function serveMcpWithTools(
   req: IncomingMessage,
   res: ServerResponse,
   entry: SessionEntry,
-  isSessionInstanceActive: (entry: SessionEntry) => boolean,
+  getSessionInactiveReason: (entry: SessionEntry) => McpSessionInactiveReason | null,
   readLedger: () => unknown,
   options: McpServerOptions | undefined,
   now: () => number,
 ): Promise<void> {
+  const isSessionInstanceActive = (target: SessionEntry): boolean => getSessionInactiveReason(target) === null;
+  const emitAudit = (event: McpToolCallAuditEvent): void => {
+    options?.onToolCall?.(event);
+    options?.onToolCallAudit?.(event);
+    entry.onToolCallAudit?.(event);
+  };
   const contextSnapshot = toSessionContext(entry);
   const includeHealth = entry.includeHealthTool ?? options?.includeHealthTool ?? true;
 
@@ -358,28 +455,36 @@ async function serveMcpWithTools(
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const toolName = request.params.name;
     const toolCallId = `tc_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
-    const activeKnownAt = entry.knownAt;
+    const activeTurn = entry.activeTurn;
+    const activeKnownAt = activeTurn?.knownAt ?? entry.knownAt;
+    const activeTurnId = activeTurn?.turnId ?? null;
 
-    if (!isSessionInstanceActive(entry)) {
-      options?.onToolCall?.({
+    const inactiveBefore = getSessionInactiveReason(entry);
+    if (inactiveBefore !== null) {
+      emitAudit({
         sessionId: entry.sessionId,
         toolCallId,
         toolName,
+        turnId: activeTurnId,
         knownAt: activeKnownAt,
         isError: true,
+        errorCode: inactiveBefore,
         timestamp: now(),
       });
-      return { isError: true, content: [{ type: "text", text: "session expired or revoked" }] };
+      return makeInactiveSessionResult(inactiveBefore);
     }
 
     const tool = visibleToolMap.get(toolName);
     if (!tool) {
-      options?.onToolCall?.({
+      const errorCode = toolMap.has(toolName) ? "tool_not_permitted" : "no_such_tool";
+      emitAudit({
         sessionId: entry.sessionId,
         toolCallId,
         toolName,
+        turnId: activeTurnId,
         knownAt: activeKnownAt,
         isError: true,
+        errorCode,
         timestamp: now(),
       });
       return { isError: true, content: [{ type: "text", text: `tool '${toolName}' is not permitted in this session` }] };
@@ -393,28 +498,36 @@ async function serveMcpWithTools(
       const result = await tool.handler(args, {
         sessionId: entry.sessionId,
         knownAt: activeKnownAt,
+        turnId: activeTurnId,
+        ...(activeTurn?.turnIndex !== undefined ? { turnIndex: activeTurn.turnIndex } : {}),
         toolCallId,
         isSessionActive: () => isSessionInstanceActive(entry),
         ...(entry.metadata !== undefined ? { metadata: entry.metadata } : {}),
       });
       // Re-verify exact session instance validity BEFORE returning async tool results.
-      if (!isSessionInstanceActive(entry)) {
-        options?.onToolCall?.({
+      const inactiveAfter = getSessionInactiveReason(entry);
+      if (inactiveAfter !== null) {
+        emitAudit({
           sessionId: entry.sessionId,
           toolCallId,
           toolName,
+          turnId: activeTurnId,
           knownAt: activeKnownAt,
           isError: true,
+          errorCode: inactiveAfter,
           timestamp: now(),
         });
-        return { isError: true, content: [{ type: "text", text: "session expired or revoked" }] };
+        return makeInactiveSessionResult(inactiveAfter);
       }
-      options?.onToolCall?.({
+      const resultErrorCode = extractResultErrorCode(result);
+      emitAudit({
         sessionId: entry.sessionId,
         toolCallId,
         toolName,
+        turnId: activeTurnId,
         knownAt: activeKnownAt,
         isError: Boolean(result.isError),
+        ...(resultErrorCode !== undefined ? { errorCode: resultErrorCode } : {}),
         timestamp: now(),
       });
       return {
@@ -422,13 +535,30 @@ async function serveMcpWithTools(
         ...(result.isError !== undefined ? { isError: result.isError } : {}),
       };
     } catch (error) {
+      // Re-verify exact session instance validity BEFORE returning any error, preventing exception leakage.
+      const inactiveOnCatch = getSessionInactiveReason(entry);
+      if (inactiveOnCatch !== null) {
+        emitAudit({
+          sessionId: entry.sessionId,
+          toolCallId,
+          toolName,
+          turnId: activeTurnId,
+          knownAt: activeKnownAt,
+          isError: true,
+          errorCode: inactiveOnCatch,
+          timestamp: now(),
+        });
+        return makeInactiveSessionResult(inactiveOnCatch);
+      }
       const message = error instanceof Error ? error.message : String(error);
-      options?.onToolCall?.({
+      emitAudit({
         sessionId: entry.sessionId,
         toolCallId,
         toolName,
+        turnId: activeTurnId,
         knownAt: activeKnownAt,
         isError: true,
+        errorCode: "tool_error",
         timestamp: now(),
       });
       return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: message }) }] };

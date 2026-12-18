@@ -38,6 +38,8 @@ export type FactRecord = {
   readonly dimension: FactDimension;
   readonly precision: number;
   readonly sessionId: string;
+  readonly turnId?: string | null;
+  readonly turnIndex?: number | null;
   readonly toolCallId: string;
   readonly toolName: string;
   readonly knownAt: Instant | null;
@@ -58,6 +60,8 @@ export type FactLineageNode = {
   readonly dimension: FactDimension;
   readonly precision: number;
   readonly sessionId: string;
+  readonly turnId?: string | null;
+  readonly turnIndex?: number | null;
   readonly toolCallId: string;
   readonly toolName: string;
   readonly knownAt: Instant | null;
@@ -133,6 +137,8 @@ export class SessionFactRegistry {
       dimension: input.dimension ?? inferDimensionFromUnit(input.unit),
       precision: input.precision,
       sessionId: input.sessionId,
+      ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
+      ...(input.turnIndex !== undefined ? { turnIndex: input.turnIndex } : {}),
       toolCallId: input.toolCallId,
       toolName: input.toolName,
       knownAt: input.knownAt,
@@ -152,11 +158,21 @@ export class SessionFactRegistry {
     return this.byId.get(factId);
   }
 
-  getForSession(sessionId: string, factId: string, knownAt?: Instant | null): FactRecord | undefined {
+  getForSession(
+    sessionId: string,
+    factId: string,
+    knownAt?: Instant | null,
+    maxTurnIndex?: number | null,
+  ): FactRecord | undefined {
     const record = this.byId.get(factId);
     if (!record || record.sessionId !== sessionId) return undefined;
     if (knownAt !== undefined && knownAt !== null) {
       if (record.knownAt === null || record.knownAt > knownAt) return undefined;
+    }
+    if (maxTurnIndex !== undefined && maxTurnIndex !== null) {
+      if (record.turnIndex !== undefined && record.turnIndex !== null && record.turnIndex > maxTurnIndex) {
+        return undefined;
+      }
     }
     return record;
   }
@@ -174,16 +190,26 @@ export class SessionFactRegistry {
   getLineageChain(
     factId: string,
     sessionId?: string,
-    options?: { readonly knownAt?: Instant | null; readonly maxDepth?: number },
+    options?: { readonly knownAt?: Instant | null; readonly maxTurnIndex?: number | null; readonly maxDepth?: number },
   ): FactLineageNode | undefined {
     const knownAt = options?.knownAt;
+    const maxTurnIndex = options?.maxTurnIndex;
     const maxDepth = Math.min(options?.maxDepth ?? MAX_LINEAGE_DEPTH, MAX_LINEAGE_DEPTH);
-    const root = sessionId !== undefined ? this.getForSession(sessionId, factId, knownAt) : this.get(factId);
+    const root = sessionId !== undefined ? this.getForSession(sessionId, factId, knownAt, maxTurnIndex) : this.get(factId);
     if (!root) return undefined;
     if (knownAt !== undefined && knownAt !== null && (root.knownAt === null || root.knownAt > knownAt)) {
       return undefined;
     }
-    return this.buildLineageNode(root, sessionId, knownAt, new Set<string>(), 0, maxDepth);
+    if (
+      maxTurnIndex !== undefined &&
+      maxTurnIndex !== null &&
+      root.turnIndex !== undefined &&
+      root.turnIndex !== null &&
+      root.turnIndex > maxTurnIndex
+    ) {
+      return undefined;
+    }
+    return this.buildLineageNode(root, sessionId, knownAt, maxTurnIndex, new Set<string>(), 0, maxDepth);
   }
 
   clearSession(sessionId: string): void {
@@ -223,6 +249,7 @@ export class SessionFactRegistry {
     record: FactRecord,
     sessionId: string | undefined,
     knownAt: Instant | null | undefined,
+    maxTurnIndex: number | null | undefined,
     visited: Set<string>,
     depth: number,
     maxDepth: number,
@@ -236,12 +263,22 @@ export class SessionFactRegistry {
     const inputs: FactLineageNode[] = [];
     for (const inputId of record.lineage.inputFactIds ?? []) {
       if (nextVisited.has(inputId)) continue;
-      const inputRecord = sessionId !== undefined ? this.getForSession(sessionId, inputId, knownAt) : this.get(inputId);
+      const inputRecord =
+        sessionId !== undefined ? this.getForSession(sessionId, inputId, knownAt, maxTurnIndex) : this.get(inputId);
       if (inputRecord) {
         if (knownAt !== undefined && knownAt !== null && (inputRecord.knownAt === null || inputRecord.knownAt > knownAt)) {
           continue;
         }
-        inputs.push(this.buildLineageNode(inputRecord, sessionId, knownAt, nextVisited, depth + 1, maxDepth));
+        if (
+          maxTurnIndex !== undefined &&
+          maxTurnIndex !== null &&
+          inputRecord.turnIndex !== undefined &&
+          inputRecord.turnIndex !== null &&
+          inputRecord.turnIndex > maxTurnIndex
+        ) {
+          continue;
+        }
+        inputs.push(this.buildLineageNode(inputRecord, sessionId, knownAt, maxTurnIndex, nextVisited, depth + 1, maxDepth));
       }
     }
 
@@ -252,6 +289,8 @@ export class SessionFactRegistry {
       dimension: record.dimension,
       precision: record.precision,
       sessionId: record.sessionId,
+      ...(record.turnId !== undefined ? { turnId: record.turnId } : {}),
+      ...(record.turnIndex !== undefined ? { turnIndex: record.turnIndex } : {}),
       toolCallId: record.toolCallId,
       toolName: record.toolName,
       knownAt: record.knownAt,

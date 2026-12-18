@@ -258,6 +258,141 @@ describe("MCP HTTP session authorization, revocation, and TTL expiry", () => {
     expect(JSON.stringify(body)).not.toContain("should-never-return-after-revoke");
   });
 
+  it("[Important 1 / Important 5] re-verifies session instance in async catch path without leaking exception text and audits unknown/unauthorized tool calls", async () => {
+    let releaseThrow!: () => void;
+    let enteredThrow!: () => void;
+    const throwEntered = new Promise<void>((resolve) => {
+      enteredThrow = resolve;
+    });
+    const throwGate = new Promise<void>((resolve) => {
+      releaseThrow = resolve;
+    });
+
+    const auditEvents: Array<{
+      sessionId: string;
+      turnId: string | null;
+      toolName: string;
+      isError: boolean;
+      errorCode?: string;
+    }> = [];
+
+    const server = await startMcpServer(() => ({ queryOnly: true }), {
+      tools: [
+        {
+          name: "failing_async_probe",
+          description: "Async probe that rejects after session revocation",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+          handler: async () => {
+            enteredThrow();
+            await throwGate;
+            throw new Error("internal-sensitive-db-exception-must-not-leak");
+          },
+        },
+        {
+          name: "restricted_probe",
+          description: "Tool outside allowlist",
+          inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+          handler: () => ({ content: [{ type: "text", text: "{}" }] }),
+        },
+      ],
+      onToolCallAudit: (event) => {
+        auditEvents.push({
+          sessionId: event.sessionId,
+          turnId: event.turnId,
+          toolName: event.toolName,
+          isError: event.isError,
+          ...(event.errorCode !== undefined ? { errorCode: event.errorCode } : {}),
+        });
+      },
+    });
+    servers.push(server);
+
+    server.addSession("s-err", "tok-err-1", { allowedTools: ["failing_async_probe"] });
+    server.setSessionTurn("s-err", { turnId: "turn-1", knownAt: "2026-06-17T08:00:00.000Z", turnIndex: 1 });
+
+    // 1. Unknown tool & unauthorized tool are both audited via onToolCallAudit
+    const unknownRes = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer tok-err-1",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "no_such_tool_xyz", arguments: {} } }),
+    });
+    expect(unknownRes.status).toBe(200);
+
+    const deniedRes = await fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer tok-err-1",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "restricted_probe", arguments: {} } }),
+    });
+    expect(deniedRes.status).toBe(200);
+
+    // 2. Async tool throws AFTER session is revoked & re-created with same sessionId -> MUST return session-revoked, NEVER leak exception text
+    const inFlightThrow = fetch(server.url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        authorization: "Bearer tok-err-1",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: { name: "failing_async_probe", arguments: {} },
+      }),
+    });
+
+    await throwEntered;
+    expect(server.removeSession("s-err")).toBe(true);
+    server.addSession("s-err", "tok-err-2", { allowedTools: ["failing_async_probe"] });
+    releaseThrow();
+
+    const errResponse = await inFlightThrow;
+    const errBody = (await errResponse.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(errBody.result?.isError).toBe(true);
+    const parsedErr = JSON.parse(errBody.result?.content?.[0]?.text ?? "{}") as { error?: { code?: string; message?: string } };
+    expect(parsedErr.error?.code).toBe("session-revoked");
+    expect(parsedErr.error?.message).toMatch(/expired or revoked/i);
+    expect(JSON.stringify(errBody)).not.toContain("internal-sensitive-db-exception-must-not-leak");
+
+    expect(auditEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sessionId: "s-err",
+          turnId: "turn-1",
+          toolName: "no_such_tool_xyz",
+          isError: true,
+          errorCode: "no_such_tool",
+        }),
+        expect.objectContaining({
+          sessionId: "s-err",
+          turnId: "turn-1",
+          toolName: "restricted_probe",
+          isError: true,
+          errorCode: "tool_not_permitted",
+        }),
+        expect.objectContaining({
+          sessionId: "s-err",
+          turnId: "turn-1",
+          toolName: "failing_async_probe",
+          isError: true,
+          errorCode: "session-revoked",
+        }),
+      ]),
+    );
+  });
+
   it("re-verifies session instance in tools/list when custom tools are registered", async () => {
     let clock = 1_700_000_000_000;
     let nowCalls = 0;

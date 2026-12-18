@@ -48,6 +48,7 @@ export type StoredReportVersion = {
   readonly createdAt: Instant;
   readonly updatedAt?: Instant;
   readonly knownAt: Instant;
+  readonly ingestedAt?: Instant;
   readonly title: string;
   readonly summary: string;
 };
@@ -59,6 +60,7 @@ export type StoredReportSummary = {
   readonly createdAt: Instant;
   readonly updatedAt?: Instant;
   readonly knownAt: Instant;
+  readonly ingestedAt?: Instant;
   readonly summary: string;
   readonly versions?: readonly StoredReportVersion[];
 };
@@ -115,6 +117,7 @@ export type ReadOnlyMcpToolsetOptions = {
   readonly defaultDisplayCurrency?: Currency;
   readonly onToolCall?: (event: {
     readonly sessionId: string;
+    readonly turnId: string | null;
     readonly toolCallId: string;
     readonly toolName: string;
     readonly knownAt: Instant | null;
@@ -123,6 +126,8 @@ export type ReadOnlyMcpToolsetOptions = {
     readonly errorCode?: string;
   }) => void;
 };
+
+const SENTINEL_RECORDED_AT = "0000-01-01T00:00:00.000Z";
 
 const PATCHABLE_DRAFT_FIELDS = new Set<keyof DraftLineItem>([
   "market",
@@ -239,9 +244,16 @@ function resolveContextKnownAt(context: McpToolCallContext): Instant | null {
 
 function resolveReportAtKnownAt(report: StoredReportSummary, knownAt: Instant): StoredReportSummary | null {
   if (report.createdAt > knownAt) return null;
+  if (report.ingestedAt !== undefined && report.ingestedAt > knownAt) return null;
   if (report.versions && report.versions.length > 0) {
     const eligible = report.versions
-      .filter((v) => v.createdAt <= knownAt && (v.updatedAt === undefined || v.updatedAt <= knownAt))
+      .filter(
+        (v) =>
+          v.createdAt <= knownAt &&
+          v.knownAt <= knownAt &&
+          (v.updatedAt === undefined || v.updatedAt <= knownAt) &&
+          (v.ingestedAt === undefined || v.ingestedAt <= knownAt),
+      )
       .sort((a, b) => (a.updatedAt ?? a.createdAt).localeCompare(b.updatedAt ?? b.createdAt));
     const latest = eligible[eligible.length - 1];
     if (!latest) return null;
@@ -252,9 +264,11 @@ function resolveReportAtKnownAt(report: StoredReportSummary, knownAt: Instant): 
       createdAt: report.createdAt,
       ...(latest.updatedAt !== undefined ? { updatedAt: latest.updatedAt } : {}),
       knownAt: latest.knownAt,
+      ...(latest.ingestedAt !== undefined ? { ingestedAt: latest.ingestedAt } : {}),
       summary: latest.summary,
     };
   }
+  if (report.knownAt > knownAt) return null;
   if (report.updatedAt !== undefined && report.updatedAt > knownAt) {
     return null;
   }
@@ -265,6 +279,7 @@ function resolveReportAtKnownAt(report: StoredReportSummary, knownAt: Instant): 
     createdAt: report.createdAt,
     ...(report.updatedAt !== undefined ? { updatedAt: report.updatedAt } : {}),
     knownAt: report.knownAt,
+    ...(report.ingestedAt !== undefined ? { ingestedAt: report.ingestedAt } : {}),
     summary: report.summary,
   };
 }
@@ -332,6 +347,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
   ) => {
     options.onToolCall?.({
       sessionId: context.sessionId,
+      turnId: context.turnId,
       toolCallId: context.toolCallId,
       toolName,
       knownAt,
@@ -341,9 +357,14 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
     });
   };
 
+  const turnMetaFromContext = (context: McpToolCallContext) => ({
+    turnId: context.turnId,
+    ...(context.turnIndex !== undefined ? { turnIndex: context.turnIndex } : {}),
+  });
+
   /**
-   * Enforces Blocker 2 (strict non-null active turn knownAt) and Important 5 (audits both success and error calls)
-   * uniformly across all 14 read-only business tools.
+   * Enforces Blocker 2 (strict active turnId + knownAt bound via setSessionTurn) and
+   * Important 5 (audits both success and error calls) uniformly across all 14 read-only business tools.
    */
   const makeBusinessTool = (
     spec: Omit<McpToolDefinition, "handler" | "annotations"> & {
@@ -360,11 +381,12 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
     annotations: READ_ONLY_ANNOTATIONS,
     handler: (args, context) => {
       const knownAt = resolveContextKnownAt(context);
-      if (knownAt === null) {
+      const hasActiveTurn = typeof context.turnId === "string" && context.turnId.trim().length > 0;
+      if (!hasActiveTurn || knownAt === null) {
         emitAudit(context, spec.name, null, [], true, "turn-not-active");
         return jsonErr(
           "turn-not-active",
-          `Cannot call '${spec.name}' without an active turn; call beginTurn to lock session knownAt first`,
+          `Cannot call '${spec.name}' without an active turn (turnId + knownAt); call beginTurn / setSessionTurn first`,
         );
       }
 
@@ -434,6 +456,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             unit: "shares",
             precision: 4,
             sessionId: context.sessionId,
+            ...turnMetaFromContext(context),
             toolCallId: context.toolCallId,
             toolName: "holdings_get",
             knownAt,
@@ -455,6 +478,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                 unit: "USD",
                 precision: 2,
                 sessionId: context.sessionId,
+                ...turnMetaFromContext(context),
                 toolCallId: context.toolCallId,
                 toolName: "holdings_get",
                 knownAt,
@@ -480,6 +504,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                 unit: h.display.currency,
                 precision: 2,
                 sessionId: context.sessionId,
+                ...turnMetaFromContext(context),
                 toolCallId: context.toolCallId,
                 toolName: "holdings_get",
                 knownAt,
@@ -522,6 +547,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           unit: "USD",
           precision: 2,
           sessionId: context.sessionId,
+          ...turnMetaFromContext(context),
           toolCallId: context.toolCallId,
           toolName: "holdings_get",
           knownAt,
@@ -548,6 +574,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
               unit: view.total.display.currency,
               precision: 2,
               sessionId: context.sessionId,
+              ...turnMetaFromContext(context),
               toolCallId: context.toolCallId,
               toolName: "holdings_get",
               knownAt,
@@ -634,6 +661,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           unit: "USD",
           precision: displayScale,
           sessionId: context.sessionId,
+          ...turnMetaFromContext(context),
           toolCallId: context.toolCallId,
           toolName: "holdings_changes",
           knownAt,
@@ -652,6 +680,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
               unit: diff.total.displayDelta.currency,
               precision: displayScale,
               sessionId: context.sessionId,
+              ...turnMetaFromContext(context),
               toolCallId: context.toolCallId,
               toolName: "holdings_changes",
               knownAt,
@@ -674,6 +703,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             unit: "USD",
             precision: displayScale,
             sessionId: context.sessionId,
+            ...turnMetaFromContext(context),
             toolCallId: context.toolCallId,
             toolName: "holdings_changes",
             knownAt,
@@ -689,6 +719,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                   unit: roundedDisplay.currency,
                   precision: displayScale,
                   sessionId: context.sessionId,
+                  ...turnMetaFromContext(context),
                   toolCallId: context.toolCallId,
                   toolName: "holdings_changes",
                   knownAt,
@@ -825,22 +856,30 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           .prepare(
             `WITH visible_instruments AS (
                SELECT i.id, i.class, i.symbol, i.venue, i.market, i.currency,
-                      COALESCE(
-                        (SELECT h.name FROM instrument_name_history h
-                         WHERE h.instrument_id = i.id AND h.recorded_at <= ?
-                         ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1),
-                        CASE
-                          WHEN NOT EXISTS (SELECT 1 FROM instrument_name_history h2 WHERE h2.instrument_id = i.id)
-                          THEN i.name
-                          ELSE NULL
-                        END
-                      ) AS hist_name
+                      (SELECT h.name FROM instrument_name_history h
+                       WHERE h.instrument_id = i.id AND h.recorded_at <= ?
+                       ORDER BY h.recorded_at DESC, h.rowid DESC LIMIT 1) AS hist_name
                FROM instrument i
                WHERE (
-                 EXISTS (SELECT 1 FROM instrument_name_history h WHERE h.instrument_id = i.id AND h.recorded_at <= ?)
+                 EXISTS (
+                   SELECT 1 FROM instrument_name_history h
+                   WHERE h.instrument_id = i.id
+                     AND h.recorded_at > ?
+                     AND h.recorded_at <= ?
+                 )
                  OR EXISTS (
                    SELECT 1 FROM alias_binding ab
                    WHERE ab.instrument_id = i.id AND ab.recorded_at <= ?
+                 )
+                 OR EXISTS (
+                   SELECT 1 FROM position_line pl
+                   JOIN capture cap ON cap.id = pl.capture_id
+                   WHERE cap.recorded_at <= ?
+                     AND (
+                       SELECT ab2.instrument_id FROM alias_binding ab2
+                       WHERE ab2.alias_id = pl.alias_id AND ab2.recorded_at <= ?
+                       ORDER BY ab2.recorded_at DESC LIMIT 1
+                     ) = i.id
                  )
                  OR EXISTS (SELECT 1 FROM price_point p WHERE p.instrument_id = i.id AND p.recorded_at <= ?)
                  OR EXISTS (SELECT 1 FROM fundamental_point f WHERE f.instrument_id = i.id AND f.recorded_at <= ?)
@@ -871,6 +910,9 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
              LIMIT ?`,
           )
           .all(
+            knownAt,
+            SENTINEL_RECORDED_AT,
+            knownAt,
             knownAt,
             knownAt,
             knownAt,
@@ -953,6 +995,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             unit: row.price_ccy,
             precision: 2,
             sessionId: context.sessionId,
+            ...turnMetaFromContext(context),
             toolCallId: context.toolCallId,
             toolName: "prices_history",
             knownAt,
@@ -1047,6 +1090,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             unit: row.unit,
             precision: row.unit === "percent" || row.unit === "%" ? 2 : 4,
             sessionId: context.sessionId,
+            ...turnMetaFromContext(context),
             toolCallId: context.toolCallId,
             toolName: "fundamentals_get",
             knownAt,
@@ -1145,6 +1189,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                   unit: row.reported_total_ccy,
                   precision: 2,
                   sessionId: context.sessionId,
+                  ...turnMetaFromContext(context),
                   toolCallId: context.toolCallId,
                   toolName: "captures_get",
                   knownAt,
@@ -1249,6 +1294,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           unit: "count",
           precision: 0,
           sessionId: context.sessionId,
+          ...turnMetaFromContext(context),
           toolCallId: context.toolCallId,
           toolName: "data_health",
           knownAt,
@@ -1296,7 +1342,20 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             result: jsonErr("future_fact", `Fact '${args.factId}' is not visible at current turn knownAt`),
           };
         }
-        const chain = registry.getLineageChain(args.factId, context.sessionId, { knownAt });
+        if (
+          context.turnIndex !== undefined &&
+          record.turnIndex !== undefined &&
+          record.turnIndex !== null &&
+          record.turnIndex > context.turnIndex
+        ) {
+          return {
+            result: jsonErr("future_fact", `Fact '${args.factId}' belongs to a later turn`),
+          };
+        }
+        const chain = registry.getLineageChain(args.factId, context.sessionId, {
+          knownAt,
+          ...(context.turnIndex !== undefined ? { maxTurnIndex: context.turnIndex } : {}),
+        });
         if (!chain) {
           return {
             result: jsonErr("unknown_fact", `Fact '${args.factId}' does not exist or is not visible in this session`),
@@ -1442,6 +1501,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             db,
             instrumentId: args.instrumentId,
             sessionId: context.sessionId,
+            ...turnMetaFromContext(context),
             toolCallId: context.toolCallId,
             knownAt,
             ...(asOf !== null ? { asOf } : {}),
@@ -1511,6 +1571,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           ...(constants !== undefined ? { constants } : {}),
           ...(options.declaredMethodConstants !== undefined ? { declaredMethodConstants: options.declaredMethodConstants } : {}),
           sessionId: context.sessionId,
+          ...turnMetaFromContext(context),
           toolCallId: context.toolCallId,
           knownAt,
           registry,
@@ -1570,6 +1631,7 @@ export async function startReadOnlyMcpRuntime(options: StartReadOnlyMcpRuntimeOp
   const nowDate = options.now ?? (() => new Date());
 
   let coordinator: TurnCoordinator | undefined;
+  const auditedToolCallIds = new Set<string>();
 
   const { tools } = createReadOnlyMcpTools({
     db,
@@ -1580,9 +1642,11 @@ export async function startReadOnlyMcpRuntime(options: StartReadOnlyMcpRuntimeOp
     ...(options.defaultDayTz !== undefined ? { defaultDayTz: options.defaultDayTz } : {}),
     ...(options.defaultDisplayCurrency !== undefined ? { defaultDisplayCurrency: options.defaultDisplayCurrency } : {}),
     onToolCall: (event) => {
+      auditedToolCallIds.add(event.toolCallId);
       if (coordinator) {
         coordinator.recordToolCall({
           sessionId: event.sessionId,
+          turnId: event.turnId,
           toolCallId: event.toolCallId,
           toolName: event.toolName,
           knownAt: event.knownAt,
@@ -1603,6 +1667,24 @@ export async function startReadOnlyMcpRuntime(options: StartReadOnlyMcpRuntimeOp
       now: () => nowDate().getTime(),
       tools,
       includeHealthTool: options.includeHealthTool ?? false,
+      onToolCallAudit: (event) => {
+        if (auditedToolCallIds.delete(event.toolCallId)) {
+          return;
+        }
+        if (coordinator) {
+          const parsedKnownAt = event.knownAt ? parseInstant(event.knownAt) : null;
+          coordinator.recordToolCall({
+            sessionId: event.sessionId,
+            turnId: event.turnId,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            knownAt: parsedKnownAt?.ok ? parsedKnownAt.value : null,
+            factIds: [],
+            isError: event.isError,
+            ...(event.errorCode !== undefined ? { errorCode: event.errorCode } : {}),
+          });
+        }
+      },
     },
   );
 
