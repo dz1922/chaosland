@@ -25,6 +25,7 @@ export type HostRequest = {
   readonly id: number;
   readonly cmd: string;
   readonly params?: Record<string, unknown>;
+  readonly auth?: string;
 };
 export type HostError = { readonly code: string; readonly message: string };
 export type HostResponse =
@@ -107,6 +108,7 @@ function parseHostResponse(line: string, expectedId: number): HostResponse {
 
 export type RequestSocketOptions<TResult> = {
   readonly params?: Record<string, unknown>;
+  readonly authToken?: string;
   readonly timeoutMs?: number;
   readonly maxFrameBytes?: number;
   readonly validate?: (result: unknown) => TResult;
@@ -147,8 +149,12 @@ export function requestSocket<TResult = unknown>(
     const deadlineTimer = setTimeout(() => fail(new Error(`host did not answer ${cmd} within ${timeoutMs} ms`)), timeoutMs);
     socket.on("error", (error) => fail(error instanceof Error ? error : new Error(String(error))));
     socket.on("connect", () => {
-      const payload: HostRequest =
-        options.params !== undefined ? { id: requestId, cmd, params: options.params } : { id: requestId, cmd };
+      const payload: HostRequest = {
+        id: requestId,
+        cmd,
+        ...(options.params !== undefined ? { params: options.params } : {}),
+        ...(options.authToken !== undefined ? { auth: options.authToken } : {}),
+      };
       socket.write(`${JSON.stringify(payload)}\n`);
     });
     socket.on("data", (chunk: Buffer) => {

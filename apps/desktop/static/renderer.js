@@ -10,6 +10,10 @@ const state = {
   syncHistory: null,
   settings: null,
   toastTimer: null,
+  overviewRequestSeq: 0,
+  lineageRequestSeq: 0,
+  syncHistoryRequestSeq: 0,
+  settingsRequestSeq: 0,
 };
 
 function el(id) {
@@ -181,17 +185,32 @@ function renderGaps(overview) {
   }
 }
 
-function createLineageButton(text, lineageKey, extraClass, attrs) {
+function buildRowSnapshotContext(overview) {
+  return {
+    date: overview.selectedDate,
+    prevDate: overview.prevDate ?? null,
+    displayCurrency: overview.displayCurrency,
+    groupBy: overview.groupBy,
+    ledgerMode: overview.ledgerMode,
+  };
+}
+
+function createLineageButton(text, lineageKey, rowContext, extraClass, attrs) {
   const btn = create("button", `num-btn tabular ${extraClass ?? ""}`.trim(), text);
   btn.type = "button";
   btn.dataset.lineageKey = lineageKey;
+  btn.dataset.snapshotDate = rowContext.date;
+  btn.dataset.snapshotCompareDate = rowContext.prevDate ?? "";
+  btn.dataset.snapshotCurrency = rowContext.displayCurrency;
+  btn.dataset.snapshotGroupBy = rowContext.groupBy;
+  btn.dataset.snapshotLedgerMode = rowContext.ledgerMode;
   if (attrs) {
     for (const [k, v] of Object.entries(attrs)) {
       btn.dataset[k] = v;
     }
   }
   btn.addEventListener("click", () => {
-    void openLineageByKey(lineageKey);
+    void openLineageByKey(lineageKey, rowContext);
   });
   return btn;
 }
@@ -203,6 +222,8 @@ function renderHoldingGroups(overview) {
     container.appendChild(create("div", "card empty-state", "该日期暂无可展示的持仓记录"));
     return;
   }
+
+  const rowContext = buildRowSnapshotContext(overview);
 
   for (const group of overview.groups) {
     const card = create("article", "card group-card");
@@ -241,6 +262,11 @@ function renderHoldingGroups(overview) {
     const tbody = document.createElement("tbody");
     for (const row of group.rows) {
       const tr = document.createElement("tr");
+      tr.dataset.snapshotDate = rowContext.date;
+      tr.dataset.snapshotCompareDate = rowContext.prevDate ?? "";
+      tr.dataset.snapshotCurrency = rowContext.displayCurrency;
+      tr.dataset.snapshotGroupBy = rowContext.groupBy;
+      tr.dataset.snapshotLedgerMode = rowContext.ledgerMode;
       if (row.unpriced) tr.classList.add("is-unpriced");
 
       // Col 1: Name & symbol
@@ -260,9 +286,9 @@ function renderHoldingGroups(overview) {
       tdAcc.appendChild(create("div", "cell-sub", row.marketLabel));
       tr.appendChild(tdAcc);
 
-      // Col 3: Qty (clickable -> lazy lineage)
+      // Col 3: Qty (clickable -> lazy lineage bound to rendered row snapshot)
       const tdQty = create("td", "align-right");
-      tdQty.appendChild(createLineageButton(row.qty, row.qtyLineageKey, "qty-btn"));
+      tdQty.appendChild(createLineageButton(row.qty, row.qtyLineageKey, rowContext, "qty-btn"));
       tr.appendChild(tdQty);
 
       // Col 4: Price & data time
@@ -271,9 +297,14 @@ function renderHoldingGroups(overview) {
       tdPrice.appendChild(create("div", "cell-sub tabular", `${row.priceSourceLabel} · ${row.dataTime}`));
       tr.appendChild(tdPrice);
 
-      // Col 5: Value (clickable -> lazy lineage)
+      // Col 5: Value (clickable -> lazy lineage bound to rendered row snapshot)
       const tdVal = create("td", "align-right");
-      const valBtn = createLineageButton(row.valueDisplay, row.valueLineageKey, row.unpriced ? "val-btn is-muted" : "val-btn");
+      const valBtn = createLineageButton(
+        row.valueDisplay,
+        row.valueLineageKey,
+        rowContext,
+        row.unpriced ? "val-btn is-muted" : "val-btn",
+      );
       if (row.valueDisplayDecimal !== null) valBtn.dataset.decimal = row.valueDisplayDecimal;
       tdVal.appendChild(valBtn);
       if (row.unpricedNote && !row.unpriced) {
@@ -298,6 +329,7 @@ function renderHoldingGroups(overview) {
 
 function renderDailyChanges(overview) {
   const dc = overview.dailyChanges;
+  const rowContext = buildRowSnapshotContext(overview);
   el("changes-range").textContent = dc.prevDate
     ? `${dc.prevDate} → ${dc.currDate}（核对币种：${dc.comparisonCurrency}）`
     : `${dc.currDate}（暂无更早历史记录）`;
@@ -314,13 +346,18 @@ function renderDailyChanges(overview) {
   const list = el("changes-list");
   clear(list);
 
-  if (dc.comparisonStatus === "no_previous_date") {
-    list.appendChild(create("div", "empty-state", "当前日期之前尚无更早历史快照，无法计算逐项每日变化。"));
+  if (dc.comparisonStatus === "not_applicable") {
+    list.appendChild(create("div", "empty-state", "当前日期之前尚无有效历史持仓快照，无法计算逐项每日变化。"));
   } else if (dc.rows.length === 0) {
     list.appendChild(create("div", "empty-state", "对比上一记录日，各项持仓与汇率均无变化。"));
   } else {
     for (const row of dc.rows) {
       const item = create("div", "change-row");
+      item.dataset.snapshotDate = rowContext.date;
+      item.dataset.snapshotCompareDate = rowContext.prevDate ?? "";
+      item.dataset.snapshotCurrency = rowContext.displayCurrency;
+      item.dataset.snapshotGroupBy = rowContext.groupBy;
+      item.dataset.snapshotLedgerMode = rowContext.ledgerMode;
 
       const left = create("div");
       left.appendChild(create("div", "change-title", row.title));
@@ -334,7 +371,7 @@ function renderDailyChanges(overview) {
       item.appendChild(create("div", "change-detail", row.detail));
 
       const deltaWrap = create("div", "change-delta");
-      const deltaBtn = createLineageButton(row.deltaDisplay, row.lineageKey, `delta-${row.direction}`, {
+      const deltaBtn = createLineageButton(row.deltaDisplay, row.lineageKey, rowContext, `delta-${row.direction}`, {
         changeDelta: row.deltaDisplayDecimal,
         changeDirection: row.direction,
       });
@@ -367,7 +404,7 @@ function renderDailyChanges(overview) {
 
   const pill = el("changes-match-pill");
   pill.textContent = dc.verificationBadge;
-  if (dc.comparisonStatus === "no_previous_date") {
+  if (dc.comparisonStatus === "not_applicable") {
     pill.dataset.matched = "na";
   } else if (dc.comparisonStatus === "fx_unavailable") {
     pill.dataset.matched = "warn";
@@ -401,17 +438,30 @@ function renderPortfolio(overview) {
   renderDailyChanges(overview);
 }
 
-async function openLineageByKey(lineageKey) {
+async function openLineageByKey(lineageKey, rowContext) {
+  const seq = ++state.lineageRequestSeq;
+  const ctx = rowContext ?? {
+    date: state.selectedDate,
+    prevDate: state.overview?.prevDate ?? null,
+    displayCurrency: state.displayCurrency ?? undefined,
+    groupBy: state.groupBy,
+    ledgerMode: state.ledgerMode,
+  };
   try {
     hideErrorBanner();
-    const detail = await api.getPortfolioLineage({
+    const params = {
+      mode: ctx.ledgerMode,
       lineageKey,
-      date: state.selectedDate,
-      displayCurrency: state.displayCurrency ?? undefined,
-      groupBy: state.groupBy,
-    });
+      date: ctx.date,
+      groupBy: ctx.groupBy,
+    };
+    if (ctx.prevDate) params.prevDate = ctx.prevDate;
+    if (ctx.displayCurrency) params.displayCurrency = ctx.displayCurrency;
+    const detail = await api.getPortfolioLineage(params);
+    if (seq !== state.lineageRequestSeq) return;
     openLineageDrawer(detail);
   } catch (err) {
+    if (seq !== state.lineageRequestSeq) return;
     showErrorBanner(extractFriendlyError(err));
   }
 }
@@ -471,6 +521,10 @@ function openLineageDrawer(detail) {
       }
       addRow("估值口径", acc.pricingLabel);
       if (acc.fxLabel) addRow("所用汇率", acc.fxLabel);
+      if (acc.buckets && acc.buckets.length > 1) {
+        const bucketText = acc.buckets.map((b) => `${b.bucket}（数量 ${b.adjustedQty}，${b.valuedDisplay}）`).join("；");
+        addRow("账户内分桶明细", bucketText);
+      }
       accList.appendChild(card);
     }
   } else {
@@ -576,13 +630,16 @@ function renderSettings(settings) {
   el("settings-markets").textContent = settings.detectedMarketsLabel;
   el("settings-recommended-time").textContent = settings.recommendedSnapshotTime;
   el("settings-recommendation-reason").textContent = settings.recommendationReason;
-  el("settings-schedule-notice").textContent = settings.scheduleNotice;
+  const scheduleNoticeEl = el("settings-schedule-notice");
+  scheduleNoticeEl.textContent = settings.scheduleNotice;
+  scheduleNoticeEl.dataset.saved = settings.snapshotTimeSaved ? "true" : "false";
   el("settings-backup-title").textContent = settings.backupTitle;
   el("settings-backup-notice").textContent = settings.backupNotice;
   el("settings-purge-notice").textContent = settings.purgeNotice;
 }
 
 async function refreshPortfolio(overrides = {}) {
+  const seq = ++state.overviewRequestSeq;
   try {
     hideErrorBanner();
     const params = {
@@ -595,28 +652,36 @@ async function refreshPortfolio(overrides = {}) {
     if (params.displayCurrency) cleaned.displayCurrency = params.displayCurrency;
     if (params.groupBy) cleaned.groupBy = params.groupBy;
     const overview = await api.getPortfolioOverview(cleaned);
+    if (seq !== state.overviewRequestSeq) return;
     renderPortfolio(overview);
   } catch (err) {
+    if (seq !== state.overviewRequestSeq) return;
     showErrorBanner(extractFriendlyError(err));
   }
 }
 
 async function refreshSyncHistory() {
+  const seq = ++state.syncHistoryRequestSeq;
   try {
     hideErrorBanner();
     const history = await api.getSyncHistory();
+    if (seq !== state.syncHistoryRequestSeq) return;
     renderSyncHistory(history);
   } catch (err) {
+    if (seq !== state.syncHistoryRequestSeq) return;
     showErrorBanner(extractFriendlyError(err));
   }
 }
 
 async function refreshSettings() {
+  const seq = ++state.settingsRequestSeq;
   try {
     hideErrorBanner();
     const settings = await api.getSettings();
+    if (seq !== state.settingsRequestSeq) return;
     renderSettings(settings);
   } catch (err) {
+    if (seq !== state.settingsRequestSeq) return;
     showErrorBanner(extractFriendlyError(err));
   }
 }
@@ -662,8 +727,13 @@ async function handleEnterDemo() {
   try {
     hideErrorBanner();
     await api.activateDemoMode();
+    state.overviewRequestSeq += 1;
+    state.lineageRequestSeq += 1;
+    state.syncHistoryRequestSeq += 1;
+    state.settingsRequestSeq += 1;
     state.selectedDate = null;
     state.displayCurrency = null;
+    closeLineageDrawer();
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
     showToast("已切换至独立的演示账本（模拟数据）");
   } catch (err) {
@@ -680,8 +750,13 @@ async function handleExitDemo() {
   try {
     hideErrorBanner();
     await api.exitDemoMode();
+    state.overviewRequestSeq += 1;
+    state.lineageRequestSeq += 1;
+    state.syncHistoryRequestSeq += 1;
+    state.settingsRequestSeq += 1;
     state.selectedDate = null;
     state.displayCurrency = null;
+    closeLineageDrawer();
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
     showToast("已返回您的正式账本");
   } catch (err) {

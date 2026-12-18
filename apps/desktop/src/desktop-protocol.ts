@@ -34,6 +34,14 @@ export type LineageBreakdownItem = {
   readonly value: string;
 };
 
+export type LineageBucketEntry = {
+  readonly bucket: string;
+  readonly rawQty: string;
+  readonly adjustedQty: string;
+  readonly valuedDisplay: string;
+  readonly unpriced: boolean;
+};
+
 export type LineageAccountEntry = {
   readonly accountId: number;
   readonly accountName: string;
@@ -52,6 +60,7 @@ export type LineageAccountEntry = {
   readonly fxLabel: string | null;
   readonly valuedDisplay: string;
   readonly unpriced: boolean;
+  readonly buckets?: readonly LineageBucketEntry[];
 };
 
 export type LineageDetail = {
@@ -171,7 +180,7 @@ export type PortfolioLineageParams = {
   readonly timeZone?: string;
 };
 
-export type DailyComparisonStatus = "ok" | "no_previous_date" | "fx_unavailable";
+export type DailyComparisonStatus = "ok" | "not_applicable" | "fx_unavailable";
 
 export type PortfolioOverviewResult = {
   readonly ledgerMode: LedgerMode;
@@ -283,6 +292,7 @@ export type SettingsResult = {
   readonly ledgerMode: LedgerMode;
   readonly displayCurrency: SupportedDisplayCurrency;
   readonly dailySnapshotTime: string;
+  readonly snapshotTimeSaved: boolean;
   readonly recommendedSnapshotTime: string;
   readonly recommendationReason: string;
   readonly detectedMarketsLabel: string;
@@ -346,6 +356,8 @@ export type DesktopErrorCode =
   | "invalid-lineage-key"
   | "lineage-not-found"
   | "demo-not-ready"
+  | "demo-corrupted"
+  | "unauthorized"
   | "frame-too-large"
   | "timeout"
   | "unknown-command"
@@ -365,6 +377,8 @@ const ERROR_CODE_MESSAGES: Readonly<Record<DesktopErrorCode, string>> = {
   "invalid-lineage-key": "数据出处标识无效，请重新点击对应数字查看。",
   "lineage-not-found": "未找到该数字对应的明细记录，请刷新当前日期后再查看。",
   "demo-not-ready": "演示账本尚未准备好，请稍后重试。",
+  "demo-corrupted": "演示账本文件已损坏或无法读取，不影响您的正式账本。可返回正式账本继续使用。",
+  unauthorized: "未经授权的访问，请通过应用界面进行操作。",
   "frame-too-large": "本次请求的数据量超出单次传输上限，请切换更细的分组或刷新后重试。",
   timeout: "加载数据耗时过长，请稍后重试。",
   "unknown-command": "当前版本不支持该操作，请重启应用后再试。",
@@ -449,7 +463,12 @@ function validateReaderResult<C extends keyof ReaderCommands>(cmd: C, result: un
     return result as ReaderCommands[C];
   }
   if (cmd === "settings.get") {
-    if (!isPlainObject(result) || !isNonEmptyString(result.displayCurrency) || !isNonEmptyString(result.dailySnapshotTime)) {
+    if (
+      !isPlainObject(result) ||
+      !isNonEmptyString(result.displayCurrency) ||
+      !isNonEmptyString(result.dailySnapshotTime) ||
+      typeof result.snapshotTimeSaved !== "boolean"
+    ) {
       throw new HostCommandError("failed", "malformed settings.get");
     }
     return result as ReaderCommands[C];
@@ -463,7 +482,12 @@ function validateWriterResult<C extends keyof WriterCommands>(cmd: C, result: un
     return result as WriterCommands[C];
   }
   if (cmd === "settings.update") {
-    if (!isPlainObject(result) || !isNonEmptyString(result.displayCurrency) || !isNonEmptyString(result.dailySnapshotTime)) {
+    if (
+      !isPlainObject(result) ||
+      !isNonEmptyString(result.displayCurrency) ||
+      !isNonEmptyString(result.dailySnapshotTime) ||
+      typeof result.snapshotTimeSaved !== "boolean"
+    ) {
       throw new HostCommandError("failed", "malformed settings.update");
     }
     return result as WriterCommands[C];
@@ -488,10 +512,12 @@ export function requestDesktopReader<C extends keyof ReaderCommands>(
   cmd: C,
   params?: Record<string, unknown>,
   timeoutMs = 5000,
+  authToken?: string,
 ): Promise<ReaderCommands[C]> {
   const maxFrameBytes = cmd === "health" ? MAX_FRAME_BYTES : MAX_RESPONSE_FRAME_BYTES;
   return requestSocket(socketPath, cmd, {
     ...(params !== undefined ? { params } : {}),
+    ...(authToken !== undefined ? { authToken } : {}),
     timeoutMs,
     maxFrameBytes,
     validate: (result) => validateReaderResult(cmd, result),
@@ -503,10 +529,12 @@ export function requestDesktopWriter<C extends keyof WriterCommands>(
   cmd: C,
   params?: Record<string, unknown>,
   timeoutMs = 15000,
+  authToken?: string,
 ): Promise<WriterCommands[C]> {
   const maxFrameBytes = cmd === "health" ? MAX_FRAME_BYTES : MAX_RESPONSE_FRAME_BYTES;
   return requestSocket(socketPath, cmd, {
     ...(params !== undefined ? { params } : {}),
+    ...(authToken !== undefined ? { authToken } : {}),
     timeoutMs,
     maxFrameBytes,
     validate: (result) => validateWriterResult(cmd, result),

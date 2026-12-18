@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HostToMain, MainToHost } from "@chaosland/host/mcp-link";
@@ -58,8 +58,17 @@ let bootReady = false;
 let quitting = false;
 let activeMode: LedgerMode = process.env.CHAOSLAND_DEMO_MODE === "1" ? "demo" : "live";
 
-function start<T>(serviceName: string, entryPath: string, args: string[], timeoutMs = CHILD_START_TIMEOUT_MS): Promise<Ready<T>> {
-  const proc = utilityProcess.fork(entryPath, args, { serviceName });
+function start<T>(
+  serviceName: string,
+  entryPath: string,
+  args: string[],
+  options?: { readonly timeoutMs?: number; readonly extraEnv?: Readonly<Record<string, string>> },
+): Promise<Ready<T>> {
+  const timeoutMs = options?.timeoutMs ?? CHILD_START_TIMEOUT_MS;
+  const proc = utilityProcess.fork(entryPath, args, {
+    serviceName,
+    ...(options?.extraEnv ? { env: { ...process.env, ...options.extraEnv } } : {}),
+  });
   children.push(proc);
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -234,7 +243,7 @@ function maybeNotifySyncResult(result: SyncTriggerResult): void {
   new Notification({ title, body: result.summary }).show();
 }
 
-function createTray(hostSocketPath: string): Tray {
+function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
   const icon = nativeImage.createFromPath(join(STATIC, "trayTemplate.png"));
   const created = new Tray(icon);
   created.setToolTip("chaosland");
@@ -244,7 +253,7 @@ function createTray(hostSocketPath: string): Tray {
       {
         label: "立即同步",
         click: () => {
-          void requestDesktopWriter(hostSocketPath, "sync.trigger", { mode: activeMode }, 15_000)
+          void requestDesktopWriter(hostSocketPath, "sync.trigger", { mode: activeMode }, 15_000, ipcAuthToken)
             .then((result) => maybeNotifySyncResult(result))
             .catch((error: unknown) => {
               console.error(error);
@@ -285,8 +294,12 @@ function wrapIpcError(error: unknown, fallbackCode: "host-unavailable" | "reader
 
 async function boot(): Promise<void> {
   const dataDir = app.getPath("userData");
-  const host = await start<{ socketPath: string }>("chaosland-host", HOST_ENTRY, [dataDir]);
-  const reader = await start<{ socketPath: string }>("chaosland-reader", READER_ENTRY, [dataDir]);
+  // Per-launch ephemeral IPC auth token: lives only in main + host/reader child env, never persisted or exposed to renderer/MCP.
+  const ipcAuthToken = randomBytes(32).toString("hex");
+  const childAuthEnv = { CHAOSLAND_IPC_TOKEN: ipcAuthToken };
+
+  const host = await start<{ socketPath: string }>("chaosland-host", HOST_ENTRY, [dataDir], { extraEnv: childAuthEnv });
+  const reader = await start<{ socketPath: string }>("chaosland-reader", READER_ENTRY, [dataDir], { extraEnv: childAuthEnv });
   const mcp = await start<{ url: string }>("chaosland-mcp", fileURLToPath(import.meta.resolve("@chaosland/mcp/process")), [
     join(dataDir, "chaosland.db"),
   ]);
@@ -313,7 +326,7 @@ async function boot(): Promise<void> {
     }
   });
 
-  // All read operations go directly to the independent read-only `chaosland-reader` process!
+  // All read operations go directly to the independent read-only `chaosland-reader` process with per-launch IPC token.
   ipcMain.handle("reader:portfolio-overview", async (event, params?: PortfolioOverviewParams) => {
     assertTrustedSender(event);
     try {
@@ -322,6 +335,7 @@ async function boot(): Promise<void> {
         "portfolio.overview",
         { ...params, mode: params?.mode ?? activeMode },
         10_000,
+        ipcAuthToken,
       );
     } catch (error) {
       wrapIpcError(error, "reader-unavailable");
@@ -336,6 +350,7 @@ async function boot(): Promise<void> {
         "portfolio.lineage",
         { ...params, mode: params?.mode ?? activeMode },
         10_000,
+        ipcAuthToken,
       );
     } catch (error) {
       wrapIpcError(error, "reader-unavailable");
@@ -345,7 +360,7 @@ async function boot(): Promise<void> {
   ipcMain.handle("reader:sync-history", async (event) => {
     assertTrustedSender(event);
     try {
-      return await requestDesktopReader(readerSocket, "sync.history", { mode: activeMode }, 10_000);
+      return await requestDesktopReader(readerSocket, "sync.history", { mode: activeMode }, 10_000, ipcAuthToken);
     } catch (error) {
       wrapIpcError(error, "reader-unavailable");
     }
@@ -354,17 +369,17 @@ async function boot(): Promise<void> {
   ipcMain.handle("reader:settings-get", async (event) => {
     assertTrustedSender(event);
     try {
-      return await requestDesktopReader(readerSocket, "settings.get", { mode: activeMode }, 5_000);
+      return await requestDesktopReader(readerSocket, "settings.get", { mode: activeMode }, 5_000, ipcAuthToken);
     } catch (error) {
       wrapIpcError(error, "reader-unavailable");
     }
   });
 
-  // All write operations go strictly to the sole writer `chaosland-host` process.
+  // All write operations go strictly to the sole writer `chaosland-host` process with per-launch IPC token.
   ipcMain.handle("host:sync-trigger", async (event) => {
     assertTrustedSender(event);
     try {
-      const result = await requestDesktopWriter(hostSocket, "sync.trigger", { mode: activeMode }, 15_000);
+      const result = await requestDesktopWriter(hostSocket, "sync.trigger", { mode: activeMode }, 15_000, ipcAuthToken);
       maybeNotifySyncResult(result);
       return result;
     } catch (error) {
@@ -375,7 +390,13 @@ async function boot(): Promise<void> {
   ipcMain.handle("host:settings-update", async (event, params: SettingsUpdateParams) => {
     assertTrustedSender(event);
     try {
-      return await requestDesktopWriter(hostSocket, "settings.update", { ...params, mode: params?.mode ?? activeMode }, 5_000);
+      return await requestDesktopWriter(
+        hostSocket,
+        "settings.update",
+        { ...params, mode: params?.mode ?? activeMode },
+        5_000,
+        ipcAuthToken,
+      );
     } catch (error) {
       wrapIpcError(error, "host-unavailable");
     }
@@ -384,7 +405,7 @@ async function boot(): Promise<void> {
   ipcMain.handle("host:demo-activate", async (event): Promise<AppModeResult> => {
     assertTrustedSender(event);
     try {
-      await requestDesktopWriter(hostSocket, "demo.activate", undefined, 10_000);
+      await requestDesktopWriter(hostSocket, "demo.activate", undefined, 10_000, ipcAuthToken);
       activeMode = "demo";
       return { mode: "demo", isDemo: true, label: "演示模式（模拟数据）" };
     } catch (error) {
@@ -398,7 +419,7 @@ async function boot(): Promise<void> {
     return { mode: "live", isDemo: false, label: "正式账本" };
   });
 
-  tray = createTray(hostSocket);
+  tray = createTray(hostSocket, ipcAuthToken);
   if (process.env.CHAOSLAND_SMOKE_TEST === "1") {
     (globalThis as Record<symbol, unknown>)[TRAY_SYMBOL] = tray;
   }

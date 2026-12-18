@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSessionCoordinator, type HostToMcp } from "../src/mcp-link.js";
-import { type Health, type HostResponse, requestHost } from "../src/protocol.js";
+import { type Health, type HostResponse, requestHost, requestSocket } from "../src/protocol.js";
 import { ensurePrivateDir, startHostServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
@@ -369,5 +369,53 @@ describe("host socket server and protocol validation", () => {
       message: "session ttlMs must be a positive finite integer",
     });
     await expect(failedPromise).rejects.toThrow(/positive finite integer/);
+  });
+
+  it("enforces per-launch auth token on business commands while keeping health public and unknown commands as unknown-command", async () => {
+    const dir = createTempDir();
+    const socketPath = join(dir, "run", "auth.sock");
+    const token = "a".repeat(64);
+    const server = await startHostServer(
+      socketPath,
+      {
+        health: () => sampleHealth,
+        "portfolio.overview": () => ({ ok: true }),
+      },
+      { authToken: token },
+    );
+    servers.push(server);
+
+    // Public health probe remains accessible without auth token.
+    expect(await requestHost(socketPath, "health")).toEqual(sampleHealth);
+
+    // Unknown commands preserve backward-compatible `unknown-command` contract.
+    const sessionOpen = await sendRaw(socketPath, `${JSON.stringify({ id: 2, cmd: "session.open" })}\n`);
+    expect(sessionOpen.response).toEqual({
+      id: 2,
+      ok: false,
+      error: { code: "unknown-command", message: "session.open" },
+    });
+
+    // Missing or wrong token on protected command returns `unauthorized`.
+    const missingAuth = await sendRaw(socketPath, `${JSON.stringify({ id: 3, cmd: "portfolio.overview" })}\n`);
+    expect(missingAuth.response).toEqual({
+      id: 3,
+      ok: false,
+      error: { code: "unauthorized", message: "未经授权的访问" },
+    });
+
+    const wrongAuth = await sendRaw(
+      socketPath,
+      `${JSON.stringify({ id: 4, cmd: "portfolio.overview", auth: "b".repeat(64) })}\n`,
+    );
+    expect(wrongAuth.response).toEqual({
+      id: 4,
+      ok: false,
+      error: { code: "unauthorized", message: "未经授权的访问" },
+    });
+
+    // Valid token succeeds.
+    const authed = await requestSocket<{ ok: boolean }>(socketPath, "portfolio.overview", { authToken: token });
+    expect(authed).toEqual({ ok: true });
   });
 });

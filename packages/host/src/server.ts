@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
@@ -15,9 +16,25 @@ export type SocketHandlers = Readonly<Record<string, SocketCommandHandler | unde
 export type HostServerOptions = {
   readonly maxFrameBytes?: number;
   readonly readTimeoutMs?: number;
+  readonly authToken?: string;
+  readonly publicCommands?: ReadonlySet<string>;
 };
 
-const ALLOWED_REQUEST_KEYS = new Set(["id", "cmd", "params"]);
+const ALLOWED_REQUEST_KEYS = new Set(["id", "cmd", "params", "auth"]);
+const DEFAULT_PUBLIC_COMMANDS: ReadonlySet<string> = new Set(["health"]);
+
+type AuthConfig = {
+  readonly authToken: string | undefined;
+  readonly publicCommands: ReadonlySet<string>;
+};
+
+function tokensMatch(provided: unknown, expected: string): boolean {
+  if (typeof provided !== "string") return false;
+  const providedBuf = Buffer.from(provided, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (providedBuf.length !== expectedBuf.length) return false;
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
 
 /** Ensures a private runtime directory exists, is not a symlink, belongs to the current user, and is 0700. */
 export function ensurePrivateDir(dirPath: string): void {
@@ -59,11 +76,15 @@ export async function startSocketServer(
 ): Promise<Server> {
   const maxFrameBytes = options?.maxFrameBytes ?? MAX_FRAME_BYTES;
   const readTimeoutMs = options?.readTimeoutMs ?? 5000;
+  const authConfig: AuthConfig = {
+    authToken: options?.authToken,
+    publicCommands: options?.publicCommands ?? DEFAULT_PUBLIC_COMMANDS,
+  };
 
   ensurePrivateDir(dirname(socketPath));
   removeStaleSocket(socketPath);
 
-  const server = createServer((socket) => serve(socket, handlers, maxFrameBytes, readTimeoutMs));
+  const server = createServer((socket) => serve(socket, handlers, maxFrameBytes, readTimeoutMs, authConfig));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(socketPath, resolve);
@@ -78,7 +99,13 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   );
 }
 
-function serve(socket: Socket, handlers: SocketHandlers, maxFrameBytes: number, readTimeoutMs: number): void {
+function serve(
+  socket: Socket,
+  handlers: SocketHandlers,
+  maxFrameBytes: number,
+  readTimeoutMs: number,
+  authConfig: AuthConfig,
+): void {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   let handled = false;
@@ -151,7 +178,7 @@ function serve(socket: Socket, handlers: SocketHandlers, maxFrameBytes: number, 
       raw = raw.subarray(0, raw.length - 1);
     }
 
-    void handle(raw.toString("utf8"), handlers)
+    void handle(raw.toString("utf8"), handlers, authConfig)
       .catch(
         (error: unknown): HostResponse => ({
           id: -1,
@@ -174,7 +201,7 @@ function serve(socket: Socket, handlers: SocketHandlers, maxFrameBytes: number, 
   });
 }
 
-async function handle(line: string, handlers: SocketHandlers): Promise<HostResponse> {
+async function handle(line: string, handlers: SocketHandlers, authConfig: AuthConfig): Promise<HostResponse> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -196,6 +223,9 @@ async function handle(line: string, handlers: SocketHandlers): Promise<HostRespo
       return { id, ok: false, error: { code: "bad-request", message: `unexpected request field: ${key}` } };
     }
   }
+  if ("auth" in parsed && parsed.auth !== undefined && typeof parsed.auth !== "string") {
+    return { id, ok: false, error: { code: "bad-request", message: "request auth must be a string" } };
+  }
   let params: Record<string, unknown> | undefined;
   if ("params" in parsed && parsed.params !== undefined) {
     if (!isPlainObject(parsed.params)) {
@@ -209,6 +239,11 @@ async function handle(line: string, handlers: SocketHandlers): Promise<HostRespo
   const handler = handlers[parsed.cmd];
   if (!handler) {
     return { id, ok: false, error: { code: "unknown-command", message: parsed.cmd } };
+  }
+  if (authConfig.authToken !== undefined && !authConfig.publicCommands.has(parsed.cmd)) {
+    if (!tokensMatch(parsed.auth, authConfig.authToken)) {
+      return { id, ok: false, error: { code: "unauthorized", message: "未经授权的访问" } };
+    }
   }
   if (parsed.cmd === "health" && params !== undefined && Object.keys(params).length > 0) {
     return { id, ok: false, error: { code: "bad-request", message: "health does not accept parameters" } };

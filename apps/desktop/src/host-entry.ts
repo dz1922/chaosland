@@ -15,6 +15,10 @@ import { validateEmptyParams, validateModeOnlyParams, validateSettingsUpdatePara
 const dataDirArg = process.argv[2];
 if (!dataDirArg) throw new Error("usage: host-entry <dataDir>");
 const dataDir: string = dataDirArg;
+const ipcAuthToken = process.env.CHAOSLAND_IPC_TOKEN;
+delete process.env.CHAOSLAND_IPC_TOKEN;
+if (!ipcAuthToken) throw new Error("missing CHAOSLAND_IPC_TOKEN");
+
 ensurePrivateDir(dataDir);
 
 const runtimeDir = join(dataDir, "run");
@@ -30,17 +34,42 @@ const liveWriter = createPortfolioWriterService(liveDb, { ledgerMode: "live" });
 let demoHandle: OpenedLedgerWriter | null = null;
 let demoWriter: PortfolioWriterService | null = null;
 
+process.once("exit", () => {
+  try {
+    demoHandle?.db.close();
+  } catch {
+    // Ignore close errors during exit.
+  }
+});
+
 async function ensureDemoWriter(): Promise<PortfolioWriterService> {
   if (demoWriter) return demoWriter;
   const demoDbPath = join(dataDir, "demo-ledger.db");
-  demoHandle = await openLedgerWriter(demoDbPath);
-  ensureDemoLedgerSeeded(demoHandle.db);
-  demoWriter = createPortfolioWriterService(demoHandle.db, { ledgerMode: "demo" });
-  return demoWriter;
+  let opened: OpenedLedgerWriter | null = null;
+  try {
+    opened = await openLedgerWriter(demoDbPath);
+    ensureDemoLedgerSeeded(opened.db);
+    demoHandle = opened;
+    demoWriter = createPortfolioWriterService(opened.db, { ledgerMode: "demo" });
+    return demoWriter;
+  } catch {
+    try {
+      opened?.db.close();
+    } catch {
+      // Ignore close errors on corrupted demo ledger.
+    }
+    demoHandle = null;
+    demoWriter = null;
+    throw new HostCommandError("demo-corrupted", "演示账本文件已损坏或无法读取，不影响您的正式账本。");
+  }
 }
 
 if (process.env.CHAOSLAND_DEMO_MODE === "1") {
-  await ensureDemoWriter();
+  try {
+    await ensureDemoWriter();
+  } catch {
+    // Corrupted demo ledger must never crash host startup or block live ledger.
+  }
 }
 
 const sessions = createSessionCoordinator();
@@ -102,33 +131,40 @@ function health(): Health {
 }
 
 const socketPath = join(runtimeDir, "host.sock");
-await startHostServer(socketPath, {
-  health,
-  "demo.activate": async (params): Promise<DemoActivateResult> => {
-    validateEmptyParams(params);
-    await ensureDemoWriter();
-    return {
-      mode: "demo",
-      ready: true,
-      message: "已进入演示模式（独立模拟账本，不影响您的正式数据）",
-    };
+await startHostServer(
+  socketPath,
+  {
+    health,
+    "demo.activate": async (params): Promise<DemoActivateResult> => {
+      validateEmptyParams(params);
+      await ensureDemoWriter();
+      return {
+        mode: "demo",
+        ready: true,
+        message: "已进入演示模式（独立模拟账本，不影响您的正式数据）",
+      };
+    },
+    "settings.update": (params) => {
+      const validated = validateSettingsUpdateParams(params);
+      if (validated.mode === "demo") {
+        if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
+        return demoWriter.updateSettings(validated);
+      }
+      return liveWriter.updateSettings(validated);
+    },
+    "sync.trigger": (params) => {
+      const { mode } = validateModeOnlyParams(params);
+      if (mode === "demo") {
+        if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
+        return demoWriter.triggerSync();
+      }
+      return liveWriter.triggerSync();
+    },
   },
-  "settings.update": (params) => {
-    const validated = validateSettingsUpdateParams(params);
-    if (validated.mode === "demo") {
-      if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
-      return demoWriter.updateSettings(validated);
-    }
-    return liveWriter.updateSettings(validated);
+  {
+    authToken: ipcAuthToken,
+    publicCommands: new Set(["health"]),
   },
-  "sync.trigger": (params) => {
-    const { mode } = validateModeOnlyParams(params);
-    if (mode === "demo") {
-      if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
-      return demoWriter.triggerSync();
-    }
-    return liveWriter.triggerSync();
-  },
-});
+);
 
 replyToMain({ type: "ready", socketPath });

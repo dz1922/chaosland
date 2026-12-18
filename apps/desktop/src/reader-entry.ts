@@ -15,6 +15,10 @@ import { validateModeOnlyParams, validatePortfolioLineageParams, validatePortfol
 
 const dataDir = process.argv[2];
 if (!dataDir) throw new Error("usage: reader-entry <dataDir>");
+const ipcAuthToken = process.env.CHAOSLAND_IPC_TOKEN;
+delete process.env.CHAOSLAND_IPC_TOKEN;
+if (!ipcAuthToken) throw new Error("missing CHAOSLAND_IPC_TOKEN");
+
 ensurePrivateDir(dataDir);
 
 const runtimeDir = join(dataDir, "run");
@@ -31,20 +35,39 @@ const liveReader = createPortfolioReaderService(liveReaderDb, { ledgerMode: "liv
 let demoReaderDb: DatabaseSync | null = null;
 let demoReader: PortfolioReaderService | null = null;
 
+process.once("exit", () => {
+  try {
+    demoReaderDb?.close();
+  } catch {
+    // Ignore close errors during exit.
+  }
+});
+
+// Strictly lazy-open demo ledger ONLY when demo mode is explicitly requested;
+// never pre-open on boot and never let a corrupted demo-ledger.db crash the reader process.
 function getReaderForMode(mode: LedgerMode): PortfolioReaderService {
   if (mode === "live") return liveReader;
   if (demoReader) return demoReader;
   if (!existsSync(demoDbPath)) {
     throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
   }
-  demoReaderDb = openLedgerReader(demoDbPath);
-  warmupLedgerReader(demoReaderDb);
-  demoReader = createPortfolioReaderService(demoReaderDb, { ledgerMode: "demo" });
-  return demoReader;
-}
-
-if (existsSync(demoDbPath)) {
-  getReaderForMode("demo");
+  let openedDb: DatabaseSync | null = null;
+  try {
+    openedDb = openLedgerReader(demoDbPath);
+    warmupLedgerReader(openedDb);
+    demoReaderDb = openedDb;
+    demoReader = createPortfolioReaderService(openedDb, { ledgerMode: "demo" });
+    return demoReader;
+  } catch {
+    try {
+      openedDb?.close();
+    } catch {
+      // Ignore close errors on corrupted file handle.
+    }
+    demoReaderDb = null;
+    demoReader = null;
+    throw new HostCommandError("demo-corrupted", "演示账本文件已损坏或无法读取，不影响您的正式账本。");
+  }
 }
 
 function health(): ReaderHealth {
@@ -58,24 +81,31 @@ function health(): ReaderHealth {
 }
 
 const socketPath = join(runtimeDir, "reader.sock");
-await startSocketServer(socketPath, {
-  health,
-  "portfolio.overview": (params) => {
-    const validated = validatePortfolioOverviewParams(params);
-    return getReaderForMode(validated.mode ?? "live").getPortfolioOverview(validated);
+await startSocketServer(
+  socketPath,
+  {
+    health,
+    "portfolio.overview": (params) => {
+      const validated = validatePortfolioOverviewParams(params);
+      return getReaderForMode(validated.mode ?? "live").getPortfolioOverview(validated);
+    },
+    "portfolio.lineage": (params) => {
+      const validated = validatePortfolioLineageParams(params);
+      return getReaderForMode(validated.mode ?? "live").getPortfolioLineage(validated);
+    },
+    "sync.history": (params) => {
+      const { mode } = validateModeOnlyParams(params);
+      return getReaderForMode(mode).getSyncHistory();
+    },
+    "settings.get": (params) => {
+      const { mode } = validateModeOnlyParams(params);
+      return getReaderForMode(mode).getSettings();
+    },
   },
-  "portfolio.lineage": (params) => {
-    const validated = validatePortfolioLineageParams(params);
-    return getReaderForMode(validated.mode ?? "live").getPortfolioLineage(validated);
+  {
+    authToken: ipcAuthToken,
+    publicCommands: new Set(["health"]),
   },
-  "sync.history": (params) => {
-    const { mode } = validateModeOnlyParams(params);
-    return getReaderForMode(mode).getSyncHistory();
-  },
-  "settings.get": (params) => {
-    const { mode } = validateModeOnlyParams(params);
-    return getReaderForMode(mode).getSettings();
-  },
-});
+);
 
 process.parentPort.postMessage({ type: "ready", socketPath });

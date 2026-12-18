@@ -48,6 +48,7 @@ import {
   type LedgerMode,
   type LineageAccountEntry,
   type LineageBreakdownItem,
+  type LineageBucketEntry,
   type LineageDetail,
   type PortfolioAccountStatusView,
   type PortfolioGroupBy,
@@ -297,21 +298,77 @@ function formatSignedPercent(delta: Decimal, base: Decimal): string | null {
   return `${String(pct)}%`;
 }
 
+const dateTimeFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const hhmmFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const wallClockFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
+function getDateTimeFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = dateTimeFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    dateTimeFormatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function getHhmmFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = hhmmFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    hhmmFormatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
+function getWallClockFormatter(timeZone: string): Intl.DateTimeFormat {
+  let fmt = wallClockFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    });
+    wallClockFormatterCache.set(timeZone, fmt);
+  }
+  return fmt;
+}
+
 function formatLocalDateTime(instant: string | null | undefined, timeZone: string): string {
   if (!instant) return "暂无记录";
   const date = new Date(instant);
   if (Number.isNaN(date.getTime())) return "暂无记录";
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(date);
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}`;
+  const parts = getDateTimeFormatter(timeZone).formatToParts(date);
+  let year = "0000";
+  let month = "00";
+  let day = "00";
+  let hour = "00";
+  let minute = "00";
+  for (const p of parts) {
+    if (p.type === "year") year = p.value;
+    else if (p.type === "month") month = p.value;
+    else if (p.type === "day") day = p.value;
+    else if (p.type === "hour") hour = p.value;
+    else if (p.type === "minute") minute = p.value;
+  }
+  return `${year}-${month}-${day} ${hour}:${minute}`;
 }
 
 export function instantToLocalDate(instant: Instant, timeZone: string): string {
@@ -320,14 +377,14 @@ export function instantToLocalDate(instant: Instant, timeZone: string): string {
 
 function instantToLocalHHMM(instant: string, timeZone: string, addMinutes = 0): string {
   const ms = Date.parse(instant) + addMinutes * 60_000;
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date(ms));
-  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? "00";
-  return `${get("hour")}:${get("minute")}`;
+  const parts = getHhmmFormatter(timeZone).formatToParts(new Date(ms));
+  let hour = "00";
+  let minute = "00";
+  for (const p of parts) {
+    if (p.type === "hour") hour = p.value;
+    else if (p.type === "minute") minute = p.value;
+  }
+  return `${hour}:${minute}`;
 }
 
 function localDateTimeToInstant(date: string, hhmm: string, timeZone: string, seconds = 59, ms = 999): Instant {
@@ -340,21 +397,25 @@ function localDateTimeToInstant(date: string, hhmm: string, timeZone: string, se
   const minute = Number(minStr);
   const desiredWallMs = Date.UTC(year, month - 1, day, hour, minute, seconds, ms);
 
-  const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
+  const fmt = getWallClockFormatter(timeZone);
 
   const wallMsAt = (utcMs: number): number => {
     const parts = fmt.formatToParts(new Date(utcMs));
-    const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
-    return Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"), utcMs % 1000);
+    let y = 0;
+    let m = 1;
+    let d = 1;
+    let h = 0;
+    let min = 0;
+    let sec = 0;
+    for (const p of parts) {
+      if (p.type === "year") y = Number(p.value);
+      else if (p.type === "month") m = Number(p.value);
+      else if (p.type === "day") d = Number(p.value);
+      else if (p.type === "hour") h = Number(p.value);
+      else if (p.type === "minute") min = Number(p.value);
+      else if (p.type === "second") sec = Number(p.value);
+    }
+    return Date.UTC(y, m - 1, d, h, min, sec, utcMs % 1000);
   };
 
   let utcMs = desiredWallMs;
@@ -389,7 +450,7 @@ export function allocateLargestRemainderToTarget(items: readonly Decimal[], targ
   const allocRes = allocateLargestRemainder(items, scale);
   if (!allocRes.ok) throw new Error(`allocateLargestRemainder failed: ${allocRes.error.message}`);
   const allocated = [...allocRes.value];
-  let currentSum = sumDecimals(allocated);
+  let currentSum = mustRound(sumDecimals(allocated), scale);
   let residual = subDecimal(roundedTarget, currentSum);
   if (isZeroDecimal(residual)) return allocated;
 
@@ -413,7 +474,7 @@ export function allocateLargestRemainderToTarget(items: readonly Decimal[], targ
     }
     const existing = allocated[bestIndex] ?? ZERO;
     allocated[bestIndex] = mustRound(addDecimal(existing, signedStep), scale);
-    currentSum = sumDecimals(allocated);
+    currentSum = mustRound(addDecimal(currentSum, signedStep), scale);
     residual = subDecimal(roundedTarget, currentSum);
   }
   return allocated;
@@ -441,6 +502,23 @@ function readDailySnapshotTime(db: DatabaseSync, fallback: string): string {
   return fallback;
 }
 
+/** Collects dates that have at least one actual position snapshot capture (ok/partial). */
+export function collectCaptureDates(db: DatabaseSync, timeZone: string): string[] {
+  const dates = new Set<string>();
+  const capRows = db.prepare("SELECT DISTINCT slot, as_of FROM capture WHERE status IN ('ok', 'partial')").all() as Array<{
+    slot: string | null;
+    as_of: string;
+  }>;
+  for (const row of capRows) {
+    if (row.slot && /^\d{4}-\d{2}-\d{2}$/.test(row.slot)) {
+      dates.add(row.slot);
+    } else if (row.as_of) {
+      dates.add(ledgerInstantToLocalDate(mustInstant(row.as_of), timeZone));
+    }
+  }
+  return Array.from(dates).sort();
+}
+
 /** Collects all meaningful historical dates in local timezone (slots + manual/unslotted captures + price points). */
 export function collectAvailableDates(db: DatabaseSync, timeZone: string): string[] {
   const dates = new Set<string>();
@@ -450,7 +528,10 @@ export function collectAvailableDates(db: DatabaseSync, timeZone: string): strin
     if (/^\d{4}-\d{2}-\d{2}$/.test(row.slot)) dates.add(row.slot);
   }
 
-  const capRows = db.prepare("SELECT slot, as_of FROM capture").all() as Array<{ slot: string | null; as_of: string }>;
+  const capRows = db.prepare("SELECT DISTINCT slot, as_of FROM capture").all() as Array<{
+    slot: string | null;
+    as_of: string;
+  }>;
   for (const row of capRows) {
     if (row.slot && /^\d{4}-\d{2}-\d{2}$/.test(row.slot)) {
       dates.add(row.slot);
@@ -459,7 +540,7 @@ export function collectAvailableDates(db: DatabaseSync, timeZone: string): strin
     }
   }
 
-  const priceRows = db.prepare("SELECT as_of FROM price_point").all() as Array<{ as_of: string }>;
+  const priceRows = db.prepare("SELECT DISTINCT as_of FROM price_point").all() as Array<{ as_of: string }>;
   for (const row of priceRows) {
     if (row.as_of) {
       dates.add(ledgerInstantToLocalDate(mustInstant(row.as_of), timeZone));
@@ -573,7 +654,20 @@ function nearestTradingDay(market: ExchangeMarket, refDate: string): string {
   return refDate;
 }
 
-/** §8-J: Recommend local daily snapshot time from currently held markets using the ledger trading calendar. */
+function nextMarketOpenAfter(market: ExchangeMarket, afterInstant: Instant): Instant | null {
+  const afterMs = Date.parse(afterInstant);
+  const marketTz = getMarketTimeZone(market);
+  const startDate = ledgerInstantToLocalDate(afterInstant, marketTz);
+  for (let offset = 0; offset <= 10; offset += 1) {
+    const candidate = addDaysCalendar(startDate, offset);
+    if (!isMarketTradingDay(market, candidate)) continue;
+    const bounds = getTradingSessionBounds(market, candidate);
+    if (Date.parse(bounds.openAt) > afterMs) return bounds.openAt;
+  }
+  return null;
+}
+
+/** §8-J + 03-spec-v1.md §177: Recommend local daily snapshot time from currently held markets using the ledger trading calendar. */
 export function recommendSnapshotSchedule(
   db: DatabaseSync,
   timeZone: string,
@@ -637,11 +731,36 @@ export function recommendSnapshotSchedule(
 
   const closeAt = latestCloseInstant ?? getTradingSessionBounds(latestMarket, effectiveRefDate).closeAt;
   const localClose = instantToLocalHHMM(closeAt, timeZone, 0);
-  const recommendedTime = instantToLocalHHMM(closeAt, timeZone, 30);
+  const localCloseHour = Number(localClose.split(":")[0] ?? "0");
   const latestLabel = MARKET_LABELS[latestMarket] ?? latestMarket;
   const marketTz = getMarketTimeZone(latestMarket);
   const closeInMarketTz = instantToLocalHHMM(closeAt, marketTz, 0);
 
+  // Per docs/product/03-spec-v1.md line 177: when latest close falls in local overnight sleep hours (00:00–06:59)
+  // and the earliest next market open is after 07:00 (e.g. Asia/Shanghai with US close at 04:00/05:00 and HK/CN open at 09:30),
+  // recommend 07:00 to fit the user's morning routine while staying ahead of the next trading session.
+  if (localCloseHour >= 0 && localCloseHour < 7) {
+    const localCloseDate = ledgerInstantToLocalDate(closeAt, timeZone);
+    const morningSevenMs = Date.parse(localDateTimeToInstant(localCloseDate, "07:00", timeZone, 0, 0));
+    let earliestNextOpenMs: number | null = null;
+    for (const market of heldExchangeMarkets) {
+      const nextOpen = nextMarketOpenAfter(market, closeAt);
+      if (nextOpen) {
+        const ms = Date.parse(nextOpen);
+        if (earliestNextOpenMs === null || ms < earliestNextOpenMs) earliestNextOpenMs = ms;
+      }
+    }
+    if (earliestNextOpenMs === null || earliestNextOpenMs > morningSevenMs) {
+      return {
+        recommendedTime: "07:00",
+        reason: `当前持仓覆盖${detectedMarketsLabel}，其中最晚收盘的${latestLabel}在当地 ${closeInMarketTz}（您当前时区凌晨 ${localClose}）收盘，属于夜间睡眠时段且下一市场开盘晚于 07:00；建议在清晨 07:00 记录每日快照。`,
+        detectedMarketsLabel,
+        markets,
+      };
+    }
+  }
+
+  const recommendedTime = instantToLocalHHMM(closeAt, timeZone, 30);
   return {
     recommendedTime,
     reason: `当前持仓覆盖${detectedMarketsLabel}，其中最晚收盘的${latestLabel}在当地 ${closeInMarketTz}（您当前时区 ${localClose}）收盘；建议在收盘后 30 分钟（${recommendedTime}）记录每日快照。`,
@@ -809,13 +928,14 @@ type CaptureMeta = {
   readonly status: "ok" | "partial" | "failed";
 };
 
-function loadMetadataMaps(db: DatabaseSync): {
-  accounts: Map<number, AccountMeta>;
-  accountLabels: Map<number, string>;
-  instruments: Map<number, InstrumentMeta>;
-  instrumentNames: Map<number, string>;
-  captures: Map<number, CaptureMeta>;
-} {
+type OverviewMetadata = {
+  readonly accounts: Map<number, AccountMeta>;
+  readonly accountLabels: Map<number, string>;
+  readonly instruments: Map<number, InstrumentMeta>;
+  readonly instrumentNames: Map<number, string>;
+};
+
+function loadOverviewMetadata(db: DatabaseSync): OverviewMetadata {
   const accountRows = db
     .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId FROM account ORDER BY id ASC")
     .all() as AccountMeta[];
@@ -836,15 +956,132 @@ function loadMetadataMaps(db: DatabaseSync): {
     instrumentNames.set(row.id, `${row.name} (${row.symbol})`);
   }
 
+  return { accounts, accountLabels, instruments, instrumentNames };
+}
+
+function loadCapturesByIds(db: DatabaseSync, captureIds: readonly number[]): Map<number, CaptureMeta> {
+  const captures = new Map<number, CaptureMeta>();
+  const uniqueIds = Array.from(new Set(captureIds));
+  if (uniqueIds.length === 0) return captures;
+  const placeholders = uniqueIds.map(() => "?").join(", ");
   const capRows = db
     .prepare(
-      "SELECT id, account_id AS accountId, origin_kind AS originKind, run_id AS runId, draft_id AS draftId, as_of AS asOf, recorded_at AS recordedAt, status FROM capture",
+      `SELECT id, account_id AS accountId, origin_kind AS originKind, run_id AS runId, draft_id AS draftId, as_of AS asOf, recorded_at AS recordedAt, status FROM capture WHERE id IN (${placeholders})`,
     )
-    .all() as CaptureMeta[];
-  const captures = new Map<number, CaptureMeta>();
+    .all(...uniqueIds) as CaptureMeta[];
   for (const row of capRows) captures.set(row.id, row);
+  return captures;
+}
 
-  return { accounts, accountLabels, instruments, instrumentNames, captures };
+type ReaderQueryCache = {
+  revision: string | null;
+  metadata: OverviewMetadata | null;
+  availableDatesByTz: Map<string, string[]>;
+  captureDatesByTz: Map<string, string[]>;
+  cutoffByKey: Map<string, Instant>;
+  holdingsByKey: Map<string, HoldingsView>;
+  latestRecordedAt: Instant | null;
+};
+
+function createReaderQueryCache(): ReaderQueryCache {
+  return {
+    revision: null,
+    metadata: null,
+    availableDatesByTz: new Map(),
+    captureDatesByTz: new Map(),
+    cutoffByKey: new Map(),
+    holdingsByKey: new Map(),
+    latestRecordedAt: null,
+  };
+}
+
+function readDbRevision(db: DatabaseSync): string {
+  const verRow = db.prepare("PRAGMA data_version").get() as { data_version?: number } | undefined;
+  const chgRow = db.prepare("SELECT total_changes() AS c").get() as { c?: number } | undefined;
+  return `${verRow?.data_version ?? 0}:${chgRow?.c ?? 0}`;
+}
+
+function syncCacheRevision(db: DatabaseSync, cache: ReaderQueryCache): void {
+  const rev = readDbRevision(db);
+  if (cache.revision !== rev) {
+    cache.revision = rev;
+    cache.metadata = null;
+    cache.availableDatesByTz.clear();
+    cache.captureDatesByTz.clear();
+    cache.cutoffByKey.clear();
+    cache.holdingsByKey.clear();
+    cache.latestRecordedAt = null;
+  }
+}
+
+function getCachedMetadata(db: DatabaseSync, cache?: ReaderQueryCache): OverviewMetadata {
+  if (!cache) return loadOverviewMetadata(db);
+  if (!cache.metadata) cache.metadata = loadOverviewMetadata(db);
+  return cache.metadata;
+}
+
+function getCachedAvailableDates(db: DatabaseSync, timeZone: string, cache?: ReaderQueryCache): string[] {
+  if (!cache) return collectAvailableDates(db, timeZone);
+  let dates = cache.availableDatesByTz.get(timeZone);
+  if (!dates) {
+    dates = collectAvailableDates(db, timeZone);
+    cache.availableDatesByTz.set(timeZone, dates);
+  }
+  return dates;
+}
+
+function getCachedCaptureDates(db: DatabaseSync, timeZone: string, cache?: ReaderQueryCache): string[] {
+  if (!cache) return collectCaptureDates(db, timeZone);
+  let dates = cache.captureDatesByTz.get(timeZone);
+  if (!dates) {
+    dates = collectCaptureDates(db, timeZone);
+    cache.captureDatesByTz.set(timeZone, dates);
+  }
+  return dates;
+}
+
+function getCachedCutoffForDate(
+  db: DatabaseSync,
+  date: string,
+  timeZone: string,
+  snapshotTime: string,
+  cache?: ReaderQueryCache,
+): Instant {
+  if (!cache) return resolveCutoffForDate(db, date, timeZone, snapshotTime);
+  const key = `${date}|${timeZone}|${snapshotTime}`;
+  let cutoff = cache.cutoffByKey.get(key);
+  if (!cutoff) {
+    cutoff = resolveCutoffForDate(db, date, timeZone, snapshotTime);
+    cache.cutoffByKey.set(key, cutoff);
+  }
+  return cutoff;
+}
+
+function getCachedLatestRecordedAt(db: DatabaseSync, now: Instant, cache?: ReaderQueryCache): Instant {
+  if (!cache) return findLatestRecordedAt(db, now);
+  if (!cache.latestRecordedAt) {
+    cache.latestRecordedAt = findLatestRecordedAt(db, now);
+  }
+  return cache.latestRecordedAt > now ? cache.latestRecordedAt : now;
+}
+
+function getCachedHoldingsAt(db: DatabaseSync, key: ViewKey, cache?: ReaderQueryCache): HoldingsView {
+  if (!cache) return holdingsAt(db, key);
+  const cacheKey = `${key.cutoff}|${key.knownAt}|${key.mode}|${String(key.policy.display)}|${key.policy.dayTz}`;
+  const hit = cache.holdingsByKey.get(cacheKey);
+  if (hit) {
+    // Refresh LRU order.
+    cache.holdingsByKey.delete(cacheKey);
+    cache.holdingsByKey.set(cacheKey, hit);
+    return hit;
+  }
+  const view = holdingsAt(db, key);
+  if (cache.holdingsByKey.size >= 32) {
+    const oldest = cache.holdingsByKey.keys().next().value;
+    if (oldest !== undefined) cache.holdingsByKey.delete(oldest);
+  }
+  cache.holdingsByKey.set(cacheKey, view);
+  return view;
 }
 
 function accountKindLabel(meta: AccountMeta | undefined): string {
@@ -988,6 +1225,96 @@ function buildAccountLineageEntry(
   };
 }
 
+function formatLineValuedDisplay(line: PositionValuation, displayCurrency: SupportedDisplayCurrency): string {
+  if (line.usd === null) return "暂无估值（未计入总额）";
+  if (displayCurrency === "USD" || line.display === null) return formatMoney(line.usd, "USD");
+  return formatMoney(line.display.amount, displayCurrency);
+}
+
+function buildMergedAccountLineageEntry(
+  accountLines: readonly PositionValuation[],
+  holdingCurrency: string,
+  displayCurrency: SupportedDisplayCurrency,
+  displayFx: HoldingsView["total"]["displayFx"],
+  accounts: ReadonlyMap<number, AccountMeta>,
+  captures: ReadonlyMap<number, CaptureMeta>,
+  timeZone: string,
+): LineageAccountEntry {
+  const primary = accountLines[0];
+  if (!primary) {
+    throw new Error("buildMergedAccountLineageEntry requires at least one position line");
+  }
+  if (accountLines.length === 1) {
+    return buildAccountLineageEntry(primary, holdingCurrency, displayCurrency, displayFx, accounts, captures, timeZone);
+  }
+
+  const perLineEntries = accountLines.map((line) =>
+    buildAccountLineageEntry(line, holdingCurrency, displayCurrency, displayFx, accounts, captures, timeZone),
+  );
+  const firstEntry = perLineEntries[0];
+  if (!firstEntry) {
+    return buildAccountLineageEntry(primary, holdingCurrency, displayCurrency, displayFx, accounts, captures, timeZone);
+  }
+  const pricedLines = accountLines.filter((l) => l.usd !== null);
+  const pricedPrimaryIndex = accountLines.findIndex((l) => l.usd !== null);
+  const representativeEntry = pricedPrimaryIndex >= 0 ? (perLineEntries[pricedPrimaryIndex] ?? firstEntry) : firstEntry;
+
+  const totalRawQty = sumDecimals(accountLines.map((l) => l.rawQty));
+  const totalAdjQty = sumDecimals(accountLines.map((l) => l.qty));
+  const unpricedBucketCount = accountLines.length - pricedLines.length;
+
+  const uniqueRefs = Array.from(new Set(perLineEntries.map((e) => e.snapshotRef)));
+  const uniqueSplitNotes = Array.from(new Set(perLineEntries.map((e) => e.splitNote).filter((v): v is string => v !== null)));
+  const latestRecorded =
+    accountLines
+      .map((l) => l.captureRecordedAt)
+      .sort()
+      .at(-1) ?? primary.captureRecordedAt;
+
+  let valuedDisplay: string;
+  const pricedUsds = pricedLines.map((l) => l.usd).filter((v): v is NonNullable<typeof v> => v !== null);
+  if (pricedUsds.length === 0) {
+    valuedDisplay = "暂无估值（未计入总额）";
+  } else {
+    const usdSum = sumDecimals(pricedUsds);
+    const displayVals = pricedLines.map((l) => l.display?.amount).filter((v): v is Decimal => v !== undefined);
+    const baseStr =
+      displayCurrency === "USD" || displayVals.length !== pricedLines.length
+        ? formatMoney(usdSum, "USD")
+        : formatMoney(sumDecimals(displayVals), displayCurrency);
+    valuedDisplay = unpricedBucketCount > 0 ? `${baseStr}（另有 ${unpricedBucketCount} 个分桶暂无估值）` : baseStr;
+  }
+
+  const buckets: LineageBucketEntry[] = accountLines.map((line) => ({
+    bucket: line.bucket,
+    rawQty: formatQty(line.rawQty),
+    adjustedQty: formatQty(line.qty),
+    valuedDisplay: formatLineValuedDisplay(line, displayCurrency),
+    unpriced: line.usd === null,
+  }));
+
+  return {
+    accountId: primary.accountId,
+    accountName: firstEntry.accountName,
+    snapshotRef: uniqueRefs.join("；"),
+    sourceLabel: firstEntry.sourceLabel,
+    recordedTime: formatLocalDateTime(latestRecorded, timeZone),
+    dataTime: representativeEntry.dataTime,
+    rawQty: formatQty(totalRawQty),
+    adjustedQty: formatQty(totalAdjQty),
+    splitNote: uniqueSplitNotes.length > 0 ? uniqueSplitNotes.join("；") : null,
+    rawUnitPriceLabel: representativeEntry.rawUnitPriceLabel,
+    rawUnitPrice: representativeEntry.rawUnitPrice,
+    adjustedUnitPriceLabel: representativeEntry.adjustedUnitPriceLabel,
+    adjustedUnitPrice: representativeEntry.adjustedUnitPrice,
+    pricingLabel: `${representativeEntry.pricingLabel}（合并 ${accountLines.length} 个持仓分桶）`,
+    fxLabel: representativeEntry.fxLabel,
+    valuedDisplay,
+    unpriced: pricedLines.length === 0,
+    buckets,
+  };
+}
+
 function buildHoldingLineageDetail(
   lineageKey: string,
   kind: "qty" | "value",
@@ -1004,14 +1331,31 @@ function buildHoldingLineageDetail(
   const currency = holding.currency ?? "USD";
   const name = holding.name ?? holding.symbol ?? "未归类标的";
   const symbol = holding.symbol ?? "—";
-  const accountEntries = lines.map((line) =>
-    buildAccountLineageEntry(line, currency, displayCurrency, displayFx, accounts, captures, timeZone),
-  );
+
+  // Important I5: Deduplicate by real accountId and merge multiple buckets (e.g. spot + funding) under the same account!
+  const linesByAccount = new Map<number, PositionValuation[]>();
+  for (const line of lines) {
+    let bucketLines = linesByAccount.get(line.accountId);
+    if (!bucketLines) {
+      bucketLines = [];
+      linesByAccount.set(line.accountId, bucketLines);
+    }
+    bucketLines.push(line);
+  }
+
+  const accountEntries: LineageAccountEntry[] = [];
+  for (const accountLines of linesByAccount.values()) {
+    accountEntries.push(
+      buildMergedAccountLineageEntry(accountLines, currency, displayCurrency, displayFx, accounts, captures, timeZone),
+    );
+  }
+
   const firstEntry = accountEntries[0];
   const unpricedEntries = accountEntries.filter((e) => e.unpriced);
   const totalRawQty = sumDecimals(lines.map((l) => l.rawQty));
   const totalAdjQty = sumDecimals(lines.map((l) => l.qty));
   const hasAnySplit = lines.some((l) => l.corporateActionAdjustments.length > 0);
+  const mergedBucketAccounts = accountEntries.filter((e) => e.buckets && e.buckets.length > 1);
 
   const breakdown: LineageBreakdownItem[] = [
     { label: "标的名称", value: `${name} (${symbol})` },
@@ -1030,6 +1374,9 @@ function buildHoldingLineageDetail(
   }
 
   const noteParts: string[] = [];
+  if (mergedBucketAccounts.length > 0) {
+    noteParts.push("同一账户内的多个持仓分桶已合并归属到对应账户条目下，并在账户明细中分别列示。");
+  }
   if (hasAnySplit) {
     noteParts.push("拆股调整用于对齐跨日持仓数量；下方逐账户明细已分别标明券商原始单价与拆股折算单价。");
   }
@@ -1134,84 +1481,76 @@ function computeRowUnitPriceDisplay(
   return { unitPrice: null, priceSourceLabel: "券商上报市值", dataTime: formattedTime };
 }
 
-type BuiltOverviewInternal = {
-  readonly result: PortfolioOverviewResult;
-  readonly lineageMap: ReadonlyMap<string, LineageDetail>;
-};
-
 function buildEmptyOverview(
   ledgerMode: LedgerMode,
   displayCurrency: SupportedDisplayCurrency,
   groupBy: PortfolioGroupBy,
   timeZone: string,
   now: Instant,
-): BuiltOverviewInternal {
+): PortfolioOverviewResult {
   const today = ledgerInstantToLocalDate(now, timeZone);
   const zeroDisplay = formatMoney(ZERO, displayCurrency);
   const zeroUsd = formatMoney(ZERO, "USD");
   return {
-    lineageMap: new Map(),
-    result: {
-      ledgerMode,
-      isEmpty: true,
-      selectedDate: today,
-      prevDate: null,
-      availableDates: [],
-      displayCurrency,
-      supportedCurrencies: SUPPORTED_CURRENCIES,
-      groupBy,
-      timeZone,
-      summary: {
-        totalDisplay: zeroDisplay,
-        totalDisplayDecimal: "0",
-        totalUsd: zeroUsd,
-        totalUsdDecimal: "0",
-        dailyChangeDisplay: null,
-        dailyChangeDisplayDecimal: null,
-        dailyChangeCurrency: displayCurrency,
-        dailyChangeCurrencyNote: null,
-        dailyChangeUsd: null,
-        dailyChangePct: null,
-        dailyChangeDirection: "flat",
-        incomplete: false,
-        completenessLabel: "尚未连接任何账户",
-        accountCount: 0,
-        holdingCount: 0,
-        unpricedPositionCount: 0,
-        displayFxNote: null,
-      },
-      gaps: [],
-      groups: [],
-      dailyChanges: {
-        comparisonStatus: "no_previous_date",
-        comparisonCurrency: displayCurrency,
-        comparisonWarning: null,
-        prevDate: null,
-        currDate: today,
-        prevTotalDisplay: null,
-        prevTotalDecimal: null,
-        currTotalDisplay: zeroDisplay,
-        currTotalDecimal: "0",
-        rows: [],
-        sumDisplay: null,
-        sumDisplayDecimal: null,
-        totalDeltaDisplay: null,
-        totalDeltaDisplayDecimal: null,
-        sumMatchesTotal: false,
-        usdSumMatchesTotal: false,
-        sumUsdDecimal: null,
-        totalDeltaUsdDecimal: null,
-        verificationBadge: "不适用（暂无更早历史记录）",
-        roundingNote: "接入账户并记录至少两个日期后，此处将展示逐项每日变化与精确核对结果。",
-      },
-      accounts: [],
+    ledgerMode,
+    isEmpty: true,
+    selectedDate: today,
+    prevDate: null,
+    availableDates: [],
+    displayCurrency,
+    supportedCurrencies: SUPPORTED_CURRENCIES,
+    groupBy,
+    timeZone,
+    summary: {
+      totalDisplay: zeroDisplay,
+      totalDisplayDecimal: "0",
+      totalUsd: zeroUsd,
+      totalUsdDecimal: "0",
+      dailyChangeDisplay: null,
+      dailyChangeDisplayDecimal: null,
+      dailyChangeCurrency: displayCurrency,
+      dailyChangeCurrencyNote: null,
+      dailyChangeUsd: null,
+      dailyChangePct: null,
+      dailyChangeDirection: "flat",
+      incomplete: false,
+      completenessLabel: "尚未连接任何账户",
+      accountCount: 0,
+      holdingCount: 0,
+      unpricedPositionCount: 0,
+      displayFxNote: null,
     },
+    gaps: [],
+    groups: [],
+    dailyChanges: {
+      comparisonStatus: "not_applicable",
+      comparisonCurrency: displayCurrency,
+      comparisonWarning: null,
+      prevDate: null,
+      currDate: today,
+      prevTotalDisplay: null,
+      prevTotalDecimal: null,
+      currTotalDisplay: zeroDisplay,
+      currTotalDecimal: "0",
+      rows: [],
+      sumDisplay: null,
+      sumDisplayDecimal: null,
+      totalDeltaDisplay: null,
+      totalDeltaDisplayDecimal: null,
+      sumMatchesTotal: false,
+      usdSumMatchesTotal: false,
+      sumUsdDecimal: null,
+      totalDeltaUsdDecimal: null,
+      verificationBadge: "不适用（暂无更早历史记录）",
+      roundingNote: "接入账户并记录至少两个日期后，此处将展示逐项每日变化与精确核对结果。",
+    },
+    accounts: [],
   };
 }
 
 function describeChangeItem(
   change: HoldingChange,
-  meta: ReturnType<typeof loadMetadataMaps>,
+  meta: OverviewMetadata,
   comparisonCurrency: SupportedDisplayCurrency,
   prevDate: string,
   currDate: string,
@@ -1285,141 +1624,116 @@ function describeChangeItem(
   }
 }
 
-function buildOverviewInternal(
-  db: DatabaseSync,
-  ledgerMode: LedgerMode,
-  params: PortfolioOverviewParams,
-  defaultTimeZone: string,
-  now: Instant,
-): BuiltOverviewInternal {
-  const timeZone = params.timeZone ?? defaultTimeZone;
-  const requestedCurrency = params.displayCurrency ?? readDisplayCurrency(db);
-  const groupBy: PortfolioGroupBy = params.groupBy ?? "instrument";
-
-  const meta = loadMetadataMaps(db);
-  const availableDates = collectAvailableDates(db, timeZone);
-
-  const latestDate = availableDates[availableDates.length - 1];
-  if (meta.accounts.size === 0 || !latestDate) {
-    return buildEmptyOverview(ledgerMode, requestedCurrency, groupBy, timeZone, now);
-  }
-
-  const selectedDate = params.date ?? latestDate;
-  const selectedIndex = availableDates.indexOf(selectedDate);
-  const autoPrevDate =
-    selectedIndex > 0
-      ? (availableDates[selectedIndex - 1] ?? null)
-      : (availableDates.filter((d) => d < selectedDate).at(-1) ?? null);
-  const prevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
-
-  const snapshotTime = readDailySnapshotTime(db, "21:00");
-  const knownAt = findLatestRecordedAt(db, now);
-  const policy = buildViewPolicy(db, requestedCurrency, timeZone, knownAt);
-
-  const currKey: ViewKey = {
-    cutoff: resolveCutoffForDate(db, selectedDate, timeZone, snapshotTime),
-    knownAt,
-    mode: "day",
-    policy,
-  };
-  const currView: HoldingsView = holdingsAt(db, currKey);
-
-  let prevView: HoldingsView | null = null;
-  let diffView: HoldingsDiff | null = null;
-  if (prevDate && prevDate < selectedDate) {
-    const prevKey: ViewKey = {
-      cutoff: resolveCutoffForDate(db, prevDate, timeZone, snapshotTime),
-      knownAt,
-      mode: "day",
-      policy,
-    };
-    prevView = holdingsAt(db, prevKey);
-    diffView = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
-  }
-
-  // Never mislabel USD as CNY/HKD when current date lacks FX!
-  const currDisplayAvailable = requestedCurrency === "USD" || currView.total.display !== null;
-  const effectiveCurrency: SupportedDisplayCurrency = currDisplayAvailable ? requestedCurrency : "USD";
-  const effectiveScale = currencyScale(effectiveCurrency);
-
-  const totalUsdExact = currView.total.usd;
-  const totalDisplayExact = effectiveCurrency === "USD" ? totalUsdExact : (currView.total.display?.amount ?? totalUsdExact);
-  const displayedCurrTotal = mustRound(totalDisplayExact, effectiveScale);
-  const displayedCurrUsd = mustRound(totalUsdExact, 2);
-
-  let displayFxNote: string | null = null;
-  if (requestedCurrency !== "USD") {
-    if (currDisplayAvailable && currView.total.displayFx && currView.total.displayFx !== "base") {
-      const perUsd = mustDiv(ONE, currView.total.displayFx.price.amount, 4);
-      displayFxNote = `当前汇率：1 USD = ${String(perUsd)} ${requestedCurrency}（${formatLocalDateTime(currView.total.displayFx.asOf, timeZone)}）`;
-    } else {
-      displayFxNote = `当日缺少 ${requestedCurrency} 汇率，当前总资产暂按基准美元（USD）展示。`;
+function hasValidPositionSnapshot(view: HoldingsView): boolean {
+  for (const acc of view.accounts) {
+    if (acc.status === "ok" || acc.status === "partial" || acc.status === "carried-forward") {
+      return true;
     }
   }
+  return false;
+}
 
-  const lineageMap = new Map<string, LineageDetail>();
+type DraftHoldingRow = {
+  readonly groupKey: string;
+  readonly groupTitle: string;
+  readonly groupSubtitle: string;
+  readonly rowId: string;
+  readonly holding: HoldingSummary;
+  readonly lines: readonly PositionValuation[];
+  readonly accountNames: readonly string[];
+  readonly accountLabel: string;
+  readonly qty: Decimal;
+  readonly rawQty: Decimal;
+  readonly splitBadge: string | null;
+  readonly usdExact: Decimal | null;
+  readonly displayExact: Decimal | null;
+  readonly stale: boolean;
+  readonly unpriced: boolean;
+  readonly hasUnpricedPositions: boolean;
+  readonly unpricedCount: number;
+};
 
-  type DraftRow = {
-    readonly groupKey: string;
-    readonly groupTitle: string;
-    readonly groupSubtitle: string;
-    readonly rowId: string;
-    readonly holding: HoldingSummary;
-    readonly lines: readonly PositionValuation[];
-    readonly accountNames: readonly string[];
-    readonly accountLabel: string;
-    readonly qty: Decimal;
-    readonly rawQty: Decimal;
-    readonly splitBadge: string | null;
-    readonly usdExact: Decimal | null;
-    readonly displayExact: Decimal | null;
-    readonly stale: boolean;
-    readonly unpriced: boolean;
-    readonly hasUnpricedPositions: boolean;
-    readonly unpricedCount: number;
-  };
+function lineIsStale(line: PositionValuation): boolean {
+  return line.valuation.kind !== "unpriced" && line.valuation.stale;
+}
 
-  const lineIsStale = (line: PositionValuation): boolean => line.valuation.kind !== "unpriced" && line.valuation.stale;
+function sumLinesUsd(lines: readonly PositionValuation[]): Decimal | null {
+  const usdVals: Decimal[] = [];
+  for (const line of lines) {
+    if (line.usd !== null) usdVals.push(line.usd);
+  }
+  return usdVals.length > 0 ? sumDecimals(usdVals) : null;
+}
 
-  const sumLinesUsd = (lines: readonly PositionValuation[]): Decimal | null => {
-    const usdVals: Decimal[] = [];
-    for (const line of lines) {
-      if (line.usd !== null) usdVals.push(line.usd);
+function sumLinesDisplay(lines: readonly PositionValuation[], effectiveCurrency: SupportedDisplayCurrency): Decimal | null {
+  const usdVals: Decimal[] = [];
+  const displayVals: Decimal[] = [];
+  for (const line of lines) {
+    if (line.usd !== null) {
+      usdVals.push(line.usd);
+      if (line.display !== null) displayVals.push(line.display.amount);
     }
-    return usdVals.length > 0 ? sumDecimals(usdVals) : null;
-  };
+  }
+  if (usdVals.length === 0) return null;
+  if (effectiveCurrency === "USD" || displayVals.length !== usdVals.length) return sumDecimals(usdVals);
+  return sumDecimals(displayVals);
+}
 
-  const sumLinesDisplay = (lines: readonly PositionValuation[]): Decimal | null => {
-    const usdVals: Decimal[] = [];
-    const displayVals: Decimal[] = [];
-    for (const line of lines) {
-      if (line.usd !== null) {
-        usdVals.push(line.usd);
-        if (line.display !== null) displayVals.push(line.display.amount);
-      }
-    }
-    if (usdVals.length === 0) return null;
-    if (effectiveCurrency === "USD" || displayVals.length !== usdVals.length) return sumDecimals(usdVals);
-    return sumDecimals(displayVals);
-  };
-
-  const draftRows: DraftRow[] = [];
+function buildDraftRows(
+  currView: HoldingsView,
+  groupBy: PortfolioGroupBy,
+  effectiveCurrency: SupportedDisplayCurrency,
+  meta: OverviewMetadata,
+): DraftHoldingRow[] {
+  const draftRows: DraftHoldingRow[] = [];
 
   if (groupBy === "account") {
+    // Single-pass O(P) grouping by accountId instead of O(A * H * L) nested filter scans.
+    const accountRowsMap = new Map<number, Array<{ holding: HoldingSummary; lines: PositionValuation[] }>>();
+    for (const acc of currView.accounts) {
+      accountRowsMap.set(acc.accountId, []);
+    }
+    for (const holding of currView.holdings) {
+      const byAcc = new Map<number, PositionValuation[]>();
+      for (const line of holding.lines) {
+        let arr = byAcc.get(line.accountId);
+        if (!arr) {
+          arr = [];
+          byAcc.set(line.accountId, arr);
+        }
+        arr.push(line);
+      }
+      for (const [accountId, lines] of byAcc) {
+        let target = accountRowsMap.get(accountId);
+        if (!target) {
+          target = [];
+          accountRowsMap.set(accountId, target);
+        }
+        target.push({ holding, lines });
+      }
+    }
+
     for (const acc of currView.accounts) {
       const accMeta = meta.accounts.get(acc.accountId);
       const accLabel = accMeta?.label ?? acc.label;
       const kindLabel = accountKindLabel(accMeta);
-      for (const holding of currView.holdings) {
-        const accLines = holding.lines.filter((l) => l.accountId === acc.accountId);
+      const entries = accountRowsMap.get(acc.accountId) ?? [];
+      for (const { holding, lines: accLines } of entries) {
         const firstAccLine = accLines[0];
         if (!firstAccLine) continue;
-        const pricedCount = accLines.filter((l) => l.usd !== null).length;
+        let pricedCount = 0;
+        let stale = false;
+        let lastSplit: PositionValuation["corporateActionAdjustments"][number] | undefined;
+        for (const l of accLines) {
+          if (l.usd !== null) pricedCount += 1;
+          if (!stale && lineIsStale(l)) stale = true;
+          if (l.corporateActionAdjustments.length > 0) {
+            lastSplit = l.corporateActionAdjustments[l.corporateActionAdjustments.length - 1];
+          }
+        }
         const unpricedCount = accLines.length - pricedCount;
         const usdExact = sumLinesUsd(accLines);
-        const displayExact = sumLinesDisplay(accLines);
-        const splitActions = accLines.flatMap((l) => l.corporateActionAdjustments);
-        const lastSplit = splitActions[splitActions.length - 1];
+        const displayExact = sumLinesDisplay(accLines, effectiveCurrency);
         const splitBadge = lastSplit ? `拆股 ${lastSplit.ratioNum}:${lastSplit.ratioDen}` : null;
         draftRows.push({
           groupKey: `account-${acc.accountId}`,
@@ -1435,7 +1749,7 @@ function buildOverviewInternal(
           splitBadge,
           usdExact,
           displayExact,
-          stale: accLines.some(lineIsStale),
+          stale,
           unpriced: pricedCount === 0,
           hasUnpricedPositions: unpricedCount > 0,
           unpricedCount,
@@ -1447,13 +1761,22 @@ function buildOverviewInternal(
       const lines = holding.lines;
       const firstLine = lines[0];
       if (!firstLine) continue;
-      const pricedCount = lines.filter((l) => l.usd !== null).length;
+      let pricedCount = 0;
+      let stale = false;
+      let lastSplit: PositionValuation["corporateActionAdjustments"][number] | undefined;
+      const uniqueAccNames = new Set<string>();
+      for (const l of lines) {
+        if (l.usd !== null) pricedCount += 1;
+        if (!stale && lineIsStale(l)) stale = true;
+        if (l.corporateActionAdjustments.length > 0) {
+          lastSplit = l.corporateActionAdjustments[l.corporateActionAdjustments.length - 1];
+        }
+        uniqueAccNames.add(meta.accountLabels.get(l.accountId) ?? `账户 #${l.accountId}`);
+      }
       const unpricedCount = lines.length - pricedCount;
       const usdExact = sumLinesUsd(lines);
-      const displayExact = sumLinesDisplay(lines);
-      const accNames = Array.from(new Set(lines.map((l) => meta.accountLabels.get(l.accountId) ?? `账户 #${l.accountId}`)));
-      const splitActions = lines.flatMap((l) => l.corporateActionAdjustments);
-      const lastSplit = splitActions[splitActions.length - 1];
+      const displayExact = sumLinesDisplay(lines, effectiveCurrency);
+      const accNames = Array.from(uniqueAccNames);
       const splitBadge = lastSplit ? `拆股 ${lastSplit.ratioNum}:${lastSplit.ratioDen}` : null;
 
       const mkt = holding.market ?? "OTHER";
@@ -1490,7 +1813,7 @@ function buildOverviewInternal(
         splitBadge,
         usdExact,
         displayExact,
-        stale: lines.some(lineIsStale),
+        stale,
         unpriced: pricedCount === 0,
         hasUnpricedPositions: unpricedCount > 0,
         unpricedCount,
@@ -1498,7 +1821,15 @@ function buildOverviewInternal(
     }
   }
 
-  // Blocker 2: Allocate largest-remainder ONLY across valued rows targeting holdingsAt()'s valued total!
+  return draftRows;
+}
+
+function allocateDraftRowValues(
+  draftRows: readonly DraftHoldingRow[],
+  displayedCurrTotal: Decimal,
+  displayedCurrUsd: Decimal,
+  effectiveScale: number,
+): { rowDisplayMap: Map<number, Decimal>; rowUsdMap: Map<number, Decimal> } {
   const valuedRowIndices: number[] = [];
   const valuedRowDisplayExacts: Decimal[] = [];
   const valuedRowUsdExacts: Decimal[] = [];
@@ -1521,6 +1852,96 @@ function buildOverviewInternal(
     rowDisplayMap.set(idx, allocatedRowDisplays[k] ?? ZERO);
     rowUsdMap.set(idx, allocatedRowUsds[k] ?? ZERO);
   }
+  return { rowDisplayMap, rowUsdMap };
+}
+
+function resolveDisplayFxNote(
+  requestedCurrency: SupportedDisplayCurrency,
+  currDisplayAvailable: boolean,
+  currView: HoldingsView,
+  timeZone: string,
+): string | null {
+  if (requestedCurrency === "USD") return null;
+  if (currDisplayAvailable && currView.total.displayFx && currView.total.displayFx !== "base") {
+    const perUsd = mustDiv(ONE, currView.total.displayFx.price.amount, 4);
+    return `当前汇率：1 USD = ${String(perUsd)} ${requestedCurrency}（${formatLocalDateTime(currView.total.displayFx.asOf, timeZone)}）`;
+  }
+  return `当日缺少 ${requestedCurrency} 汇率，当前总资产暂按基准美元（USD）展示。`;
+}
+
+function buildOverviewInternal(
+  db: DatabaseSync,
+  ledgerMode: LedgerMode,
+  params: PortfolioOverviewParams,
+  defaultTimeZone: string,
+  now: Instant,
+  cache?: ReaderQueryCache,
+): PortfolioOverviewResult {
+  const timeZone = params.timeZone ?? defaultTimeZone;
+  const requestedCurrency = params.displayCurrency ?? readDisplayCurrency(db);
+  const groupBy: PortfolioGroupBy = params.groupBy ?? "instrument";
+
+  const meta = getCachedMetadata(db, cache);
+  const availableDates = getCachedAvailableDates(db, timeZone, cache);
+  const captureDates = getCachedCaptureDates(db, timeZone, cache);
+
+  const latestDate = availableDates[availableDates.length - 1];
+  if (meta.accounts.size === 0 || !latestDate) {
+    return buildEmptyOverview(ledgerMode, requestedCurrency, groupBy, timeZone, now);
+  }
+
+  const selectedDate = params.date ?? latestDate;
+  // Important I1: Only pick a default previous comparison date from dates with actual position snapshots (capture).
+  const autoPrevDate = captureDates.filter((d) => d < selectedDate).at(-1) ?? null;
+  const candidatePrevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
+
+  const snapshotTime = readDailySnapshotTime(db, "21:00");
+  const knownAt = getCachedLatestRecordedAt(db, now, cache);
+  const policy = buildViewPolicy(db, requestedCurrency, timeZone, knownAt);
+
+  const currKey: ViewKey = {
+    cutoff: getCachedCutoffForDate(db, selectedDate, timeZone, snapshotTime, cache),
+    knownAt,
+    mode: "day",
+    policy,
+  };
+  const currView: HoldingsView = getCachedHoldingsAt(db, currKey, cache);
+
+  let effectivePrevDate: string | null = null;
+  let prevView: HoldingsView | null = null;
+  let diffView: HoldingsDiff | null = null;
+  if (candidatePrevDate && candidatePrevDate < selectedDate) {
+    const prevKey: ViewKey = {
+      cutoff: getCachedCutoffForDate(db, candidatePrevDate, timeZone, snapshotTime, cache),
+      knownAt,
+      mode: "day",
+      policy,
+    };
+    const candidatePrevView = getCachedHoldingsAt(db, prevKey, cache);
+    // Important I1: If the comparison date has no valid position snapshot (e.g. only unrelated price_point),
+    // treat comparison as not_applicable instead of reporting "核对通过".
+    if (hasValidPositionSnapshot(candidatePrevView)) {
+      effectivePrevDate = candidatePrevDate;
+      prevView = candidatePrevView;
+      diffView = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+    }
+  }
+
+  // Never mislabel USD as CNY/HKD when current date lacks FX!
+  const currDisplayAvailable = requestedCurrency === "USD" || currView.total.display !== null;
+  const effectiveCurrency: SupportedDisplayCurrency = currDisplayAvailable ? requestedCurrency : "USD";
+  const effectiveScale = currencyScale(effectiveCurrency);
+
+  const totalUsdExact = currView.total.usd;
+  const totalDisplayExact = effectiveCurrency === "USD" ? totalUsdExact : (currView.total.display?.amount ?? totalUsdExact);
+  const displayedCurrTotal = mustRound(totalDisplayExact, effectiveScale);
+  const displayedCurrUsd = mustRound(totalUsdExact, 2);
+
+  const displayFxNote = resolveDisplayFxNote(requestedCurrency, currDisplayAvailable, currView, timeZone);
+
+  // Important I2: Never build full LineageDetail objects during portfolio.overview; emit only compact lineageKeys!
+  const draftRows = buildDraftRows(currView, groupBy, effectiveCurrency, meta);
+  const { rowDisplayMap, rowUsdMap } = allocateDraftRowValues(draftRows, displayedCurrTotal, displayedCurrUsd, effectiveScale);
 
   const groupBuckets = new Map<
     string,
@@ -1557,39 +1978,6 @@ function buildOverviewInternal(
     const priceMeta = computeRowUnitPriceDisplay(d.lines, holdingCurrency, timeZone);
     const qtyLineageKey = `qty:${groupBy}:${d.rowId}`;
     const valueLineageKey = `val:${groupBy}:${d.rowId}`;
-
-    lineageMap.set(
-      qtyLineageKey,
-      buildHoldingLineageDetail(
-        qtyLineageKey,
-        "qty",
-        d.holding,
-        d.lines,
-        effectiveCurrency,
-        currView.total.displayFx,
-        valueDisplayStr,
-        valueUsdStr,
-        meta.accounts,
-        meta.captures,
-        timeZone,
-      ),
-    );
-    lineageMap.set(
-      valueLineageKey,
-      buildHoldingLineageDetail(
-        valueLineageKey,
-        "value",
-        d.holding,
-        d.lines,
-        effectiveCurrency,
-        currView.total.displayFx,
-        valueDisplayStr,
-        valueUsdStr,
-        meta.accounts,
-        meta.captures,
-        timeZone,
-      ),
-    );
 
     const unpricedNote = d.unpriced
       ? "暂无估值（未计入总额）"
@@ -1689,8 +2077,8 @@ function buildOverviewInternal(
       return compareDecimal(mustDec(b.totalUsdDecimal), mustDec(a.totalUsdDecimal));
     });
 
-  // Daily changes: Blocker 3 (never mislabel USD as CNY/HKD) + Important 1 (independent 4-figure V2 closure).
-  let comparisonStatus: DailyComparisonStatus = "no_previous_date";
+  // Daily changes: Important I1 (not_applicable when no prior capture) + V2 independent 4-figure closure.
+  let comparisonStatus: DailyComparisonStatus = "not_applicable";
   let comparisonCurrency: SupportedDisplayCurrency = effectiveCurrency;
   let comparisonWarning: string | null = null;
   let prevTotalDisplay: string | null = null;
@@ -1706,7 +2094,7 @@ function buildOverviewInternal(
   let sumMatchesTotal = false;
   let usdSumMatchesTotal = false;
   let verificationBadge = "不适用（暂无更早历史记录）";
-  let roundingNote = "当前日期之前暂无更早历史快照，无法计算每日变化。";
+  let roundingNote = "当前日期之前暂无有效历史持仓快照，无法计算每日变化。";
   const dailyChangeRows: DailyChangeRowView[] = [];
 
   let summaryChangeDisplay: string | null = null;
@@ -1717,7 +2105,7 @@ function buildOverviewInternal(
   let summaryChangeCurrency: SupportedDisplayCurrency = effectiveCurrency;
   let summaryChangeCurrencyNote: string | null = null;
 
-  if (diffView && prevView && prevDate) {
+  if (diffView && prevView && effectivePrevDate) {
     const canUseDisplayCurrency = requestedCurrency === "USD" || diffView.total.displayDelta !== null;
     if (canUseDisplayCurrency) {
       comparisonStatus = "ok";
@@ -1725,7 +2113,7 @@ function buildOverviewInternal(
     } else {
       comparisonStatus = "fx_unavailable";
       comparisonCurrency = "USD";
-      comparisonWarning = `因缺少对比日 ${prevDate} 或 ${selectedDate} 的 ${requestedCurrency} 汇率，本次每日变化按基准美元（USD）展示，未按 ${requestedCurrency} 折算。`;
+      comparisonWarning = `因缺少对比日 ${effectivePrevDate} 或 ${selectedDate} 的 ${requestedCurrency} 汇率，本次每日变化按基准美元（USD）展示，未按 ${requestedCurrency} 折算。`;
       summaryChangeCurrencyNote = `因缺少对比日汇率，按基准美元展示`;
     }
     summaryChangeCurrency = comparisonCurrency;
@@ -1766,7 +2154,7 @@ function buildOverviewInternal(
       if (!change) continue;
       const compDelta = allocCompDeltas[i] ?? ZERO;
       const usdDelta = allocUsdDeltas[i] ?? ZERO;
-      const desc = describeChangeItem(change, meta, comparisonCurrency, prevDate, selectedDate);
+      const desc = describeChangeItem(change, meta, comparisonCurrency, effectivePrevDate, selectedDate);
       const reasonLabel = REASON_LABELS[change.reason] ?? "资产变动";
       const cmp = compareDecimal(compDelta, ZERO);
       const direction: "up" | "down" | "flat" = cmp > 0 ? "up" : cmp < 0 ? "down" : "flat";
@@ -1774,31 +2162,6 @@ function buildOverviewInternal(
       const lineageKey = `chg:${rowId}`;
       const deltaDispFormatted = formatMoney(compDelta, comparisonCurrency, true);
       const deltaUsdFormatted = formatMoney(usdDelta, "USD", true);
-
-      const breakdown: LineageBreakdownItem[] = [
-        { label: "对比区间", value: `${prevDate} → ${selectedDate}` },
-        { label: "变化归因", value: reasonLabel },
-        { label: "归属账户", value: desc.accountLabel },
-        { label: `变化金额（${comparisonCurrency}）`, value: deltaDispFormatted },
-        { label: "变化金额（基准美元）", value: deltaUsdFormatted },
-        { label: "变动说明", value: desc.detail },
-      ];
-
-      lineageMap.set(lineageKey, {
-        id: lineageKey,
-        title: `${desc.title} · 每日变化出处`,
-        summary: `${prevDate} 至 ${selectedDate} 因「${reasonLabel}」产生变化 ${deltaDispFormatted}`,
-        refLabel: `${prevDate} / ${selectedDate} 两日账本对比`,
-        sourceLabel: "双日资产变动分解",
-        accountName: desc.accountLabel,
-        recordedTime: formatLocalDateTime(knownAt, timeZone),
-        dataTime: `${prevDate} → ${selectedDate}`,
-        pricingLabel: reasonLabel,
-        fxLabel: comparisonStatus === "fx_unavailable" ? `缺少对比日 ${requestedCurrency} 汇率，按基准美元核对` : displayFxNote,
-        breakdown,
-        accounts: [],
-        note: "逐项变化之和经最大余数法对齐后，与页面展示的前日总额、当日总额之差完全一致。",
-      });
 
       dailyChangeRows.push({
         rowId,
@@ -1817,28 +2180,9 @@ function buildOverviewInternal(
     }
 
     if (dailyChangeRows.length === 0 && !isZeroDecimal(displayedTotalDeltaComp)) {
-      const lineageKey = `chg:rounding-adjustment-${prevDate}-${selectedDate}`;
+      const lineageKey = `chg:rounding-adjustment-${effectivePrevDate}-${selectedDate}`;
       const deltaDispFormatted = formatMoney(displayedTotalDeltaComp, comparisonCurrency, true);
       const deltaUsdFormatted = formatMoney(displayedTotalDeltaUsd, "USD", true);
-      lineageMap.set(lineageKey, {
-        id: lineageKey,
-        title: "显示舍入尾差 · 出处说明",
-        summary: `两日总额按位数四舍五入后产生 ${deltaDispFormatted} 的显示尾差`,
-        refLabel: `${prevDate} / ${selectedDate} 显示层舍入对齐`,
-        sourceLabel: "显示层舍入核对",
-        accountName: "全部账户",
-        recordedTime: formatLocalDateTime(knownAt, timeZone),
-        dataTime: `${prevDate} → ${selectedDate}`,
-        pricingLabel: "最大余数法舍入对齐",
-        fxLabel: displayFxNote,
-        breakdown: [
-          { label: "前日显示总额", value: prevTotalDisplay },
-          { label: "当日显示总额", value: currCompTotalDisplay },
-          { label: "显示净变化", value: deltaDispFormatted },
-        ],
-        accounts: [],
-        note: "因展示位数限制产生的尾差已单独列示，确保页面四组数字严格闭合。",
-      });
       const cmp = compareDecimal(displayedTotalDeltaComp, ZERO);
       dailyChangeRows.push({
         rowId: "chg-rounding-adjustment",
@@ -1895,12 +2239,24 @@ function buildOverviewInternal(
     });
   }
 
+  // Single-pass account position stats instead of O(A * P) nested filter.
+  const accountStats = new Map<number, { count: number; unpricedCount: number }>();
+  for (const pos of currView.positions) {
+    let stat = accountStats.get(pos.accountId);
+    if (!stat) {
+      stat = { count: 0, unpricedCount: 0 };
+      accountStats.set(pos.accountId, stat);
+    }
+    stat.count += 1;
+    if (pos.usd === null) stat.unpricedCount += 1;
+  }
+
   const accountViews: PortfolioAccountStatusView[] = currView.accounts.map((acc) => {
     const accMeta = meta.accounts.get(acc.accountId);
     const accLabel = accMeta?.label ?? acc.label;
-    const accLines = currView.positions.filter((l) => l.accountId === acc.accountId);
-    const hasUnpriced = accLines.some((l) => l.usd === null);
-    const allUnpriced = accLines.length > 0 && accLines.every((l) => l.usd === null);
+    const stat = accountStats.get(acc.accountId) ?? { count: 0, unpricedCount: 0 };
+    const hasUnpriced = stat.unpricedCount > 0;
+    const allUnpriced = stat.count > 0 && stat.unpricedCount === stat.count;
     const accDisp = allUnpriced
       ? "暂无估值（未计入总额）"
       : effectiveCurrency === "USD" || acc.display === null
@@ -1938,63 +2294,330 @@ function buildOverviewInternal(
       : "当日数据完整";
 
   return {
-    lineageMap,
-    result: {
-      ledgerMode,
-      isEmpty: false,
-      selectedDate,
-      prevDate: prevDate && prevDate < selectedDate ? prevDate : null,
-      availableDates,
-      displayCurrency: effectiveCurrency,
-      supportedCurrencies: SUPPORTED_CURRENCIES,
-      groupBy,
-      timeZone,
-      summary: {
-        totalDisplay: formatMoney(displayedCurrTotal, effectiveCurrency),
-        totalDisplayDecimal: String(displayedCurrTotal),
-        totalUsd: formatMoney(displayedCurrUsd, "USD"),
-        totalUsdDecimal: String(displayedCurrUsd),
-        dailyChangeDisplay: summaryChangeDisplay,
-        dailyChangeDisplayDecimal: summaryChangeDecimal,
-        dailyChangeCurrency: summaryChangeCurrency,
-        dailyChangeCurrencyNote: summaryChangeCurrencyNote,
-        dailyChangeUsd: summaryChangeUsd,
-        dailyChangePct: summaryChangePct,
-        dailyChangeDirection: summaryChangeDirection,
-        incomplete,
-        completenessLabel,
-        accountCount: currView.accounts.length,
-        holdingCount: currView.holdings.length,
-        unpricedPositionCount: totalUnpricedPositions,
-        displayFxNote,
-      },
-      gaps,
-      groups,
-      dailyChanges: {
-        comparisonStatus,
-        comparisonCurrency,
-        comparisonWarning,
-        prevDate: prevDate && prevDate < selectedDate ? prevDate : null,
-        currDate: selectedDate,
-        prevTotalDisplay,
-        prevTotalDecimal,
-        currTotalDisplay: currCompTotalDisplay,
-        currTotalDecimal: currCompTotalDecimal,
-        rows: dailyChangeRows,
-        sumDisplay,
-        sumDisplayDecimal,
-        totalDeltaDisplay,
-        totalDeltaDisplayDecimal,
-        sumMatchesTotal,
-        usdSumMatchesTotal,
-        sumUsdDecimal,
-        totalDeltaUsdDecimal,
-        verificationBadge,
-        roundingNote,
-      },
-      accounts: accountViews,
+    ledgerMode,
+    isEmpty: false,
+    selectedDate,
+    prevDate: effectivePrevDate,
+    availableDates,
+    displayCurrency: effectiveCurrency,
+    supportedCurrencies: SUPPORTED_CURRENCIES,
+    groupBy,
+    timeZone,
+    summary: {
+      totalDisplay: formatMoney(displayedCurrTotal, effectiveCurrency),
+      totalDisplayDecimal: String(displayedCurrTotal),
+      totalUsd: formatMoney(displayedCurrUsd, "USD"),
+      totalUsdDecimal: String(displayedCurrUsd),
+      dailyChangeDisplay: summaryChangeDisplay,
+      dailyChangeDisplayDecimal: summaryChangeDecimal,
+      dailyChangeCurrency: summaryChangeCurrency,
+      dailyChangeCurrencyNote: summaryChangeCurrencyNote,
+      dailyChangeUsd: summaryChangeUsd,
+      dailyChangePct: summaryChangePct,
+      dailyChangeDirection: summaryChangeDirection,
+      incomplete,
+      completenessLabel,
+      accountCount: currView.accounts.length,
+      holdingCount: currView.holdings.length,
+      unpricedPositionCount: totalUnpricedPositions,
+      displayFxNote,
     },
+    gaps,
+    groups,
+    dailyChanges: {
+      comparisonStatus,
+      comparisonCurrency,
+      comparisonWarning,
+      prevDate: effectivePrevDate,
+      currDate: selectedDate,
+      prevTotalDisplay,
+      prevTotalDecimal,
+      currTotalDisplay: currCompTotalDisplay,
+      currTotalDecimal: currCompTotalDecimal,
+      rows: dailyChangeRows,
+      sumDisplay,
+      sumDisplayDecimal,
+      totalDeltaDisplay,
+      totalDeltaDisplayDecimal,
+      sumMatchesTotal,
+      usdSumMatchesTotal,
+      sumUsdDecimal,
+      totalDeltaUsdDecimal,
+      verificationBadge,
+      roundingNote,
+    },
+    accounts: accountViews,
   };
+}
+
+/**
+ * Important I2: True targeted single-item lineage lookup — NEVER rebuilds the entire portfolio overview.
+ * - `qty:` / `val:` keys query only `currView`, resolve the single target holding/account lines,
+ *   and load only those lines' capture rows by ID.
+ * - `chg:` keys query only `prevView`/`currView` diff and resolve the single target change item.
+ */
+function buildTargetedLineageInternal(
+  db: DatabaseSync,
+  params: PortfolioLineageParams,
+  defaultTimeZone: string,
+  now: Instant,
+  cache?: ReaderQueryCache,
+): LineageDetail {
+  const timeZone = params.timeZone ?? defaultTimeZone;
+  const requestedCurrency = params.displayCurrency ?? readDisplayCurrency(db);
+  const meta = getCachedMetadata(db, cache);
+  const availableDates = getCachedAvailableDates(db, timeZone, cache);
+  const latestDate = availableDates[availableDates.length - 1];
+  if (meta.accounts.size === 0 || !latestDate) {
+    throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+  }
+
+  const selectedDate = params.date ?? latestDate;
+  const snapshotTime = readDailySnapshotTime(db, "21:00");
+  const knownAt = getCachedLatestRecordedAt(db, now, cache);
+  const policy = buildViewPolicy(db, requestedCurrency, timeZone, knownAt);
+  const currKey: ViewKey = {
+    cutoff: getCachedCutoffForDate(db, selectedDate, timeZone, snapshotTime, cache),
+    knownAt,
+    mode: "day",
+    policy,
+  };
+  const currView = getCachedHoldingsAt(db, currKey, cache);
+  const currDisplayAvailable = requestedCurrency === "USD" || currView.total.display !== null;
+  const effectiveCurrency: SupportedDisplayCurrency = currDisplayAvailable ? requestedCurrency : "USD";
+  const effectiveScale = currencyScale(effectiveCurrency);
+  const displayFxNote = resolveDisplayFxNote(requestedCurrency, currDisplayAvailable, currView, timeZone);
+
+  const key = params.lineageKey;
+
+  if (key.startsWith("qty:") || key.startsWith("val:")) {
+    const firstColon = key.indexOf(":");
+    const secondColon = key.indexOf(":", firstColon + 1);
+    if (secondColon <= firstColon + 1) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
+    const kind: "qty" | "value" = key.startsWith("qty:") ? "qty" : "value";
+    const keyGroupBy = key.slice(firstColon + 1, secondColon) as PortfolioGroupBy;
+    const targetRowId = key.slice(secondColon + 1);
+    const effectiveGroupBy: PortfolioGroupBy =
+      keyGroupBy === "instrument" || keyGroupBy === "account" || keyGroupBy === "market" || keyGroupBy === "assetClass"
+        ? keyGroupBy
+        : (params.groupBy ?? "instrument");
+
+    const draftRows = buildDraftRows(currView, effectiveGroupBy, effectiveCurrency, meta);
+    const targetIndex = draftRows.findIndex((r) => r.rowId === targetRowId);
+    const targetRow = targetIndex >= 0 ? draftRows[targetIndex] : undefined;
+    if (!targetRow) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
+    const totalUsdExact = currView.total.usd;
+    const totalDisplayExact = effectiveCurrency === "USD" ? totalUsdExact : (currView.total.display?.amount ?? totalUsdExact);
+    const displayedCurrTotal = mustRound(totalDisplayExact, effectiveScale);
+    const displayedCurrUsd = mustRound(totalUsdExact, 2);
+    const { rowDisplayMap, rowUsdMap } = allocateDraftRowValues(draftRows, displayedCurrTotal, displayedCurrUsd, effectiveScale);
+
+    const allocDisp = rowDisplayMap.get(targetIndex) ?? null;
+    const allocUsd = rowUsdMap.get(targetIndex) ?? null;
+    const valueDisplayStr = allocDisp === null ? "暂无估值（未计入总额）" : formatMoney(allocDisp, effectiveCurrency);
+    const valueUsdStr = allocUsd === null ? "暂无估值（未计入总额）" : formatMoney(allocUsd, "USD");
+
+    const captures = loadCapturesByIds(
+      db,
+      targetRow.lines.map((l) => l.captureId),
+    );
+
+    return buildHoldingLineageDetail(
+      key,
+      kind,
+      targetRow.holding,
+      targetRow.lines,
+      effectiveCurrency,
+      currView.total.displayFx,
+      valueDisplayStr,
+      valueUsdStr,
+      meta.accounts,
+      captures,
+      timeZone,
+    );
+  }
+
+  if (key.startsWith("chg:")) {
+    const captureDates = getCachedCaptureDates(db, timeZone, cache);
+    const autoPrevDate = captureDates.filter((d) => d < selectedDate).at(-1) ?? null;
+    const candidatePrevDate = params.prevDate !== undefined && params.prevDate !== null ? params.prevDate : autoPrevDate;
+    if (!candidatePrevDate || candidatePrevDate >= selectedDate) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
+
+    const prevKey: ViewKey = {
+      cutoff: getCachedCutoffForDate(db, candidatePrevDate, timeZone, snapshotTime, cache),
+      knownAt,
+      mode: "day",
+      policy,
+    };
+    const prevView = getCachedHoldingsAt(db, prevKey, cache);
+    if (!hasValidPositionSnapshot(prevView)) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
+
+    const diffView = diffHoldings(prevView, currView, { displayScale: currencyScale(requestedCurrency) });
+    const canUseDisplayCurrency = requestedCurrency === "USD" || diffView.total.displayDelta !== null;
+    const comparisonStatus: DailyComparisonStatus = canUseDisplayCurrency ? "ok" : "fx_unavailable";
+    const comparisonCurrency: SupportedDisplayCurrency = canUseDisplayCurrency ? requestedCurrency : "USD";
+    const compScale = currencyScale(comparisonCurrency);
+
+    const prevExactComp =
+      comparisonCurrency === "USD" ? prevView.total.usd : (prevView.total.display?.amount ?? prevView.total.usd);
+    const currExactComp =
+      comparisonCurrency === "USD" ? currView.total.usd : (currView.total.display?.amount ?? currView.total.usd);
+    const displayedPrevComp = mustRound(prevExactComp, compScale);
+    const displayedCurrComp = mustRound(currExactComp, compScale);
+    const displayedTotalDeltaComp = mustRound(subDecimal(displayedCurrComp, displayedPrevComp), compScale);
+
+    const displayedPrevUsd = mustRound(prevView.total.usd, 2);
+    const displayedCurrUsdComp = mustRound(currView.total.usd, 2);
+    const displayedTotalDeltaUsd = mustRound(subDecimal(displayedCurrUsdComp, displayedPrevUsd), 2);
+
+    const roundingKey = `chg:rounding-adjustment-${candidatePrevDate}-${selectedDate}`;
+    if (key === roundingKey) {
+      const deltaDispFormatted = formatMoney(displayedTotalDeltaComp, comparisonCurrency, true);
+      return {
+        id: key,
+        title: "显示舍入尾差 · 出处说明",
+        summary: `两日总额按位数四舍五入后产生 ${deltaDispFormatted} 的显示尾差`,
+        refLabel: `${candidatePrevDate} / ${selectedDate} 显示层舍入对齐`,
+        sourceLabel: "显示层舍入核对",
+        accountName: "全部账户",
+        recordedTime: formatLocalDateTime(knownAt, timeZone),
+        dataTime: `${candidatePrevDate} → ${selectedDate}`,
+        pricingLabel: "最大余数法舍入对齐",
+        fxLabel: displayFxNote,
+        breakdown: [
+          { label: "前日显示总额", value: formatMoney(displayedPrevComp, comparisonCurrency) },
+          { label: "当日显示总额", value: formatMoney(displayedCurrComp, comparisonCurrency) },
+          { label: "显示净变化", value: deltaDispFormatted },
+        ],
+        accounts: [],
+        note: "因展示位数限制产生的尾差已单独列示，确保页面四组数字严格闭合。",
+      };
+    }
+
+    const rawChanges = diffView.changes.filter((c) => !(comparisonCurrency === "USD" && c.reason === "display-fx"));
+    const match = /^chg:chg-(\d+)-(.+)$/.exec(key);
+    if (!match) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
+    const changeIndex = Number(match[1]);
+    const expectedReason = match[2];
+    const change = rawChanges[changeIndex];
+    if (!change || change.reason !== expectedReason) {
+      throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+    }
+
+    const exactCompDeltas = rawChanges.map((item) =>
+      comparisonCurrency === "USD" ? item.usdEffect : (item.displayEffect?.amount ?? item.usdEffect),
+    );
+    const exactUsdDeltas = rawChanges.map((item) => item.usdEffect);
+    const allocCompDeltas = allocateLargestRemainderToTarget(exactCompDeltas, displayedTotalDeltaComp, compScale);
+    const allocUsdDeltas = allocateLargestRemainderToTarget(exactUsdDeltas, displayedTotalDeltaUsd, 2);
+
+    const compDelta = allocCompDeltas[changeIndex] ?? ZERO;
+    const usdDelta = allocUsdDeltas[changeIndex] ?? ZERO;
+    const desc = describeChangeItem(change, meta, comparisonCurrency, candidatePrevDate, selectedDate);
+    const reasonLabel = REASON_LABELS[change.reason] ?? "资产变动";
+    const deltaDispFormatted = formatMoney(compDelta, comparisonCurrency, true);
+    const deltaUsdFormatted = formatMoney(usdDelta, "USD", true);
+
+    return {
+      id: key,
+      title: `${desc.title} · 每日变化出处`,
+      summary: `${candidatePrevDate} 至 ${selectedDate} 因「${reasonLabel}」产生变化 ${deltaDispFormatted}`,
+      refLabel: `${candidatePrevDate} / ${selectedDate} 两日账本对比`,
+      sourceLabel: "双日资产变动分解",
+      accountName: desc.accountLabel,
+      recordedTime: formatLocalDateTime(knownAt, timeZone),
+      dataTime: `${candidatePrevDate} → ${selectedDate}`,
+      pricingLabel: reasonLabel,
+      fxLabel: comparisonStatus === "fx_unavailable" ? `缺少对比日 ${requestedCurrency} 汇率，按基准美元核对` : displayFxNote,
+      breakdown: [
+        { label: "对比区间", value: `${candidatePrevDate} → ${selectedDate}` },
+        { label: "变化归因", value: reasonLabel },
+        { label: "归属账户", value: desc.accountLabel },
+        { label: `变化金额（${comparisonCurrency}）`, value: deltaDispFormatted },
+        { label: "变化金额（基准美元）", value: deltaUsdFormatted },
+        { label: "变动说明", value: desc.detail },
+      ],
+      accounts: [],
+      note: "逐项变化之和经最大余数法对齐后，与页面展示的前日总额、当日总额之差完全一致。",
+    };
+  }
+
+  throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
+}
+
+/**
+ * Nit N1: Structured error translator for sync history (run summary + per-account failure reasons).
+ * NEVER passes through raw upstream error text verbatim so technical jargon (e.g. "持久化", "SQLite", "ECONNRESET") never leaks into UI.
+ */
+function translateSyncError(errorJson: string | null, scope: "run" | "source"): string | null {
+  if (!errorJson) return null;
+  let code = "";
+  let rawMessage = "";
+  try {
+    const parsed = JSON.parse(errorJson) as { code?: unknown; message?: unknown };
+    if (typeof parsed.code === "string") code = parsed.code.trim().toLowerCase();
+    if (typeof parsed.message === "string") rawMessage = parsed.message.trim();
+  } catch {
+    return scope === "source" ? "该账户本次同步遇到异常，已保留上次有效记录，请稍后重试。" : "本次同步未能顺利完成，请稍后重试。";
+  }
+
+  // Known internal interruption marker written by reconcileStaleRunningRuns().
+  if (code === "run-interrupted" || code === "interrupted" || rawMessage === "上次同步因应用退出而中断") {
+    return "上次同步因应用退出而中断";
+  }
+
+  switch (code) {
+    case "timeout":
+    case "etimedout":
+    case "abort_err":
+      return scope === "source"
+        ? "连接数据源超时，已保留上次有效记录，请稍后重试。"
+        : "本次同步等待超时，未能完成全部更新，请稍后重试。";
+    case "auth-expired":
+    case "auth-failed":
+    case "unauthorized":
+    case "forbidden":
+    case "401":
+    case "403":
+      return scope === "source"
+        ? "该账户的访问授权已过期或无效，请重新验证授权后再试。"
+        : "部分数据源授权已过期或无效，请检查连接设置后重试。";
+    case "rate-limited":
+    case "rate-limit":
+    case "429":
+      return scope === "source" ? "请求过于频繁，数据源暂时限流，请稍后再试。" : "数据源暂时限流，请稍后再试。";
+    case "network-error":
+    case "network":
+    case "econnreset":
+    case "econnrefused":
+    case "enotfound":
+      return scope === "source"
+        ? "网络连接不稳定，暂时无法访问该数据源，请检查网络后重试。"
+        : "网络连接不稳定，未能完成本次同步，请检查网络后重试。";
+    case "partial":
+      return scope === "source"
+        ? "该账户仅获取到部分持仓，缺失部分已沿用上次有效记录。"
+        : "本次仅完成部分账户同步，其余账户已保留上次有效记录。";
+    case "invalid-response":
+    case "parse-error":
+      return scope === "source"
+        ? "数据源返回的内容无法识别，已保留上次有效记录，请稍后重试。"
+        : "数据源返回异常，未能完成同步，请稍后重试。";
+    default:
+      return scope === "source"
+        ? "该账户本次同步遇到异常，已保留上次有效记录，请稍后重试。"
+        : "本次同步未能顺利完成，请稍后重试。";
+  }
 }
 
 function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, timeZone: string): SyncHistoryResult {
@@ -2049,15 +2672,7 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
       } else {
         succeededCount += 1;
       }
-      let reason: string | null = null;
-      if (cap.error_json) {
-        try {
-          const parsed = JSON.parse(cap.error_json) as { message?: string };
-          if (typeof parsed.message === "string" && parsed.message.length > 0) reason = parsed.message;
-        } catch {
-          reason = "数据源返回异常";
-        }
-      }
+      const reason = translateSyncError(cap.error_json, "source");
       const acc = accountMap.get(cap.account_id);
       return {
         id: `run-${run.id}-cap-${cap.id}`,
@@ -2099,15 +2714,7 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
       "catch-up": isDemo ? "补录同步（演示）" : "补跑同步",
     };
 
-    let runErrorMsg: string | null = null;
-    if (run.error_json) {
-      try {
-        const parsed = JSON.parse(run.error_json) as { message?: string };
-        if (typeof parsed.message === "string" && parsed.message.length > 0) runErrorMsg = parsed.message;
-      } catch {
-        runErrorMsg = null;
-      }
-    }
+    const runErrorMsg = translateSyncError(run.error_json, "run");
 
     const summary =
       runErrorMsg !== null
@@ -2155,16 +2762,21 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
 function buildSettingsInternal(db: DatabaseSync, ledgerMode: LedgerMode, timeZone: string, now: Instant): SettingsResult {
   const rec = recommendSnapshotSchedule(db, timeZone, undefined, now);
   const displayCurrency = readDisplayCurrency(db);
-  const dailySnapshotTime = readDailySnapshotTime(db, rec.recommendedTime);
+  const savedSnapshotTime = getSetting(db, SETTING_SNAPSHOT_TIME);
+  const snapshotTimeSaved = savedSnapshotTime !== null && /^([01]\d|2[0-3]):[0-5]\d$/.test(savedSnapshotTime);
+  const dailySnapshotTime = snapshotTimeSaved && savedSnapshotTime ? savedSnapshotTime : rec.recommendedTime;
 
   return {
     ledgerMode,
     displayCurrency,
     dailySnapshotTime,
+    snapshotTimeSaved,
     recommendedSnapshotTime: rec.recommendedTime,
     recommendationReason: rec.reason,
     detectedMarketsLabel: rec.detectedMarketsLabel,
-    scheduleNotice: "您设置的每日快照时间已保存；后台定时自动同步与桌面提醒将在后续接入真实数据源版本一并开启。",
+    scheduleNotice: snapshotTimeSaved
+      ? "您设置的每日快照时间已保存；后台定时自动同步与桌面提醒将在后续接入真实数据源版本一并开启。"
+      : "当前使用默认推荐（尚未单独保存）；您可按习惯调整后点击「保存设置」，后台定时自动同步与桌面提醒将在后续接入真实数据源版本一并开启。",
     backupTitle: "本地账本安全保护",
     backupNotice:
       "所有资产数据仅保存在您的这台电脑上，账本升级前会自动创建本地安全副本；按月自动备份与保留清理功能将在后续版本开放。",
@@ -2517,13 +3129,23 @@ export function ensureDemoLedgerSeeded(db: DatabaseSync): void {
   }
 
   setSettingRaw(db, SETTING_DISPLAY_CURRENCY, "USD");
-  setSettingRaw(db, SETTING_SNAPSHOT_TIME, "21:00");
   setSettingRaw(db, DEMO_SEED_MARKER_KEY, DEMO_SEED_VERSION);
 }
 
-function executeDefaultDemoSync(db: DatabaseSync, now: Instant): SyncExecutionOutcome {
+async function executeDefaultDemoSync(
+  db: DatabaseSync,
+  now: Instant,
+  onRunStarted?: (runId: number) => void,
+): Promise<SyncExecutionOutcome> {
   const repo = createLedgerRepository(db);
   const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: now });
+  onRunStarted?.(run.id);
+
+  // Yield briefly so simultaneous Unix-socket `sync.trigger` requests coalesce onto the same active runId.
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, 25);
+  });
+
   const accounts = db.prepare("SELECT id FROM account ORDER BY id ASC").all() as Array<{ id: number }>;
   let succeededCount = 0;
 
@@ -2589,21 +3211,19 @@ export function createPortfolioReaderService(
   const ledgerMode: LedgerMode = options.ledgerMode ?? "live";
   const defaultTz = options.defaultTimeZone ?? defaultSystemTimeZone();
   const getNow = options.now ?? nowInstant;
+  const cache = createReaderQueryCache();
 
   return {
     getPortfolioOverview(rawParams?: unknown): PortfolioOverviewResult {
       const params = validatePortfolioOverviewParams(rawParams);
-      return buildOverviewInternal(readerDb, ledgerMode, params, defaultTz, getNow()).result;
+      syncCacheRevision(readerDb, cache);
+      return buildOverviewInternal(readerDb, ledgerMode, params, defaultTz, getNow(), cache);
     },
 
     getPortfolioLineage(rawParams: unknown): LineageDetail {
       const params: PortfolioLineageParams = validatePortfolioLineageParams(rawParams);
-      const built = buildOverviewInternal(readerDb, ledgerMode, params, defaultTz, getNow());
-      const detail = built.lineageMap.get(params.lineageKey);
-      if (!detail) {
-        throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
-      }
-      return detail;
+      syncCacheRevision(readerDb, cache);
+      return buildTargetedLineageInternal(readerDb, params, defaultTz, getNow(), cache);
     },
 
     getSyncHistory(): SyncHistoryResult {
@@ -2681,14 +3301,29 @@ export function createPortfolioWriterService(
         return { ...result, reused: true };
       }
 
+      // Important I6: Register active in-flight slot synchronously before any `await` so concurrent
+      // Unix-socket `sync.trigger` calls coalesce onto the exact same runId.
       const started = getNow();
-      const executor: SyncExecutor = syncExecutor ?? executeDefaultDemoSync;
-      const promise = (async (): Promise<SyncTriggerResult> => {
+      let resolveSlot!: (value: SyncTriggerResult) => void;
+      let rejectSlot!: (reason: unknown) => void;
+      const slotPromise = new Promise<SyncTriggerResult>((resolve, reject) => {
+        resolveSlot = resolve;
+        rejectSlot = reject;
+      });
+      // Prevent unhandled rejection if no concurrent waiter awaits slotPromise when the primary run rejects.
+      slotPromise.catch(() => {});
+      activeSync = slotPromise;
+
+      const runPromise = (async (): Promise<SyncTriggerResult> => {
         try {
-          const outcome = await executor(writerDb, started);
+          const outcome = syncExecutor
+            ? await syncExecutor(writerDb, started)
+            : await executeDefaultDemoSync(writerDb, started, (id) => {
+                activeRunId = id;
+              });
           activeRunId = outcome.runId;
           const isDemo = ledgerMode === "demo";
-          return {
+          const res: SyncTriggerResult = {
             ledgerMode,
             isDemo,
             reused: false,
@@ -2710,14 +3345,18 @@ export function createPortfolioWriterService(
             startedTime: formatLocalDateTime(outcome.startedAt, defaultTz),
             endedTime: formatLocalDateTime(outcome.endedAt, defaultTz),
           };
+          resolveSlot(res);
+          return res;
+        } catch (error) {
+          rejectSlot(error);
+          throw error;
         } finally {
           activeSync = null;
           activeRunId = null;
         }
       })();
 
-      activeSync = promise;
-      return promise;
+      return runPromise;
     },
 
     getActiveRunId(): number | null {

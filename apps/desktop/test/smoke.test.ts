@@ -1,9 +1,11 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type HostResponse, type McpSession, requestHost } from "@chaosland/host/protocol";
+import { asUntrusted, parseCurrency, parseDecimal, parseInstant } from "@chaosland/kernel";
+import { createLedgerRepository, openLedgerWriter } from "@chaosland/ledger";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { _electron, type ElectronApplication } from "playwright-core";
@@ -84,6 +86,7 @@ const closeMcpSession = (sessionId: string) =>
   }, sessionId);
 
 const socketPath = () => join(dataDir, "run", "host.sock");
+const readerSocketPath = () => join(dataDir, "run", "reader.sock");
 
 function sendRawHostCommand(path: string, payload: unknown): Promise<HostResponse> {
   return new Promise((resolve, reject) => {
@@ -295,8 +298,39 @@ describe("desktop shell", () => {
     expect(await page.locator("#gaps-section").isVisible()).toBe(false);
     await verifyDisplayedDailyChangesConservation();
 
-    // Lazy lineage drawer with per-account entries
-    await page.locator("#holdings-groups button[data-lineage-key]").first().click();
+    // Important I7: Unauthenticated same-machine socket clients must NOT read holdings or trigger writes!
+    const unauthOverview = await sendRawHostCommand(readerSocketPath(), { id: 101, cmd: "portfolio.overview" });
+    expect(unauthOverview).toEqual({
+      id: 101,
+      ok: false,
+      error: { code: "unauthorized", message: "未经授权的访问" },
+    });
+    const unauthLineage = await sendRawHostCommand(readerSocketPath(), {
+      id: 102,
+      cmd: "portfolio.lineage",
+      params: { lineageKey: "val:instrument:inst-1" },
+    });
+    expect(unauthLineage).toEqual({
+      id: 102,
+      ok: false,
+      error: { code: "unauthorized", message: "未经授权的访问" },
+    });
+    const unauthSync = await sendRawHostCommand(socketPath(), { id: 103, cmd: "sync.trigger" });
+    expect(unauthSync).toEqual({
+      id: 103,
+      ok: false,
+      error: { code: "unauthorized", message: "未经授权的访问" },
+    });
+    // Health probe on reader.sock remains public for diagnostics.
+    const readerHealth = await sendRawHostCommand(readerSocketPath(), { id: 104, cmd: "health" });
+    expect(readerHealth.ok).toBe(true);
+
+    // Lazy lineage drawer with per-account entries + Important I5 row-bound snapshot context check
+    const firstLineageBtn = page.locator("#holdings-groups button[data-lineage-key]").first();
+    expect(await firstLineageBtn.getAttribute("data-snapshot-date")).toBe("2026-06-16");
+    expect(await firstLineageBtn.getAttribute("data-snapshot-currency")).toBe("CNY");
+    expect(await firstLineageBtn.getAttribute("data-snapshot-ledger-mode")).toBe("demo");
+    await firstLineageBtn.click();
     await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(true);
     expect(await page.locator("#lineage-accounts .lineage-account-card").count()).toBeGreaterThan(0);
     await page.locator("#lineage-close").click();
@@ -352,5 +386,104 @@ describe("desktop shell", () => {
     await page.locator("#holdings-groups button[data-lineage-key]").first().click();
     await expect.poll(async () => await page.locator("#lineage-drawer").isVisible(), { timeout: 5_000 }).toBe(true);
     expect(await page.locator("#lineage-accounts .lineage-account-card").count()).toBeGreaterThan(0);
+  });
+
+  it("Blocker regression: corrupted demo-ledger.db never blocks healthy chaosland.db startup or crashes reader/host", async () => {
+    const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-corrupt-demo-"));
+    let isolatedApp: ElectronApplication | undefined;
+    try {
+      // Seed a healthy live ledger (`chaosland.db`) with 1 real holding.
+      const liveDbPath = join(isolatedDir, "chaosland.db");
+      const { db } = await openLedgerWriter(liveDbPath);
+      const repo = createLedgerRepository(db);
+      const atRes = parseInstant("2026-06-18T12:00:00.000Z");
+      const ccyRes = parseCurrency("USD");
+      const qtyRes = parseDecimal("10");
+      const valRes = parseDecimal("2500");
+      if (!atRes.ok || !ccyRes.ok || !qtyRes.ok || !valRes.ok) throw new Error("failed to parse seed values");
+      const acc = repo.insertAccount({ source: { kind: "manual" }, label: "健康正式账户", createdAt: atRes.value });
+      const instRec = repo.insertInstrument(
+        { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccyRes.value, name: "苹果公司" },
+        atRes.value,
+      );
+      const alias = repo.insertAlias({
+        scope: { kind: "account", ref: String(acc.id) },
+        rawKey: "AAPL",
+        rawName: asUntrusted("Apple"),
+      });
+      repo.insertAliasBinding({ aliasId: alias.id, recordedAt: atRes.value, instrumentId: instRec.id, by: { kind: "user" } });
+      repo.insertCapture({
+        accountId: acc.id,
+        asOf: atRes.value,
+        sourceAsOf: atRes.value,
+        recordedAt: atRes.value,
+        origin: { kind: "import", draftId: "healthy-live" },
+        outcome: {
+          status: "ok",
+          lines: [
+            {
+              aliasId: alias.id,
+              bucket: "main",
+              qty: qtyRes.value,
+              reportedValue: { amount: valRes.value, currency: ccyRes.value },
+            },
+          ],
+        },
+      });
+      db.close();
+
+      // Place corrupted non-SQLite bytes in `demo-ledger.db` in the same userData directory!
+      writeFileSync(join(isolatedDir, "demo-ledger.db"), "CORRUPTED_NON_SQLITE_BYTES_0123456789_INVALID_HEADER");
+
+      const launchArgs =
+        isLinux && (process.env.CI || process.env.CHAOSLAND_ELECTRON_NO_SANDBOX === "1") ? ["--no-sandbox", APP_DIR] : [APP_DIR];
+      isolatedApp = await _electron.launch({
+        executablePath: electronPath,
+        args: launchArgs,
+        env: { ...process.env, CHAOSLAND_DATA_DIR: isolatedDir, CHAOSLAND_SMOKE_TEST: "1" },
+      });
+
+      const page = await isolatedApp.firstWindow();
+      await page.waitForLoadState("domcontentloaded");
+
+      // Healthy live ledger boots cleanly and displays $2,500.00!
+      await expect
+        .poll(async () => (await page.locator("#summary-total-display").textContent()) ?? "", { timeout: 15_000 })
+        .toBe("$2,500.00");
+      expect(await page.locator("#holdings-groups").textContent()).toContain("苹果公司");
+
+      // Both utility processes stay alive and healthy.
+      const launchedApp = isolatedApp;
+      const readUtilityNames = async () =>
+        await launchedApp.evaluate(({ app }) =>
+          app
+            .getAppMetrics()
+            .filter((metric) => metric.type === "Utility")
+            .map(({ name }) => name),
+        );
+      const procsBefore = await readUtilityNames();
+      expect(procsBefore).toContain("chaosland-host");
+      expect(procsBefore).toContain("chaosland-reader");
+
+      // Explicitly attempting to enter demo mode with corrupted demo-ledger.db returns a friendly Chinese error
+      // and NEVER crashes chaosland-reader, chaosland-host, or main!
+      const demoErrMessage = await page.evaluate(async () => {
+        try {
+          await (window as unknown as { chaosland: { activateDemoMode: () => Promise<unknown> } }).chaosland.activateDemoMode();
+          return "";
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      });
+      expect(demoErrMessage).toContain("演示账本文件已损坏");
+
+      const procsAfter = await readUtilityNames();
+      expect(procsAfter).toContain("chaosland-host");
+      expect(procsAfter).toContain("chaosland-reader");
+      expect(await page.locator("#summary-total-display").textContent()).toBe("$2,500.00");
+    } finally {
+      await isolatedApp?.close();
+      rmSync(isolatedDir, { recursive: true, force: true });
+    }
   });
 });

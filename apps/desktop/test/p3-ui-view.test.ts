@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HostCommandError, MAX_RESPONSE_FRAME_BYTES } from "@chaosland/host/protocol";
+import { startHostServer } from "@chaosland/host/server";
 import {
   addDecimal,
   asUntrusted,
@@ -17,9 +18,10 @@ import {
 } from "@chaosland/kernel";
 import { createLedgerRepository, openLedgerReader, openLedgerWriter, warmupLedgerReader } from "@chaosland/ledger";
 import { afterEach, describe, expect, it } from "vitest";
-import { toFriendlyErrorMessage } from "../src/desktop-protocol.js";
+import { requestDesktopWriter, toFriendlyErrorMessage } from "../src/desktop-protocol.js";
 import {
   collectAvailableDates,
+  collectCaptureDates,
   createPortfolioReaderService,
   createPortfolioWriterService,
   ensureDemoLedgerSeeded,
@@ -75,7 +77,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(overview.ledgerMode).toBe("live");
     expect(overview.isEmpty).toBe(true);
     expect(overview.groups).toHaveLength(0);
-    expect(overview.dailyChanges.comparisonStatus).toBe("no_previous_date");
+    expect(overview.dailyChanges.comparisonStatus).toBe("not_applicable");
     expect(overview.dailyChanges.sumMatchesTotal).toBe(false);
     expect(overview.dailyChanges.verificationBadge).toContain("不适用");
 
@@ -354,7 +356,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
 
     // Earliest date has no previous day -> must show N/A, never "核对通过"
     const earliest = reader.getPortfolioOverview({ date: "2026-06-15", displayCurrency: "USD" });
-    expect(earliest.dailyChanges.comparisonStatus).toBe("no_previous_date");
+    expect(earliest.dailyChanges.comparisonStatus).toBe("not_applicable");
     expect(earliest.dailyChanges.sumMatchesTotal).toBe(false);
     expect(earliest.dailyChanges.verificationBadge).toContain("不适用");
     expect(earliest.dailyChanges.verificationBadge).not.toContain("核对通过");
@@ -444,10 +446,43 @@ describe("P3-a desktop portfolio reader/writer services", () => {
       expect(firstRow).toBeDefined();
       if (!firstRow) throw new Error("expected firstRow");
       expect("lineage" in (firstRow as Record<string, unknown>)).toBe(false);
-      // Lazy lineage fetch works
+      // Lazy targeted lineage fetch works
       const detail = reader.getPortfolioLineage({ lineageKey: firstRow.valueLineageKey, date: "2026-06-18", groupBy });
       expect(detail.accounts.length).toBeGreaterThan(0);
     }
+
+    // Important I2 (V15): 12 consecutive hot switches across dates/currencies/groupings on 10 accounts × 64 instruments must stay < 100ms!
+    // Warm up once, then run 12 consecutive hot switches.
+    reader.getPortfolioOverview({ date: "2026-06-17", displayCurrency: "USD", groupBy: "instrument" });
+    reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD", groupBy: "instrument" });
+    const hotSwitchPlan: Array<{
+      date: string;
+      displayCurrency: "USD";
+      groupBy: "instrument" | "account" | "market" | "assetClass";
+    }> = [
+      { date: "2026-06-18", displayCurrency: "USD", groupBy: "account" },
+      { date: "2026-06-17", displayCurrency: "USD", groupBy: "instrument" },
+      { date: "2026-06-18", displayCurrency: "USD", groupBy: "market" },
+      { date: "2026-06-17", displayCurrency: "USD", groupBy: "assetClass" },
+      { date: "2026-06-18", displayCurrency: "USD", groupBy: "instrument" },
+      { date: "2026-06-17", displayCurrency: "USD", groupBy: "account" },
+      { date: "2026-06-18", displayCurrency: "USD", groupBy: "assetClass" },
+      { date: "2026-06-17", displayCurrency: "USD", groupBy: "market" },
+      { date: "2026-06-18", displayCurrency: "USD", groupBy: "account" },
+      { date: "2026-06-17", displayCurrency: "USD", groupBy: "instrument" },
+      { date: "2026-06-18", displayCurrency: "USD", groupBy: "instrument" },
+      { date: "2026-06-17", displayCurrency: "USD", groupBy: "account" },
+    ];
+    const switchTimings: number[] = [];
+    for (const step of hotSwitchPlan) {
+      const t0 = performance.now();
+      const res = reader.getPortfolioOverview(step);
+      const elapsed = performance.now() - t0;
+      switchTimings.push(elapsed);
+      expect(res.groups.length).toBeGreaterThan(0);
+      expect(elapsed).toBeLessThan(100);
+    }
+    expect(switchTimings).toHaveLength(12);
 
     db.close();
   });
@@ -528,14 +563,28 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(ov.summary.totalDisplay).toBe("$2,100.00");
 
     // Calendar-based recommendation for US-only holdings on summer date 2026-06-18:
-    // US closes 16:00 EDT = 13:00 PDT -> +30 min = 13:30 in Los Angeles (NEVER 07:00!)
+    // US closes 16:00 EDT = 13:00 PDT -> +30 min = 13:30 in Los Angeles (daytime close stays +30 min!)
     const laRec = recommendSnapshotSchedule(db, "America/Los_Angeles", "2026-06-18", manualAt);
     expect(laRec.recommendedTime).toBe("13:30");
     expect(laRec.markets).toEqual(["US"]);
 
-    // In Asia/Shanghai, 16:00 EDT = 04:00 CST -> +30 min = 04:30
-    const shRec = recommendSnapshotSchedule(db, "Asia/Shanghai", "2026-06-18", manualAt);
-    expect(shRec.recommendedTime).toBe("04:30");
+    // Important I4: In Asia/Shanghai, US closes overnight (04:00 DST / 05:00 winter) and next open > 07:00 -> recommend 07:00!
+    const shRecSummer = recommendSnapshotSchedule(db, "Asia/Shanghai", "2026-06-18", manualAt);
+    expect(shRecSummer.recommendedTime).toBe("07:00");
+    const shRecWinter = recommendSnapshotSchedule(db, "Asia/Shanghai", "2026-01-15", manualAt);
+    expect(shRecWinter.recommendedTime).toBe("07:00");
+
+    // Unsaved snapshot_time reports honest unsaved notice (never claims "已保存").
+    const unsavedSettings = laReader.getSettings("Asia/Shanghai");
+    expect(unsavedSettings.snapshotTimeSaved).toBe(false);
+    expect(unsavedSettings.dailySnapshotTime).toBe("07:00");
+    expect(unsavedSettings.scheduleNotice).toContain("当前使用默认推荐（尚未单独保存）");
+    expect(unsavedSettings.scheduleNotice).not.toContain("已保存");
+
+    const writer = createPortfolioWriterService(db, { ledgerMode: "live", defaultTimeZone: "Asia/Shanghai" });
+    const savedSettings = writer.updateSettings({ dailySnapshotTime: "07:00" }, "Asia/Shanghai");
+    expect(savedSettings.snapshotTimeSaved).toBe(true);
+    expect(savedSettings.scheduleNotice).toContain("已保存");
 
     db.close();
   });
@@ -746,6 +795,318 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     ].join("\n");
 
     expect(findForbiddenTechnicalTerms(userFacingTexts)).toEqual([]);
+    db.close();
+  });
+
+  it("Important I1: returns not_applicable when prior date only has an unrelated price_point and no position capture", async () => {
+    const dbPath = makeTempDbPath("i1-price-only-prior-day.db");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+
+    const d16 = inst("2026-06-16T12:00:00.000Z");
+    const d17 = inst("2026-06-17T12:00:00.000Z");
+    const acc = repo.insertAccount({ source: { kind: "manual" }, label: "首日建账账户", createdAt: d16 });
+    const aapl = repo.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      d16,
+    );
+    const msft = repo.insertInstrument(
+      { class: "equity", symbol: "MSFT", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "微软" },
+      d16,
+    );
+    const aliasAapl = repo.insertAlias({
+      scope: { kind: "account", ref: String(acc.id) },
+      rawKey: "AAPL",
+      rawName: asUntrusted("Apple"),
+    });
+    repo.insertAliasBinding({ aliasId: aliasAapl.id, recordedAt: d16, instrumentId: aapl.id, by: { kind: "user" } });
+
+    // 16th ONLY has an unrelated price_point for MSFT, ZERO position captures!
+    repo.insertPricePoint({
+      instrumentId: msft.id,
+      asOf: d16,
+      recordedAt: d16,
+      connectorId: 9003,
+      price: { amount: dec("430"), currency: ccy("USD") },
+    });
+
+    // 17th has the very first position capture + price for AAPL
+    repo.insertPricePoint({
+      instrumentId: aapl.id,
+      asOf: d17,
+      recordedAt: d17,
+      connectorId: 9003,
+      price: { amount: dec("200"), currency: ccy("USD") },
+    });
+    repo.insertCapture({
+      accountId: acc.id,
+      asOf: d17,
+      sourceAsOf: d17,
+      recordedAt: d17,
+      origin: { kind: "import", draftId: "first-cap" },
+      outcome: { status: "ok", lines: [{ aliasId: aliasAapl.id, bucket: "main", qty: dec("10") }] },
+    });
+
+    expect(collectAvailableDates(db, "UTC")).toEqual(["2026-06-16", "2026-06-17"]);
+    expect(collectCaptureDates(db, "UTC")).toEqual(["2026-06-17"]);
+
+    const reader = createPortfolioReaderService(db, { ledgerMode: "live", defaultTimeZone: "UTC" });
+    const ovDefault = reader.getPortfolioOverview({ date: "2026-06-17", displayCurrency: "USD" });
+    expect(ovDefault.prevDate).toBeNull();
+    expect(ovDefault.dailyChanges.comparisonStatus).toBe("not_applicable");
+    expect(ovDefault.dailyChanges.sumMatchesTotal).toBe(false);
+    expect(ovDefault.dailyChanges.verificationBadge).toContain("不适用");
+    expect(ovDefault.dailyChanges.verificationBadge).not.toContain("核对通过");
+
+    // Even when caller explicitly requests prevDate="2026-06-16", it has no position snapshot -> still not_applicable!
+    const ovExplicit = reader.getPortfolioOverview({ date: "2026-06-17", prevDate: "2026-06-16", displayCurrency: "USD" });
+    expect(ovExplicit.prevDate).toBeNull();
+    expect(ovExplicit.dailyChanges.comparisonStatus).toBe("not_applicable");
+    expect(ovExplicit.dailyChanges.sumMatchesTotal).toBe(false);
+    expect(ovExplicit.dailyChanges.verificationBadge).not.toContain("核对通过");
+
+    db.close();
+  });
+
+  it("Important I4: Asia/Shanghai holding US+HK+CN recommends 07:00 in both summer and winter", async () => {
+    const dbPath = makeTempDbPath("i4-shanghai-us-hk-cn.db");
+    const { db } = await openLedgerWriter(dbPath);
+    ensureDemoLedgerSeeded(db);
+
+    const refNow = inst("2026-06-18T12:00:00.000Z");
+    const summerRec = recommendSnapshotSchedule(db, "Asia/Shanghai", "2026-06-18", refNow);
+    expect(summerRec.recommendedTime).toBe("07:00");
+    expect(summerRec.markets).toContain("US");
+    expect(summerRec.markets).toContain("HK");
+    expect(summerRec.markets).toContain("CN");
+
+    const winterRec = recommendSnapshotSchedule(db, "Asia/Shanghai", "2026-01-15", refNow);
+    expect(winterRec.recommendedTime).toBe("07:00");
+
+    const reader = createPortfolioReaderService(db, { ledgerMode: "demo", defaultTimeZone: "Asia/Shanghai", now: () => refNow });
+    const settings = reader.getSettings("Asia/Shanghai");
+    expect(settings.snapshotTimeSaved).toBe(false);
+    expect(settings.recommendedSnapshotTime).toBe("07:00");
+    expect(settings.dailySnapshotTime).toBe("07:00");
+    expect(settings.scheduleNotice).toContain("当前使用默认推荐（尚未单独保存）");
+    expect(settings.scheduleNotice).not.toContain("已保存");
+
+    db.close();
+  });
+
+  it("Important I5: lineage deduplicates accounts by accountId and merges multiple buckets (spot + funding) under one account", async () => {
+    const dbPath = makeTempDbPath("i5-multi-bucket.db");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+
+    const at = inst("2026-06-18T12:00:00.000Z");
+    const okx = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9002, externalKey: "okx-1" },
+      label: "OKX 账户",
+      createdAt: at,
+    });
+    const binance = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9002, externalKey: "binance-1" },
+      label: "Binance 账户",
+      createdAt: at,
+    });
+    const btc = repo.insertInstrument(
+      { class: "crypto", symbol: "BTC", venue: "SPOT", market: "CRYPTO", currency: ccy("USD"), name: "比特币" },
+      at,
+    );
+    const aliasBtc = repo.insertAlias({
+      scope: { kind: "connector", ref: "9002" },
+      rawKey: "BTC",
+      rawName: asUntrusted("Bitcoin"),
+    });
+    repo.insertAliasBinding({
+      aliasId: aliasBtc.id,
+      recordedAt: at,
+      instrumentId: btc.id,
+      by: { kind: "connector", connectorId: 9002 },
+    });
+    repo.insertPricePoint({
+      instrumentId: btc.id,
+      asOf: at,
+      recordedAt: at,
+      connectorId: 9003,
+      price: { amount: dec("70000"), currency: ccy("USD") },
+    });
+
+    const run = repo.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      triggerKind: "scheduled",
+      state: "running",
+      startedAt: at,
+    });
+    // OKX has TWO buckets (spot + funding) for BTC; Binance has ONE bucket (spot) -> 2 real accounts total, NOT 3!
+    repo.insertCapture({
+      accountId: okx.id,
+      asOf: at,
+      sourceAsOf: at,
+      recordedAt: at,
+      slot: "2026-06-18",
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: aliasBtc.id, bucket: "spot", qty: dec("0.3") },
+          { aliasId: aliasBtc.id, bucket: "funding", qty: dec("0.2") },
+        ],
+      },
+    });
+    repo.insertCapture({
+      accountId: binance.id,
+      asOf: at,
+      sourceAsOf: at,
+      recordedAt: at,
+      slot: "2026-06-18",
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [{ aliasId: aliasBtc.id, bucket: "spot", qty: dec("0.5") }],
+      },
+    });
+    repo.finishRun({ id: run.id, state: "succeeded", endedAt: at });
+
+    const reader = createPortfolioReaderService(db, { ledgerMode: "live", defaultTimeZone: "UTC" });
+    const ov = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD", groupBy: "instrument" });
+    const btcRow = ov.groups[0]?.rows[0];
+    if (!btcRow) throw new Error("expected btcRow");
+    const detail = reader.getPortfolioLineage({ lineageKey: btcRow.valueLineageKey, date: "2026-06-18", groupBy: "instrument" });
+
+    expect(detail.accounts).toHaveLength(2);
+    expect(detail.summary).toContain("涉及 2 个账户");
+    expect(detail.summary).not.toContain("3 个账户");
+    expect(detail.breakdown.find((b) => b.label === "涉及账户数")?.value).toBe("2 个账户");
+
+    const okxEntry = detail.accounts.find((a) => a.accountId === okx.id);
+    if (!okxEntry) throw new Error("expected okxEntry");
+    expect(okxEntry.adjustedQty).toBe("0.5");
+    expect(okxEntry.valuedDisplay).toBe("$35,000.00");
+    expect(okxEntry.buckets).toHaveLength(2);
+    expect(okxEntry.buckets?.map((b) => b.bucket)).toEqual(["spot", "funding"]);
+
+    db.close();
+  });
+
+  it("Important I6: 8 concurrent sync.trigger calls over a real Unix socket coalesce onto 1 runId (1 fresh + 7 reused)", async () => {
+    const dbPath = makeTempDbPath("i6-unix-socket-sync.db");
+    const dir = join(dbPath, "..");
+    const socketPath = join(dir, "run", "host-sync-test.sock");
+    const { db } = await openLedgerWriter(dbPath);
+    ensureDemoLedgerSeeded(db);
+
+    const authToken = "f".repeat(64);
+    const writer = createPortfolioWriterService(db, { ledgerMode: "demo", defaultTimeZone: "Asia/Shanghai" });
+    const runsBefore = (db.prepare("SELECT COUNT(*) AS c FROM run").get() as { c: number }).c;
+
+    const server = await startHostServer(
+      socketPath,
+      {
+        health: () => ({
+          status: "ok",
+          pid: process.pid,
+          db: { journalMode: "wal", sqliteVersion: "test" },
+          mcp: "detached",
+        }),
+        "sync.trigger": async () => await writer.triggerSync(),
+      },
+      { authToken },
+    );
+
+    try {
+      const results = await Promise.all(
+        Array.from({ length: 8 }, () => requestDesktopWriter(socketPath, "sync.trigger", { mode: "demo" }, 10_000, authToken)),
+      );
+      const uniqueRunIds = new Set(results.map((r) => r.runId));
+      expect(uniqueRunIds.size).toBe(1);
+      expect(results[0]?.runId).not.toBeNull();
+      const freshCount = results.filter((r) => !r.reused).length;
+      const reusedCount = results.filter((r) => r.reused).length;
+      expect(freshCount).toBe(1);
+      expect(reusedCount).toBe(7);
+
+      const runsAfter = (db.prepare("SELECT COUNT(*) AS c FROM run").get() as { c: number }).c;
+      expect(runsAfter).toBe(runsBefore + 1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
+    }
+  });
+
+  it("Nit N1: sync.history translates raw upstream run & account failure messages (including 持久化/SQLite jargon) into friendly Chinese", async () => {
+    const dbPath = makeTempDbPath("n1-sync-error-translation.db");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+    const at = inst("2026-06-18T12:00:00.000Z");
+
+    const acc1 = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9001, externalKey: "a1" },
+      label: "测试券商甲",
+      createdAt: at,
+    });
+    const acc2 = repo.insertAccount({
+      source: { kind: "connector", connectorId: 9002, externalKey: "a2" },
+      label: "测试平台乙",
+      createdAt: at,
+    });
+
+    const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: at });
+    repo.insertCapture({
+      accountId: acc1.id,
+      asOf: at,
+      recordedAt: at,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "failed",
+        error: { code: "internal-error", message: "上游 SQLite 持久化句柄写入失败：ECONNRESET at /tmp/foo" },
+      },
+    });
+    repo.insertCapture({
+      accountId: acc2.id,
+      asOf: at,
+      recordedAt: at,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "failed",
+        error: { code: "auth-expired", message: "OAuth2 token expired during 持久化 sync IPC" },
+      },
+    });
+    repo.finishRun({
+      id: run.id,
+      state: "failed",
+      endedAt: at,
+      error: { code: "timeout", message: "Upstream JSON-RPC 持久化 pipeline timed out on Unix socket" },
+    });
+
+    const reader = createPortfolioReaderService(db, { ledgerMode: "live", defaultTimeZone: "Asia/Shanghai" });
+    const history = reader.getSyncHistory();
+    const latestRun = history.runs[0];
+    if (!latestRun) throw new Error("expected latestRun");
+
+    expect(latestRun.summary).not.toContain("持久化");
+    expect(latestRun.summary).not.toContain("JSON-RPC");
+    expect(latestRun.summary).not.toContain("Unix socket");
+    expect(latestRun.summary).toContain("超时");
+
+    const src1 = latestRun.sources.find((s) => s.sourceName === "测试券商甲");
+    const src2 = latestRun.sources.find((s) => s.sourceName === "测试平台乙");
+    expect(src1?.reason).toBeTruthy();
+    expect(src1?.reason).not.toContain("持久化");
+    expect(src1?.reason).not.toContain("SQLite");
+    expect(src1?.reason).not.toContain("ECONNRESET");
+    expect(src2?.reason).toContain("授权已过期");
+    expect(src2?.reason).not.toContain("持久化");
+    expect(src2?.reason).not.toContain("IPC");
+
+    const allHistoryText = [
+      history.lastCompletedSummary,
+      ...history.runs.flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)]),
+    ].join("\n");
+    expect(findForbiddenTechnicalTerms(allHistoryText)).toEqual([]);
+
     db.close();
   });
 });
