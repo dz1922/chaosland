@@ -5,7 +5,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { type Currency, type Instant, instantFromDate } from "@chaosland/kernel";
 import type { LynchCategory } from "@chaosland/lynch";
-import { evaluateLynchView, type LynchView, type QaAnswer, QaEngine } from "./advisor-engine.js";
+import { evaluateLynchView, formatAmount, type LynchView, type QaAnswer, QaEngine } from "./advisor-engine.js";
 import { formatLocalTime, localDate } from "./cognition-service.js";
 import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
@@ -21,6 +21,8 @@ export type SavedReport =
       readonly savedAt: string;
       readonly knownAt: string;
       readonly taskId: string | null;
+      /** Set for a scheduled run: the planned day it belongs to, and whether it ran late (补跑). */
+      readonly slot?: { readonly date: string; readonly catchUp: boolean } | null;
       readonly view: LynchView;
     }
   | {
@@ -30,6 +32,7 @@ export type SavedReport =
       readonly savedAt: string;
       readonly knownAt: string;
       readonly taskId: string | null;
+      readonly slot?: { readonly date: string; readonly catchUp: boolean } | null;
       readonly answer: QaAnswer;
     };
 
@@ -60,11 +63,110 @@ export type AnalysisTask = {
   readonly lastResult: string | null;
 };
 
+export type TaskRunStatus = "pending" | "running" | "ok" | "missed" | "failed";
+
+/** One planned run of a scheduled task. `slotKey` = `${taskId}:${slotDate}` is the de-duplication key. */
+export type TaskRunRecord = {
+  readonly slotKey: string;
+  readonly taskId: string;
+  readonly slotDate: string;
+  readonly status: TaskRunStatus;
+  readonly catchUp: boolean;
+  readonly reportId: string | null;
+  readonly updatedAt: string;
+  readonly message: string | null;
+};
+
+export type TaskRunView = {
+  readonly slotDate: string;
+  readonly status: TaskRunStatus;
+  readonly statusLabel: string;
+};
+
 export type TaskView = AnalysisTask & {
   readonly title: string;
   readonly lastRunTime: string | null;
   readonly scheduleLabel: string;
+  readonly recentRuns: readonly TaskRunView[];
 };
+
+const RUN_STATUS_LABELS: Readonly<Record<TaskRunStatus, string>> = {
+  pending: "等待运行",
+  running: "正在运行",
+  ok: "已完成",
+  missed: "已跳过（休眠错过）",
+  failed: "运行失败",
+};
+
+/**
+ * Planned runs missed while the computer slept or was off are caught up (labelled 补跑) when they are at most this
+ * old; older ones are recorded as missed so a long absence cannot flood the history.
+ */
+export const CATCH_UP_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+/** A run that starts this long after its planned time is labelled 补跑. */
+const LATE_AFTER_MS = 10 * 60 * 1000;
+const MAX_SLOTS_PER_PASS = 400;
+
+export function slotKeyOf(taskId: string, slotDate: string): string {
+  return `${taskId}:${slotDate}`;
+}
+
+/** Deterministic report id of one planned run: saving it twice can only overwrite, never duplicate. */
+export function slotReportId(taskId: string, slotDate: string): string {
+  return `s-${taskId}-${slotDate}`.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 80);
+}
+
+function isRunList(value: unknown): value is TaskRunRecord[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (r) =>
+        typeof r === "object" &&
+        r !== null &&
+        typeof (r as TaskRunRecord).slotKey === "string" &&
+        typeof (r as TaskRunRecord).taskId === "string" &&
+        typeof (r as TaskRunRecord).slotDate === "string" &&
+        typeof (r as TaskRunRecord).status === "string",
+    )
+  );
+}
+
+export function readTaskRuns(runsFile: string): TaskRunRecord[] {
+  return readStructuredFile<TaskRunRecord[]>(runsFile, [], isRunList);
+}
+
+/** Calendar helpers in the user's time zone. */
+function addDaysLocal(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00.000Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+function tzOffsetMs(at: number, timeZone: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    hourCycle: "h23",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  }).formatToParts(new Date(at));
+  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? "0");
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour") % 24, get("minute"), get("second"));
+  return asUtc - Math.floor(at / 1000) * 1000;
+}
+
+/** The instant of `HH:MM` on a local calendar day in `timeZone`. */
+export function localSlotInstant(slotDate: string, time: string, timeZone: string): number {
+  const [y, m, d] = slotDate.split("-").map(Number) as [number, number, number];
+  const [hh, mm] = time.split(":").map(Number) as [number, number];
+  const naive = Date.UTC(y, m - 1, d, hh, mm);
+  let guess = naive - tzOffsetMs(naive, timeZone);
+  guess = naive - tzOffsetMs(guess, timeZone);
+  return guess;
+}
 
 export type TaskListResult = { readonly ledgerMode: LedgerMode; readonly tasks: readonly TaskView[] };
 
@@ -102,13 +204,30 @@ function taskTitle(t: AnalysisTask): string {
   return t.kind === "lynch" ? `彼得·林奇评估：${t.instrumentLabel ?? "未知标的"}` : `持仓问答：${t.question ?? ""}`;
 }
 
-function toTaskView(t: AnalysisTask, timeZone: string): TaskView {
+function toTaskView(t: AnalysisTask, timeZone: string, runs: readonly TaskRunRecord[] = []): TaskView {
   return {
     ...t,
     title: taskTitle(t),
     lastRunTime: t.lastRunAt ? formatLocalTime(t.lastRunAt, timeZone) : null,
     scheduleLabel: `${t.enabled ? "每天" : "已暂停，原定每天"} ${t.time}`,
+    recentRuns: runs
+      .filter((r) => r.taskId === t.id)
+      .sort((a, b) => b.slotDate.localeCompare(a.slotDate))
+      .slice(0, 5)
+      .map((r) => ({
+        slotDate: r.slotDate,
+        status: r.status,
+        statusLabel: r.status === "ok" && r.catchUp ? "已补跑" : RUN_STATUS_LABELS[r.status],
+      })),
   };
+}
+
+/** Headline score of a saved Lynch report on the 10-point scale (older reports stored a 100-point figure). */
+function lynchHeadlineScore(view: LynchView): string {
+  if (typeof view.scoreText === "string" && view.scoreText.length > 0) return view.scoreText;
+  const legacy = (view as { score100?: unknown }).score100;
+  if (typeof legacy === "string" && /^\d+$/.test(legacy)) return formatAmount(String(Number(legacy) / 10), 1);
+  return "—";
 }
 
 function summarize(r: SavedReport, timeZone: string): ReportSummary {
@@ -119,7 +238,11 @@ function summarize(r: SavedReport, timeZone: string): ReportSummary {
     savedTime: formatLocalTime(r.savedAt, timeZone),
     knownTime: formatLocalTime(r.knownAt, timeZone),
     headline:
-      r.kind === "lynch" ? `总分 ${r.view.score100} 分 · ${r.view.verdictLabel}` : r.answer.answered ? "已回答" : "未能回答",
+      r.kind === "lynch"
+        ? `总分 ${lynchHeadlineScore(r.view)} / 10 分 · ${r.view.verdictLabel}`
+        : r.answer.answered
+          ? "已回答"
+          : "未能回答",
     fromTask: r.taskId !== null,
   };
 }
@@ -153,6 +276,18 @@ function readReportFile(reportsDir: string, id: string): SavedReport | null {
   return r && r.id === id ? r : null;
 }
 
+export function getReportOrNull(reportsDir: string, id: string): SavedReport | null {
+  if (!REPORT_ID_RE.test(id)) return null;
+  return readReportFile(reportsDir, id);
+}
+
+/** Thrown only by tests (through `afterSlotReportSaved`) to simulate a crash; never caught by the run loop. */
+export class SimulatedCrash extends Error {}
+
+function slotTitleSuffix(slot: { readonly date: string; readonly catchUp: boolean }): string {
+  return slot.catchUp ? `（补跑 ${slot.date}）` : `（${slot.date}）`;
+}
+
 export function getReport(reportsDir: string, id: string): SavedReport {
   if (!REPORT_ID_RE.test(id)) throw new HostCommandError("notice", "找不到这份报告");
   const r = readReportFile(reportsDir, id);
@@ -160,9 +295,10 @@ export function getReport(reportsDir: string, id: string): SavedReport {
   return r;
 }
 
-export function listTasks(mode: LedgerMode, tasksFile: string, timeZone: string): TaskListResult {
+export function listTasks(mode: LedgerMode, tasksFile: string, timeZone: string, runsFile?: string): TaskListResult {
   const tasks = readStructuredFile<AnalysisTask[]>(tasksFile, [], isTaskList);
-  return { ledgerMode: mode, tasks: tasks.map((t) => toTaskView(t, timeZone)) };
+  const runs = runsFile ? readTaskRuns(runsFile) : [];
+  return { ledgerMode: mode, tasks: tasks.map((t) => toTaskView(t, timeZone, runs)) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -177,9 +313,12 @@ export type AdvisorHostOptions = {
   readonly openReadOnly: () => DatabaseSync;
   readonly reportsDir: string;
   readonly tasksFile: string;
+  readonly taskRunsFile: string;
   readonly timeZone: string;
   readonly displayCurrency: () => Currency;
   readonly now?: () => Date;
+  /** Test seam: a failure injected right after a planned run's report was saved (simulates a crash). */
+  readonly afterSlotReportSaved?: (slotKey: string) => void;
 };
 
 export class AdvisorHostService {
@@ -187,6 +326,7 @@ export class AdvisorHostService {
   readonly #now: () => Date;
   #readOnly: DatabaseSync | null = null;
   #running = new Set<string>();
+  #dueRunning: Promise<number> | null = null;
 
   constructor(options: AdvisorHostOptions) {
     this.#o = options;
@@ -218,6 +358,7 @@ export class AdvisorHostService {
   saveLynchReport(
     input: { instrumentId: number; category: LynchCategory | null; knownAt: string | null },
     taskId: string | null = null,
+    slot: { readonly date: string; readonly catchUp: boolean; readonly reportId: string } | null = null,
   ) {
     const knownAt = this.#knownAt(input.knownAt);
     const view = evaluateLynchView(this.#o.db, {
@@ -227,19 +368,35 @@ export class AdvisorHostService {
       category: input.category,
       timeZone: this.#o.timeZone,
     });
-    if (!view.verified) throw new HostCommandError("notice", "这份评估没有通过出处核对，不能保存");
+    if (!view.verified || view.blocked) throw new HostCommandError("notice", "这份评估没有通过出处核对，不能保存");
     return this.#write({
       kind: "lynch",
-      id: `r${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
-      title: `彼得·林奇评估：${view.displayName}`,
+      id: slot?.reportId ?? `r${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
+      title: `彼得·林奇评估：${view.displayName}${slot ? slotTitleSuffix(slot) : ""}`,
       savedAt: this.#nowInstant(),
       knownAt,
       taskId,
+      slot: slot ? { date: slot.date, catchUp: slot.catchUp } : null,
       view,
     });
   }
 
-  async saveQuestionReport(question: string, taskId: string | null = null): Promise<ReportSummary> {
+  /** The local fixed-rule answer (read-only handle; never any outside service). */
+  answerOffline(question: string): Promise<QaAnswer> {
+    const engine = new QaEngine({
+      db: this.#ro(),
+      mode: this.#o.mode,
+      timeZone: this.#o.timeZone,
+      displayCurrency: this.#o.displayCurrency(),
+    });
+    return engine.answer(question, this.#nowInstant());
+  }
+
+  async saveQuestionReport(
+    question: string,
+    taskId: string | null = null,
+    slot: { readonly date: string; readonly catchUp: boolean; readonly reportId: string } | null = null,
+  ): Promise<ReportSummary> {
     const knownAt = this.#nowInstant();
     const engine = new QaEngine({
       db: this.#ro(),
@@ -247,14 +404,15 @@ export class AdvisorHostService {
       timeZone: this.#o.timeZone,
       displayCurrency: this.#o.displayCurrency(),
     });
-    const answer = await engine.answer(question, knownAt, false);
+    const answer = await engine.answer(question, knownAt);
     return this.#write({
       kind: "question",
-      id: `r${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
-      title: `持仓问答：${question}`,
+      id: slot?.reportId ?? `r${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
+      title: `持仓问答：${question}${slot ? slotTitleSuffix(slot) : ""}`,
       savedAt: this.#nowInstant(),
       knownAt,
       taskId,
+      slot: slot ? { date: slot.date, catchUp: slot.catchUp } : null,
       answer,
     });
   }
@@ -265,7 +423,20 @@ export class AdvisorHostService {
 
   #saveTasks(tasks: readonly AnalysisTask[]): TaskListResult {
     writeStructuredFileAtomic(this.#o.tasksFile, tasks);
-    return { ledgerMode: this.#o.mode, tasks: tasks.map((t) => toTaskView(t, this.#o.timeZone)) };
+    const runs = readTaskRuns(this.#o.taskRunsFile);
+    return { ledgerMode: this.#o.mode, tasks: tasks.map((t) => toTaskView(t, this.#o.timeZone, runs)) };
+  }
+
+  #putRun(record: TaskRunRecord): void {
+    const runs = readTaskRuns(this.#o.taskRunsFile).filter((r) => r.slotKey !== record.slotKey);
+    runs.push(record);
+    // Keep the file small: newest 2000 records.
+    runs.sort((a, b) => a.slotDate.localeCompare(b.slotDate));
+    writeStructuredFileAtomic(this.#o.taskRunsFile, runs.slice(-2000));
+  }
+
+  taskRuns(): TaskRunRecord[] {
+    return readTaskRuns(this.#o.taskRunsFile);
   }
 
   addTask(input: {
@@ -341,25 +512,135 @@ export class AdvisorHostService {
     }
     const now = this.#now();
     const tasks = this.#tasks().map((t) =>
-      t.id === id
-        ? { ...t, lastRunAt: instantFromDate(now), lastRunDate: localDate(now, this.#o.timeZone), lastResult: message }
-        : t,
+      t.id === id ? { ...t, lastRunAt: instantFromDate(now), lastResult: `试跑：${message}` } : t,
     );
     return { tasks: this.#saveTasks(tasks), report, message };
   }
 
-  /** Runs every enabled task whose daily time has passed today and that has not run yet today. */
-  async runDueTasks(): Promise<number> {
+  /**
+   * Processes every planned run (`taskId + day`) from the last processed day up to now, e.g. after the computer slept
+   * for several days:
+   * - a planned run within the catch-up window runs now (labelled 补跑 when late);
+   * - older ones are recorded as 已跳过（休眠错过）;
+   * - each planned run has one fixed report id, and an existing report for it is never generated again, so a crash
+   *   between saving the report and updating the records cannot produce a second report.
+   */
+  runDueTasks(): Promise<number> {
+    if (this.#dueRunning) return this.#dueRunning;
+    const run = this.#runDueTasks().finally(() => {
+      this.#dueRunning = null;
+    });
+    this.#dueRunning = run;
+    return run;
+  }
+
+  async #runDueTasks(): Promise<number> {
     const now = this.#now();
-    const today = localDate(now, this.#o.timeZone);
-    const hm = new Intl.DateTimeFormat("en-GB", { timeZone: this.#o.timeZone, hour: "2-digit", minute: "2-digit", hour12: false })
-      .format(now)
-      .replace(/^24/, "00");
+    const nowMs = now.getTime();
+    const tz = this.#o.timeZone;
+    const today = localDate(now, tz);
     let ran = 0;
     for (const task of this.#tasks()) {
-      if (!task.enabled || task.lastRunDate === today || task.time > hm) continue;
-      await this.runTask(task.id);
-      ran += 1;
+      if (!task.enabled) continue;
+      const runs = readTaskRuns(this.#o.taskRunsFile).filter((r) => r.taskId === task.id);
+      const terminal = runs.filter((r) => r.status === "ok" || r.status === "missed" || r.status === "failed");
+      const lastDone = terminal.reduce<string | null>((acc, r) => (acc === null || r.slotDate > acc ? r.slotDate : acc), null);
+      const createdDate = localDate(new Date(task.createdAt), tz);
+      let day = lastDone ? addDaysLocal(lastDone, 1) : createdDate;
+      // Older task files (before per-run records) only remember the last planned day they ran.
+      if (runs.length === 0 && task.lastRunDate && task.lastRunDate >= day) day = addDaysLocal(task.lastRunDate, 1);
+      let guardCount = 0;
+      while (day <= today && guardCount < MAX_SLOTS_PER_PASS) {
+        guardCount += 1;
+        const slotDate = day;
+        day = addDaysLocal(day, 1);
+        const planned = localSlotInstant(slotDate, task.time, tz);
+        if (planned > nowMs) break;
+        if (planned < Date.parse(task.createdAt)) continue;
+        const key = slotKeyOf(task.id, slotDate);
+        const existing = runs.find((r) => r.slotKey === key);
+        if (existing && (existing.status === "ok" || existing.status === "missed" || existing.status === "failed")) continue;
+        const reportId = slotReportId(task.id, slotDate);
+        const at = instantFromDate(this.#now());
+        if (getReportOrNull(this.#o.reportsDir, reportId)) {
+          // The report of this planned run was already saved (e.g. crash right after saving): never run it again.
+          this.#putRun({
+            slotKey: key,
+            taskId: task.id,
+            slotDate,
+            status: "ok",
+            catchUp: existing?.catchUp ?? false,
+            reportId,
+            updatedAt: at,
+            message: "已完成",
+          });
+          continue;
+        }
+        if (nowMs - planned > CATCH_UP_WINDOW_MS) {
+          this.#putRun({
+            slotKey: key,
+            taskId: task.id,
+            slotDate,
+            status: "missed",
+            catchUp: false,
+            reportId: null,
+            updatedAt: at,
+            message: "电脑休眠或关机错过了这次运行，超过补跑时限，已跳过",
+          });
+          continue;
+        }
+        const catchUp = nowMs - planned > LATE_AFTER_MS;
+        this.#putRun({
+          slotKey: key,
+          taskId: task.id,
+          slotDate,
+          status: "running",
+          catchUp,
+          reportId,
+          updatedAt: at,
+          message: null,
+        });
+        let status: TaskRunStatus = "ok";
+        let message = catchUp ? "补跑完成，报告已保存到历史列表" : "已完成，报告已保存到历史列表";
+        try {
+          const slot = { date: slotDate, catchUp, reportId };
+          if (task.kind === "lynch") {
+            // A late run evaluates the ledger as it was at the planned time (never data recorded afterwards).
+            this.saveLynchReport(
+              {
+                instrumentId: task.instrumentId ?? -1,
+                category: task.category,
+                knownAt: catchUp ? instantFromDate(new Date(planned)) : null,
+              },
+              task.id,
+              slot,
+            );
+          } else {
+            await this.saveQuestionReport(task.question ?? "", task.id, slot);
+          }
+          this.#o.afterSlotReportSaved?.(key);
+        } catch (error) {
+          if (error instanceof SimulatedCrash) throw error;
+          status = "failed";
+          message = error instanceof HostCommandError && error.code === "notice" ? error.message : "运行失败，请稍后再试";
+        }
+        this.#putRun({
+          slotKey: key,
+          taskId: task.id,
+          slotDate,
+          status,
+          catchUp,
+          reportId: status === "ok" ? reportId : null,
+          updatedAt: instantFromDate(this.#now()),
+          message,
+        });
+        const doneAt = this.#now();
+        const tasks = this.#tasks().map((t) =>
+          t.id === task.id ? { ...t, lastRunAt: instantFromDate(doneAt), lastRunDate: slotDate, lastResult: message } : t,
+        );
+        writeStructuredFileAtomic(this.#o.tasksFile, tasks);
+        ran += 1;
+      }
     }
     return ran;
   }

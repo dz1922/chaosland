@@ -5,8 +5,13 @@ const advisor = {
   candidatesLoadedFor: null,
 };
 
+const OFFLINE_QA_LABEL = "本地离线规则核验（只读）";
+const ASSISTANT_QA_LABEL = "本机 AI 助手（已锁定只读）";
+
 async function loadProviders(refresh) {
+  const epoch = currentEpoch();
   const result = await api.advisor.providers({ refresh: Boolean(refresh) });
+  if (!stillCurrent(epoch)) return;
   const list = el("advisor-providers");
   clear(list);
   for (const p of result.providers) {
@@ -17,13 +22,17 @@ async function loadProviders(refresh) {
     li.appendChild(create("span", "hint-text", p.guidance));
     list.appendChild(li);
   }
-  el("qa-mode-label").textContent = result.anyReady
-    ? "本地确定性核验模式（只读）：本机 AI 助手已就绪，回答里的每个数字都先在本机账本核对出处。"
-    : "确定性问答（只读）：回答里的每个数字都来自本机账本，并附有出处。";
+  // The label only says which engine answers; each answer shows the engine that actually produced it.
+  const assistantPossible = result.anyReady && features.mode === "live";
+  el("qa-mode-label").textContent = assistantPossible
+    ? `${ASSISTANT_QA_LABEL}：已就绪时由它回答，不可用时自动改用${OFFLINE_QA_LABEL}。回答里的每个数字都先在本机账本核对出处。`
+    : `${OFFLINE_QA_LABEL}：回答里的每个数字都来自本机账本，并附有出处。`;
 }
 
 async function loadCandidates() {
+  const epoch = currentEpoch();
   const result = await api.advisor.candidates();
+  if (!stillCurrent(epoch)) return;
   const fill = (select, withAuto) => {
     const prev = select.value;
     clear(select);
@@ -63,14 +72,34 @@ function renderLynch(view) {
   advisor.lastView = view;
   setHidden("lynch-result", false);
   const scoreBtn = el("lynch-score");
-  scoreBtn.textContent = view.score100;
+  const verified = el("lynch-verified");
+  if (view.blocked) {
+    // Nothing unchecked is shown: no score, no items, no text, no sources — only the reason.
+    scoreBtn.textContent = "—";
+    scoreBtn.onclick = null;
+    scoreBtn.disabled = true;
+    el("lynch-score-unit").textContent = "";
+    el("lynch-verdict").textContent = view.blockedReason ?? "这份评估没有通过出处核对，已停止显示";
+    for (const id of ["lynch-category-label", "lynch-category-check", "lynch-judgment-note", "lynch-valuation-note"]) {
+      el(id).textContent = "";
+    }
+    for (const id of ["lynch-blocks", "lynch-falsifiers", "lynch-sections"]) clear(el(id));
+    verified.textContent = "出处核对未通过";
+    verified.dataset.matched = "false";
+    verified.title = view.verifyIssues.join("；");
+    el("lynch-save-btn").disabled = true;
+    el("lynch-footer").textContent = view.footer;
+    return;
+  }
+  scoreBtn.disabled = false;
+  scoreBtn.textContent = view.scoreText;
   scoreBtn.onclick = () => openFactSource(view.scoreFactId, view.factDetails);
+  el("lynch-score-unit").textContent = view.scoreUnit;
   el("lynch-verdict").textContent = view.verdictLabel;
   el("lynch-category-label").textContent =
     `企业分类：${view.categoryLabel}${view.categoryAuto ? "（自动判断）" : ""}。${view.categoryNote}`;
   el("lynch-category-check").textContent = view.categoryCheckLabel;
   el("lynch-judgment-note").textContent = view.judgmentNote;
-  const verified = el("lynch-verified");
   verified.textContent = view.verified ? "出处核对通过" : "出处核对未通过";
   verified.dataset.matched = view.verified ? "true" : "false";
   verified.title = view.verifyIssues.join("；");
@@ -82,7 +111,7 @@ function renderLynch(view) {
     const card = create("article", "lynch-block");
     const head = create("div", "lynch-block-head");
     head.appendChild(create("h4", "lynch-block-title", b.title));
-    const score = create("button", "num-btn tabular", `${b.scoreText} 分`);
+    const score = create("button", "num-btn tabular", b.scoreText);
     score.type = "button";
     score.addEventListener("click", () => openFactSource(b.scoreFactId, view.factDetails));
     head.appendChild(score);
@@ -156,13 +185,16 @@ function renderAnswer(container, answer) {
     renderSegments(p, para, answer.factDetails);
     container.appendChild(p);
   }
-  container.appendChild(create("p", "hint-text qa-footer", `${answer.footer} · ${answer.usage} · ${answer.modeLabel}`));
+  const label = create("p", "hint-text qa-footer", `${answer.footer} · ${answer.usage} · ${answer.modeLabel}`);
+  label.dataset.engine = answer.engine === "assistant" ? "assistant" : "offline";
+  container.appendChild(label);
   container.hidden = false;
 }
 
 async function loadTasks() {
+  const epoch = currentEpoch();
   const result = await api.advisor.tasks();
-  renderTasks(result);
+  if (stillCurrent(epoch)) renderTasks(result);
 }
 
 function renderTasks(result) {
@@ -181,6 +213,15 @@ function renderTasks(result) {
         `${t.scheduleLabel}${t.lastRunTime ? ` · 上次运行 ${t.lastRunTime}：${t.lastResult ?? ""}` : " · 尚未运行"}`,
       ),
     );
+    if (t.recentRuns && t.recentRuns.length > 0) {
+      const runs = create("ul", "task-runs");
+      for (const r of t.recentRuns) {
+        const item = create("li", `task-run status-${r.status}`, `${r.slotDate}：${r.statusLabel}`);
+        item.dataset.runStatus = r.status;
+        runs.appendChild(item);
+      }
+      info.appendChild(runs);
+    }
     li.appendChild(info);
     const actions = create("div", "form-actions");
     const run = create("button", "secondary-btn small-btn task-run-btn", "立即试跑一次");
@@ -211,7 +252,9 @@ function renderTasks(result) {
 }
 
 async function loadReports() {
+  const epoch = currentEpoch();
   const result = await api.advisor.reports();
+  if (!stillCurrent(epoch)) return;
   const list = el("report-list");
   clear(list);
   if (result.reports.length === 0) list.appendChild(create("li", "hint-text", "还没有保存的报告。"));
@@ -318,7 +361,21 @@ document.addEventListener("chaosland:tab", (event) => {
   if (event.detail?.tab === "advisor") void loadAdvisorPage();
 });
 document.addEventListener("chaosland:mode-changed", () => {
+  // Nothing from the previous ledger stays on screen.
   advisor.lastView = null;
+  advisor.candidatesLoadedFor = null;
+  for (const id of [
+    "lynch-blocks",
+    "lynch-falsifiers",
+    "lynch-sections",
+    "qa-answer",
+    "report-view",
+    "task-list",
+    "report-list",
+  ]) {
+    clear(el(id));
+  }
+  for (const id of ["lynch-instrument", "task-instrument"]) clear(el(id));
   setHidden("lynch-result", true);
   setHidden("qa-answer", true);
   setHidden("report-view", true);

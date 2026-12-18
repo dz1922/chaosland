@@ -5,10 +5,16 @@ const shot = {
   view: null,
   previewId: null,
   loadedMode: null,
+  /** imageId -> picture shown as a small preview (only data the writer process returned for this draft). */
+  previews: new Map(),
 };
 
+const MAX_DROPPED_BYTES = 20 * 1024 * 1024;
+
 async function loadShotAccounts() {
+  const epoch = currentEpoch();
   const result = await api.screenshot.accounts();
+  if (!stillCurrent(epoch)) return;
   const select = el("shot-account-select");
   clear(select);
   const placeholder = create("option", "", "请选择手动账户");
@@ -28,8 +34,108 @@ function resetShotWorkspace() {
   shot.draftId = null;
   shot.view = null;
   shot.previewId = null;
+  shot.previews.clear();
+  for (const id of [
+    "shot-pages",
+    "shot-rows",
+    "shot-pending-list",
+    "shot-blockers",
+    "shot-merge-notices",
+    "shot-draft-findings",
+  ]) {
+    clear(el(id));
+  }
+  clear(el("shot-manual-image"));
+  setHidden("shot-manual-image-field", true);
+  setHidden("shot-pending", true);
   setHidden("shot-workspace", true);
   setHidden("shot-correction-preview", true);
+}
+
+function previewNode(imageId) {
+  const box = create("div", "shot-thumb");
+  const cached = shot.previews.get(imageId);
+  const show = (dataUrl) => {
+    const img = document.createElement("img");
+    img.alt = "截图预览";
+    img.src = dataUrl;
+    box.replaceChildren(img);
+  };
+  if (cached) {
+    show(cached);
+  } else {
+    box.textContent = "正在载入预览…";
+    const draftId = shot.draftId;
+    const epoch = currentEpoch();
+    void api.screenshot
+      .imagePreview({ draftId, imageId })
+      .then((r) => {
+        // Only data: pictures returned for this draft are shown (the page allows no other picture source).
+        if (!stillCurrent(epoch) || shot.draftId !== draftId || !/^data:image\/(png|jpeg);base64,/.test(r.dataUrl)) return;
+        shot.previews.set(imageId, r.dataUrl);
+        show(r.dataUrl);
+      })
+      .catch(() => {
+        box.textContent = "预览暂时无法显示";
+      });
+  }
+  return box;
+}
+
+function renderPendingImages(view) {
+  const list = el("shot-pending-list");
+  clear(list);
+  const select = el("shot-manual-image");
+  const prev = select.value;
+  clear(select);
+  const none = create("option", "", "不对应截图（单独补录）");
+  none.value = "";
+  select.appendChild(none);
+  for (const img of view.pendingImages) {
+    const li = create("li", "shot-pending-item");
+    li.dataset.imageId = img.imageId;
+    li.appendChild(previewNode(img.imageId));
+    const info = create("div", "shot-pending-info");
+    info.appendChild(create("strong", "", img.label));
+    info.appendChild(create("p", "hint-text", img.fingerprintLabel));
+    const rows = create("ul", "shot-pending-rows");
+    if (img.rows.length === 0) rows.appendChild(create("li", "hint-text", "还没有录入任何一行"));
+    for (const r of img.rows) rows.appendChild(create("li", "", `${r.name} · ${r.detail}`));
+    info.appendChild(rows);
+    const actions = create("div", "form-actions");
+    const finish = create("button", "primary-btn small-btn", "完成这张截图的录入");
+    finish.type = "button";
+    finish.disabled = !img.canFinish;
+    finish.title = img.canFinish ? "" : "请先对照这张截图录入至少一行";
+    finish.addEventListener("click", async () => {
+      const next = await runAction(finish, () => api.screenshot.finishImage({ draftId: shot.draftId, imageId: img.imageId }));
+      if (next) renderShotView(next);
+    });
+    const remove = create("button", "secondary-btn small-btn danger-text", "移除这张截图");
+    remove.type = "button";
+    remove.addEventListener("click", async () => {
+      const next = await runAction(remove, () => api.screenshot.removeImage({ draftId: shot.draftId, imageId: img.imageId }));
+      if (next) {
+        shot.previews.delete(img.imageId);
+        renderShotView(next);
+      }
+    });
+    actions.append(finish, remove);
+    info.appendChild(actions);
+    li.appendChild(info);
+    list.appendChild(li);
+    const opt = create("option", "", img.label);
+    opt.value = img.imageId;
+    select.appendChild(opt);
+  }
+  if (prev && Array.from(select.options).some((o) => o.value === prev)) select.value = prev;
+  else if (view.pendingImages.length > 0) select.value = view.pendingImages[0].imageId;
+  setHidden("shot-pending", view.pendingImages.length === 0);
+  setHidden("shot-manual-image-field", view.pendingImages.length === 0);
+  if (view.pendingImages.length > 0) {
+    const manual = document.querySelector("details.shot-manual");
+    if (manual) manual.open = true;
+  }
 }
 
 function cellNode(row, cell) {
@@ -123,7 +229,12 @@ function renderShotView(view) {
 
   const pages = el("shot-pages");
   clear(pages);
-  for (const p of view.pages) pages.appendChild(create("li", p.unreadable ? "is-warning" : "", p.label));
+  for (const p of view.pages) {
+    const li = create("li", p.unreadable ? "is-warning" : "", p.label);
+    if (p.imageId) li.prepend(previewNode(p.imageId));
+    pages.appendChild(li);
+  }
+  renderPendingImages(view);
 
   const notice = el("shot-notice");
   notice.textContent = view.notice ?? "";
@@ -237,6 +348,16 @@ async function addShotFiles(tokens) {
   }
 }
 
+/** Reads a dropped picture's bytes in the page (never its location) and hands only the bytes over. */
+async function dropShotFile(file) {
+  if (!/\.(png|jpe?g)$/i.test(file.name) && !/^image\/(png|jpeg)$/.test(file.type)) {
+    throw new Error("只能导入 PNG 或 JPG 格式的截图。");
+  }
+  if (file.size === 0 || file.size > MAX_DROPPED_BYTES) throw new Error("截图太大了（单张不超过 20MB）。");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return api.screenshot.dropImage({ name: file.name, bytes });
+}
+
 function bindShotEvents() {
   el("shot-start-btn").addEventListener("click", () => void startShotDraft());
   el("shot-sample-btn").addEventListener("click", async () => {
@@ -263,7 +384,7 @@ function bindShotEvents() {
     if (!shot.draftId) return;
     const tokens = [];
     for (const file of Array.from(event.dataTransfer?.files ?? [])) {
-      const registered = await runAction(null, () => api.screenshot.registerDropped(file));
+      const registered = await runAction(null, () => dropShotFile(file));
       if (registered) tokens.push(registered);
     }
     await addShotFiles(tokens);
@@ -275,6 +396,7 @@ function bindShotEvents() {
     const view = await runAction(form.querySelector("button[type=submit]"), () =>
       api.screenshot.addManual({
         draftId: shot.draftId,
+        ...(data.imageId ? { imageId: String(data.imageId) } : {}),
         name: String(data.name ?? ""),
         code: String(data.code ?? ""),
         market: String(data.market ?? "HK"),
@@ -285,8 +407,13 @@ function bindShotEvents() {
       }),
     );
     if (view) {
+      const keepImage = el("shot-manual-image").value;
       form.reset();
       renderShotView(view);
+      // Keep typing rows for the same picture.
+      if (keepImage && Array.from(el("shot-manual-image").options).some((o) => o.value === keepImage)) {
+        el("shot-manual-image").value = keepImage;
+      }
     }
   });
   el("shot-correction-preview-btn").addEventListener("click", async () => {

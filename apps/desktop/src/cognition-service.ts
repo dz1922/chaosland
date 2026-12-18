@@ -4,6 +4,7 @@ import {
   archivedThesisPath,
   CognitionError,
   collectLiveNotes,
+  createCognitionMcpTools,
   createNoteProposal,
   createProposalApprovals,
   diffLines,
@@ -36,6 +37,7 @@ import {
   readNoteRevision,
   readNoteRevisionList,
 } from "@chaosland/ledger";
+import type { McpToolDefinition } from "@chaosland/mcp";
 import type { LedgerMode } from "./desktop-protocol.js";
 
 // 持仓逻辑 (theses). Reads (list / search / history / compare) run in `chaosland-reader` on read-only handles;
@@ -406,6 +408,53 @@ export function getNote(
   };
 }
 
+/** A citation from a report: the exact saved version of a thesis, even if it was later changed or archived. */
+export type NoteRefResult = NoteDetailResult & {
+  /** The thesis is archived now (the cited version is a historical, archived one). */
+  readonly archivedNow: boolean;
+  readonly referenceLabel: string;
+};
+
+export function getNoteRef(
+  ctx: NotesReaderContext,
+  options: { readonly instrument: string; readonly revision: number },
+): NoteRefResult {
+  const notePath = resolveNotePath(options.instrument, false);
+  const rev = readNoteRevision(ctx.db, notePath, options.revision);
+  if (!rev || isNoteTombstone(rev)) throw new HostCommandError("notice", "找不到报告里引用的这个持仓逻辑版本");
+  const latest = readLatestNoteRevision(ctx.db, notePath);
+  let archivedNow = false;
+  if (!latest || isNoteTombstone(latest)) {
+    const archived = readLatestNoteRevision(ctx.db, resolveNotePath(options.instrument, true));
+    archivedNow = Boolean(archived && !isNoteTombstone(archived)) || Boolean(latest && isNoteTombstone(latest));
+  }
+  const names = instrumentNames(ctx.db);
+  const { form, problem } = thesisToForm(rev.content);
+  const isHistorical = archivedNow || !latest || rev.revision !== latest.revision;
+  return {
+    ledgerMode: ctx.mode,
+    found: true,
+    instrument: options.instrument,
+    displayName: displayNameFor(names, options.instrument),
+    notePath,
+    archived: false,
+    revision: rev.revision,
+    latestRevision: latest?.revision ?? rev.revision,
+    isHistorical,
+    recordedTime: formatLocalTime(rev.recordedAt, ctx.timeZone),
+    sourceLabel: SOURCE_LABELS[rev.source],
+    form,
+    formatProblem: problem,
+    lines: presentNoteLines(rev.content),
+    archivedNow,
+    referenceLabel: archivedNow
+      ? `报告引用的第 ${rev.revision} 版（历史已归档版本）`
+      : isHistorical
+        ? `报告引用的第 ${rev.revision} 版（历史版本，之后已修改）`
+        : `报告引用的第 ${rev.revision} 版（当前版本）`,
+  };
+}
+
 export function noteHistory(
   ctx: NotesReaderContext,
   options: { readonly instrument: string; readonly archived: boolean },
@@ -584,6 +633,7 @@ export class CognitionHostService {
   readonly #approvals;
   readonly #timeZone: string;
   readonly #now: () => Date;
+  readonly #notesDir: string;
   #health: NotesHealthResult;
 
   constructor(options: CognitionHostOptions) {
@@ -591,6 +641,7 @@ export class CognitionHostService {
     this.#db = options.ledger.db;
     this.#timeZone = options.timeZone;
     this.#now = options.now ?? (() => new Date());
+    this.#notesDir = options.notesDir;
     const nowInstant = (): Instant => instantFromDate(this.#now());
     this.store = new NoteStore({ notesDir: options.notesDir, ledger: options.ledger, now: nowInstant });
     this.#approvals = createProposalApprovals({ store: this.store, proposals: this.#proposals, now: nowInstant });
@@ -702,6 +753,55 @@ export class CognitionHostService {
       lines: toDiffView(p.diffLines as ReturnType<typeof diffLines>),
       expiresTime: formatLocalTime(p.expiresAt, this.#timeZone),
     };
+  }
+
+  /**
+   * The `note_propose` tool bound to this ledger's in-memory suggestion store. Used only by the locked assistant
+   * bridge (never exposed to the assistant itself): it creates a pending suggestion; nothing is saved until the user
+   * accepts it here.
+   */
+  noteProposeTool(): McpToolDefinition {
+    const tools = createCognitionMcpTools({
+      db: this.#db,
+      search: new NotesSearchIndex({ notesDir: this.#notesDir, ledgerDb: this.#db }),
+      proposals: this.#proposals,
+      now: () => instantFromDate(this.#now()),
+    });
+    const tool = tools.find((t) => t.name === "note_propose");
+    if (!tool) throw new HostCommandError("failed", "建议功能暂时不可用");
+    return tool;
+  }
+
+  /** The thesis content as saved at or before `knownAt` (for the assistant's prompt), or null. */
+  thesisAt(
+    instrument: string,
+    knownAt: Instant,
+  ): { readonly notePath: string; readonly content: string; readonly revision: number } | null {
+    const notePath = resolveNotePath(instrument, false);
+    const rev = this.store.revisionAt(notePath, { knownAt });
+    if (!rev || isNoteTombstone(rev)) return null;
+    return { notePath, content: rev.content, revision: rev.revision };
+  }
+
+  /**
+   * Suggestions written by the locked local assistant. `run` receives the saved thesis and the host-side
+   * `note_propose` tool and returns how many suggestions it created; returns null when it created none (the caller
+   * then falls back to the local rules).
+   */
+  async assistantSuggest(
+    instrument: string,
+    run: (thesis: { readonly notePath: string; readonly content: string }, tool: McpToolDefinition) => Promise<number>,
+  ): Promise<ProposalListResult | null> {
+    const notePath = resolveNotePath(instrument, false);
+    const latest = this.store.latest(notePath);
+    if (!latest || isNoteTombstone(latest)) throw new HostCommandError("notice", "请先保存这份持仓逻辑，再生成修改建议");
+    for (const p of this.#approvals.pending()) {
+      if (p.instrument === instrument) this.#proposals.take(p.proposalId);
+    }
+    const created = await run({ notePath, content: latest.content }, this.noteProposeTool());
+    if (created === 0) return null;
+    const list = this.pendingProposals(instrument);
+    return { ...list, message: "以下建议由本机 AI 助手（已锁定只读）提出，采纳前不会保存任何内容。" };
   }
 
   pendingProposals(instrument: string | null): ProposalListResult {

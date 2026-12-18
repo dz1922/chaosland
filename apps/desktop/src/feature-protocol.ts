@@ -6,13 +6,12 @@ import { HostCommandError, MAX_RESPONSE_FRAME_BYTES, requestSocket } from "@chao
 export const FEATURE_READER_COMMANDS = [
   "notes.list",
   "notes.get",
+  "notes.ref",
   "notes.history",
   "notes.diff",
   "screenshot.accounts",
-  "advisor.providers",
   "advisor.candidates",
   "advisor.lynch",
-  "advisor.ask",
   "advisor.reports",
   "advisor.report",
   "advisor.tasks",
@@ -33,6 +32,9 @@ export const FEATURE_WRITER_COMMANDS = [
   "screenshot.sample",
   "screenshot.file",
   "screenshot.manual",
+  "screenshot.imagePreview",
+  "screenshot.finishImage",
+  "screenshot.removeImage",
   "screenshot.confirmInstrument",
   "screenshot.confirmRow",
   "screenshot.acceptChecks",
@@ -41,6 +43,8 @@ export const FEATURE_WRITER_COMMANDS = [
   "screenshot.applyCorrection",
   "screenshot.discard",
   "screenshot.commit",
+  "advisor.providers",
+  "advisor.ask",
   "advisor.saveLynch",
   "advisor.tasks.add",
   "advisor.tasks.toggle",
@@ -54,20 +58,42 @@ export const FEATURE_WRITER_COMMANDS = [
 export type FeatureReaderCommand = (typeof FEATURE_READER_COMMANDS)[number];
 export type FeatureWriterCommand = (typeof FEATURE_WRITER_COMMANDS)[number];
 
+export type FeatureRoute = {
+  readonly target: "reader" | "host";
+  readonly cmd: string;
+  readonly timeoutMs: number;
+  readonly maxResponseBytes: number;
+};
+
+/** Largest answer a command may send back (a screenshot preview carries the picture itself). */
+export const MAX_IMAGE_RESPONSE_BYTES = 30 * 1024 * 1024;
+/** Largest request the writer accepts (a dropped screenshot travels as its bytes, at most 20 MB). */
+export const MAX_HOST_REQUEST_BYTES = 30 * 1024 * 1024;
+
+function hostTimeout(cmd: string): number {
+  if (cmd === "advisor.ask" || cmd === "notes.suggest") return 150_000;
+  if (cmd.startsWith("sources.") || cmd === "advisor.tasks.run" || cmd === "screenshot.file") return 60_000;
+  if (cmd === "advisor.providers") return 20_000;
+  return 20_000;
+}
+
 /** Renderer channel → command. Channels are the only way the renderer can reach these commands. */
-export const FEATURE_CHANNELS: Readonly<
-  Record<string, { readonly target: "reader" | "host"; readonly cmd: string; readonly timeoutMs: number }>
-> = {
+export const FEATURE_CHANNELS: Readonly<Record<string, FeatureRoute>> = {
   ...Object.fromEntries(
     FEATURE_READER_COMMANDS.map((cmd) => [
       `feature:reader:${cmd}`,
-      { target: "reader" as const, cmd, timeoutMs: cmd === "advisor.providers" ? 20_000 : 15_000 },
+      { target: "reader" as const, cmd, timeoutMs: 15_000, maxResponseBytes: MAX_RESPONSE_FRAME_BYTES },
     ]),
   ),
   ...Object.fromEntries(
     FEATURE_WRITER_COMMANDS.map((cmd) => [
       `feature:host:${cmd}`,
-      { target: "host" as const, cmd, timeoutMs: cmd.startsWith("sources.") || cmd === "advisor.tasks.run" ? 45_000 : 20_000 },
+      {
+        target: "host" as const,
+        cmd,
+        timeoutMs: hostTimeout(cmd),
+        maxResponseBytes: cmd === "screenshot.imagePreview" ? MAX_IMAGE_RESPONSE_BYTES : MAX_RESPONSE_FRAME_BYTES,
+      },
     ]),
   ),
 };
@@ -84,12 +110,13 @@ export function requestFeature(
   params: Record<string, unknown>,
   timeoutMs: number,
   authToken: string,
+  maxResponseBytes: number = MAX_RESPONSE_FRAME_BYTES,
 ): Promise<Record<string, unknown>> {
   return requestSocket(socketPath, cmd, {
     params,
     authToken,
     timeoutMs,
-    maxFrameBytes: MAX_RESPONSE_FRAME_BYTES,
+    maxFrameBytes: maxResponseBytes,
     validate: (result) => {
       if (!isPlainObject(result)) throw new HostCommandError("failed", `malformed ${cmd}`);
       return result;

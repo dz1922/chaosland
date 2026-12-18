@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { extname, isAbsolute, join } from "node:path";
+import { join, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { type Currency, type Instant, instantFromDate } from "@chaosland/kernel";
@@ -24,14 +23,18 @@ import {
   type PatchableField,
   POSITION_FIELDS,
   type PositionField,
+  readScreenshotBlob,
   rowFindings,
   SCREEN_MARKETS,
   type ScreenMarket,
   ScreenshotDraftWorkspace,
   sha256Hex,
+  storeScreenshotBlob,
 } from "@chaosland/screenshot";
+import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
 import { buildDemoSamplePage, demoSamplePageBySha } from "./demo-screenshot.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import { ImageFileError, readImageFileNoFollow } from "./image-file.js";
 
 // Host-only screenshot import service (`chaosland-host`). Drafts live in host memory; only an explicit,
 // fully confirmed commit writes one new snapshot to the ledger (old snapshots are never touched).
@@ -102,6 +105,15 @@ export type DraftRowView = {
   readonly sourcesLabel: string;
 };
 
+/** A real screenshot the user added that is kept (checked against its fingerprint) and still waits to be typed in. */
+export type PendingImageView = {
+  readonly imageId: string;
+  readonly label: string;
+  readonly fingerprintLabel: string;
+  readonly rows: readonly { readonly name: string; readonly detail: string }[];
+  readonly canFinish: boolean;
+};
+
 export type DraftViewResult = {
   readonly ledgerMode: LedgerMode;
   readonly draftId: string;
@@ -109,7 +121,16 @@ export type DraftViewResult = {
   readonly accountLabel: string;
   readonly status: "editing" | "confirmed" | "discarded";
   readonly statusLabel: string;
-  readonly pages: readonly { readonly pageNo: number; readonly label: string; readonly unreadable: boolean }[];
+  readonly pages: readonly {
+    readonly pageNo: number;
+    readonly label: string;
+    readonly unreadable: boolean;
+    /** Set when the page keeps the original picture (can be shown as a small preview). */
+    readonly imageId: string | null;
+  }[];
+  readonly pendingImages: readonly PendingImageView[];
+  /** Whether a picture reader is connected; when not, pictures are typed in by the user next to the preview. */
+  readonly autoReadAvailable: boolean;
   readonly rows: readonly DraftRowView[];
   readonly draftFindings: readonly DraftFindingView[];
   readonly mergeNotices: readonly string[];
@@ -190,39 +211,31 @@ function startsWith(bytes: Uint8Array, magic: readonly number[]): boolean {
   return magic.every((b, i) => bytes[i] === b);
 }
 
-/** Reads a user-picked image file without following links; only PNG / JPEG, at most 20 MB. */
+/** Validates the bytes of a screenshot: PNG / JPEG only, not empty, at most 20 MB. */
+export function checkScreenshotBytes(bytes: Uint8Array): Uint8Array {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_SCREENSHOT_FILE_BYTES) {
+    throw new HostCommandError("notice", "截图文件为空或超过 20 MB");
+  }
+  if (!startsWith(bytes, PNG_MAGIC) && !startsWith(bytes, JPEG_MAGIC)) {
+    throw new HostCommandError("notice", "这个文件不是有效的 PNG 或 JPG 图片");
+  }
+  return bytes;
+}
+
+function mediaTypeOf(bytes: Uint8Array): "image/png" | "image/jpeg" {
+  return startsWith(bytes, PNG_MAGIC) ? "image/png" : "image/jpeg";
+}
+
+/**
+ * Reads a file the user chose in the system file picker through one opened handle (no links anywhere on the way, no
+ * hard-link aliases, same file from check to read). Only PNG / JPEG, at most 20 MB. See `image-file.ts`.
+ */
 export function readScreenshotFile(filePath: string): Uint8Array {
-  if (!isAbsolute(filePath) || filePath.includes("\u0000")) throw new HostCommandError("notice", "截图文件位置不正确");
-  const ext = extname(filePath).toLowerCase();
-  if (ext !== ".png" && ext !== ".jpg" && ext !== ".jpeg") {
-    throw new HostCommandError("notice", "只支持 PNG 或 JPG 格式的截图");
-  }
-  let st: ReturnType<typeof lstatSync>;
   try {
-    st = lstatSync(filePath);
-  } catch {
-    throw new HostCommandError("notice", "找不到这张截图，可能已被移动或删除");
-  }
-  if (st.isSymbolicLink() || !st.isFile()) throw new HostCommandError("notice", "请直接选择截图图片文件");
-  if (st.size === 0 || st.size > MAX_SCREENSHOT_FILE_BYTES) throw new HostCommandError("notice", "截图文件为空或超过 20 MB");
-  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    const fst = fstatSync(fd);
-    if (!fst.isFile() || fst.size > MAX_SCREENSHOT_FILE_BYTES) throw new HostCommandError("notice", "截图文件为空或超过 20 MB");
-    const buf = Buffer.alloc(fst.size);
-    let off = 0;
-    while (off < buf.length) {
-      const n = readSync(fd, buf, off, buf.length - off, off);
-      if (n <= 0) break;
-      off += n;
-    }
-    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, off);
-    if (!startsWith(bytes, PNG_MAGIC) && !startsWith(bytes, JPEG_MAGIC)) {
-      throw new HostCommandError("notice", "这个文件不是有效的 PNG 或 JPG 图片");
-    }
-    return bytes;
-  } finally {
-    closeSync(fd);
+    return readImageFileNoFollow(filePath);
+  } catch (error) {
+    if (error instanceof ImageFileError) throw new HostCommandError("notice", error.message);
+    throw new HostCommandError("notice", "这张截图暂时无法读取，请重新选择");
   }
 }
 
@@ -298,13 +311,43 @@ export function parseCorrectionSentence(
   return null;
 }
 
+/**
+ * Optional picture reader (B2 transcription). Whatever it returns still goes through the same checks as every other
+ * page (shape check, fingerprint must match the picture, every row validated and confirmed by the user).
+ */
+export type ScreenshotTranscriber = (input: {
+  readonly bytes: Uint8Array;
+  readonly sha256: string;
+  readonly mediaType: "image/png" | "image/jpeg";
+  readonly at: Instant;
+}) => Promise<B2PageTranscription>;
+
+/**
+ * How the current request may read a picture: with a ready transcriber (e.g. the locked local assistant), or not at
+ * all, with the honest reason shown to the user.
+ */
+export type PictureReader =
+  | { readonly kind: "ready"; readonly label: string; readonly transcribe: ScreenshotTranscriber }
+  | { readonly kind: "unavailable"; readonly reason: string };
+
 export type ScreenshotServiceOptions = {
   readonly mode: LedgerMode;
   readonly db: DatabaseSync;
   readonly repo: LedgerRepository;
   readonly screenshotsDir: string;
   readonly now?: () => Date;
+  /** Not configured by default: real pictures are then kept and typed in by the user next to the preview. */
+  readonly transcriber?: ScreenshotTranscriber | null;
 };
+
+type PendingImage = {
+  readonly imageId: string;
+  readonly sha256: string;
+  readonly name: string;
+  readonly rows: ManualRowInput[];
+};
+
+const MAX_PENDING_IMAGES = 30;
 
 export class ScreenshotHostService {
   readonly mode: LedgerMode;
@@ -314,13 +357,29 @@ export class ScreenshotHostService {
   readonly #now: () => Date;
   readonly #previews = new Map<string, { draftId: string; ops: readonly JsonPatchOp[] }>();
   readonly #notices = new Map<string, string>();
+  readonly #pendingImages = new Map<string, PendingImage[]>();
+  readonly #blobDir: string;
+  readonly #screenshotsDir: string;
+  readonly #transcriber: ScreenshotTranscriber | null;
 
   constructor(options: ScreenshotServiceOptions) {
     this.mode = options.mode;
     this.#db = options.db;
     this.#repo = options.repo;
     this.#now = options.now ?? (() => new Date());
-    this.#workspace = new ScreenshotDraftWorkspace({ now: this.#now, blobDir: join(options.screenshotsDir, BLOB_DIR_NAME) });
+    this.#screenshotsDir = options.screenshotsDir;
+    this.#blobDir = join(options.screenshotsDir, BLOB_DIR_NAME);
+    this.#transcriber = options.transcriber ?? null;
+    this.#workspace = new ScreenshotDraftWorkspace({ now: this.#now, blobDir: this.#blobDir });
+  }
+
+  #pending(draftId: string): PendingImage[] {
+    let list = this.#pendingImages.get(draftId);
+    if (!list) {
+      list = [];
+      this.#pendingImages.set(draftId, list);
+    }
+    return list;
   }
 
   #nowInstant(): Instant {
@@ -424,6 +483,13 @@ export class ScreenshotHostService {
         waivable: f.waivable,
         accepted: draftAccepted.has(f.checkId),
       }));
+    const pending = state.status === "editing" ? (this.#pendingImages.get(state.draftId) ?? []) : [];
+    const pendingBlockers = pending.map((img, i) =>
+      img.rows.length === 0
+        ? `第 ${i + 1} 张待录入的截图还没有录入任何持仓行，请对照截图逐行录入，或移除这张截图`
+        : `第 ${i + 1} 张待录入的截图还没有点「完成这张截图的录入」`,
+    );
+    const commitBlockers = [...v.commitBlockers, ...pendingBlockers];
     return {
       ledgerMode: this.mode,
       draftId: state.draftId,
@@ -436,14 +502,26 @@ export class ScreenshotHostService {
         label:
           p.source.kind === "text"
             ? `第 ${p.pageNo} 页（手动补录）`
-            : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，需要重新上传）" : ""}`,
+            : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，需要重新上传）" : ""}${p.source.model === MANUAL_FROM_IMAGE_MODEL ? "（对照截图录入）" : ""}`,
         unreadable: p.unreadable,
+        imageId: p.blobPath ? imageIdOf(p.source.fileSha256) : null,
       })),
+      pendingImages: pending.map((img, i) => ({
+        imageId: img.imageId,
+        label: `待录入的第 ${i + 1} 张截图：${img.name}`,
+        fingerprintLabel: `已保存原图，校验码 ${img.sha256.slice(0, 12)}`,
+        rows: img.rows.map((r) => ({
+          name: r.name,
+          detail: `数量 ${r.qty}${r.price ? ` · 现价 ${r.price}` : ""} · 市值 ${r.marketValue} ${r.currency}`,
+        })),
+        canFinish: img.rows.length > 0,
+      })),
+      autoReadAvailable: this.#transcriber !== null,
       rows,
       draftFindings,
       mergeNotices: state.mergeNotices.map((n) => n.message),
-      commitBlockers: v.commitBlockers,
-      canCommit: v.commitBlockers.length === 0 && state.status === "editing",
+      commitBlockers,
+      canCommit: commitBlockers.length === 0 && state.status === "editing",
       notice: noticeText,
       committedCaptureId: state.committedCaptureId,
     };
@@ -464,33 +542,156 @@ export class ScreenshotHostService {
     return this.#addPage(draftId, sample.transcription, sample.bytes, `已载入示例截图第 ${page} 页`);
   }
 
-  addFile(draftId: string, filePath: string): DraftViewResult {
+  /** A picture chosen in the system file picker (read without following links). Kept for local tools and tests. */
+  addFile(draftId: string, filePath: string, name?: string, reader?: PictureReader): Promise<DraftViewResult> {
     this.#requireDraft(draftId);
     const bytes = readScreenshotFile(filePath);
-    const sha = sha256Hex(bytes);
-    const known = this.mode === "demo" ? demoSamplePageBySha(sha, this.#nowInstant()) : null;
-    if (!known) {
-      throw new HostCommandError(
-        "notice",
-        "这张截图暂时无法自动识别：自动识别需要本机 AI 助手参与，当前版本还没有开放。截图没有被保存。可以先用下方「手动补录一行」把截图上的持仓逐行录入。",
-      );
-    }
-    return this.#addPage(draftId, known.transcription, bytes, "已读取截图");
+    return this.addImage(draftId, bytes, name ?? (filePath.split(sep).pop() || "截图"), reader);
   }
 
-  addManualRow(draftId: string, input: ManualRowInput): DraftViewResult {
+  /**
+   * Adds one real screenshot. The picture is always kept in the fingerprint-checked picture store. Then:
+   * - in the demo ledger only, a known fictional sample is read with its built-in transcription;
+   * - with the local assistant ready (formal ledger), its transcription goes through the full check chain (shape
+   *   check, the fingerprint must match this picture, every row is checked and must be confirmed by the user, and
+   *   blocking problems can never be waived);
+   * - otherwise (no assistant, assistant not ready, or it failed) the picture waits as "待录入" with an honest notice:
+   *   the user types its rows next to the preview, then finishes it. A demo shortcut is never used instead.
+   */
+  async addImage(draftId: string, rawBytes: Uint8Array, name: string, reader?: PictureReader): Promise<DraftViewResult> {
+    const state = this.#requireDraft(draftId);
+    if (state.status !== "editing") throw new HostCommandError("notice", "这份草稿已经入账或丢弃，不能再添加截图");
+    const bytes = checkScreenshotBytes(rawBytes);
+    const sha = sha256Hex(bytes);
+    if (state.pages.some((p) => p.source.fileSha256 === sha) || this.#pending(draftId).some((p) => p.sha256 === sha)) {
+      throw new HostCommandError("notice", "这张截图已经加过了");
+    }
+    const known = this.mode === "demo" ? demoSamplePageBySha(sha, this.#nowInstant()) : null;
+    if (known) return this.#addPage(draftId, known.transcription, bytes, "已读取截图");
+    const effective: PictureReader | null =
+      reader ?? (this.#transcriber ? { kind: "ready", label: "自动识别", transcribe: this.#transcriber } : null);
+    let fallbackNotice: string | null = null;
+    if (effective?.kind === "ready") {
+      let transcription: B2PageTranscription | null = null;
+      try {
+        transcription = await effective.transcribe({ bytes, sha256: sha, mediaType: mediaTypeOf(bytes), at: this.#nowInstant() });
+      } catch {
+        fallbackNotice = `${effective.label}这次没能识别这张截图（可能暂时没有响应或没有登录）。`;
+      }
+      if (transcription) {
+        if (transcription?.source?.fileSha256 !== sha) {
+          fallbackNotice = `${effective.label}给出的识别结果和这张截图对不上，已丢弃识别结果。`;
+        } else {
+          try {
+            return this.#addPage(draftId, transcription, bytes, `已由${effective.label}识别这张截图，请逐行核对确认`);
+          } catch (error) {
+            if (error instanceof HostCommandError && error.code === "notice" && /已经入账|找不到这份草稿/.test(error.message))
+              throw error;
+            fallbackNotice = `${effective.label}给出的识别结果没有通过格式检查，已丢弃识别结果。`;
+          }
+        }
+      }
+    } else if (effective?.kind === "unavailable") {
+      fallbackNotice = effective.reason;
+    }
+    const pending = this.#pending(draftId);
+    if (pending.length >= MAX_PENDING_IMAGES) throw new HostCommandError("notice", "待录入的截图太多了，请先完成已有截图的录入");
+    guard(() => storeScreenshotBlob(this.#blobDir, bytes, sha));
+    const cleanName = name.replace(/[^\p{L}\p{N} ._()（）-]/gu, "").slice(0, 60) || "截图";
+    pending.push({ imageId: imageIdOf(sha), sha256: sha, name: cleanName, rows: [] });
+    this.#notices.set(
+      draftId,
+      `${fallbackNotice ?? "当前没有接入自动识别。"}已保存这张截图原图（校验码 ${sha.slice(0, 12)}）。请对照截图缩略图，用下方「对照截图逐行录入」把每一行持仓填进来，填完后点「完成这张截图的录入」，再逐行确认。`,
+    );
+    return this.view(draftId);
+  }
+
+  /** The original picture of a pending image or of a page, for the small preview next to the rows. */
+  imagePreview(draftId: string, imageId: string): { readonly imageId: string; readonly dataUrl: string } {
+    const state = this.#requireDraft(draftId);
+    const pending = this.#pending(draftId).find((p) => p.imageId === imageId);
+    const page = state.pages.find((p) => p.blobPath && imageIdOf(p.source.fileSha256) === imageId);
+    const sha = pending?.sha256 ?? page?.source.fileSha256;
+    if (!sha) throw new HostCommandError("notice", "找不到这张截图");
+    const bytes = guard(() => readScreenshotBlob(this.#blobDir, sha));
+    return { imageId, dataUrl: `data:${mediaTypeOf(bytes)};base64,${Buffer.from(bytes).toString("base64")}` };
+  }
+
+  removeImage(draftId: string, imageId: string): DraftViewResult {
     this.#requireDraft(draftId);
+    const pending = this.#pending(draftId);
+    const idx = pending.findIndex((p) => p.imageId === imageId);
+    if (idx < 0) throw new HostCommandError("notice", "找不到这张待录入的截图");
+    pending.splice(idx, 1);
+    this.#notices.set(draftId, "已移除这张待录入的截图，草稿里的其他内容没有变化。");
+    return this.view(draftId);
+  }
+
+  /** Turns a pending picture plus the rows the user typed next to it into one checked screenshot page. */
+  finishImage(draftId: string, imageId: string): DraftViewResult {
+    this.#requireDraft(draftId);
+    const pending = this.#pending(draftId);
+    const img = pending.find((p) => p.imageId === imageId);
+    if (!img) throw new HostCommandError("notice", "找不到这张待录入的截图");
+    if (img.rows.length === 0) throw new HostCommandError("notice", "请先对照截图录入至少一行持仓");
+    const bytes = guard(() => readScreenshotBlob(this.#blobDir, img.sha256));
+    const at = this.#nowInstant();
+    const currencies = new Set(img.rows.map((r) => r.currency));
+    const transcription: B2PageTranscription = {
+      source: {
+        kind: "screenshot",
+        fileSha256: img.sha256,
+        extractedAt: at,
+        model: MANUAL_FROM_IMAGE_MODEL,
+        promptVersion: "manual-image-1",
+      },
+      account: {
+        brokerShown: null,
+        accountShown: null,
+        accountTypeShown: null,
+        currencyShown: currencies.size === 1 ? (img.rows[0]?.currency ?? null) : null,
+      },
+      summary: {},
+      positions: img.rows.map((r) => ({
+        market: r.market,
+        nameShown: r.name,
+        nameLegible: true,
+        currency: r.currency,
+        fields: manualFields(r),
+      })),
+    };
+    const before = new Set(this.#requireDraft(draftId).rows.map((r) => r.lineNo));
+    let view = this.#addPage(draftId, transcription, bytes, `已把「${img.name}」的 ${img.rows.length} 行录入挂到这张截图上`);
+    pending.splice(pending.indexOf(img), 1);
+    for (const r of img.rows) {
+      if (!r.code) continue;
+      const row = view.rows.find((x) => !before.has(x.lineNo) && x.name === r.name && !x.confirmedSymbol);
+      if (!row) continue;
+      try {
+        view = this.confirmInstrumentByCode(draftId, row.lineNo, r.code);
+      } catch {
+        // The code stays to be confirmed by hand.
+      }
+    }
+    return view;
+  }
+
+  addManualRow(draftId: string, input: ManualRowInput, imageId?: string | null): DraftViewResult {
+    this.#requireDraft(draftId);
+    if (imageId) {
+      const img = this.#pending(draftId).find((p) => p.imageId === imageId);
+      if (!img) throw new HostCommandError("notice", "找不到这张待录入的截图");
+      if (img.rows.length >= 200) throw new HostCommandError("notice", "一张截图最多录入 200 行");
+      img.rows.push(input);
+      this.#notices.set(
+        draftId,
+        `已为「${img.name}」录入「${input.name}」，可以继续录入下一行，录完后点「完成这张截图的录入」。`,
+      );
+      return this.view(draftId);
+    }
     const at = this.#nowInstant();
     const text = JSON.stringify({ ...input, at, nonce: randomUUID() });
-    const legible = (raw: string | null): Cell | undefined =>
-      raw === null || raw.length === 0 ? undefined : { raw, parsed: null, decimals: null, source: "user", legible: true };
-    const fields: Partial<Record<PositionField, Cell>> = {};
-    const qty = legible(input.qty);
-    const price = legible(input.price);
-    const mv = legible(input.marketValue);
-    if (qty) fields.qty = qty;
-    if (price) fields.price = price;
-    if (mv) fields.marketValue = mv;
+    const fields = manualFields(input);
     const transcription: B2PageTranscription = {
       source: {
         kind: "text",
@@ -630,11 +831,15 @@ export class ScreenshotHostService {
   discard(draftId: string): DraftViewResult {
     this.#requireDraft(draftId);
     guard(() => this.#workspace.discard(draftId));
+    this.#pendingImages.delete(draftId);
     return this.view(draftId);
   }
 
   commit(draftId: string): CommitScreenshotResult {
     const state = this.#requireDraft(draftId);
+    if ((this.#pendingImages.get(draftId) ?? []).length > 0) {
+      throw new HostCommandError("notice", "还有截图没有完成对照录入，请先完成或移除后再写入账本");
+    }
     const now = this.#nowInstant();
     let asOf = state.pages.reduce<Instant | null>(
       (acc, p) => (acc === null || p.source.extractedAt > acc ? p.source.extractedAt : acc),
@@ -646,14 +851,71 @@ export class ScreenshotHostService {
       commitScreenshotDraft(this.#workspace, draftId, { db: this.#db, asOf: asOfFinal, recordedAt: now }),
     );
     const accountLabel = this.#accountLabel(state.accountId);
+    // Link the kept original pictures (by fingerprint) to the new snapshot.
+    const images = state.pages
+      .filter((p) => p.blobPath)
+      .map((p) => ({ pageNo: p.pageNo, sha256: p.source.fileSha256, blobPath: p.blobPath }));
+    let linked = "";
+    if (images.length > 0) {
+      try {
+        writeStructuredFileAtomic(join(this.#screenshotsDir, "evidence", `capture-${result.captureId}.json`), {
+          captureId: result.captureId,
+          draftId,
+          accountId: state.accountId,
+          recordedAt: now,
+          images,
+        });
+        linked = `已关联 ${images.length} 张截图原图。`;
+      } catch {
+        linked = "";
+      }
+    }
     return {
       ledgerMode: this.mode,
       captureId: result.captureId,
       lineCount: result.lineCount,
       accountLabel,
-      message: `已写入账本：「${accountLabel}」新增一份 ${result.lineCount} 行的持仓快照，旧快照全部保留。`,
+      message: `已写入账本：「${accountLabel}」新增一份 ${result.lineCount} 行的持仓快照，旧快照全部保留。${linked}`,
     };
   }
+
+  /** Fingerprints of the original pictures linked to a committed snapshot (empty when none). */
+  evidenceFor(captureId: number): readonly string[] {
+    try {
+      const raw = readScreenshotEvidence(join(this.#screenshotsDir, "evidence", `capture-${captureId}.json`));
+      return raw;
+    } catch {
+      return [];
+    }
+  }
+}
+
+export const MANUAL_FROM_IMAGE_MODEL = "对照截图手动录入";
+
+export function imageIdOf(sha256: string): string {
+  return `i${sha256.slice(0, 32)}`;
+}
+
+function manualFields(input: ManualRowInput): Partial<Record<PositionField, Cell>> {
+  const legible = (raw: string | null): Cell | undefined =>
+    raw === null || raw.length === 0 ? undefined : { raw, parsed: null, decimals: null, source: "user", legible: true };
+  const fields: Partial<Record<PositionField, Cell>> = {};
+  const qty = legible(input.qty);
+  const price = legible(input.price);
+  const mv = legible(input.marketValue);
+  if (qty) fields.qty = qty;
+  if (price) fields.price = price;
+  if (mv) fields.marketValue = mv;
+  return fields;
+}
+
+function readScreenshotEvidence(path: string): readonly string[] {
+  const parsed = readStructuredFile<{ images?: { sha256?: unknown }[] } | null>(
+    path,
+    null,
+    (v): v is { images?: { sha256?: unknown }[] } | null => v === null || (typeof v === "object" && !Array.isArray(v)),
+  );
+  return (parsed?.images ?? []).map((i) => i.sha256).filter((x): x is string => typeof x === "string");
 }
 
 export const EDITABLE_POSITION_FIELDS: readonly string[] = POSITION_FIELDS;

@@ -528,6 +528,36 @@ describe("desktop shell", () => {
         .poll(async () => await page.locator("#holdings-groups .holding-note-btn").count(), { timeout: 15_000 })
         .toBeGreaterThan(0);
 
+      // P1-1 (review): an action that still carries the previous ledger's mode / generation is refused, so a page left
+      // over from the 正式 ledger can never write into the 演示 ledger (or the other way round).
+      const stale = await page.evaluate(async () => {
+        const api = (window as unknown as { chaosland: Record<string, (p?: unknown) => Promise<unknown>> }).chaosland;
+        try {
+          await api.updateSettings?.({ displayCurrency: "HKD", dailySnapshotTime: "16:00", expectedMode: "live", modeEpoch: 1 });
+          return "accepted";
+        } catch (error) {
+          return String((error as Error).message);
+        }
+      });
+      expect(stale).toContain("账本模式刚刚切换");
+      // P1-3 (review): no channel takes a file location from the window; a dropped picture must be picture bytes.
+      const dropped = await page.evaluate(async () => {
+        const shot = (window as unknown as { chaosland: { screenshot: Record<string, unknown> } }).chaosland.screenshot;
+        const results: string[] = [typeof shot.registerDropped];
+        try {
+          await (shot.dropImage as (p: unknown) => Promise<unknown>)({
+            name: "/etc/passwd",
+            bytes: new TextEncoder().encode("SQLite format 3"),
+          });
+          results.push("accepted");
+        } catch (error) {
+          results.push(String((error as Error).message));
+        }
+        return results;
+      });
+      expect(dropped[0]).toBe("undefined");
+      expect(dropped[1]).toContain("PNG");
+
       // ---- 截图导入 ----
       await page.locator('.nav-tab[data-tab="screenshot"]').click();
       await expect
@@ -667,7 +697,7 @@ describe("desktop shell", () => {
         .poll(async () => (await page.locator("#qa-answer").textContent()) ?? "", { timeout: 15_000 })
         .toContain("数据截止至");
       expect(await page.locator("#qa-answer .source-chip").count()).toBeGreaterThan(0);
-      expect(await page.locator("#qa-mode-label").textContent()).toContain("本地确定性核验模式（只读）");
+      expect(await page.locator("#qa-mode-label").textContent()).toContain("本地离线规则核验（只读）");
       await visibleTextIsPlain();
 
       // ---- 数据来源 ----

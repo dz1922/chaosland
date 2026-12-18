@@ -320,6 +320,8 @@ export type AppModeResult = {
   readonly mode: LedgerMode;
   readonly isDemo: boolean;
   readonly label: string;
+  /** Strictly increasing ledger-switch counter; every write must echo it back (see mode-guard.ts). */
+  readonly modeEpoch: number;
 };
 
 export type ReaderHealth = {

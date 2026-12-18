@@ -10,13 +10,15 @@ import {
   evaluateLynchView,
   listLynchCandidates,
   type ProvidersResult,
-  QaEngine,
+  type QaAnswer,
   toProviderViews,
 } from "./advisor-engine.js";
 import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
+import type { AssistantBridge } from "./ai-bridge.js";
 import {
   type CognitionHostService,
   getNote,
+  getNoteRef,
   listNotes,
   noteDiff,
   noteHistory,
@@ -43,7 +45,13 @@ import {
   str,
   strList,
 } from "./feature-validation.js";
-import { EDITABLE_FIELDS, type EditableField, listImportAccounts, type ScreenshotHostService } from "./screenshot-service.js";
+import {
+  EDITABLE_FIELDS,
+  type EditableField,
+  listImportAccounts,
+  type PictureReader,
+  type ScreenshotHostService,
+} from "./screenshot-service.js";
 
 // Socket handlers for the P7 features. Every handler validates its params against a fixed allow-list first.
 
@@ -61,21 +69,17 @@ export type ReaderModeContext = {
   readonly displayCurrency: () => Currency;
 };
 
+/**
+ * The reader only reads: it never starts other programs and never writes files. Checking the local assistants and
+ * asking questions are host commands.
+ */
 export type ReaderFeatureOptions = {
   readonly getContext: (mode: LedgerMode) => ReaderModeContext;
   readonly now?: () => Date;
-  readonly stubProviders: boolean;
 };
 
 export function createReaderFeatureHandlers(options: ReaderFeatureOptions): SocketHandlers {
   const now = options.now ?? (() => new Date());
-  let providers: { at: number; result: ProvidersResult } | null = null;
-  const loadProviders = async (refresh: boolean, timeZone: string): Promise<ProvidersResult> => {
-    if (!refresh && providers && Date.now() - providers.at < 5 * 60_000) return providers.result;
-    const detections = await detectProviders({ stub: options.stubProviders });
-    providers = { at: Date.now(), result: toProviderViews(detections, now(), timeZone) };
-    return providers.result;
-  };
   const ctxFor = (obj: Obj) => options.getContext(modeOf(obj));
   const notesCtx = (c: ReaderModeContext) => ({ mode: c.mode, db: c.db, notesDir: c.layout.notesDir, timeZone: c.timeZone, now });
 
@@ -96,6 +100,13 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
         instrument: instrumentCode(p, "instrument"),
         archived: bool(p, "archived", false),
         revision: optInt(p, "revision", { min: 1, label: "版本号" }) ?? null,
+      });
+    },
+    "notes.ref": (params) => {
+      const p = paramsObject(params, ["instrument", "revision"]);
+      return getNoteRef(notesCtx(ctxFor(p)), {
+        instrument: instrumentCode(p, "instrument"),
+        revision: int(p, "revision", { min: 1, label: "版本号" }),
       });
     },
     "notes.history": (params) => {
@@ -119,11 +130,6 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
       const c = ctxFor(p);
       return { ledgerMode: c.mode, ...listImportAccounts(c.db) };
     },
-    "advisor.providers": async (params) => {
-      const p = paramsObject(params, ["refresh"]);
-      const c = ctxFor(p);
-      return { ledgerMode: c.mode, ...(await loadProviders(bool(p, "refresh", false), c.timeZone)) };
-    },
     "advisor.candidates": (params) => {
       const p = paramsObject(params, []);
       const c = ctxFor(p);
@@ -140,14 +146,6 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
         timeZone: c.timeZone,
       });
     },
-    "advisor.ask": async (params) => {
-      const p = paramsObject(params, ["question"]);
-      const c = ctxFor(p);
-      const question = str(p, "question", { max: 200, label: "问题" });
-      const ready = (await loadProviders(false, c.timeZone).catch(() => null))?.anyReady ?? false;
-      const engine = new QaEngine({ db: c.db, mode: c.mode, timeZone: c.timeZone, displayCurrency: c.displayCurrency() });
-      return engine.answer(question, instantFromDate(now()), ready);
-    },
     "advisor.reports": (params) => {
       const p = paramsObject(params, []);
       const c = ctxFor(p);
@@ -161,7 +159,7 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
     "advisor.tasks": (params) => {
       const p = paramsObject(params, []);
       const c = ctxFor(p);
-      return listTasks(c.mode, c.layout.tasksFile, c.timeZone);
+      return listTasks(c.mode, c.layout.tasksFile, c.timeZone, c.layout.taskRunsFile);
     },
     "sources.list": (params) => {
       const p = paramsObject(params, []);
@@ -181,12 +179,36 @@ export type HostModeServices = {
   readonly cognition: CognitionHostService;
   readonly advisor: AdvisorHostService;
   readonly connectors: ConnectorHostService;
+  /** The locked local assistant (formal ledger only); null in the demo ledger. */
+  readonly assistant: AssistantBridge | null;
 };
 
 export type HostFeatureOptions = {
   readonly getServices: (mode: LedgerMode) => Promise<HostModeServices>;
   readonly onSourcesChanged: (mode: LedgerMode) => void;
+  /** Automated runs never start the real assistants. */
+  readonly stubProviders: boolean;
+  readonly timeZone: string;
+  readonly now?: () => Date;
+  /** Test seam for the local assistant check. */
+  readonly detect?: typeof detectProviders;
 };
+
+/** Largest dropped picture accepted over the socket (base64 text of a 20 MB picture). */
+const MAX_IMAGE_BASE64 = Math.ceil((20 * 1024 * 1024) / 3) * 4;
+const BASE64_TEXT = /^[A-Za-z0-9+/]*={0,2}$/;
+
+function imageBytesParam(p: Obj): Uint8Array {
+  const raw = p.imageBase64;
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_IMAGE_BASE64 || !BASE64_TEXT.test(raw)) {
+    throw new HostCommandError("bad-request", "图片内容不正确");
+  }
+  return new Uint8Array(Buffer.from(raw, "base64"));
+}
+
+const ASSISTANT_NOT_READY_PICTURE = "本机 AI 助手现在用不了（需要在这台电脑上安装并登录 Claude），这张截图没有自动识别。";
+const ASSISTANT_NOT_READY_SUGGEST = "本机 AI 助手现在用不了（需要在这台电脑上安装并登录 Claude）。";
+const ASSISTANT_FALLBACK_NOTE = "本机 AI 助手这次没有响应，已改用本地离线规则核验";
 
 function noteForm(p: Obj) {
   return {
@@ -216,7 +238,48 @@ function decimalText(p: Obj, key: string, label: string, optional: boolean): str
 export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHandlers {
   const svc = (p: Obj) => options.getServices(modeOf(p));
   const draftId = (p: Obj) => opaqueId(p, "draftId", "草稿编号");
+  const now = options.now ?? (() => new Date());
+  let providers: { at: number; result: ProvidersResult } | null = null;
+  const loadProviders = async (refresh: boolean): Promise<ProvidersResult> => {
+    if (!refresh && providers && Date.now() - providers.at < 5 * 60_000) return providers.result;
+    const detections = await (options.detect ?? detectProviders)({ stub: options.stubProviders });
+    providers = { at: Date.now(), result: toProviderViews(detections, now(), options.timeZone) };
+    return providers.result;
+  };
+  const readyAssistant = async (s: HostModeServices): Promise<AssistantBridge | null> => {
+    if (!s.assistant || options.stubProviders) return null;
+    const result = await loadProviders(false).catch(() => null);
+    const ready = (result?.providers ?? []).filter((v) => v.status === "logged_in").map((v) => v.provider);
+    return s.assistant.available(ready) ? s.assistant : null;
+  };
+  /** Formal ledger: the locked local assistant reads pictures when it is ready; otherwise the honest reason. */
+  const pictureReader = async (s: HostModeServices): Promise<PictureReader | undefined> => {
+    if (s.mode !== "live") return undefined;
+    const assistant = await readyAssistant(s);
+    if (!assistant) return { kind: "unavailable", reason: ASSISTANT_NOT_READY_PICTURE };
+    return { kind: "ready", label: "本机 AI 助手", transcribe: (input) => assistant.transcribe(input) };
+  };
   return {
+    "advisor.providers": async (params) => {
+      const p = paramsObject(params, ["refresh"]);
+      const s = await svc(p);
+      return { ledgerMode: s.mode, ...(await loadProviders(bool(p, "refresh", false))) };
+    },
+    "advisor.ask": async (params): Promise<QaAnswer> => {
+      const p = paramsObject(params, ["question"]);
+      const s = await svc(p);
+      const question = str(p, "question", { max: 200, label: "问题" }).trim();
+      const assistant = await readyAssistant(s);
+      if (assistant) {
+        try {
+          return await assistant.ask(question);
+        } catch {
+          const offline = await s.advisor.answerOffline(question);
+          return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
+        }
+      }
+      return s.advisor.answerOffline(question);
+    },
     "notes.health": async (params) => (await svc(paramsObject(params, []))).cognition.health(),
     "notes.save": async (params) => {
       const p = paramsObject(params, [
@@ -248,7 +311,24 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     },
     "notes.suggest": async (params) => {
       const p = paramsObject(params, ["instrument"]);
-      return (await svc(p)).cognition.suggest(instrumentCode(p, "instrument"));
+      const s = await svc(p);
+      const instrument = instrumentCode(p, "instrument");
+      const assistant = await readyAssistant(s);
+      let fallback: string | null = s.mode === "live" && !assistant ? ASSISTANT_NOT_READY_SUGGEST : null;
+      if (assistant) {
+        try {
+          const result = await s.cognition.assistantSuggest(instrument, (thesis, tool) => assistant.suggest(thesis, tool));
+          if (result) return result;
+          fallback = "本机 AI 助手这次没有提出可用的建议。";
+        } catch (error) {
+          if (error instanceof HostCommandError && error.code === "notice") throw error;
+          fallback = "本机 AI 助手这次没有响应。";
+        }
+      }
+      const local = s.cognition.suggest(instrument);
+      // Said plainly: these come from the local fixed rules, not from the assistant.
+      if (fallback === null) return local;
+      return { ...local, message: `${fallback}以下是本地固定规则给出的建议${local.message ? `：${local.message}` : "。"}` };
     },
     "notes.proposals": async (params) => {
       const p = paramsObject(params, ["instrument"]);
@@ -283,23 +363,45 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       return s.screenshot.addSamplePage(draftId(p), int(p, "page", { min: 1, max: 2, label: "示例页" }) as 1 | 2);
     },
     "screenshot.file": async (params) => {
-      const p = paramsObject(params, ["draftId", "path"]);
+      // Only the bytes of a picture travel here (read by the main process from the file the user picked in the
+      // system dialog, or dropped onto the window); a file location is never accepted.
+      const p = paramsObject(params, ["draftId", "imageBase64", "name"]);
       const s = await svc(p);
-      return s.screenshot.addFile(draftId(p), str(p, "path", { max: 1024, label: "图片位置" }));
+      const name = optStr(p, "name", { max: 200, label: "图片名称" });
+      const bytes = imageBytesParam(p);
+      return s.screenshot.addImage(draftId(p), bytes, name ?? "截图", await pictureReader(s));
+    },
+    "screenshot.imagePreview": async (params) => {
+      const p = paramsObject(params, ["draftId", "imageId"]);
+      return (await svc(p)).screenshot.imagePreview(draftId(p), opaqueId(p, "imageId", "截图编号"));
+    },
+    "screenshot.finishImage": async (params) => {
+      const p = paramsObject(params, ["draftId", "imageId"]);
+      return (await svc(p)).screenshot.finishImage(draftId(p), opaqueId(p, "imageId", "截图编号"));
+    },
+    "screenshot.removeImage": async (params) => {
+      const p = paramsObject(params, ["draftId", "imageId"]);
+      return (await svc(p)).screenshot.removeImage(draftId(p), opaqueId(p, "imageId", "截图编号"));
     },
     "screenshot.manual": async (params) => {
-      const p = paramsObject(params, ["draftId", "name", "code", "market", "qty", "price", "marketValue", "currency"]);
+      const p = paramsObject(params, ["draftId", "imageId", "name", "code", "market", "qty", "price", "marketValue", "currency"]);
       const s = await svc(p);
       const code = p.code === undefined || p.code === null || p.code === "" ? null : instrumentCode(p, "code");
-      return s.screenshot.addManualRow(draftId(p), {
-        name: str(p, "name", { max: 60, label: "名称" }).trim(),
-        code,
-        market: oneOf(p, "market", SCREEN_MARKETS as readonly ScreenMarket[], "市场"),
-        qty: decimalText(p, "qty", "数量", false) as string,
-        price: decimalText(p, "price", "现价", true),
-        marketValue: decimalText(p, "marketValue", "市值", false) as string,
-        currency: oneOf(p, "currency", ["USD", "HKD", "CNY", "EUR", "JPY", "USDT"], "币种"),
-      });
+      const imageId =
+        p.imageId === undefined || p.imageId === null || p.imageId === "" ? null : opaqueId(p, "imageId", "截图编号");
+      return s.screenshot.addManualRow(
+        draftId(p),
+        {
+          name: str(p, "name", { max: 60, label: "名称" }).trim(),
+          code,
+          market: oneOf(p, "market", SCREEN_MARKETS as readonly ScreenMarket[], "市场"),
+          qty: decimalText(p, "qty", "数量", false) as string,
+          price: decimalText(p, "price", "现价", true),
+          marketValue: decimalText(p, "marketValue", "市值", false) as string,
+          currency: oneOf(p, "currency", ["USD", "HKD", "CNY", "EUR", "JPY", "USDT"], "币种"),
+        },
+        imageId,
+      );
     },
     "screenshot.confirmInstrument": async (params) => {
       const p = paramsObject(params, ["draftId", "lineNo", "key", "code"]);
@@ -420,7 +522,11 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     },
     "sources.test": async (params) => {
       const p = paramsObject(params, ["id"]);
-      return (await svc(p)).connectors.test(int(p, "id", { min: 1, label: "数据来源" }));
+      const s = await svc(p);
+      const result = await s.connectors.test(int(p, "id", { min: 1, label: "数据来源" }));
+      // A re-check may have turned a source off (e.g. it can now trade): rebuild the sync list.
+      options.onSourcesChanged(s.mode);
+      return result;
     },
     "sources.remove": async (params) => {
       const p = paramsObject(params, ["id"]);

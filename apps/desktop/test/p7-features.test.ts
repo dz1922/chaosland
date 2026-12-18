@@ -1,29 +1,78 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { InMemorySecretStore, MacKeychainSecretStore } from "@chaosland/connectors";
+import { DatabaseSync } from "node:sqlite";
+import { auditKeyPermissions, InMemorySecretStore, MacKeychainSecretStore } from "@chaosland/connectors";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { instantFromDate } from "@chaosland/kernel";
 import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@chaosland/ledger";
-import { LYNCH_REPORT_SECTIONS } from "@chaosland/lynch";
+import { LYNCH_REPORT_SECTIONS, verifyLynchReport } from "@chaosland/lynch";
 import { afterEach, describe, expect, it } from "vitest";
-import { evaluateLynchView, QaEngine, roundDecimal, segmentize } from "../src/advisor-engine.js";
-import { AdvisorHostService, getReport, listReports } from "../src/advisor-service.js";
-import { CognitionHostService, getNote, listNotes, noteDiff, noteHistory } from "../src/cognition-service.js";
+import {
+  describeFormula,
+  evaluateLynchView,
+  OFFLINE_QA_LABEL,
+  type QaAnswer,
+  QaEngine,
+  roundDecimal,
+  segmentize,
+  thesisInputFromLedger,
+} from "../src/advisor-engine.js";
+import {
+  type AdvisorHostOptions,
+  AdvisorHostService,
+  CATCH_UP_WINDOW_MS,
+  getReport,
+  listReports,
+  listTasks,
+  SimulatedCrash,
+  slotReportId,
+} from "../src/advisor-service.js";
+import { type AssistantBridge, transcriptionFromReply } from "../src/ai-bridge.js";
+import { CognitionHostService, getNote, getNoteRef, listNotes, noteDiff, noteHistory } from "../src/cognition-service.js";
 import {
   ConnectorHostService,
   createSecretStoreForMode,
   demoProbeFactory,
+  ledgerUsedSourceIdFloor,
   listSources,
   type ProbeFactory,
+  readSources,
+  readSourcesFile,
 } from "../src/connector-service.js";
-import { type LedgerLayout, ledgerLayout } from "../src/data-layout.js";
+import {
+  assertSafeDataLayout,
+  DataLayoutError,
+  type LedgerLayout,
+  ledgerLayout,
+  readStructuredFile,
+} from "../src/data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "../src/demo-features.js";
+import { buildDemoSamplePage } from "../src/demo-screenshot.js";
 import { toFriendlyErrorMessage } from "../src/desktop-protocol.js";
 import { createHostFeatureHandlers, createReaderFeatureHandlers, type HostModeServices } from "../src/feature-handlers.js";
 import { FEATURE_CHANNELS, FEATURE_READER_COMMANDS, FEATURE_WRITER_COMMANDS } from "../src/feature-protocol.js";
 import { paramsObject } from "../src/feature-validation.js";
+import { ImageFileError, readImageFileNoFollow } from "../src/image-file.js";
+import {
+  checkWriteModeGuard,
+  MODE_SWITCHED_MESSAGE,
+  ModeSwitchedError,
+  stripReadRoutingKeys,
+  validateDroppedImage,
+} from "../src/mode-guard.js";
 import { ensureDemoLedgerSeeded, findForbiddenTechnicalTerms } from "../src/portfolio-view.js";
 import { readScreenshotFile, ScreenshotHostService } from "../src/screenshot-service.js";
 import { findP7ForbiddenTerms } from "../src/ui-terms.js";
@@ -86,16 +135,19 @@ function makeServices(
       },
       reportsDir: layout.reportsDir,
       tasksFile: layout.tasksFile,
+      taskRunsFile: layout.taskRunsFile,
       timeZone: TZ,
       displayCurrency: () => "USD" as never,
     }),
     connectors: new ConnectorHostService({
       mode,
       connectorsFile: layout.connectorsFile,
+      ledgerDb: writer.db,
       secretStore,
       probeFactory,
       timeZone: TZ,
     }),
+    assistant: null,
   };
 }
 
@@ -148,7 +200,16 @@ function readerHandlers(env: Env) {
       if (mode !== env.services.mode) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
       return { mode, db: env.reader, layout: env.layout, timeZone: TZ, displayCurrency: () => "USD" as never };
     },
+  });
+}
+
+function hostHandlers(env: Env, extra: Partial<Parameters<typeof createHostFeatureHandlers>[0]> = {}) {
+  return createHostFeatureHandlers({
+    getServices: async () => env.services,
+    onSourcesChanged: () => {},
     stubProviders: true,
+    timeZone: TZ,
+    ...extra,
   });
 }
 
@@ -202,7 +263,7 @@ describe("[P7] desktop feature wiring", () => {
   it("keeps the reader read-only and the command tables disjoint", async () => {
     const env = await demoEnv();
     const reader = readerHandlers(env);
-    const host = createHostFeatureHandlers({ getServices: async () => env.services, onSourcesChanged: () => {} });
+    const host = hostHandlers(env);
     expect(Object.keys(reader).sort()).toEqual([...FEATURE_READER_COMMANDS].sort());
     expect(Object.keys(host).sort()).toEqual([...FEATURE_WRITER_COMMANDS].sort());
     for (const cmd of Object.keys(reader)) expect(FEATURE_WRITER_COMMANDS as readonly string[]).not.toContain(cmd);
@@ -216,7 +277,6 @@ describe("[P7] desktop feature wiring", () => {
     const before = readdirSync(env.dataDir).sort();
     await reader["notes.list"]?.({ mode: "demo" });
     await reader["advisor.lynch"]?.({ mode: "demo", instrumentId: instrumentIdOf(env.reader, "AAPL") });
-    await reader["advisor.ask"]?.({ mode: "demo", question: "我现在一共有多少钱？" });
     await reader["advisor.reports"]?.({ mode: "demo" });
     await reader["sources.list"]?.({ mode: "demo" });
     expect(readdirSync(env.dataDir).sort()).toEqual(before);
@@ -249,23 +309,25 @@ describe("[P7] desktop feature wiring", () => {
       main.indexOf('ipcMain.handle("files:pick-screenshots"'),
     );
     expect(block).toContain("assertTrustedSender(event)");
-    expect(block).toContain("delete params.mode");
-    expect(block).toContain("delete params.path");
+    // Writer commands go through the mode guard; reader commands drop every routing key (mode, path, …).
+    expect(block).toContain('route.target === "host" ? guardWrite(rawParams) : stripReadRoutingKeys(rawParams)');
     expect(block).toContain("mode: activeMode");
     expect(main).toMatch(/ipcMain\.handle\("files:pick-screenshots", async \(event\) => \{\s*assertTrustedSender\(event\)/);
     expect(main).toMatch(
-      /ipcMain\.handle\("files:register-dropped", async \(event, filePath: unknown\) => \{\s*assertTrustedSender\(event\)/,
+      /ipcMain\.handle\("files:drop-screenshot", async \(event, payload: unknown\) => \{\s*assertTrustedSender\(event\)/,
     );
+    expect(main).not.toContain("files:register-dropped");
     expect(main).toContain("sandbox: true");
     expect(main).toContain("contextIsolation: true");
     expect(main).toContain("nodeIntegration: false");
     const html = readFileSync(join(APP_DIR, "static", "index.html"), "utf8");
-    expect(html).toContain(`content="default-src 'none'; script-src 'self'; style-src 'self'"`);
+    // Only the screenshot preview may show pictures, and only from in-memory data (never a file or a web address).
+    expect(html).toContain(`content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:"`);
   });
 
   it("validates every command against a strict allow-list", async () => {
     const env = await demoEnv();
-    const host = createHostFeatureHandlers({ getServices: async () => env.services, onSourcesChanged: () => {} });
+    const host = hostHandlers(env);
     const reader = readerHandlers(env);
     expect(() => paramsObject({ mode: "demo", extra: 1 }, [])).toThrow(HostCommandError);
     expect(() => paramsObject([], [])).toThrow(HostCommandError);
@@ -285,7 +347,7 @@ describe("[P7] desktop feature wiring", () => {
     ).rejects.toThrow(/不支持的参数字段/);
     await expect(host["sources.add"]?.({ mode: "demo", kind: "robinhood-trade" })).rejects.toThrow();
     const call = async (fn: (() => unknown) | undefined) => fn?.();
-    await expect(call(() => reader["advisor.ask"]?.({ mode: "demo", question: "" }))).rejects.toThrow();
+    await expect(call(() => host["advisor.ask"]?.({ mode: "demo", question: "" }))).rejects.toThrow();
     await expect(call(() => reader["notes.list"]?.({ mode: "weird" }))).rejects.toThrow();
     expect(() => readScreenshotFile("relative/path.png")).toThrow();
     expect(() => readScreenshotFile(join(env.dataDir, "missing.png"))).toThrow();
@@ -495,8 +557,10 @@ describe("[P7] desktop feature wiring", () => {
     expect(view.verified).toBe(true);
     expect(view.verifyIssues).toEqual([]);
     expect(view.sections.map((s) => s.title)).toEqual(LYNCH_REPORT_SECTIONS.map((s) => s.title));
-    expect(Number(view.score100)).toBeGreaterThanOrEqual(0);
-    expect(Number(view.score100)).toBeLessThanOrEqual(100);
+    expect(Number(view.scoreText)).toBeGreaterThanOrEqual(0);
+    expect(Number(view.scoreText)).toBeLessThanOrEqual(10);
+    expect(view.scoreUnit).toBe("/ 10 分");
+    expect(view.blocked).toBe(false);
     expect(view.factDetails[view.scoreFactId]).toBeDefined();
     expect(view.hasThesis).toBe(true);
     expect(view.falsifiers.map((f) => f.statusLabel)).toContain("已触发");
@@ -552,19 +616,20 @@ describe("[P7] desktop feature wiring", () => {
     const qa = new QaEngine({ db: env.reader, mode: "demo", timeZone: TZ, displayCurrency: "USD" as never });
     const knownAt = instantFromDate(new Date());
     for (const q of ["我现在一共有多少钱？", "我持有哪些股票？", "腾讯控股占我多少比例？", "苹果的市盈率是多少？"]) {
-      const answer = await qa.answer(q, knownAt, true);
+      const answer = await qa.answer(q, knownAt);
       expect(answer.verified).toBe(true);
       expect(answer.answered).toBe(true);
       expect(answer.footer).toContain("数据截止至");
-      expect(answer.modeLabel).toBe("本地确定性核验模式（只读）");
+      expect(answer.modeLabel).toBe(OFFLINE_QA_LABEL);
+      expect(answer.engine).toBe("offline");
       for (const para of answer.paragraphs) {
         for (const seg of para) if (seg.type === "fact") expect(answer.factDetails[seg.factId]).toBeDefined();
       }
       expectPlainLanguage({ ...answer, factDetails: Object.values(answer.factDetails) });
     }
-    const unknown = await qa.answer("明天会下雨吗", knownAt, false);
+    const unknown = await qa.answer("明天会下雨吗", knownAt);
     expect(unknown.answered).toBe(false);
-    expect(unknown.modeLabel).toBe("确定性问答（只读）");
+    expect(unknown.modeLabel).toBe(OFFLINE_QA_LABEL);
   });
 
   it("shows user-written notices verbatim and hides technical errors", () => {
@@ -616,14 +681,687 @@ describe("[P7] desktop feature wiring", () => {
       "feature-handlers.ts",
       "feature-validation.ts",
       "demo-features.ts",
+      "mode-guard.ts",
+      "image-file.ts",
+      "data-layout.ts",
     ]) {
       const source = readFileSync(join(APP_DIR, "src", file), "utf8");
       const literals = Array.from(source.matchAll(/"([^"\n]*)"|`([^`]*)`/g), (m) => m[1] ?? m[2] ?? "").filter((s) =>
         /[一-鿿]/.test(s),
       );
       // `[fact:${id}]` markers are turned into source chips before anything is shown.
-      const text = literals.join("\n").replace(/\[fact:\$\{[^}]+\}\]/g, "");
+      // Code inside `${…}` is not visible text (the values it produces are checked on the views themselves).
+      const text = literals
+        .join("\n")
+        .replace(/\[fact:\$\{[^}]+\}\]/g, "")
+        .replace(/\$\{[^}]*\}/g, "");
       expect({ file, hits: findP7ForbiddenTerms(text) }).toEqual({ file, hits: [] });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// P7-a review round 1: one targeted regression group per finding (P1-1 … P1-5, P2-1 … P2-3).
+// ---------------------------------------------------------------------------------------------------------------
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Calendar day in Asia/Shanghai (UTC+8, no daylight saving). */
+function shanghaiDate(ms: number): string {
+  return new Date(ms + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function srcOf(...parts: string[]): string {
+  return readFileSync(join(APP_DIR, ...parts), "utf8");
+}
+
+function samplePng(): Uint8Array {
+  return buildDemoSamplePage(1, instantFromDate(new Date())).bytes;
+}
+
+describe("[P7-a review] regressions", () => {
+  it("P1-1: a write from a page of the previous ledger never lands in the other ledger", () => {
+    // Main's guard: only the exact mode + generation the page acted on passes; routing keys from the window are dropped.
+    const active = { mode: "demo" as const, epoch: 3 };
+    const passed = checkWriteModeGuard(
+      { id: 101, expectedMode: "demo", modeEpoch: 3, mode: "live", path: "/x/chaosland.db" },
+      active,
+    );
+    expect(passed).toEqual({ id: 101 });
+    // A 删除来源 / 保存设置 click from the 正式 page that was still on screen while switching to 演示.
+    expect(() => checkWriteModeGuard({ id: 101, expectedMode: "live", modeEpoch: 1 }, active)).toThrow(ModeSwitchedError);
+    expect(() =>
+      checkWriteModeGuard({ displayCurrency: "USD", expectedMode: "live", modeEpoch: 1 }, { mode: "live", epoch: 5 }),
+    ).toThrow(MODE_SWITCHED_MESSAGE);
+    // Same mode but an older generation (演示 → 正式 → 演示): still refused.
+    expect(() => checkWriteModeGuard({ expectedMode: "demo", modeEpoch: 1 }, active)).toThrow(ModeSwitchedError);
+    // No guard at all, or a malformed one, is refused too (no silent default to the active ledger).
+    expect(() => checkWriteModeGuard({ id: 101 }, active)).toThrow(ModeSwitchedError);
+    expect(() => checkWriteModeGuard(undefined, active)).toThrow(ModeSwitchedError);
+    expect(() => checkWriteModeGuard({ expectedMode: "demo", modeEpoch: "3" }, active)).toThrow(ModeSwitchedError);
+    expect(() => checkWriteModeGuard([1], active)).toThrow();
+    // Reads never choose a ledger either.
+    expect(stripReadRoutingKeys({ q: 1, mode: "live", path: "/etc", expectedMode: "live", modeEpoch: 9 })).toEqual({ q: 1 });
+
+    // Main: every writer route (features, settings, sync) goes through the guard; a switch bumps the generation
+    // before the switch starts and forgets picked pictures.
+    const main = srcOf("src", "main.ts");
+    expect(main).toContain("const params = guardWrite(rawParams) as SettingsUpdateParams;");
+    expect(main).not.toContain("params?.mode ?? activeMode");
+    expect(main).toMatch(
+      /"host:sync-trigger", async \(event, rawParams\?: unknown\) => \{\s*assertTrustedSender\(event\);\s*guardWrite\(rawParams\);/,
+    );
+    const activate = main.slice(
+      main.indexOf('ipcMain.handle("host:demo-activate"'),
+      main.indexOf('ipcMain.handle("host:demo-exit"'),
+    );
+    expect(activate.indexOf("activeModeEpoch += 1")).toBeLessThan(activate.indexOf("await requestDesktopWriter"));
+    expect(activate).toContain("pickedFiles.clear()");
+    expect(main.slice(main.indexOf('ipcMain.handle("host:demo-exit"'))).toContain("activeModeEpoch += 1");
+
+    // Preload: every writer method is guarded, and nothing is sent while switching.
+    const preload = srcOf("src", "preload.cts");
+    expect(preload).toMatch(/const host = \(cmd: string\) => \(params\?: Record<string, unknown>\) => guarded\(`feature:host:/);
+    expect(preload).toContain('updateSettings: (params: Record<string, unknown>) => guarded("host:settings-update", params)');
+    expect(preload).toContain('activateDemoMode: () => switchMode("host:demo-activate")');
+    expect(preload).toMatch(/if \(switching\) throw new Error\(MODE_SWITCHED_MESSAGE\);/);
+
+    // Page: actions carry the pair of the ledger they were rendered for; results that come back after a switch
+    // are dropped.
+    const renderer = srcOf("static", "renderer.js");
+    expect(renderer).toContain("state.settingsGuard = renderedModeGuard();");
+    expect(renderer).toContain("...(state.settingsGuard || {})");
+    expect(renderer).toContain("sources: guardNamespace(rawApi.sources)");
+    const sourcesJs = srcOf("static", "sources.js");
+    expect(sourcesJs).toContain("const rendered = renderedModeGuard();");
+    expect(sourcesJs).toContain("api.sources.remove({ id: s.id, ...rendered })");
+    expect(sourcesJs).toContain("api.sources.test({ id: s.id, ...rendered })");
+    const common = srcOf("static", "feature-common.js");
+    expect(common).toContain("if (features.epoch !== startedEpoch || features.switching) return undefined;");
+  });
+
+  it("P1-2: data-source numbers are never reused, updates are serialized, and a dangerous re-check disables the source", async () => {
+    let dangerousNow = false;
+    const toggling: ProbeFactory = async (input) => {
+      const base = await demoProbeFactory(input);
+      return dangerousNow && base.ok
+        ? { ...base, permissionAudit: auditKeyPermissions(input.kind, ["read", "trade", "withdraw"]) }
+        : base;
+    };
+    const env = await liveEnv(toggling);
+    const svc = env.services.connectors;
+    const add = (name: string) =>
+      svc.add({ kind: "binance", name, host: null, port: null, credentials: { apiKey: `k-${name}`, secretKey: "s" } });
+
+    // Remove the source with the largest number (here: the only one) and add again: a new number, never 100 again.
+    const first = await add("一号");
+    const firstId = first.sources.sources[0]?.id as number;
+    await svc.remove(firstId);
+    const second = await add("二号");
+    const secondId = second.sources.sources.find((s) => s.name === "二号")?.id as number;
+    expect(secondId).toBeGreaterThan(firstId);
+    const onDisk = JSON.parse(readFileSync(env.layout.connectorsFile, "utf8"));
+    expect(onDisk.version).toBe(2);
+    expect(onDisk.nextSourceId).toBeGreaterThan(secondId);
+
+    // Concurrent adds (double click / two windows) get distinct numbers and both are kept.
+    const [a, b] = await Promise.all([add("三号"), add("四号")]);
+    const ids = readSources(env.layout.connectorsFile).map((s) => s.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(a.saved && b.saved).toBe(true);
+    expect(ids).toHaveLength(3);
+
+    // An old (version 1) list is upgraded without ever handing out a number already used in it.
+    const legacyDir = tempDir();
+    const legacyFile = join(legacyDir, "connectors.json");
+    writeFileSync(legacyFile, JSON.stringify([{ ...readSources(env.layout.connectorsFile)[0], id: 130 }]));
+    expect(readSourcesFile(legacyFile).nextSourceId).toBe(131);
+    // Numbers the ledger already recorded (e.g. accounts bound to a removed source) are skipped as well.
+    const fakeLedger = new DatabaseSync(":memory:");
+    openHandles.push(fakeLedger);
+    fakeLedger.exec("CREATE TABLE account_binding (connector_id INTEGER); INSERT INTO account_binding VALUES (250);");
+    expect(ledgerUsedSourceIdFloor(fakeLedger)).toBe(250);
+    const withLedger = new ConnectorHostService({
+      mode: "live",
+      connectorsFile: legacyFile,
+      ledgerDb: fakeLedger,
+      secretStore: new InMemorySecretStore(),
+      probeFactory: demoProbeFactory,
+      timeZone: TZ,
+    });
+    const afterLedger = await withLedger.add({
+      kind: "binance",
+      name: "五号",
+      host: null,
+      port: null,
+      credentials: { apiKey: "k", secretKey: "s" },
+    });
+    expect(afterLedger.sources.sources.find((s) => s.name === "五号")?.id).toBe(251);
+
+    // Re-check finds trading / withdrawal rights → disabled at once, the old 只读 mark is gone, sync skips it.
+    const target = readSources(env.layout.connectorsFile).find((s) => s.name === "二号");
+    expect(target?.auditStatus).toBe("verified_readonly");
+    dangerousNow = true;
+    let rebuilt = 0;
+    const host = hostHandlers(env, { onSourcesChanged: () => (rebuilt += 1) });
+    const checked = (await host["sources.test"]?.({ mode: "live", id: target?.id })) as {
+      message: string;
+      sources: { sources: { id: number; enabled: boolean; dangerWarning: string | null; permissionLabel: string }[] };
+    };
+    expect(rebuilt).toBe(1);
+    expect(checked.message).toMatch(/危险/);
+    const view = checked.sources.sources.find((s) => s.id === target?.id);
+    expect(view?.enabled).toBe(false);
+    expect(view?.dangerWarning).toMatch(/已自动停用/);
+    const stored = readSources(env.layout.connectorsFile).find((s) => s.id === target?.id);
+    expect(stored?.auditStatus).toBe("dangerous");
+    expect(stored?.enabled).toBe(false);
+    expect(svc.syncableSources().map((s) => s.id)).not.toContain(target?.id);
+    // A later clean check never brings back the old 只读 mark of a disabled source.
+    dangerousNow = false;
+    await svc.test(target?.id as number);
+    const again = readSources(env.layout.connectorsFile).find((s) => s.id === target?.id);
+    expect(again?.enabled).toBe(false);
+    expect(svc.syncableSources().map((s) => s.id)).not.toContain(target?.id);
+    expectPlainLanguage(checked);
+  });
+
+  it("P1-3: pictures are bound to the picked file's opened handle; links and hard-link aliases are refused everywhere", async () => {
+    const dir = tempDir();
+    const png = samplePng();
+    const real = join(dir, "shot.png");
+    writeFileSync(real, png);
+    expect(readImageFileNoFollow(real)).toEqual(png);
+    expect(readScreenshotFile(real)).toEqual(png);
+    // The file itself is a link.
+    const fileLink = join(dir, "link.png");
+    symlinkSync(real, fileLink);
+    expect(() => readImageFileNoFollow(fileLink)).toThrow(ImageFileError);
+    // A folder on the way is a link.
+    mkdirSync(join(dir, "inner"));
+    writeFileSync(join(dir, "inner", "deep.png"), png);
+    symlinkSync(join(dir, "inner"), join(dir, "alias"));
+    expect(() => readImageFileNoFollow(join(dir, "alias", "deep.png"))).toThrow(/快捷方式/);
+    expect(() => readScreenshotFile(join(dir, "alias", "deep.png"))).toThrow(HostCommandError);
+    // A hard-link alias (the same file under a second name, e.g. a ledger file renamed to .png).
+    const hard = join(dir, "hard.png");
+    linkSync(real, hard);
+    expect(() => readImageFileNoFollow(hard)).toThrow(/别名/);
+    expect(() => readImageFileNoFollow(real)).toThrow(/别名/);
+    // Not normalized / not a picture.
+    expect(() => readImageFileNoFollow(`${dir}/inner/../inner/deep.png`)).toThrow(ImageFileError);
+    writeFileSync(join(dir, "fake.png"), "not a picture");
+    expect(() => readImageFileNoFollow(join(dir, "fake.png"))).toThrow(/PNG/);
+
+    // Dropped pictures: only bytes, never a location string.
+    expect(() => validateDroppedImage({ name: "x.png", path: "/etc/passwd" })).toThrow();
+    expect(() => validateDroppedImage({ name: "x.png", bytes: "/Users/me/chaosland.db" })).toThrow();
+    expect(() => validateDroppedImage({ name: "x.png", bytes: new TextEncoder().encode("SQLite format 3") })).toThrow();
+    expect(validateDroppedImage({ name: "../../a/b.png", bytes: png }).name).toBe("....ab.png");
+
+    // The writer command accepts picture bytes only; a location is an unknown field.
+    const env = await liveEnv(demoProbeFactory);
+    const host = hostHandlers(env);
+    const draft = env.services.screenshot.createDraft({ newAccountLabel: "我的手动账户" });
+    await expect(host["screenshot.file"]?.({ mode: "live", draftId: draft.draftId, path: real })).rejects.toThrow(
+      /不支持的参数字段/,
+    );
+
+    // Main: picked files are read immediately through the hardened reader; no location is kept or forwarded.
+    const main = srcOf("src", "main.ts");
+    expect(main).toContain("bytes = readImageFileNoFollow(filePath);");
+    expect(main).not.toMatch(/params\.path\s*=/);
+    expect(main).not.toContain('kind: "path"');
+    expect(srcOf("src", "preload.cts")).not.toContain("getPathForFile");
+
+    // Data folder: a demo file that is a link to, or a hard link of, a live file is refused before opening.
+    const data = tempDir();
+    const live = ledgerLayout(data, "live");
+    const demo = ledgerLayout(data, "demo");
+    writeFileSync(live.dbPath, "live ledger");
+    assertSafeDataLayout(data);
+    symlinkSync(live.dbPath, demo.dbPath);
+    expect(() => assertSafeDataLayout(data)).toThrow(DataLayoutError);
+    rmSync(demo.dbPath);
+    linkSync(live.dbPath, demo.dbPath);
+    expect(() => assertSafeDataLayout(data)).toThrow(DataLayoutError);
+    rmSync(demo.dbPath);
+    // Notes / reports folders that lead outside the data folder.
+    const outside = tempDir();
+    symlinkSync(outside, demo.notesDir);
+    expect(() => assertSafeDataLayout(data)).toThrow(DataLayoutError);
+    rmSync(demo.notesDir);
+    symlinkSync(live.reportsDir.replace(/reports$/, "notes-missing"), demo.reportsDir);
+    expect(() => assertSafeDataLayout(data)).toThrow(DataLayoutError);
+    rmSync(demo.reportsDir);
+    assertSafeDataLayout(data);
+    // Settings / source lists: a planted link or a hard-link alias is read as "nothing there", never followed.
+    const secretOutside = join(outside, "other.json");
+    writeFileSync(secretOutside, JSON.stringify([{ id: 1, kind: "binance", name: "外部", secretRefs: {} }]));
+    symlinkSync(secretOutside, demo.connectorsFile);
+    expect(readStructuredFile(demo.connectorsFile, "fallback", (v): v is string => typeof v === "string")).toBe("fallback");
+    expect(readSources(demo.connectorsFile)).toEqual([]);
+    rmSync(demo.connectorsFile);
+    linkSync(secretOutside, demo.connectorsFile);
+    expect(readSources(demo.connectorsFile)).toEqual([]);
+  });
+
+  it("P1-4: a failed source check is blocked on the server; history uses the thesis as known then and opens the cited version", async () => {
+    const env = await demoEnv();
+    const aapl = instrumentIdOf(env.reader, "AAPL");
+    const knownAt = instantFromDate(new Date());
+    // Source check fails → no score, items, text, sources or thesis references leave the server.
+    const blocked = evaluateLynchView(env.reader, {
+      mode: "demo",
+      instrumentId: aapl,
+      knownAt,
+      category: null,
+      timeZone: TZ,
+      verifier: (...args) => ({ ...verifyLynchReport(...args), valid: false }),
+    });
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.verified).toBe(false);
+    expect(blocked.scoreText).toBe("—");
+    expect(blocked.blocks).toEqual([]);
+    expect(blocked.sections).toEqual([]);
+    expect(blocked.falsifiers).toEqual([]);
+    expect(blocked.factDetails).toEqual({});
+    expect(blocked.thesisRevision).toBeNull();
+    expect(JSON.stringify(blocked)).not.toMatch(/\[fact:|note:\/\//);
+    expect(blocked.blockedReason).toContain("不能保存");
+    expectPlainLanguage(blocked);
+    expect(srcOf("src", "advisor-service.ts")).toContain("if (!view.verified || view.blocked)");
+
+    // History: a thesis version saved after the evaluation time is never used.
+    const ctx = { mode: "demo" as const, db: env.reader, notesDir: env.layout.notesDir, timeZone: TZ, now: () => new Date() };
+    const current = getNote(ctx, { instrument: "AAPL", archived: false, revision: null });
+    const then = instantFromDate(new Date());
+    const future = new Date(Date.now() + 10 * DAY_MS);
+    const laterCog = new CognitionHostService({
+      mode: "demo",
+      ledger: { db: env.writer.db, repo: env.writer.repo },
+      notesDir: env.layout.notesDir,
+      timeZone: TZ,
+      now: () => future,
+    });
+    const form = current.form;
+    if (!form) throw new Error("demo thesis missing");
+    const later = laterCog.save({ ...form, buyThesis: `${form.buyThesis}（十天后改写）` }, current.revision);
+    expect(later.revision).toBeGreaterThan(current.revision as number);
+    expect(thesisInputFromLedger(env.reader, "AAPL", then)?.revision).toBe(current.revision);
+    expect(thesisInputFromLedger(env.reader, "AAPL", instantFromDate(new Date(future.getTime() + 1000)))?.revision).toBe(
+      later.revision,
+    );
+    expect(thesisInputFromLedger(env.reader, "AAPL", "2000-01-01T00:00:00.000Z" as never)).toBeNull();
+    const historic = evaluateLynchView(env.reader, {
+      mode: "demo",
+      instrumentId: aapl,
+      knownAt: then,
+      category: null,
+      timeZone: TZ,
+    });
+    expect(historic.thesisRevision).toBe(current.revision);
+    for (const s of historic.sections)
+      for (const g of s.segments) if (g.type === "note") expect(g.revision).toBe(current.revision);
+
+    // A cited version opens as that exact version, even after the thesis was changed and archived.
+    const cog = env.services.cognition;
+    const msft = {
+      instrument: "MSFT",
+      status: "holding" as const,
+      since: null,
+      reviewBy: null,
+      falsifiers: [],
+      buyThesis: "第一版的买入理由",
+      assumptions: "",
+      sellCriteria: "",
+    };
+    const base = getNote(ctx, { instrument: "MSFT", archived: false, revision: null });
+    const v1 = cog.save(msft, base.found ? (base.revision as number) : 0);
+    cog.save({ ...msft, buyThesis: "第二版的买入理由" }, v1.revision);
+    cog.archive("MSFT");
+    const ref = getNoteRef(ctx, { instrument: "MSFT", revision: v1.revision });
+    expect(ref.revision).toBe(v1.revision);
+    expect(ref.form?.buyThesis).toBe("第一版的买入理由");
+    expect(ref.archivedNow).toBe(true);
+    expect(ref.referenceLabel).toContain("历史已归档版本");
+    expectPlainLanguage(ref);
+    const reader = readerHandlers(env);
+    const viaCommand = (await reader["notes.ref"]?.({ mode: "demo", instrument: "MSFT", revision: v1.revision })) as {
+      revision: number;
+    };
+    expect(viaCommand.revision).toBe(v1.revision);
+    expect(srcOf("static", "notes.js")).toContain("api.notes.ref({ instrument, revision })");
+  });
+
+  it("P1-5: formal pictures, questions and suggestions use only the locked local assistant, with honest fallbacks", async () => {
+    // The bridge only starts the unmodified assistant through the lock, never handles login data, never hides it.
+    const bridge = srcOf("src", "ai-bridge.ts");
+    expect(bridge).toContain("buildAdapterLaunchConfig(");
+    expect(bridge).toContain("LockedAcpSession.spawn(");
+    // Never passed as an argument (it is only mentioned in comments; the lock itself also rejects it).
+    expect(bridge).not.toMatch(/["']--hide-claude-auth/);
+    expect(bridge).not.toMatch(/Keychain|SecretStore|apiKey|ANTHROPIC_API_KEY|\.claude\//);
+    expect(bridge).toContain("verifyNumericProvenance(");
+    expect(srcOf("src", "host-entry.ts")).toMatch(/mode === "live" && !isSmoke\s*\?\s*new AssistantBridge/);
+
+    // The assistant's picture reply is untrusted: the fingerprint comes from the picture, cells stay raw text, and
+    // anything that is not plainly a number on screen is marked unreadable (a block that can never be waived).
+    const env = await liveEnv(demoProbeFactory);
+    const shot = env.services.screenshot;
+    const png = samplePng();
+    const sha = createHash("sha256").update(png).digest("hex");
+    const reply = `识别结果如下：${JSON.stringify({
+      broker: "某券商",
+      account: "我的账户",
+      positions: [
+        { market: "HK", name: "腾讯控股", currency: "HKD", qty: "100", price: "300.00", marketValue: "30,000.00", legible: true },
+        {
+          market: "MARS",
+          name: "小米集团-W",
+          currency: "HKD",
+          qty: "1O0O; DROP",
+          price: null,
+          marketValue: "2,000.00",
+          legible: true,
+        },
+      ],
+    })}`;
+    const parsed = transcriptionFromReply(reply, { sha256: sha, at: instantFromDate(new Date()) });
+    expect(parsed?.source.fileSha256).toBe(sha);
+    expect(parsed?.positions[1]?.market).toBe("OTHER");
+    expect(parsed?.positions[1]?.fields.qty?.legible).toBe(false);
+    expect(parsed?.positions[0]?.fields.marketValue?.parsed).toBeNull();
+    expect(transcriptionFromReply("抱歉，我看不清", { sha256: sha, at: instantFromDate(new Date()) })).toBeNull();
+
+    const before = captureCount(env.writer.db);
+    let view = shot.createDraft({ newAccountLabel: "我的手动账户" });
+    view = await shot.addImage(view.draftId, png, "持仓.png", {
+      kind: "ready",
+      label: "本机 AI 助手",
+      transcribe: async (input) => {
+        const t = transcriptionFromReply(reply, { sha256: input.sha256, at: input.at });
+        if (!t) throw new Error("unusable");
+        return t;
+      },
+    });
+    expect(view.notice).toContain("已由本机 AI 助手识别");
+    expect(view.rows).toHaveLength(2);
+    expect(view.canCommit).toBe(false);
+    // Every row must be confirmed by the user; the unreadable cell is a block that cannot be waived.
+    expect(view.rows.every((r) => r.status !== "confirmed")).toBe(true);
+    expect(view.rows.flatMap((r) => r.findings).some((f) => !f.waivable)).toBe(true);
+    expect(() => shot.commit(view.draftId)).toThrow(HostCommandError);
+    expect(captureCount(env.writer.db)).toBe(before);
+    // The formal ledger never reads a known demo sample through the demo shortcut.
+    expect(view.pages[0]?.label).not.toContain("示例");
+
+    // Assistant fails / is not ready / answers for another picture → the picture is kept and typed in by hand,
+    // with a plain notice saying so (never a fake result).
+    const failing = shot.createDraft({ newAccountLabel: "我的手动账户" });
+    const v2 = await shot.addImage(failing.draftId, png, "持仓.png", {
+      kind: "ready",
+      label: "本机 AI 助手",
+      transcribe: async () => {
+        throw new Error("assistant crashed");
+      },
+    });
+    expect(v2.rows).toHaveLength(0);
+    expect(v2.pendingImages).toHaveLength(1);
+    expect(v2.notice).toContain("本机 AI 助手这次没能识别");
+    const mismatch = shot.createDraft({ newAccountLabel: "我的手动账户" });
+    const v3 = await shot.addImage(mismatch.draftId, png, "持仓.png", {
+      kind: "ready",
+      label: "本机 AI 助手",
+      transcribe: async (input) => transcriptionFromReply(reply, { sha256: "0".repeat(64), at: input.at }) as never,
+    });
+    expect(v3.rows).toHaveLength(0);
+    expect(v3.notice).toContain("对不上");
+    // Through the command (assistant not ready in this run): honest reason, picture kept for manual entry.
+    const host = hostHandlers(env);
+    const viaCommand = (await host["screenshot.file"]?.({
+      mode: "live",
+      draftId: shot.createDraft({ newAccountLabel: "我的手动账户" }).draftId,
+      imageBase64: Buffer.from(png).toString("base64"),
+      name: "持仓.png",
+    })) as { notice: string; pendingImages: unknown[]; rows: unknown[] };
+    expect(viaCommand.notice).toContain("本机 AI 助手现在用不了");
+    expect(viaCommand.pendingImages).toHaveLength(1);
+    expect(viaCommand.rows).toHaveLength(0);
+    expectPlainLanguage(viaCommand);
+
+    // Questions and suggestions: a ready assistant that fails falls back to the local fixed rules, said plainly.
+    const failingAssistant = {
+      available: () => true,
+      ask: async () => {
+        throw new Error("assistant crashed");
+      },
+      suggest: async () => {
+        throw new Error("assistant crashed");
+      },
+      transcribe: async () => {
+        throw new Error("assistant crashed");
+      },
+    } as unknown as AssistantBridge;
+    const services: HostModeServices = { ...env.services, assistant: failingAssistant };
+    const ready = createHostFeatureHandlers({
+      getServices: async () => services,
+      onSourcesChanged: () => {},
+      stubProviders: false,
+      timeZone: TZ,
+      detect: async () => [{ provider: "claude", statusCode: "logged_in", statusLabel: "已登录" as never, executable: "claude" }],
+    });
+    const answer = (await ready["advisor.ask"]?.({ mode: "live", question: "我现在一共有多少钱？" })) as QaAnswer;
+    expect(answer.engine).toBe("offline");
+    expect(answer.modeLabel).toBe(OFFLINE_QA_LABEL);
+    expect(answer.usage).toContain("本机 AI 助手这次没有响应");
+    env.services.cognition.save(
+      {
+        instrument: "MSFT",
+        status: "holding",
+        since: null,
+        reviewBy: null,
+        falsifiers: [],
+        buyThesis: "云业务增长快",
+        assumptions: "",
+        sellCriteria: "",
+      },
+      0,
+    );
+    const suggested = (await ready["notes.suggest"]?.({ mode: "live", instrument: "MSFT" })) as { message: string };
+    expect(suggested.message).toContain("本机 AI 助手这次没有响应");
+    expect(suggested.message).toContain("本地固定规则");
+    const pictureFallback = (await ready["screenshot.file"]?.({
+      mode: "live",
+      draftId: shot.createDraft({ newAccountLabel: "我的手动账户" }).draftId,
+      imageBase64: Buffer.from(png).toString("base64"),
+    })) as { notice: string; rows: unknown[] };
+    expect(pictureFallback.notice).toContain("本机 AI 助手这次没能识别");
+    expect(pictureFallback.rows).toHaveLength(0);
+    // Assistant not ready at all in the formal ledger: the suggestions say so.
+    const notReady = (await hostHandlers(env)["notes.suggest"]?.({ mode: "live", instrument: "MSFT" })) as { message: string };
+    expect(notReady.message).toContain("本机 AI 助手现在用不了");
+  });
+
+  it("P2-1: the reader never writes, changes permissions or starts other programs", async () => {
+    const reader = srcOf("src", "reader-entry.ts");
+    for (const forbidden of [
+      "ensurePrivateDir(",
+      "mkdirSync",
+      "writeFileSync",
+      "chmodSync",
+      "child_process",
+      "spawn(",
+      "detectProviders",
+      "stubProviders",
+      "AssistantBridge",
+    ]) {
+      expect({ forbidden, found: reader.includes(forbidden) }).toEqual({ forbidden, found: false });
+    }
+    expect(reader).toContain("assertSafeDataLayout(dataDir);");
+    const handlers = srcOf("src", "feature-handlers.ts");
+    const readerPart = handlers.slice(
+      handlers.indexOf("export function createReaderFeatureHandlers"),
+      handlers.indexOf("export type HostModeServices"),
+    );
+    expect(readerPart).not.toContain("detectProviders");
+    expect(readerPart).not.toContain("loadProviders");
+    // Checking the local assistants and asking questions are writer-side commands now.
+    expect(FEATURE_READER_COMMANDS as readonly string[]).not.toContain("advisor.providers");
+    expect(FEATURE_READER_COMMANDS as readonly string[]).not.toContain("advisor.ask");
+    expect(FEATURE_WRITER_COMMANDS as readonly string[]).toContain("advisor.providers");
+    expect(FEATURE_WRITER_COMMANDS as readonly string[]).toContain("advisor.ask");
+    // Behaviour: a full pass over every reader command leaves the data folder byte-for-byte unchanged.
+    const env = await demoEnv();
+    const snapshot = () =>
+      readdirSync(env.dataDir, { recursive: true })
+        .map(String)
+        .sort()
+        .map((f) => {
+          const st = lstatSync(join(env.dataDir, f));
+          return `${f}:${st.mode}:${st.isFile() ? st.size : 0}:${st.mtimeMs}`;
+        });
+    const before = snapshot();
+    const r = readerHandlers(env);
+    await r["notes.list"]?.({ mode: "demo" });
+    await r["advisor.candidates"]?.({ mode: "demo" });
+    await r["advisor.lynch"]?.({ mode: "demo", instrumentId: instrumentIdOf(env.reader, "AAPL") });
+    await r["advisor.reports"]?.({ mode: "demo" });
+    await r["advisor.tasks"]?.({ mode: "demo" });
+    await r["sources.list"]?.({ mode: "demo" });
+    await r["screenshot.accounts"]?.({ mode: "demo" });
+    expect(snapshot()).toEqual(before);
+  });
+
+  it("P2-2: planned runs missed during sleep are caught up once each, labelled 补跑, and never duplicated by a crash", async () => {
+    const env = await demoEnv();
+    const aapl = instrumentIdOf(env.reader, "AAPL");
+    const d0 = shanghaiDate(Date.now() + 2 * DAY_MS);
+    const base = Date.parse(`${d0}T04:00:00.000Z`); // 12:00 in Shanghai on day d0
+    const plannedAt = (k: number) => Date.parse(`${shanghaiDate(base + k * DAY_MS)}T01:00:00.000Z`); // 09:00 on d0+k
+    const advisorAt = (dir: string, clock: { now: number }, extra: Partial<AdvisorHostOptions> = {}) =>
+      new AdvisorHostService({
+        mode: "demo",
+        db: env.writer.db,
+        openReadOnly: () => {
+          const db = openLedgerReader(env.layout.dbPath);
+          openHandles.push(db);
+          return db;
+        },
+        reportsDir: join(dir, "reports"),
+        tasksFile: join(dir, "tasks.json"),
+        taskRunsFile: join(dir, "task-runs.json"),
+        timeZone: TZ,
+        displayCurrency: () => "USD" as never,
+        now: () => new Date(clock.now),
+        ...extra,
+      });
+
+    // Slept for three days: every missed 09:00 run is caught up once, as of its planned time, labelled 补跑.
+    const dirA = tempDir();
+    const clockA = { now: base };
+    const advisorA = advisorAt(dirA, clockA);
+    const taskA = advisorA.addTask({ kind: "lynch", instrumentId: aapl, category: null, question: null, time: "09:00" }).tasks[0];
+    if (!taskA) throw new Error("no task");
+    clockA.now = base + 3 * DAY_MS;
+    expect(await advisorA.runDueTasks()).toBe(3);
+    for (const k of [1, 2, 3]) {
+      const date = shanghaiDate(base + k * DAY_MS);
+      const report = getReport(join(dirA, "reports"), slotReportId(taskA.id, date));
+      expect(report.slot).toEqual({ date, catchUp: true });
+      expect(report.title).toContain(`（补跑 ${date}）`);
+      expect(report.knownAt).toBe(instantFromDate(new Date(plannedAt(k))));
+    }
+    expect(advisorA.taskRuns().map((r) => r.status)).toEqual(["ok", "ok", "ok"]);
+    // Running again (or a second timer tick at the same time) adds nothing.
+    const [x, y] = await Promise.all([advisorA.runDueTasks(), advisorA.runDueTasks()]);
+    expect(x + y).toBe(0);
+    expect(listReports("demo", join(dirA, "reports"), TZ).reports).toHaveLength(3);
+    const listed = listTasks("demo", join(dirA, "tasks.json"), TZ, join(dirA, "task-runs.json"));
+    expect(listed.tasks[0]?.recentRuns.map((r) => r.statusLabel)).toEqual(["已补跑", "已补跑", "已补跑"]);
+    expectPlainLanguage(listed);
+
+    // Away for twelve days: runs within the catch-up window run, older ones are recorded as missed.
+    const dirB = tempDir();
+    const clockB = { now: base };
+    const advisorB = advisorAt(dirB, clockB);
+    advisorB.addTask({ kind: "question", instrumentId: null, category: null, question: "我现在一共有多少钱？", time: "09:00" });
+    clockB.now = base + 12 * DAY_MS;
+    expect(await advisorB.runDueTasks()).toBe(7);
+    const statuses = advisorB.taskRuns().map((r) => r.status);
+    expect(statuses.filter((s) => s === "missed")).toHaveLength(5);
+    expect(statuses.filter((s) => s === "ok")).toHaveLength(7);
+    expect(base + 12 * DAY_MS - plannedAt(6)).toBeLessThanOrEqual(CATCH_UP_WINDOW_MS);
+
+    // Crash right after a planned run's report was saved: after restart the run is marked done, never saved twice.
+    const dirC = tempDir();
+    const clockC = { now: base };
+    let crashes = 0;
+    const crashing = advisorAt(dirC, clockC, {
+      afterSlotReportSaved: () => {
+        crashes += 1;
+        throw new SimulatedCrash("power cut");
+      },
+    });
+    const taskC = crashing.addTask({
+      kind: "question",
+      instrumentId: null,
+      category: null,
+      question: "我持有哪些股票？",
+      time: "09:00",
+    }).tasks[0];
+    if (!taskC) throw new Error("no task");
+    clockC.now = base + DAY_MS;
+    await expect(crashing.runDueTasks()).rejects.toBeInstanceOf(SimulatedCrash);
+    expect(crashes).toBe(1);
+    expect(crashing.taskRuns()[0]?.status).toBe("running");
+    const restarted = advisorAt(dirC, clockC);
+    expect(await restarted.runDueTasks()).toBe(0);
+    expect(await restarted.runDueTasks()).toBe(0);
+    expect(restarted.taskRuns().map((r) => r.status)).toEqual(["ok"]);
+    const reportsC = listReports("demo", join(dirC, "reports"), TZ).reports;
+    expect(reportsC).toHaveLength(1);
+    expect(reportsC[0]?.id).toBe(slotReportId(taskC.id, shanghaiDate(base + DAY_MS)));
+  });
+
+  it("P2-3: scores and answers share one checked value and unit, keep the snapshot reference, and explain formulas in plain Chinese", async () => {
+    const env = await demoEnv();
+    const view = evaluateLynchView(env.reader, {
+      mode: "demo",
+      instrumentId: instrumentIdOf(env.reader, "AAPL"),
+      knownAt: instantFromDate(new Date()),
+      category: null,
+      timeZone: TZ,
+    });
+    // The headline and every block score read exactly like their source drawer (same digits, same 「/ 10 分」).
+    expect(view.factDetails[view.scoreFactId]?.summary).toBe(`${view.scoreText} / 10 分`);
+    for (const b of view.blocks) {
+      expect(b.scoreText).toMatch(/^\d+(\.\d)? \/ 10 分$/);
+      expect(view.factDetails[b.scoreFactId]?.summary).toBe(b.scoreText);
+    }
+    // Item sums are points, never 「倍」.
+    for (const d of Object.values(view.factDetails)) expect(d.summary).not.toMatch(/分.*倍|倍.*分/);
+    // Every formula is plain Chinese.
+    const formulas = Object.values(view.factDetails).flatMap((d) => d.breakdown.filter((b) => b.label === "计算方式"));
+    expect(formulas.length).toBeGreaterThan(0);
+    for (const f of formulas)
+      expect({ formula: f.value, latin: /[A-Za-z_]/.test(f.value) }).toEqual({ formula: f.value, latin: false });
+    expect(describeFormula("round(clamp(0.90*financial + 0.10*K_sub, 0, 10), 1)")).toContain("综合得分");
+    expect(describeFormula("weird_thing(x_y) ** zeta")).toBe("由下方列出的数据按固定公式计算");
+    expect(describeFormula("pe / earnings_growth_pct")).not.toMatch(/[A-Za-z]/);
+
+    // Answers: a holdings number keeps the original snapshot lines it came from.
+    const qa = new QaEngine({ db: env.reader, mode: "demo", timeZone: TZ, displayCurrency: "USD" as never });
+    const answer = await qa.answer("我现在一共有多少钱？", instantFromDate(new Date()));
+    const withAccounts = Object.values(answer.factDetails).filter((d) => d.accounts.length > 0);
+    expect(withAccounts.length).toBeGreaterThan(0);
+    for (const d of withAccounts) {
+      for (const a of d.accounts) {
+        expect(a.snapshotRef).toMatch(/^第 \d+ 号持仓快照$/);
+        expect(a.accountName.length).toBeGreaterThan(0);
+      }
+    }
+    expectPlainLanguage({ ...answer, factDetails: Object.values(answer.factDetails) });
+    expectPlainLanguage({ ...view, factDetails: Object.values(view.factDetails) });
   });
 });

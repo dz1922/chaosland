@@ -7,12 +7,14 @@ import type { Currency } from "@chaosland/kernel";
 import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@chaosland/ledger";
 import type { MessagePortMain } from "electron";
 import { AdvisorHostService } from "./advisor-service.js";
+import { AssistantBridge } from "./ai-bridge.js";
 import { CognitionHostService } from "./cognition-service.js";
 import { ConnectorHostService, createSecretStoreForMode, demoProbeFactory, realProbeFactory } from "./connector-service.js";
-import { ledgerLayout } from "./data-layout.js";
+import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
+import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
 import { createPortfolioWriterService, ensureDemoLedgerSeeded, type PortfolioWriterService } from "./portfolio-view.js";
 import { ScreenshotHostService } from "./screenshot-service.js";
 import { validateEmptyParams, validateModeOnlyParams, validateSettingsUpdateParams } from "./validation.js";
@@ -31,6 +33,9 @@ ensurePrivateDir(dataDir);
 
 const runtimeDir = join(dataDir, "run");
 ensurePrivateDir(runtimeDir);
+
+// Refuse links inside the data folder and any live/demo overlap before anything is opened.
+assertSafeDataLayout(dataDir);
 
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 const isSmoke = process.env.CHAOSLAND_SMOKE_TEST === "1";
@@ -63,6 +68,7 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
   return {
     mode,
     cognition,
+    // No automatic picture reader is bundled in v1: pictures are kept as evidence and transcribed by the user.
     screenshot: new ScreenshotHostService({ mode, db: handle.db, repo: handle.repo, screenshotsDir: layout.screenshotsDir }),
     advisor: new AdvisorHostService({
       mode,
@@ -70,17 +76,38 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
       openReadOnly: () => openLedgerReader(layout.dbPath),
       reportsDir: layout.reportsDir,
       tasksFile: layout.tasksFile,
+      taskRunsFile: layout.taskRunsFile,
       timeZone,
       displayCurrency: displayCurrencyOf(handle.db),
     }),
     connectors: new ConnectorHostService({
       mode,
       connectorsFile: layout.connectorsFile,
+      ledgerDb: handle.db,
       secretStore: createSecretStoreForMode(mode, process.env),
       probeFactory: mode === "demo" ? demoProbeFactory : realProbeFactory,
       timeZone,
     }),
+    // The locked local assistant only ever reads the formal ledger; the demo ledger always uses the offline rules.
+    assistant:
+      mode === "live" && !isSmoke
+        ? new AssistantBridge({
+            mode,
+            ledgerPath: layout.dbPath,
+            workDir: assistantWorkDir(),
+            timeZone,
+            displayCurrency: displayCurrencyOf(handle.db),
+            sourceEnv: process.env,
+          })
+        : null,
   };
+}
+
+/** Empty private working folder for the assistant (it has no file tools; this only satisfies the session setup). */
+function assistantWorkDir(): string {
+  const dir = join(runtimeDir, "assistant");
+  ensurePrivateDir(dir);
+  return dir;
 }
 
 const liveServices = buildServices("live", liveHandle);
@@ -120,6 +147,12 @@ async function ensureDemoWriter(): Promise<PortfolioWriterService> {
   if (demoWriter) return demoWriter;
   const demoDbPath = demoLayout.dbPath;
   let opened: OpenedLedgerWriter | null = null;
+  // Checked again right before opening: the demo files must never be links to (or the same file as) live data.
+  try {
+    assertSafeDataLayout(dataDir);
+  } catch {
+    throw new HostCommandError("demo-corrupted", "演示数据和正式数据的文件位置有冲突，为保护正式账本已停止打开演示账本。");
+  }
   try {
     opened = await openLedgerWriter(demoDbPath);
     ensureDemoLedgerSeeded(opened.db);
@@ -246,6 +279,8 @@ await startHostServer(
       onSourcesChanged: (mode) => {
         if (mode === "live") refreshLiveWriter();
       },
+      stubProviders: isSmoke,
+      timeZone,
     }),
     "sync.trigger": (params) => {
       const { mode } = validateModeOnlyParams(params);
@@ -263,6 +298,8 @@ await startHostServer(
   {
     authToken: ipcAuthToken,
     publicCommands: new Set(["health"]),
+    // Dropped pictures arrive as bytes (≤ 20 MB, checked by main and again by the handler).
+    maxFrameBytes: MAX_HOST_REQUEST_BYTES,
   },
 );
 

@@ -63,6 +63,8 @@ function renderProbe(probe, message, saved) {
 }
 
 function renderSources(result) {
+  // Each card's 检查 / 删除 buttons stay bound to the ledger this list was loaded from (P1-1).
+  const rendered = renderedModeGuard();
   sources.kinds = result.kinds;
   el("sources-readonly-note").textContent = result.readOnlyNotice;
   const kindSelect = el("sources-kind");
@@ -95,19 +97,26 @@ function renderSources(result) {
     card.appendChild(create("p", "", `可读取：${s.capabilitiesLabel}`));
     card.appendChild(create("p", "", `状态：${s.statusLabel}${s.lastCheckTime ? `（${s.lastCheckTime}）` : ""}`));
     card.appendChild(create("p", "hint-text", `${s.secretLabel} · ${s.permissionLabel}`));
+    if (s.dangerWarning) {
+      // A re-check found trading or withdrawal permission: the source is turned off and never synced.
+      const danger = create("p", "source-danger", s.dangerWarning);
+      danger.setAttribute("role", "alert");
+      card.appendChild(danger);
+      card.classList.add("is-dangerous");
+    }
     const actions = create("div", "form-actions");
     const test = create("button", "secondary-btn small-btn", "检查连接");
     test.type = "button";
     test.addEventListener("click", async () => {
-      const r = await runAction(test, () => api.sources.test({ id: s.id }), "正在检查…");
+      const r = await runAction(test, () => api.sources.test({ id: s.id, ...rendered }), "正在检查…");
       if (!r) return;
-      renderProbe(r.probe, r.probe.ok ? "连接正常" : "连接没有成功", false);
+      renderProbe(r.probe, r.message || (r.probe.ok ? "连接正常" : "连接没有成功"), false);
       renderSources(r.sources);
     });
     const remove = create("button", "secondary-btn small-btn danger-text", "删除");
     remove.type = "button";
     remove.addEventListener("click", async () => {
-      const r = await runAction(remove, () => api.sources.remove({ id: s.id }));
+      const r = await runAction(remove, () => api.sources.remove({ id: s.id, ...rendered }));
       if (!r) return;
       showToast("已删除这个数据来源，保存的凭证也已一并删除");
       renderSources(r);
@@ -119,7 +128,9 @@ function renderSources(result) {
 }
 
 async function loadSources() {
-  renderSources(await api.sources.list());
+  const epoch = currentEpoch();
+  const result = await api.sources.list();
+  if (stillCurrent(epoch)) renderSources(result);
 }
 
 function bindSourceEvents() {
@@ -164,6 +175,10 @@ document.addEventListener("chaosland:tab", (event) => {
   if (event.detail?.tab === "sync") void loadSources().catch((err) => showErrorBanner(extractFriendlyError(err)));
 });
 document.addEventListener("chaosland:mode-changed", () => {
+  // Nothing from the previous ledger stays on screen.
+  clear(el("sources-list"));
+  clear(el("sources-probe"));
+  el("sources-feedback").textContent = "";
   setHidden("sources-probe", true);
   setHidden("sources-warning", true);
   if (isTabActive("sync")) void loadSources().catch(() => {});

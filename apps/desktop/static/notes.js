@@ -63,7 +63,9 @@ function fillNoteForm(detail) {
 
 async function loadNotesHealth() {
   try {
+    const epoch = currentEpoch();
     const health = await api.notes.health();
+    if (!stillCurrent(epoch)) return;
     el("notes-health").textContent = health.messages.join(" ");
   } catch {
     el("notes-health").textContent = "";
@@ -71,11 +73,13 @@ async function loadNotesHealth() {
 }
 
 async function loadNotesList() {
+  const epoch = currentEpoch();
   const result = await api.notes.list({
     query: el("notes-search").value.trim(),
     status: el("notes-status-filter").value || null,
     includeArchived: el("notes-include-archived").checked,
   });
+  if (!stillCurrent(epoch)) return;
   el("notes-search-note").textContent = result.searchNote ?? "";
   const due = el("notes-due");
   clear(due);
@@ -230,6 +234,44 @@ async function openNote(instrument, archived, focus) {
   void loadNotesList().catch(() => {});
 }
 
+/** Shows the exact saved version a report cited (by its version number), with the cited line highlighted. */
+function showRefVersion(ref, line) {
+  notes.viewRevision = ref.revision;
+  el("note-version-title").textContent = `${ref.referenceLabel} · ${ref.recordedTime} · ${ref.sourceLabel}`;
+  renderVersionLines(ref, line ?? null);
+  // A version of an archived thesis can only be read here; restore and compare are for the current thesis.
+  el("note-version-restore-btn").disabled = ref.archivedNow || !ref.isHistorical;
+  el("note-version-diff-btn").disabled = ref.archivedNow || !ref.isHistorical;
+  setHidden("note-diff", true);
+  setHidden("note-history", false);
+  setHidden("note-version-view", false);
+}
+
+/** Opens what a report cited: the thesis version recorded in the report, not whatever is current now. */
+async function openNoteRef(instrument, revision, line) {
+  if (!revision) {
+    await openNote(instrument, false);
+    return;
+  }
+  if (!isTabActive("notes")) switchTab("notes");
+  const epoch = currentEpoch();
+  const ref = await api.notes.ref({ instrument, revision });
+  if (!stillCurrent(epoch)) return;
+  if (ref.archivedNow) {
+    notes.instrument = instrument;
+    notes.archived = true;
+    notes.latestRevision = ref.latestRevision;
+    setHidden("note-form", true);
+    setHidden("note-proposals", true);
+    setHidden("note-empty", true);
+    clear(el("note-history-list"));
+  } else {
+    await openNote(instrument, false);
+    if (!stillCurrent(epoch)) return;
+  }
+  showRefVersion(ref, line);
+}
+
 function bindNoteEvents() {
   el("notes-search").addEventListener("input", () => {
     clearTimeout(notes.searchTimer);
@@ -324,7 +366,7 @@ function bindNoteEvents() {
 
 bindNoteEvents();
 features.noteOpeners.push((instrument, revision, line) => {
-  void openNote(instrument, false, { revision, line }).catch((err) => showErrorBanner(extractFriendlyError(err)));
+  void openNoteRef(instrument, revision, line).catch((err) => showErrorBanner(extractFriendlyError(err)));
 });
 
 document.addEventListener("chaosland:tab", (event) => {
@@ -333,7 +375,15 @@ document.addEventListener("chaosland:tab", (event) => {
   void loadNotesList().catch((err) => showErrorBanner(extractFriendlyError(err)));
 });
 document.addEventListener("chaosland:mode-changed", () => {
+  // Nothing from the previous ledger stays on screen.
   notes.instrument = null;
+  notes.archived = false;
+  notes.viewRevision = null;
+  for (const id of ["notes-list", "note-history-list", "note-version-lines", "note-proposals-list"]) {
+    const node = el(id);
+    if (node) clear(node);
+  }
+  setHidden("note-version-view", true);
   setHidden("note-form", true);
   setHidden("note-history", true);
   setHidden("note-proposals", true);

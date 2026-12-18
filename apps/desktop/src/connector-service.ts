@@ -108,11 +108,24 @@ export type StoredSource = {
   /** Keychain item names (not secrets). */
   readonly secretRefs: Readonly<Record<string, string>>;
   readonly capabilities: readonly ConnectorCapability[];
-  readonly auditStatus: "verified_readonly" | "unverified";
+  readonly auditStatus: "verified_readonly" | "unverified" | "dangerous";
   readonly addedAt: string;
   readonly lastCheckAt: string | null;
   readonly lastCheckOk: boolean | null;
   readonly lastMessage: string | null;
+  /** `false` once a re-check found trading / withdrawal rights: never synced again until replaced. */
+  readonly enabled?: boolean;
+  readonly disabledReason?: string | null;
+};
+
+/**
+ * On-disk source list (version 2). `nextSourceId` only ever grows: an id is never handed out twice, even after the
+ * source with the largest id (or every source) was removed. Version 1 files were a bare array.
+ */
+export type SourcesFile = {
+  readonly version: 2;
+  readonly nextSourceId: number;
+  readonly sources: readonly StoredSource[];
 };
 
 export type SourceView = {
@@ -127,6 +140,8 @@ export type SourceView = {
   readonly permissionLabel: string;
   readonly addedTime: string;
   readonly lastCheckTime: string | null;
+  readonly enabled: boolean;
+  readonly dangerWarning: string | null;
 };
 
 export type SourcesListResult = {
@@ -156,6 +171,8 @@ export type AddSourceResult = {
   readonly sources: SourcesListResult;
 };
 
+const FIRST_SOURCE_ID = 100;
+
 function isSourceList(value: unknown): value is StoredSource[] {
   return (
     Array.isArray(value) &&
@@ -163,7 +180,7 @@ function isSourceList(value: unknown): value is StoredSource[] {
       (s) =>
         typeof s === "object" &&
         s !== null &&
-        typeof (s as StoredSource).id === "number" &&
+        Number.isSafeInteger((s as StoredSource).id) &&
         CONNECTOR_KINDS.includes((s as StoredSource).kind) &&
         typeof (s as StoredSource).name === "string" &&
         typeof (s as StoredSource).secretRefs === "object",
@@ -171,8 +188,70 @@ function isSourceList(value: unknown): value is StoredSource[] {
   );
 }
 
+function isSourcesFileShape(value: unknown): value is SourcesFile | StoredSource[] {
+  if (isSourceList(value)) return true;
+  if (typeof value !== "object" || value === null) return false;
+  const v = value as SourcesFile;
+  return v.version === 2 && Number.isSafeInteger(v.nextSourceId) && isSourceList(v.sources);
+}
+
+function maxId(ids: Iterable<number>): number {
+  let m = FIRST_SOURCE_ID - 1;
+  for (const id of ids) if (Number.isSafeInteger(id) && id > m) m = id;
+  return m;
+}
+
+/** Reads the source list in either format; a version 1 array is upgraded in memory (never re-using any id on it). */
+export function readSourcesFile(connectorsFile: string): SourcesFile {
+  const raw = readStructuredFile<SourcesFile | StoredSource[] | null>(
+    connectorsFile,
+    null,
+    (v): v is SourcesFile | StoredSource[] | null => v === null || isSourcesFileShape(v),
+  );
+  if (raw === null) return { version: 2, nextSourceId: FIRST_SOURCE_ID, sources: [] };
+  if (Array.isArray(raw)) {
+    return { version: 2, nextSourceId: maxId(raw.map((s) => s.id)) + 1, sources: raw };
+  }
+  return {
+    version: 2,
+    nextSourceId: Math.max(raw.nextSourceId, maxId(raw.sources.map((s) => s.id)) + 1),
+    sources: raw.sources,
+  };
+}
+
 export function readSources(connectorsFile: string): StoredSource[] {
-  return readStructuredFile<StoredSource[]>(connectorsFile, [], isSourceList);
+  return [...readSourcesFile(connectorsFile).sources];
+}
+
+/** Every data-source number the ledger has ever recorded (accounts, bindings, prices, …): none may be reused. */
+export function ledgerUsedSourceIdFloor(db: DatabaseSync | null | undefined): number {
+  if (!db) return FIRST_SOURCE_ID - 1;
+  let floor = FIRST_SOURCE_ID - 1;
+  let tables: { name: string }[] = [];
+  try {
+    tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[];
+  } catch {
+    return floor;
+  }
+  for (const { name } of tables) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) continue;
+    let columns: { name: string }[] = [];
+    try {
+      columns = db.prepare(`PRAGMA table_info("${name}")`).all() as { name: string }[];
+    } catch {
+      continue;
+    }
+    for (const col of columns) {
+      if (col.name !== "connector_id" && col.name !== "by_connector_id") continue;
+      try {
+        const row = db.prepare(`SELECT MAX("${col.name}") AS m FROM "${name}"`).get() as { m: number | null } | undefined;
+        if (row?.m !== null && row?.m !== undefined && Number(row.m) > floor) floor = Number(row.m);
+      } catch {
+        // ignore unreadable table
+      }
+    }
+  }
+  return floor;
 }
 
 function permissionLabel(status: string): string {
@@ -183,7 +262,33 @@ function permissionLabel(status: string): string {
       : "无法自动确认权限，请自行确认只开了只读";
 }
 
+export const DANGEROUS_SOURCE_WARNING =
+  "危险：重新检查时发现这把密钥带有交易或转账权限，已自动停用，不会再用它同步。请到券商或交易所后台换一把只读密钥，删除这个数据来源后重新添加。";
+
 function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): SourceView {
+  const enabled = s.enabled !== false;
+  if (!enabled) {
+    return {
+      id: s.id,
+      kind: s.kind,
+      kindLabel: CONNECTOR_KIND_INFO[s.kind].label,
+      name: s.name,
+      capabilitiesLabel: s.capabilities.map((c) => CAPABILITY_LABELS[c]).join("、") || "—",
+      statusLabel: `已停用：${s.disabledReason ?? "检测到交易或转账权限"}`,
+      statusTone: "error",
+      secretLabel:
+        Object.keys(s.secretRefs).length === 0
+          ? "无需保存凭证"
+          : mode === "demo"
+            ? "演示凭证只保存在本次运行的内存里"
+            : "已保存在系统钥匙串",
+      permissionLabel: permissionLabel(s.auditStatus),
+      addedTime: formatLocalTime(s.addedAt, timeZone),
+      lastCheckTime: s.lastCheckAt ? formatLocalTime(s.lastCheckAt, timeZone) : null,
+      enabled: false,
+      dangerWarning: s.auditStatus === "dangerous" ? DANGEROUS_SOURCE_WARNING : null,
+    };
+  }
   return {
     id: s.id,
     kind: s.kind,
@@ -203,6 +308,8 @@ function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): Sour
     permissionLabel: permissionLabel(s.auditStatus),
     addedTime: formatLocalTime(s.addedAt, timeZone),
     lastCheckTime: s.lastCheckAt ? formatLocalTime(s.lastCheckAt, timeZone) : null,
+    enabled: true,
+    dangerWarning: null,
   };
 }
 
@@ -340,6 +447,8 @@ export const demoProbeFactory: ProbeFactory = async (input) => {
 export type ConnectorHostOptions = {
   readonly mode: LedgerMode;
   readonly connectorsFile: string;
+  /** Ledger of this mode: data-source numbers it already recorded are never handed out again. */
+  readonly ledgerDb?: DatabaseSync;
   readonly secretStore: SecretStore;
   readonly probeFactory: ProbeFactory;
   readonly timeZone: string;
@@ -347,7 +456,6 @@ export type ConnectorHostOptions = {
 };
 
 const HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
-const FIRST_SOURCE_ID = 100;
 
 export function createSecretStoreForMode(mode: LedgerMode, env: Readonly<Record<string, string | undefined>>): SecretStore {
   if (mode === "demo") return new InMemorySecretStore();
@@ -359,10 +467,39 @@ export function createSecretStoreForMode(mode: LedgerMode, env: Readonly<Record<
 export class ConnectorHostService {
   readonly #o: ConnectorHostOptions;
   readonly #now: () => Date;
+  /** Serial write queue: add / remove / re-check / keychain writes never interleave. */
+  #queue: Promise<unknown> = Promise.resolve();
 
   constructor(options: ConnectorHostOptions) {
     this.#o = options;
     this.#now = options.now ?? (() => new Date());
+  }
+
+  #serial<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(task, task);
+    this.#queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  #file(): SourcesFile {
+    return readSourcesFile(this.#o.connectorsFile);
+  }
+
+  #writeFile(file: SourcesFile): void {
+    writeStructuredFileAtomic(this.#o.connectorsFile, file);
+  }
+
+  /** Next never-used data-source number (config history + everything the ledger recorded). */
+  #allocateId(file: SourcesFile): number {
+    return Math.max(
+      file.nextSourceId,
+      maxId(file.sources.map((s) => s.id)) + 1,
+      ledgerUsedSourceIdFloor(this.#o.ledgerDb) + 1,
+      FIRST_SOURCE_ID,
+    );
   }
 
   get mode(): LedgerMode {
@@ -377,7 +514,11 @@ export class ConnectorHostService {
     return readSources(this.#o.connectorsFile);
   }
 
-  async add(input: AddSourceInput): Promise<AddSourceResult> {
+  add(input: AddSourceInput): Promise<AddSourceResult> {
+    return this.#serial(() => this.#add(input));
+  }
+
+  async #add(input: AddSourceInput): Promise<AddSourceResult> {
     const info = CONNECTOR_KIND_INFO[input.kind];
     if (input.host !== null && !HOST_RE.test(input.host)) {
       throw new HostCommandError("notice", "本机行情程序只能使用本机地址");
@@ -389,8 +530,7 @@ export class ConnectorHostService {
     for (const key of Object.keys(input.credentials)) {
       if (!info.fields.some((f) => f.key === key)) throw new HostCommandError("notice", "填写的内容和所选数据来源不匹配");
     }
-    const existing = this.sources();
-    const id = Math.max(FIRST_SOURCE_ID - 1, ...existing.map((s) => s.id)) + 1;
+    const id = this.#allocateId(this.#file());
     const refs: Record<string, string> = {};
     const probeStore = new InMemorySecretStore();
     for (const field of info.fields) {
@@ -457,8 +597,12 @@ export class ConnectorHostService {
       lastCheckAt: nowIso,
       lastCheckOk: true,
       lastMessage: null,
+      enabled: true,
+      disabledReason: null,
     };
-    writeStructuredFileAtomic(this.#o.connectorsFile, [...existing, stored]);
+    // Re-read inside the queue: the id counter moves past this source for good.
+    const latest = this.#file();
+    this.#writeFile({ version: 2, nextSourceId: Math.max(latest.nextSourceId, id + 1), sources: [...latest.sources, stored] });
     return {
       ledgerMode: this.#o.mode,
       saved: true,
@@ -471,9 +615,12 @@ export class ConnectorHostService {
     };
   }
 
-  async test(id: number): Promise<{ readonly probe: ProbeView; readonly sources: SourcesListResult }> {
-    const all = this.sources();
-    const s = all.find((x) => x.id === id);
+  test(id: number): Promise<{ readonly probe: ProbeView; readonly sources: SourcesListResult; readonly message: string }> {
+    return this.#serial(() => this.#test(id));
+  }
+
+  async #test(id: number): Promise<{ readonly probe: ProbeView; readonly sources: SourcesListResult; readonly message: string }> {
+    const s = this.#file().sources.find((x) => x.id === id);
     if (!s) throw new HostCommandError("notice", "找不到这个数据来源");
     let probe: ConnectorProbeResult;
     try {
@@ -490,24 +637,62 @@ export class ConnectorHostService {
       throw new HostCommandError("notice", "检查连接时出错，请稍后再试");
     }
     const view = toProbeView(probe);
-    const updated = all.map((x) =>
-      x.id === id
-        ? {
-            ...x,
-            capabilities: probe.ok ? probe.capabilities : x.capabilities,
-            lastCheckAt: instantFromDate(this.#now()),
-            lastCheckOk: probe.ok && !view.dangerous,
-            lastMessage: view.dangerous ? "检测到交易或转账权限" : (view.reason ?? null),
-          }
-        : x,
-    );
-    writeStructuredFileAtomic(this.#o.connectorsFile, updated);
-    return { probe: view, sources: this.list() };
+    const checkedAt = instantFromDate(this.#now());
+    const latest = this.#file();
+    const updated = latest.sources.map((x): StoredSource => {
+      if (x.id !== id) return x;
+      if (view.dangerous) {
+        // Trading / withdrawal rights found: stop using it at once and drop the old "read-only confirmed" mark.
+        return {
+          ...x,
+          auditStatus: "dangerous",
+          lastCheckAt: checkedAt,
+          lastCheckOk: false,
+          lastMessage: "检测到交易或转账权限",
+          enabled: false,
+          disabledReason: "检测到交易或转账权限，请换一把只读密钥",
+        };
+      }
+      return {
+        ...x,
+        capabilities: probe.ok ? probe.capabilities : x.capabilities,
+        // The permission mark always follows the newest check (never keeps an older "read-only confirmed").
+        auditStatus: probe.ok
+          ? probe.permissionAudit.status === "verified_readonly"
+            ? "verified_readonly"
+            : "unverified"
+          : x.auditStatus === "dangerous"
+            ? "dangerous"
+            : "unverified",
+        lastCheckAt: checkedAt,
+        lastCheckOk: probe.ok,
+        lastMessage: view.reason ?? null,
+      };
+    });
+    this.#writeFile({ version: 2, nextSourceId: latest.nextSourceId, sources: updated });
+    const message = view.dangerous
+      ? DANGEROUS_SOURCE_WARNING
+      : updated.find((x) => x.id === id)?.enabled === false
+        ? "连接正常，但这个数据来源之前因权限过大已停用。请删除后用只读密钥重新添加。"
+        : probe.ok
+          ? "连接正常"
+          : "连接没有成功";
+    if (view.dangerous) {
+      return {
+        probe: { ...view, warnings: [DANGEROUS_SOURCE_WARNING, ...view.warnings.slice(1)] },
+        sources: this.list(),
+        message,
+      };
+    }
+    return { probe: view, sources: this.list(), message };
   }
 
-  async remove(id: number): Promise<SourcesListResult> {
-    const all = this.sources();
-    const s = all.find((x) => x.id === id);
+  remove(id: number): Promise<SourcesListResult> {
+    return this.#serial(() => this.#remove(id));
+  }
+
+  async #remove(id: number): Promise<SourcesListResult> {
+    const s = this.#file().sources.find((x) => x.id === id);
     if (!s) throw new HostCommandError("notice", "找不到这个数据来源");
     for (const ref of Object.values(s.secretRefs)) {
       try {
@@ -516,18 +701,26 @@ export class ConnectorHostService {
         throw new HostCommandError("notice", "无法从系统钥匙串删除凭证，请稍后再试");
       }
     }
-    writeStructuredFileAtomic(
-      this.#o.connectorsFile,
-      all.filter((x) => x.id !== id),
-    );
+    const latest = this.#file();
+    // The counter keeps its value: the removed number is never handed out again.
+    this.#writeFile({
+      version: 2,
+      nextSourceId: Math.max(latest.nextSourceId, maxId(latest.sources.map((x) => x.id)) + 1),
+      sources: latest.sources.filter((x) => x.id !== id),
+    });
     return this.list();
+  }
+
+  /** Sources the sync may use: disabled ones (trading / withdrawal rights found) are always skipped. */
+  syncableSources(): StoredSource[] {
+    return this.sources().filter((s) => s.enabled !== false && s.auditStatus !== "dangerous");
   }
 
   /** Live sync over the configured read-only sources (null when none are configured). */
   syncExecutor(repo: LedgerRepository): SyncExecutor | null {
-    if (this.sources().length === 0) return null;
+    if (this.syncableSources().length === 0) return null;
     return async (db: DatabaseSync, started: Instant): Promise<SyncExecutionOutcome> => {
-      const sources = this.sources().map((s) => ({
+      const sources = this.syncableSources().map((s) => ({
         connector: buildConnector({
           kind: s.kind,
           id: s.id,

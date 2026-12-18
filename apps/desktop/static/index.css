@@ -1943,3 +1943,114 @@ body {
   /* biome-ignore lint/complexity/noImportantStyles: a hidden element must stay hidden whatever its layout class */
   display: none !important;
 }
+
+/* Ledger switch: the whole window is locked until the new ledger is shown. */
+.mode-switch-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.28);
+}
+
+.mode-switch-overlay[hidden] {
+  display: none;
+}
+
+.mode-switch-card {
+  padding: 16px 24px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+  color: var(--text);
+  font-weight: 600;
+}
+
+body.is-mode-switching .app-shell {
+  pointer-events: none;
+}
+
+.source-card.is-dangerous {
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
+}
+
+.source-danger {
+  margin: 8px 0;
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.lynch-score-unit {
+  margin-left: 4px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.task-runs {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.task-run.status-missed,
+.task-run.status-failed {
+  color: var(--warning);
+}
+
+.shot-pending-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 12px;
+}
+
+.shot-pending-item {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.shot-pending-info {
+  flex: 1;
+}
+
+.shot-pending-rows {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.shot-thumb {
+  flex: none;
+  width: 120px;
+  max-height: 200px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+.shot-thumb img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.shot-pages li .shot-thumb {
+  display: inline-block;
+  width: 48px;
+  margin-right: 8px;
+  vertical-align: middle;
+}

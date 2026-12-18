@@ -12,7 +12,7 @@ import {
 import { parseThesis, splitLines, thesisPath } from "@chaosland/cognition";
 import { HostCommandError } from "@chaosland/host/protocol";
 import type { Currency, Instant } from "@chaosland/kernel";
-import { isNoteTombstone, readLatestNoteRevision } from "@chaosland/ledger";
+import { isNoteTombstone, readNoteRevisionAt } from "@chaosland/ledger";
 import {
   BLOCK_A_ITEMS,
   BLOCK_K_ITEMS,
@@ -49,6 +49,18 @@ export type ReportSegment =
   | { readonly type: "method"; readonly label: string }
   | { readonly type: "note"; readonly instrument: string; readonly revision: number; readonly line: number };
 
+/** One original ledger snapshot line behind a number (the drawer's 账户明细 cards). */
+export type FactAccountDetail = {
+  readonly accountName: string;
+  readonly valuedDisplay: string;
+  readonly snapshotRef: string;
+  readonly sourceLabel: string;
+  readonly recordedTime: string;
+  readonly dataTime: string;
+  readonly rawQty: string;
+  readonly pricingLabel: string;
+};
+
 /** Exactly the shape `openLineageDrawer` in the renderer expects. */
 export type FactDrawerDetail = {
   readonly title: string;
@@ -60,7 +72,7 @@ export type FactDrawerDetail = {
   readonly dataTime: string;
   readonly pricingLabel: string;
   readonly fxLabel: null;
-  readonly accounts: readonly never[];
+  readonly accounts: readonly FactAccountDetail[];
   readonly breakdown: readonly { readonly label: string; readonly value: string }[];
   readonly note: string | null;
   readonly inputFactIds: readonly string[];
@@ -224,12 +236,70 @@ export function chineseFactLabel(record: Pick<FactRecord, "label" | "lineage">):
   return label;
 }
 
-function describeFormula(formula: string): string {
-  return formula
-    .replace(/\b([a-z][a-z0-9]*(?:_[a-z0-9]+)*)\b/g, (word) => METRIC_LABELS[word] ?? word)
-    .replace(/\bf_[A-Za-z0-9_]+\b|\bfact_[A-Za-z0-9_]+\b/g, "输入数据")
-    .replace(/\*/g, "×")
-    .replace(/_/g, " ");
+// Formulas are shown in plain Chinese only: known method formulas have a fixed wording; anything else is translated
+// word by word, and if any code-like text would remain, a plain generic description is shown instead.
+const FORMULA_TEXTS: Readonly<Record<string, string>> = {
+  "round(clamp(0.90*financial + 0.10*K_sub, 0, 10), 1)":
+    "综合得分 ＝ 财务得分 × 0.9 ＋ 林奇特征分 × 0.1，限定在 0 到 10 分之间，保留一位小数",
+  "clamp(0.40*A_sub + 0.30*B_sub + 0.30*C, 0, 10)":
+    "财务得分 ＝ 质量与业务分 × 0.4 ＋ 财务表现分 × 0.3 ＋ 估值分 × 0.3，限定在 0 到 10 分之间",
+  "sum(mark(A))": "质量与业务各项打分相加（符合记 1 分，部分符合记 0.5 分，不符合记 0 分）",
+  "sum(mark(B))": "财务表现各项打分相加（符合记 1 分，部分符合记 0.5 分，不符合记 0 分）",
+  "sum(mark(K))": "林奇特征各项打分相加（符合记 1 分，部分符合记 0.5 分，不符合记 0 分）",
+  "sum(A) / count(A) * 10": "质量与业务分 ＝ 各项得分之和 ÷ 项目数 × 10",
+  "sum(B) / count(B) * 10": "财务表现分 ＝ 各项得分之和 ÷ 项目数 × 10",
+  "sum(K) / count(K) * 10": "林奇特征分 ＝ 各项得分之和 ÷ 项目数 × 10",
+  c_missing_score: "估值缺少必要数据，按方法规定的缺数据分计入",
+  judgment: "人工判断",
+  "pe / earnings_growth_pct": "市盈率相对盈利增长比率 ＝ 市盈率 ÷ 盈利增速（百分数）",
+  "count(pe_history < pe) / count(pe_history)": "历史上市盈率低于当前市盈率的时期占全部时期的比例",
+  "price * shares_outstanding + net_debt": "企业价值 ＝ 最新价格 × 总股本 ＋ 净负债",
+  "enterprise_value / normalized_earnings": "企业价值 ÷ 正常化盈利",
+  "(roe + roic) / 2": "（净资产收益率 ＋ 投入资本回报率）÷ 2",
+  roe: "直接取净资产收益率",
+  roic: "直接取投入资本回报率",
+  operating_cash_flow: "直接取经营现金流",
+  "operating_cash_flow - abs(capex)（同一期间）": "经营现金流 － 资本开支（同一期间）",
+};
+
+const FORMULA_WORDS: Readonly<Record<string, string>> = {
+  ...METRIC_LABELS,
+  financial: "财务得分",
+  A_sub: "质量与业务分",
+  B_sub: "财务表现分",
+  K_sub: "林奇特征分",
+  C: "估值分",
+  pe_history: "历史市盈率",
+  operating_cash_flow: "经营现金流",
+  capex: "资本开支",
+  enterprise_value: "企业价值",
+  shares_outstanding: "总股本",
+  earnings_growth_pct: "盈利增速（百分数）",
+  forward_eps: "预期每股收益",
+  dps: "每股分红",
+  dividend_per_share: "每股分红",
+};
+
+export function describeFormula(formula: string): string {
+  const fixed = FORMULA_TEXTS[formula.trim()];
+  if (fixed) return fixed;
+  if (/^valuation_score\(/.test(formula)) return "按所选企业类别的估值标准，把估值指标换算成 0 到 10 分";
+  let text = formula
+    .replace(/\s*\(as percent\)/g, "（换算成百分数）")
+    .replace(/@prior_year/g, "（上年同期）")
+    .replace(/\babs\(([^()]*)\)/g, "$1 的绝对值")
+    .replace(/\b(?:f|fact)_[A-Za-z0-9_]+\b/g, "输入数据")
+    .replace(/\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*\b/g, (word) => FORMULA_WORDS[word] ?? word)
+    .replace(/\s*\*\s*/g, " × ")
+    .replace(/\s*\/\s*/g, " ÷ ")
+    .replace(/\s*\+\s*/g, " ＋ ")
+    .replace(/\s+-\s+/g, " － ")
+    .replace(/\(/g, "（")
+    .replace(/\)/g, "）");
+  text = text.replace(/\s+/g, " ").trim();
+  // Never show code: if anything Latin is left, fall back to a plain description.
+  if (/[A-Za-z_]/.test(text) || text.length === 0) return "由下方列出的数据按固定公式计算";
+  return text;
 }
 
 export function factDisplayValue(record: Pick<FactRecord, "value" | "unit" | "precision">): string {
@@ -238,12 +308,133 @@ export function factDisplayValue(record: Pick<FactRecord, "value" | "unit" | "pr
   return unit === "%" ? `${amount}%` : `${amount} ${unit}`;
 }
 
-export function factDetailView(record: FactRecord, timeZone: string): FactDrawerDetail {
+/** How a Lynch score fact is shown: 10-point scores read "4.9 / 10 分", item sums read "3.5 分" — never "倍". */
+export type ScoreFactScale = "ten" | "points";
+
+export function scoreDisplay(value: string, scale: ScoreFactScale, digits = 1): string {
+  const amount = formatAmount(value, digits);
+  return scale === "ten" ? `${amount} / 10 分` : `${amount} 分`;
+}
+
+export type FactDetailOptions = {
+  /** Read handle for looking up the original snapshot lines behind holdings numbers. */
+  readonly db?: DatabaseSync;
+  /** Score facts of a Lynch evaluation and their scale. */
+  readonly scoreFacts?: ReadonlyMap<string, ScoreFactScale>;
+};
+
+const CAPTURE_ORIGIN_LABELS: Readonly<Record<string, string>> = {
+  run: "自动同步",
+  import: "截图补录",
+  correction: "更正记录",
+};
+
+/** Looks up the original ledger lines (`账户:快照:行`) behind a holdings number, grouped per account snapshot. */
+export function snapshotAccountsFor(
+  db: DatabaseSync,
+  holdingIds: readonly string[],
+  timeZone: string,
+  singleInstrument: boolean,
+): FactAccountDetail[] {
+  const stmt = db.prepare(
+    `SELECT a.label AS label, c.id AS capture_id, c.recorded_at AS recorded_at, c.as_of AS as_of,
+            c.origin_kind AS origin_kind, p.qty AS qty, p.rep_value_amount AS value_amount, p.rep_value_ccy AS value_ccy
+       FROM position_line p
+       JOIN capture c ON c.id = p.capture_id
+       JOIN account a ON a.id = c.account_id
+      WHERE p.capture_id = ? AND p.line_no = ? AND c.account_id = ?`,
+  );
+  type Group = {
+    label: string;
+    captureId: number;
+    recordedAt: string;
+    asOf: string;
+    origin: string;
+    qty: string[];
+    values: { amount: string; ccy: string }[];
+    lines: number;
+  };
+  const groups = new Map<string, Group>();
+  for (const hid of holdingIds.slice(0, 500)) {
+    const m = /^(\d+):(\d+):(\d+)$/.exec(hid);
+    if (!m) continue;
+    let row:
+      | {
+          label: string;
+          capture_id: number;
+          recorded_at: string;
+          as_of: string;
+          origin_kind: string;
+          qty: string;
+          value_amount: string | null;
+          value_ccy: string | null;
+        }
+      | undefined;
+    try {
+      row = stmt.get(Number(m[2]), Number(m[3]), Number(m[1])) as typeof row;
+    } catch {
+      row = undefined;
+    }
+    if (!row) continue;
+    const key = `${m[1]}:${row.capture_id}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = {
+        label: row.label,
+        captureId: row.capture_id,
+        recordedAt: row.recorded_at,
+        asOf: row.as_of,
+        origin: row.origin_kind,
+        qty: [],
+        values: [],
+        lines: 0,
+      };
+      groups.set(key, g);
+    }
+    g.lines += 1;
+    g.qty.push(row.qty);
+    if (row.value_amount !== null && row.value_ccy) g.values.push({ amount: row.value_amount, ccy: row.value_ccy });
+  }
+  const sumText = (xs: readonly string[]): string => {
+    let total = 0n;
+    let scale = 0;
+    for (const x of xs) scale = Math.max(scale, (x.split(".")[1] ?? "").length);
+    for (const x of xs) {
+      const [i = "0", f = ""] = x.replace(/^-/, "").split(".");
+      const v = BigInt(i + f.padEnd(scale, "0"));
+      total += x.startsWith("-") ? -v : v;
+    }
+    const neg = total < 0n;
+    const digits = (neg ? -total : total).toString().padStart(scale + 1, "0");
+    const out = scale > 0 ? `${digits.slice(0, -scale)}.${digits.slice(-scale)}` : digits;
+    return `${neg ? "-" : ""}${out}`;
+  };
+  return Array.from(groups.values())
+    .slice(0, 60)
+    .map((g) => {
+      const sameCcy = g.values.length === g.lines && new Set(g.values.map((v) => v.ccy)).size === 1;
+      const valued = sameCcy
+        ? `${formatAmount(sumText(g.values.map((v) => v.amount)), 2)} ${unitLabel(g.values[0]?.ccy ?? "")}`
+        : "按最新价格折算";
+      return {
+        accountName: g.label,
+        valuedDisplay: valued,
+        snapshotRef: `第 ${g.captureId} 号持仓快照`,
+        sourceLabel: CAPTURE_ORIGIN_LABELS[g.origin] ?? "本机账本",
+        recordedTime: formatLocalTime(g.recordedAt, timeZone),
+        dataTime: formatLocalTime(g.asOf, timeZone),
+        rawQty: singleInstrument ? formatAmount(sumText(g.qty), 4).replace(/\.?0+$/, "") : `${g.lines} 行持仓`,
+        pricingLabel: sameCcy ? "快照里记录的市值" : "数量取自快照，按最新价格折算",
+      };
+    });
+}
+
+export function factDetailView(record: FactRecord, timeZone: string, options: FactDetailOptions = {}): FactDrawerDetail {
   const lineage = record.lineage;
   const breakdown: { label: string; value: string }[] = [];
   breakdown.push({ label: "数据类型", value: KIND_LABELS[lineage.kind] ?? "数据" });
   const metric = lineage.sourceIds?.metric;
-  if (typeof metric === "string") breakdown.push({ label: "指标", value: METRIC_LABELS[metric] ?? metric.replace(/_/g, " ") });
+  if (typeof metric === "string") breakdown.push({ label: "指标", value: METRIC_LABELS[metric] ?? "账本指标" });
   const period = lineage.sourceIds?.period;
   if (typeof period === "string") breakdown.push({ label: "所属报告期", value: period.replace(/^FY/, "财年 ") });
   if (lineage.formula) breakdown.push({ label: "计算方式", value: describeFormula(lineage.formula) });
@@ -251,18 +442,32 @@ export function factDetailView(record: FactRecord, timeZone: string): FactDrawer
   const inputs = lineage.inputFactIds ?? [];
   if (inputs.length > 0) breakdown.push({ label: "参与计算的数据", value: `${inputs.length} 项（可在下方逐项查看）` });
   const asOf = record.asOf ?? null;
+  const scale = options.scoreFacts?.get(record.factId);
+  const holdingIds = lineage.kind === "holding" ? (lineage.holdingIds ?? []) : [];
+  const singleInstrument = typeof lineage.sourceIds?.instrument_id === "number";
+  const accounts =
+    options.db && holdingIds.length > 0 ? snapshotAccountsFor(options.db, holdingIds, timeZone, singleInstrument) : [];
+  const accountName =
+    accounts.length === 0
+      ? lineage.kind === "holding"
+        ? "合并视图"
+        : "本机账本"
+      : new Set(accounts.map((a) => a.accountName)).size === 1
+        ? (accounts[0]?.accountName ?? "合并视图")
+        : `合并视图（${new Set(accounts.map((a) => a.accountName)).size} 个账户）`;
   return {
     title: chineseFactLabel(record),
-    summary: factDisplayValue(record),
+    // Same digits and unit as the score shown on the page (one decimal, 「/ 10 分」 or 「分」).
+    summary: scale ? scoreDisplay(record.value, scale) : factDisplayValue(record),
     refLabel: `本次评估第 ${record.factId.replace(/\D+/g, " ").trim().split(" ").pop() ?? "—"} 项数据`,
     sourceLabel:
       (lineage.sourceTable ? SOURCE_TABLE_LABELS[lineage.sourceTable] : undefined) ?? KIND_LABELS[lineage.kind] ?? "本机账本",
-    accountName: "合并视图",
+    accountName,
     recordedTime: record.knownAt ? formatLocalTime(record.knownAt, timeZone) : "—",
     dataTime: asOf ? formatLocalTime(asOf, timeZone) : "—",
     pricingLabel: lineage.kind === "derived" || lineage.kind === "metric" ? "由账本数据按固定公式计算" : "直接取自本机账本",
     fxLabel: null,
-    accounts: [],
+    accounts,
     breakdown,
     note: "这个数字来自本机账本，在本次分析锁定的时间点之前就已经记录；不会读取之后才写入的数据。",
     inputFactIds: inputs,
@@ -274,6 +479,7 @@ export function collectFactDetails(
   registry: SessionFactRegistry,
   roots: Iterable<string>,
   timeZone: string,
+  options: FactDetailOptions = {},
 ): Record<string, FactDrawerDetail> {
   const out: Record<string, FactDrawerDetail> = {};
   const queue = Array.from(roots);
@@ -282,7 +488,7 @@ export function collectFactDetails(
     if (out[id]) continue;
     const record = registry.get(id);
     if (!record) continue;
-    const detail = factDetailView(record, timeZone);
+    const detail = factDetailView(record, timeZone, options);
     out[id] = detail;
     for (const input of detail.inputFactIds) if (!out[input]) queue.push(input);
   }
@@ -300,14 +506,18 @@ function usableLine(text: string): boolean {
   return t.length > 0 && t !== "（还没有写）" && !RESERVED_MARKERS.some((m) => t.includes(m)) && !/^#{1,6}\s/.test(t);
 }
 
-export function thesisInputFromLedger(db: DatabaseSync, instrument: string): LynchThesisInput | null {
+/**
+ * The thesis version that was in effect at `knownAt`: the newest revision saved at or before it (never a later
+ * one). When that revision is an archive / delete marker, or nothing was saved yet, there is no thesis.
+ */
+export function thesisInputFromLedger(db: DatabaseSync, instrument: string, knownAt: Instant): LynchThesisInput | null {
   let notePath: string;
   try {
     notePath = thesisPath(instrument);
   } catch {
     return null;
   }
-  const latest = readLatestNoteRevision(db, notePath);
+  const latest = readNoteRevisionAt(db, notePath, knownAt);
   if (!latest || isNoteTombstone(latest)) return null;
   const parsed = parseThesis(latest.content);
   if (!parsed.ok) return null;
@@ -367,7 +577,10 @@ export type LynchView = {
   readonly displayName: string;
   readonly knownAt: string;
   readonly knownTime: string;
-  readonly score100: string;
+  /** Composite score on the 10-point scale (same value and unit as its source drawer), e.g. "4.9". */
+  readonly scoreText: string;
+  /** Always "/ 10 分". */
+  readonly scoreUnit: string;
   readonly scoreFactId: string;
   readonly verdictLabel: string;
   readonly category: LynchCategory;
@@ -390,10 +603,16 @@ export type LynchView = {
   readonly thesisRevision: number | null;
   readonly missing: readonly { readonly label: string; readonly affects: string }[];
   readonly verified: boolean;
+  /** True when the source check failed: nothing unchecked (scores, items, text, sources) is included. */
+  readonly blocked: boolean;
+  readonly blockedReason: string | null;
   readonly verifyIssues: readonly string[];
   readonly factDetails: Readonly<Record<string, FactDrawerDetail>>;
   readonly footer: string;
 };
+
+export const LYNCH_BLOCKED_REASON =
+  "这份评估里有数字或引用没能通过出处核对。为了不给你错误的信息，评分、明细和报告正文都没有显示，也不能保存。请稍后重新评估。";
 
 export type LynchCandidate = {
   readonly instrumentId: number;
@@ -478,6 +697,8 @@ export type EvaluateViewOptions = {
   readonly category: LynchCategory | null;
   readonly timeZone: string;
   readonly sessionId?: string;
+  /** Test seam only: replaces the source check (the real check is always used in the app). */
+  readonly verifier?: typeof verifyLynchReport;
 };
 
 export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions): LynchView {
@@ -497,7 +718,7 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
   const turn = { turnId: `${sessionId}-t1`, turnIndex: 1, turnSeq: 1 };
   let thesis: LynchThesisInput | null = null;
   try {
-    thesis = thesisInputFromLedger(db, inst.symbol);
+    thesis = thesisInputFromLedger(db, inst.symbol, options.knownAt);
     if (thesis) {
       const a = normalizeSymbol(thesis.instrument);
       const b = normalizeSymbol(inst.symbol);
@@ -521,7 +742,7 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     throw new HostCommandError("notice", `暂时无法评估这个标的：${issueText(message)}`);
   }
   const report = buildLynchReport(ev, { thesis, registry });
-  const verification = verifyLynchReport(report, registry, {
+  const verification = (options.verifier ?? verifyLynchReport)(report, registry, {
     sessionId,
     knownAt: options.knownAt,
     theses: thesis ? [thesis] : [],
@@ -534,13 +755,54 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     ...verification.structureErrors.map((e) => `报告结构不完整：${issueText(e.reason)}`),
   ];
   const sf = ev.scoreFacts;
+  const knownTime = formatLocalTime(options.knownAt, options.timeZone);
+  const footer = `${formatDataCutoffFooter(options.knownAt, options.timeZone).replace("数据截至", "数据截止至")}（${knownTime}）`;
+  const displayName = inst.name ? `${inst.name}（${inst.symbol}）` : inst.symbol;
+  if (!verification.valid) {
+    // Server-side block: nothing unchecked leaves this function.
+    return {
+      ledgerMode: options.mode,
+      instrumentId: inst.id,
+      symbol: inst.symbol,
+      displayName,
+      knownAt: options.knownAt,
+      knownTime,
+      scoreText: "—",
+      scoreUnit: "/ 10 分",
+      scoreFactId: "",
+      verdictLabel: "出处核对未通过",
+      category: ev.category,
+      categoryLabel: LYNCH_CATEGORY_LABELS[ev.category],
+      categoryAuto: options.category === null,
+      categoryNote: "",
+      categoryCheckLabel: "",
+      judgmentNote: "",
+      blocks: [],
+      valuationNote: "",
+      sections: [],
+      falsifiers: [],
+      hasThesis: thesis !== null,
+      thesisRevision: null,
+      missing: [],
+      verified: false,
+      blocked: true,
+      blockedReason: LYNCH_BLOCKED_REASON,
+      verifyIssues: [`共有 ${Math.max(verifyIssues.length, 1)} 处没有通过出处核对`],
+      factDetails: {},
+      footer,
+    };
+  }
+  const scoreFacts = new Map<string, ScoreFactScale>();
+  for (const [key, fact] of Object.entries(sf) as [string, FactRecord][]) {
+    if (fact && typeof fact.factId === "string") scoreFacts.set(fact.factId, /Sum$/.test(key) ? "points" : "ten");
+  }
   const block = (
     title: string,
     fact: FactRecord,
     items: readonly { label: string; mark: string; reason: string; source: string; factIds: readonly string[] }[],
   ): LynchBlockView => ({
     title,
-    scoreText: formatAmount(fact.value, 1),
+    scoreText: scoreDisplay(fact.value, "ten"),
     scoreFactId: fact.factId,
     items: items.map((i) => ({
       label: i.label,
@@ -566,7 +828,7 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     ),
     {
       title: "估值（满分 10 分）",
-      scoreText: formatAmount(sf.c.value, 1),
+      scoreText: scoreDisplay(sf.c.value, "ten"),
       scoreFactId: sf.c.factId,
       items: ev.valuation.inputs.map((input) => ({
         label: input.label,
@@ -580,9 +842,9 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     block("林奇特征（满分 10 分）", sf.kSub, ev.blockK),
   ];
   const collectRoots = new Set<string>([...ev.factIds, ...citedFactIds(report.text)]);
-  const factDetails = collectFactDetails(registry, collectRoots, options.timeZone);
-  const composite = Number(ev.score.composite);
-  const score100 = Number.isFinite(composite) ? String(Math.round(composite * 10)) : "—";
+  const factDetails = collectFactDetails(registry, collectRoots, options.timeZone, { db, scoreFacts });
+  // The headline uses exactly the verified composite fact, on its own 10-point scale (no rescaling).
+  const scoreText = formatAmount(sf.composite.value, 1);
   const categoryCheckLabel =
     ev.categoryCheck.status === "plausible"
       ? "类别和账本数据吻合"
@@ -593,10 +855,11 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     ledgerMode: options.mode,
     instrumentId: inst.id,
     symbol: inst.symbol,
-    displayName: inst.name ? `${inst.name}（${inst.symbol}）` : inst.symbol,
+    displayName,
     knownAt: options.knownAt,
-    knownTime: formatLocalTime(options.knownAt, options.timeZone),
-    score100,
+    knownTime,
+    scoreText,
+    scoreUnit: "/ 10 分",
     scoreFactId: sf.composite.factId,
     verdictLabel: ev.score.verdictLabel,
     category: ev.category,
@@ -624,10 +887,12 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     hasThesis: thesis !== null,
     thesisRevision: thesis?.revision ?? null,
     missing: ev.missingData.map((m) => ({ label: m.label, affects: m.affects })),
-    verified: verification.valid,
-    verifyIssues,
+    verified: true,
+    blocked: false,
+    blockedReason: null,
+    verifyIssues: [],
     factDetails,
-    footer: `${formatDataCutoffFooter(options.knownAt, options.timeZone).replace("数据截至", "数据截止至")}（${formatLocalTime(options.knownAt, options.timeZone)}）`,
+    footer,
   };
 }
 
@@ -644,8 +909,13 @@ export type QaAnswer = {
   readonly footer: string;
   readonly usage: string;
   readonly modeLabel: string;
+  /** "offline" = local fixed rules; "assistant" = the locked, read-only local assistant. */
+  readonly engine: "offline" | "assistant";
   readonly verified: boolean;
 };
+
+export const OFFLINE_QA_LABEL = "本地离线规则核验（只读）";
+export const ASSISTANT_QA_LABEL = "本机 AI 助手（已锁定只读）";
 
 type ToolPayload = Record<string, unknown>;
 
@@ -690,7 +960,7 @@ export class QaEngine {
     this.#displayCurrency = options.displayCurrency;
   }
 
-  async answer(question: string, knownAt: Instant, localAiReady: boolean): Promise<QaAnswer> {
+  async answer(question: string, knownAt: Instant): Promise<QaAnswer> {
     const registry = new SessionFactRegistry();
     const { tools } = createReadOnlyMcpTools({
       db: this.#db,
@@ -799,7 +1069,7 @@ export class QaEngine {
     const verdict = verifyNumericProvenance(text, registry, { sessionId, turn, knownTickers });
     const answered = citedFactIds(text).length > 0;
     const footer = `数据截止至 ${formatLocalTime(knownAt, this.#timeZone)}`;
-    const modeLabel = localAiReady ? "本地确定性核验模式（只读）" : "确定性问答（只读）";
+    const modeLabel = OFFLINE_QA_LABEL;
     if (!verdict.valid) {
       return {
         ledgerMode: this.#mode,
@@ -810,6 +1080,7 @@ export class QaEngine {
         footer,
         usage: `本次调用 ${callNo} 次账本查询`,
         modeLabel,
+        engine: "offline",
         verified: false,
       };
     }
@@ -818,10 +1089,11 @@ export class QaEngine {
       question: q,
       answered,
       paragraphs: text.split("\n").map((line) => segmentize(line)),
-      factDetails: collectFactDetails(registry, citedFactIds(text), this.#timeZone),
+      factDetails: collectFactDetails(registry, citedFactIds(text), this.#timeZone, { db: this.#db }),
       footer,
       usage: `本次调用 ${callNo} 次账本查询，未使用任何外部服务`,
       modeLabel,
+      engine: "offline",
       verified: true,
     };
   }

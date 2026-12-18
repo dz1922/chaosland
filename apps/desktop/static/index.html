@@ -2,11 +2,14 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:" />
     <title>chaosland</title>
     <link rel="stylesheet" href="index.css" />
   </head>
   <body>
+    <div id="mode-switch-overlay" class="mode-switch-overlay" role="status" aria-live="polite" hidden>
+      <div class="mode-switch-card">正在切换账本，请稍候…</div>
+    </div>
     <div class="app-shell">
       <header class="topbar">
         <div class="topbar-brand">
@@ -189,6 +192,12 @@
               <ul id="shot-pages" class="shot-pages"></ul>
             </div>
 
+            <section id="shot-pending" class="card shot-pending" hidden>
+              <h3 class="section-subtitle">对照截图逐行录入</h3>
+              <p class="hint-text">截图原图已安全保存在本机。请对照每张截图，用下方「手动补录一行」逐行录入，选择对应的截图；录完一张后点「完成这张截图的录入」，再经过核对后写入账本。</p>
+              <ul id="shot-pending-list" class="shot-pending-list"></ul>
+            </section>
+
             <div id="shot-notice" class="inline-feedback" role="status" aria-live="polite" hidden></div>
             <div id="shot-merge-notices" class="hint-list"></div>
             <div id="shot-draft-findings" class="finding-list"></div>
@@ -216,6 +225,9 @@
             <details class="card shot-manual">
               <summary>手动补录一行</summary>
               <form id="shot-manual-form" class="feature-form-grid">
+                <label class="control-field" id="shot-manual-image-field" hidden><span class="control-label">对照哪张截图</span>
+                  <select name="imageId" id="shot-manual-image" class="form-control"></select>
+                </label>
                 <label class="control-field"><span class="control-label">名称</span><input name="name" class="form-control" maxlength="60" required /></label>
                 <label class="control-field"><span class="control-label">代码（可选）</span><input name="code" class="form-control" maxlength="32" /></label>
                 <label class="control-field"><span class="control-label">市场</span>
@@ -377,8 +389,9 @@
             <div id="lynch-result" class="lynch-result" hidden>
               <div class="lynch-score-row">
                 <div class="lynch-score">
-                  <span class="card-label">总分（100 分制）</span>
+                  <span class="card-label">总分（满分 10 分）</span>
                   <button type="button" id="lynch-score" class="num-btn lynch-score-figure tabular"></button>
+                  <span id="lynch-score-unit" class="lynch-score-unit"></span>
                 </div>
                 <div>
                   <div id="lynch-verdict" class="lynch-verdict"></div>
@@ -401,7 +414,7 @@
 
           <section class="card">
             <h2 class="section-title">持仓问答</h2>
-            <p id="qa-mode-label" class="hint-text">确定性问答（只读）</p>
+            <p id="qa-mode-label" class="hint-text">本地离线规则核验（只读）</p>
             <form id="qa-form" class="feature-form-row">
               <input id="qa-input" class="form-control grow" maxlength="200" placeholder="例如：我现在一共有多少钱？" />
               <button type="submit" id="qa-ask-btn" class="primary-btn">提问</button>

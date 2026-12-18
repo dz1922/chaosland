@@ -1,12 +1,12 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { pragma } from "@chaosland/host/db";
 import { HostCommandError } from "@chaosland/host/protocol";
-import { ensurePrivateDir, startSocketServer } from "@chaosland/host/server";
+import { startSocketServer } from "@chaosland/host/server";
 import type { Currency } from "@chaosland/kernel";
 import { openLedgerReader, warmupLedgerReader } from "@chaosland/ledger";
-import { ledgerLayout } from "./data-layout.js";
+import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import type { LedgerMode, ReaderHealth } from "./desktop-protocol.js";
 import { createReaderFeatureHandlers, type ReaderModeContext } from "./feature-handlers.js";
 import { createPortfolioReaderService, type PortfolioReaderService } from "./portfolio-view.js";
@@ -22,10 +22,21 @@ const ipcAuthToken = process.env.CHAOSLAND_IPC_TOKEN;
 delete process.env.CHAOSLAND_IPC_TOKEN;
 if (!ipcAuthToken) throw new Error("missing CHAOSLAND_IPC_TOKEN");
 
-ensurePrivateDir(dataDir);
+/**
+ * The reader never creates folders or files: the host (the only writer) prepares the data folder. Here we only check
+ * that the folders exist, are real folders (not links) and belong to the current user.
+ */
+function assertExistingPrivateDir(path: string): void {
+  const st = lstatSync(path);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("reader: data folder is not a plain folder");
+  const uid = process.getuid?.();
+  if (uid !== undefined && st.uid !== uid) throw new Error("reader: data folder belongs to another user");
+}
 
+assertExistingPrivateDir(dataDir);
 const runtimeDir = join(dataDir, "run");
-ensurePrivateDir(runtimeDir);
+assertExistingPrivateDir(runtimeDir);
+assertSafeDataLayout(dataDir);
 
 const liveLayout = ledgerLayout(dataDir, "live");
 const demoLayout = ledgerLayout(dataDir, "demo");
@@ -121,10 +132,7 @@ await startSocketServer(
       const { mode } = validateModeOnlyParams(params);
       return getReaderForMode(mode).getSettings();
     },
-    ...createReaderFeatureHandlers({
-      getContext: featureContext,
-      stubProviders: process.env.CHAOSLAND_SMOKE_TEST === "1",
-    }),
+    ...createReaderFeatureHandlers({ getContext: featureContext }),
   },
   {
     authToken: ipcAuthToken,
