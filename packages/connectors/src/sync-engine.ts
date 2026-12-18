@@ -461,13 +461,24 @@ function parseCountTag(token: string): number | null {
   return null;
 }
 
-type SerializedRetryMetadata = {
+type SerializedRetryMetadataV2 = {
   readonly v: 2;
   readonly failedSourceIds: readonly number[];
   readonly unpersisted: readonly [number, number, readonly string[]][];
   readonly overflowSourceIds: readonly number[];
   readonly slotOverflow: boolean;
 };
+
+// Compact v3 tuple `[3, failedSourceIds, unpersisted, overflowSourceIds, slotOverflowFlag]` uses only JSON
+// delimiters, numbers, and `[a-p]{4}` 128-bit fingerprints (no English field names) so persisted metadata
+// cannot collide with arbitrary registered secrets under V11 redaction.
+type SerializedRetryMetadataV3 = readonly [
+  3,
+  readonly number[],
+  readonly [number, number, readonly string[]][],
+  readonly number[],
+  0 | 1,
+];
 
 function serializeUnpersistedRetryRecords(params: {
   readonly failedSourceIds: ReadonlySet<number>;
@@ -488,13 +499,7 @@ function serializeUnpersistedRetryRecords(params: {
   if (failedSourceIds.length === 0 && unpersisted.length === 0 && overflowSourceIds.length === 0 && !params.slotOverflow) {
     return null;
   }
-  const payload: SerializedRetryMetadata = {
-    v: 2,
-    failedSourceIds,
-    unpersisted,
-    overflowSourceIds,
-    slotOverflow: params.slotOverflow,
-  };
+  const payload: SerializedRetryMetadataV3 = [3, failedSourceIds, unpersisted, overflowSourceIds, params.slotOverflow ? 1 : 0];
   return JSON.stringify(payload);
 }
 
@@ -547,12 +552,40 @@ function parseUnpersistedRetryRecords(
     };
 
     if (Array.isArray(parsed)) {
+      if (parsed.length === 5 && parsed[0] === 3) {
+        const [, v3Failed, v3Unpersisted, v3Overflow, v3SlotOverflow] = parsed;
+        if (Array.isArray(v3Failed)) {
+          for (const id of v3Failed) {
+            if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
+              failedSourceIds.add(id);
+              loadedAny = true;
+            }
+          }
+        }
+        if (Array.isArray(v3Unpersisted)) {
+          loadEntries(v3Unpersisted);
+        }
+        if (Array.isArray(v3Overflow)) {
+          for (const id of v3Overflow) {
+            if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
+              failedSourceIds.add(id);
+              unpersistedOverflowSources.add(id);
+              loadedAny = true;
+            }
+          }
+        }
+        if (v3SlotOverflow === 1 || v3SlotOverflow === true) {
+          slotOverflow = true;
+          loadedAny = true;
+        }
+        return { loadedAny, slotOverflow };
+      }
       loadEntries(parsed);
       return { loadedAny, slotOverflow: false };
     }
 
     if (typeof parsed === "object" && parsed !== null) {
-      const obj = parsed as Partial<SerializedRetryMetadata>;
+      const obj = parsed as Partial<SerializedRetryMetadataV2>;
       if (Array.isArray(obj.failedSourceIds)) {
         for (const id of obj.failedSourceIds) {
           if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
@@ -2800,14 +2833,22 @@ export class SyncEngine {
         });
         if (serializedRetryMeta !== null) {
           const settingKey = retryUnpersistedSettingKey(ctx.runId);
-          try {
-            this.#repo.setSetting(settingKey, serializedRetryMeta);
-            // Read-back verification catches silent write suppression (e.g. SQLite RAISE(IGNORE) triggers).
-            if (this.#repo.getSetting(settingKey) !== serializedRetryMeta) {
+          // V11 redaction gate: never persist raw key/value bytes that match any registered secret.
+          if (
+            this.#redactor.redactText(settingKey) !== settingKey ||
+            this.#redactor.redactText(serializedRetryMeta) !== serializedRetryMeta
+          ) {
+            settingPersisted = false;
+          } else {
+            try {
+              this.#repo.setSetting(settingKey, serializedRetryMeta);
+              // Read-back verification catches silent write suppression (e.g. SQLite RAISE(IGNORE) triggers).
+              if (this.#repo.getSetting(settingKey) !== serializedRetryMeta) {
+                settingPersisted = false;
+              }
+            } catch {
               settingPersisted = false;
             }
-          } catch {
-            settingPersisted = false;
           }
         }
       }

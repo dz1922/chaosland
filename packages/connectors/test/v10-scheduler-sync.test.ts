@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3646,7 +3646,7 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
                 status: "ok" as const,
                 lines: [],
               };
-              const targetKey = round === 2 && idx === 47 ? "unrelated-X" : failKey;
+              const targetKey = round >= 2 && idx === 47 ? "unrelated-X" : failKey;
               return {
                 accounts: [
                   okAcc,
@@ -3696,6 +3696,36 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
           readonly state: string;
         };
         expect(att2Row.state).toBe("failed");
+
+        round = 3;
+        const att3 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+        expect(att3.state).toBe("partial");
+        expect(att3.skipped).toBe(false);
+        const att3Row = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(att3.runId) as {
+          readonly state: string;
+        };
+        expect(att3Row.state).toBe("failed");
+
+        if (variant === "redact-overflow") {
+          const allRuns = ledger.db.prepare("SELECT error_json FROM run").all() as Array<{ error_json: string | null }>;
+          for (const r of allRuns) {
+            expect(r.error_json ?? "").not.toContain("Overflow");
+          }
+          const allSettings = ledger.db.prepare("SELECT key, value FROM setting").all() as Array<{
+            key: string;
+            value: string;
+          }>;
+          for (const s of allSettings) {
+            expect(s.key).not.toContain("Overflow");
+            expect(s.value).not.toContain("Overflow");
+          }
+          const walPath = `${ledger.dbPath}-wal`;
+          if (existsSync(walPath)) {
+            expect(readFileSync(walPath).includes(Buffer.from("Overflow", "utf8"))).toBe(false);
+          }
+          ledger.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+          expect(readFileSync(ledger.dbPath).includes(Buffer.from("Overflow", "utf8"))).toBe(false);
+        }
       } finally {
         ledger.close();
       }
