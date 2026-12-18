@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DraftLineItem, ReadOnlyDraftStore, ScreenshotDraftRecord, ScreenshotDraftVersion } from "@chaosland/ai";
 import { compareDecimal, type Instant, instantFromDate, parseInstant } from "@chaosland/kernel";
 import { storeScreenshotBlob } from "./blob-store.js";
-import { classifyCurrencyText, normalizeCell } from "./parse.js";
+import { classifyCurrencyText, normalizeCell, parseScreenNumber } from "./parse.js";
 import {
   applyGuardedJsonPatch,
   applyTargetedPatch,
@@ -164,10 +164,21 @@ type UnmergedEvent = { readonly group: Group; readonly other: Group; readonly fr
 function fieldConflicts(kept: PageRow, other: PageRow): MergeConflict[] {
   const conflicts: MergeConflict[] = [];
   for (const f of POSITION_FIELDS) {
-    const a = kept.fields[f]?.parsed;
-    const b = other.fields[f]?.parsed;
-    if (a != null && b != null && compareDecimal(a, b) !== 0) {
-      conflicts.push({ field: f, kept: kept.fields[f]?.raw ?? null, other: other.fields[f]?.raw ?? null });
+    const ca = kept.fields[f];
+    const cb = other.fields[f];
+    if (!ca || !cb) continue;
+    const a = ca.parsed;
+    const b = cb.parsed;
+    if (a != null && b != null) {
+      const pa = ca.raw !== null ? parseScreenNumber(ca.raw) : null;
+      const pb = cb.raw !== null ? parseScreenNumber(cb.raw) : null;
+      const markerDiff =
+        pa?.kind === "value" && pb?.kind === "value" && (pa.currency !== pb.currency || pa.currencyMarker !== pb.currencyMarker);
+      if (compareDecimal(a, b) !== 0 || markerDiff) {
+        conflicts.push({ field: f, kept: ca.raw ?? null, other: cb.raw ?? null });
+      }
+    } else if (ca.legible !== cb.legible || (a == null) !== (b == null)) {
+      conflicts.push({ field: f, kept: ca.raw ?? null, other: cb.raw ?? null });
     }
   }
   return conflicts;
@@ -473,7 +484,7 @@ export function viewDraft(state: DraftState): DraftView {
       else if (row.review.status === "confirmed") blockers.push(`需要你重新确认：${f.message}`);
     }
   }
-  return { state, rows, findings, needsReupload, rowStatus, commitBlockers: [...new Set(blockers)] };
+  return immutableSnapshot({ state, rows, findings, needsReupload, rowStatus, commitBlockers: [...new Set(blockers)] });
 }
 
 /** Projection for `packages/ai` (`draft_get` / `draft_propose_patch`). */
@@ -494,16 +505,47 @@ export function toDraftLineItems(state: DraftState): DraftLineItem[] {
 
 type Version = { readonly recordedAt: Instant; readonly state: DraftState; readonly lines: readonly DraftLineItem[] };
 
-/** Recursively freezes a freshly cloned value (never a caller's object). */
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object" && !Object.isFrozen(value)) {
-    Object.freeze(value);
-    for (const v of Object.values(value as Record<string, unknown>)) deepFreeze(v);
-  }
-  return value;
+function freezeMap<K, V>(source: Map<K, V>): ReadonlyMap<K, V> {
+  const inner = new Map<K, V>();
+  for (const [k, v] of source.entries()) inner.set(deepFreeze(k), deepFreeze(v));
+  const blocked = () => {
+    throw new TypeError("Cannot mutate a frozen snapshot Map");
+  };
+  return Object.freeze(
+    new Proxy(inner, {
+      get(target, prop) {
+        if (prop === "set" || prop === "delete" || prop === "clear") return blocked;
+        const val = Reflect.get(target, prop, target);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+      set() {
+        throw new TypeError("Cannot mutate a frozen snapshot Map");
+      },
+      defineProperty() {
+        throw new TypeError("Cannot mutate a frozen snapshot Map");
+      },
+      deleteProperty() {
+        throw new TypeError("Cannot mutate a frozen snapshot Map");
+      },
+    }),
+  );
 }
 
-/** An independent, deeply frozen copy: two reads never share any object or array. */
+/** Recursively freezes a freshly cloned value (never a caller's object), wrapping Maps as immutable proxies. */
+function deepFreeze<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (value instanceof Map) return freezeMap(value) as unknown as T;
+  if (Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) value[i] = deepFreeze(value[i]);
+    return Object.freeze(value) as unknown as T;
+  }
+  const rec = value as Record<string, unknown>;
+  for (const key of Object.keys(rec)) rec[key] = deepFreeze(rec[key]);
+  return Object.freeze(value);
+}
+
+/** An independent, deeply frozen copy: two reads never share any object, array or Map. */
 export function immutableSnapshot<T>(value: T): T {
   return deepFreeze(structuredClone(value));
 }

@@ -90,6 +90,14 @@ describe("[V6] screenshot blob store hardening (review #8)", () => {
     symlinkSync(real, linkedRoot);
     expect(() => storeScreenshotBlob(path.join(linkedRoot, "blobs"), bytesOf(10))).toThrow(/符号链接/);
 
+    // A symlink above appDir must also be rejected without creating anything under the target.
+    const aboveTarget = path.join(base, "above-target");
+    mkdirSync(aboveTarget);
+    const linkedAbove = path.join(base, "linked-above");
+    symlinkSync(aboveTarget, linkedAbove);
+    expect(() => storeScreenshotBlob(path.join(linkedAbove, "nested-app", "blobs"), bytesOf(10))).toThrow(/符号链接/);
+    expect(readdirSync(aboveTarget)).toEqual([]);
+
     const appRoot = path.join(base, "app");
     mkdirSync(appRoot);
     const elsewhere = path.join(base, "elsewhere");

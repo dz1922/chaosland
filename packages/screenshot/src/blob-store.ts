@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readlinkSync,
   readSync,
   realpathSync,
   renameSync,
@@ -63,14 +64,55 @@ function assertPrivateDir(dir: string, label: string): void {
   }
 }
 
+const DARWIN_SYSTEM_ROOT_LINKS: Readonly<Record<string, string>> = {
+  "/var": "private/var",
+  "/tmp": "private/tmp",
+  "/etc": "private/etc",
+};
+
+function isDarwinSystemRootLink(dirPath: string): boolean {
+  if (process.platform !== "darwin") return false;
+  const expectedTarget = DARWIN_SYSTEM_ROOT_LINKS[dirPath];
+  if (!expectedTarget) return false;
+  try {
+    return readlinkSync(dirPath) === expectedTarget;
+  } catch {
+    return false;
+  }
+}
+
+/** Walks every existing segment from filesystem root down to `targetPath` and rejects any symlink. */
+function assertNoSymlinkChain(targetPath: string): void {
+  const parsed = path.parse(targetPath);
+  const rest = targetPath.slice(parsed.root.length);
+  const segments = rest.split(path.sep).filter((s) => s.length > 0);
+  let cur = parsed.root;
+  for (const seg of segments) {
+    cur = path.join(cur, seg);
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(cur);
+    } catch (error) {
+      if (errnoCode(error) === "ENOENT") return;
+      throw error;
+    }
+    if (st.isSymbolicLink()) {
+      if (isDarwinSystemRootLink(cur)) continue;
+      throw new BlobStoreError("invalid-blob-dir", "截图目录及其上层路径不能包含符号链接");
+    }
+    if (!st.isDirectory()) {
+      throw new BlobStoreError("invalid-blob-dir", "截图目录及其上层路径必须都是文件夹");
+    }
+  }
+}
+
 /**
  * Validates the whole directory chain of `<root>/blobs`:
  * - `blobDir` is absolute and named `blobs`;
- * - the app data root is canonicalized with `realpath` (system links above it, like macOS `/var`,
- *   are resolved once), must itself be a real directory and not a link;
- * - `blobs/` is created `0o700` when missing, must be a real directory (not a link) owned by this
- *   user, and its `realpath` must be exactly `<realpath(root)>/blobs` — so no link anywhere in the
- *   chain can redirect writes elsewhere.
+ * - no component anywhere along `<root>/blobs` may be a symlink (except macOS system root links
+ *   `/var`, `/tmp`, `/etc`);
+ * - `blobs/` is created `0o700` when missing, must be a real directory owned by this user, and its
+ *   `realpath` must match `<realpath(root)>/blobs`.
  * Returns the canonical `blobs/` directory.
  */
 function resolveBlobDir(blobDir: string): string {
@@ -81,8 +123,11 @@ function resolveBlobDir(blobDir: string): string {
   if (path.basename(normalized) !== BLOB_DIR_NAME) {
     throw new BlobStoreError("invalid-blob-dir", `截图目录必须叫 ${BLOB_DIR_NAME}`);
   }
+  // Check existing ancestors BEFORE creating anything so mkdirSync never follows an ancestor symlink.
+  assertNoSymlinkChain(normalized);
   const root = path.dirname(normalized);
   mkdirSync(root, { recursive: true, mode: 0o700 });
+  assertNoSymlinkChain(root);
   const rootStat = lstatSync(root);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new BlobStoreError("invalid-blob-dir", "应用数据目录不能是符号链接，且必须是文件夹");
@@ -94,8 +139,8 @@ function resolveBlobDir(blobDir: string): string {
   } catch (error) {
     if (errnoCode(error) !== "EEXIST") throw error;
   }
+  assertNoSymlinkChain(normalized);
   assertPrivateDir(expected, "截图目录");
-  // The path the caller gave must lead to the same place (no link between its root and blobs/).
   const viaCaller = lstatSync(normalized);
   if (viaCaller.isSymbolicLink()) throw new BlobStoreError("invalid-blob-dir", "截图目录不能是符号链接，且必须是文件夹");
   if (realpathSync(normalized) !== expected || realpathSync(expected) !== expected) {

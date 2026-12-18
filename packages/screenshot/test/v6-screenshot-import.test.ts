@@ -374,7 +374,7 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     expect(() => unreadable.ws.acceptDraftChecks(unreadable.draftId, ["page_unreadable"])).toThrow(DraftActionError);
   });
 
-  it("real PNG degradation eval: PNG bytes → BlobStore → B2 image transcription → parse/validate/merge keeps silent misreads at 0, flags every blurred/small cell pending, catches the cropped row and asks to re-upload an unreadable image", () => {
+  it("real PNG degradation eval: PNG bytes → BlobStore → B2 image transcription → parse/validate/merge keeps silent misreads at 0, flags every blurred/small cell pending, catches the cropped row and asks to re-upload an unreadable image", async () => {
     // Scope (honest): real synthetic PNG bytes and real pixel degradations through the deterministic
     // B2 transcriber and the whole parse / validate / merge / patch / commit chain. The external
     // multimodal model (Claude Vision) is evaluated on real images by hand / nightly, not here.
@@ -474,6 +474,64 @@ describe("[V6] screenshot import: B2 transcription, deterministic checks, §8-P 
     const reupload = unreadableView.findings.filter((f) => f.checkId === "page_unreadable");
     expect(reupload).toHaveLength(2);
     expect(reupload.every((f) => f.message.includes("请重新上传") && !f.waivable)).toBe(true);
+
+    // End-to-end completion on real degraded PNG (`small40`): lineNo-anchored patches fix every
+    // unreadable cell, user confirms instruments & rows, and commit writes every holding to SQLite.
+    const byName = new Map(screen.rows.map((r) => [r.name, r] as const));
+    const { writer } = await createLedger();
+    const account = writer.repo.insertAccount({
+      source: { kind: "manual" },
+      label: "港股真实PNG测试",
+      createdAt: inst("2026-12-01T00:00:00.000Z"),
+    });
+    const readyDraft = small.ws.createDraft({ accountId: account.id });
+    for (const s of small.sims) {
+      small.ws.addPage(readyDraft.draftId, s.transcription);
+    }
+    const readyView = small.ws.view(readyDraft.draftId);
+    const patchedCells = new Set<string>();
+    for (const f of readyView.findings) {
+      if (f.checkId !== "cell_illegible" || f.scope.kind !== "row") continue;
+      const field = f.scope.field;
+      if (!field || field === "name" || field === "currency" || field === "otherCols") continue;
+      const key = `${f.scope.lineNo}:${field}`;
+      if (patchedCells.has(key)) continue;
+      patchedCells.add(key);
+      const rowIndex = readyView.state.rows.findIndex((r) => r.lineNo === f.scope.lineNo);
+      const row = readyView.state.rows[rowIndex];
+      const truth = row?.nameShown ? byName.get(row.nameShown) : undefined;
+      if (!row || !truth) throw new Error(`missing ground truth for lineNo ${f.scope.lineNo}`);
+      const curVal = row.fields[field]?.parsed ?? null;
+      const res = small.ws.applyJsonPatch(
+        readyDraft.draftId,
+        [
+          { op: "test", path: `/rows/${rowIndex}/lineNo`, value: row.lineNo },
+          { op: "test", path: `/rows/${rowIndex}/nameShown`, value: row.nameShown },
+          { op: "test", path: `/rows/${rowIndex}/fields/${field}`, value: curVal },
+          { op: "replace", path: `/rows/${rowIndex}/fields/${field}`, value: truth.cells[field] },
+        ],
+        "user",
+      );
+      expect(res.ok).toBe(true);
+    }
+    confirmAllInstruments(small.ws, readyDraft.draftId);
+    confirmAllRows(small.ws, readyDraft.draftId);
+    const afterPatch = small.ws.view(readyDraft.draftId);
+    const draftChecks = afterPatch.findings
+      .filter((item) => item.scope.kind !== "row" && item.waivable && item.severity !== "info")
+      .map((item) => item.checkId);
+    if (draftChecks.length > 0) small.ws.acceptDraftChecks(readyDraft.draftId, draftChecks);
+    const committed = commitScreenshotDraft(small.ws, readyDraft.draftId, {
+      db: writer.db,
+      asOf: inst(SIM_EXTRACTED_AT),
+    });
+    expect(committed.draftSynced).toBe(true);
+    expect(committed.lineCount).toBe(screen.rows.length);
+    const captures = writer.db.prepare("SELECT * FROM capture WHERE account_id = ?").all(account.id) as Array<
+      Record<string, unknown>
+    >;
+    expect(captures).toHaveLength(1);
+    expect(captures[0]).toMatchObject({ origin_kind: "import", draft_id: readyDraft.draftId, line_count: screen.rows.length });
   }, 60_000);
 
   it("mutation test: deterministic checks catch single-figure tampering across every row and field", () => {

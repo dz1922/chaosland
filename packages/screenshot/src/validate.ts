@@ -314,44 +314,57 @@ export function validateDraft(input: ValidationInput): DraftValidation {
     const broken = new Set<PositionField>();
     for (const field of POSITION_FIELDS) {
       const cell = row.fields[field];
-      if (!cell) continue;
-      const outcome = reparse(cell, field);
-      if (outcome.kind === "ok" && outcome.currencyMarker !== null) {
-        if (!AMOUNT_FIELDS.has(field)) {
+      const checkCell = (targetCell: Cell, fromPageNo?: number) => {
+        const outcome = reparse(targetCell, field);
+        const pagePrefix = fromPageNo !== undefined ? `第 ${fromPageNo} 张截图里` : "";
+        if (outcome.kind === "ok" && outcome.currencyMarker !== null) {
+          if (!AMOUNT_FIELDS.has(field)) {
+            broken.add(field);
+            findings.push(
+              finding(
+                "currency_conflict",
+                "error",
+                scope(field),
+                `${pagePrefix}${label}的${FIELD_LABEL[field]}「${targetCell.raw ?? ""}」带了币种，这一列不应有币种，待确认`,
+              ),
+            );
+          } else if (row.currency !== null && markerConflicts(outcome, row.currency)) {
+            broken.add(field);
+            findings.push(
+              finding(
+                "currency_conflict",
+                "error",
+                scope(field),
+                `${pagePrefix}${label}的${FIELD_LABEL[field]}「${targetCell.raw ?? ""}」写的币种和这一行的币种 ${row.currency} 不一致，待确认`,
+              ),
+            );
+          }
+        }
+        if (outcome.kind === "illegible") {
           broken.add(field);
           findings.push(
-            finding(
-              "currency_conflict",
-              "error",
-              scope(field),
-              `${label}的${FIELD_LABEL[field]}「${cell.raw ?? ""}」带了币种，这一列不应有币种，待确认`,
-            ),
+            finding("cell_illegible", "error", scope(field), `${pagePrefix}${label}的${FIELD_LABEL[field]}看不清，待确认`),
           );
-        } else if (row.currency !== null && markerConflicts(outcome, row.currency)) {
+        } else if (outcome.kind === "invalid") {
           broken.add(field);
           findings.push(
             finding(
-              "currency_conflict",
+              "cell_unparseable",
               "error",
               scope(field),
-              `${label}的${FIELD_LABEL[field]}「${cell.raw ?? ""}」写的币种和这一行的币种 ${row.currency} 不一致，待确认`,
+              `${pagePrefix}${label}的${FIELD_LABEL[field]}「${targetCell.raw ?? ""}」无法识别为数字（${outcome.reason}），待确认`,
             ),
           );
         }
-      }
-      if (outcome.kind === "illegible") {
-        broken.add(field);
-        findings.push(finding("cell_illegible", "error", scope(field), `${label}的${FIELD_LABEL[field]}看不清，待确认`));
-      } else if (outcome.kind === "invalid") {
-        broken.add(field);
-        findings.push(
-          finding(
-            "cell_unparseable",
-            "error",
-            scope(field),
-            `${label}的${FIELD_LABEL[field]}「${cell.raw ?? ""}」无法识别为数字（${outcome.reason}），待确认`,
-          ),
-        );
+      };
+
+      if (cell) checkCell(cell);
+      // Merged rows still inherit non-waivable cell errors from every merged source page until the user edits the cell.
+      if (cell?.source !== "user" && row.sources.length > 1) {
+        for (const src of row.sources.slice(1)) {
+          const otherCell = pagesByNo.get(src.pageNo)?.positions[src.rowIndex]?.fields[field];
+          if (otherCell) checkCell(otherCell, src.pageNo);
+        }
       }
     }
 
@@ -390,18 +403,11 @@ export function validateDraft(input: ValidationInput): DraftValidation {
       }
     }
 
-    // Rule 2b: zero quantity but a non-zero market value is a contradiction, never a holding.
+    // Rule 2b: zero quantity with a non-zero market value is always a non-waivable contradiction.
     if (qty !== null && isZeroDecimal(qty) && mv !== null && !isZeroDecimal(mv)) {
-      const qh = qtyHu(row);
-      const dust =
-        !isZeroDecimal(qh) &&
-        price !== null &&
-        compareDecimal(absDecimal(mv), addDecimal(mulDecimal(absDecimal(price), qh), hu(e.marketValue))) <= 0;
-      if (!dust) {
-        findings.push(
-          finding("qty_zero_with_value", "error", scope("qty"), `${label}：数量是 0，市值却是 ${mv}，两者矛盾，待确认`),
-        );
-      }
+      findings.push(
+        finding("qty_zero_with_value", "error", scope("qty"), `${label}：数量是 0，市值却是 ${mv}，两者矛盾，待确认`),
+      );
     }
 
     // Rule 4: available ≤ qty.

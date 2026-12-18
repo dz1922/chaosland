@@ -177,18 +177,30 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
     expect(ids(cv.findings, 4)).toContain("error:currency_conflict");
     expect(cv.findings.some((f) => f.checkId === "currency_conflict" && f.scope.kind === "summary")).toBe(true);
 
-    // Zero quantity with a non-zero market value is a contradiction (non-waivable); zero/zero is fine.
+    // Zero quantity with a non-zero market value is ALWAYS a non-waivable contradiction (including crypto dust).
     const zero = draftOf(
       page([
         { name: "清仓", fields: { qty: "0", marketValue: "100.00" } },
         { name: "空仓", fields: { qty: "0", price: "5.00", marketValue: "0.00" } },
+        {
+          name: "微尘币",
+          market: "CRYPTO",
+          currency: "USDT",
+          fields: { qty: "0.000", price: "1000.00", marketValue: "0.10" },
+        },
       ]),
-    ).view();
-    expect(rowFindings(zero.findings, 1).find((f) => f.checkId === "qty_zero_with_value")).toMatchObject({
+    );
+    const zeroView = zero.view();
+    expect(rowFindings(zeroView.findings, 1).find((f) => f.checkId === "qty_zero_with_value")).toMatchObject({
       severity: "error",
       waivable: false,
     });
-    expect(ids(zero.findings, 2)).not.toContain("error:qty_zero_with_value");
+    expect(ids(zeroView.findings, 2)).not.toContain("error:qty_zero_with_value");
+    expect(rowFindings(zeroView.findings, 3).find((f) => f.checkId === "qty_zero_with_value")).toMatchObject({
+      severity: "error",
+      waivable: false,
+    });
+    expect(() => zero.ws.confirmRow(zero.draftId, 3, { acceptChecks: ["qty_zero_with_value"] })).toThrow(DraftActionError);
 
     // Stablecoin rows: a USDT cell on a USDT row is fine; a USDC cell on it is a conflict.
     const coins = draftOf(
@@ -259,6 +271,38 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
       page([{ name: "丁", fields: { qty: "5", price: "1.00", marketValue: "5.00" } }]),
     ).view();
     expect(same.state.rows).toHaveLength(1);
+
+    // Cross-page merge never swallows a non-waivable error from a merged page (e.g. HK$20.00 on a USD row).
+    const mergedConflict = draftOf(
+      page([{ name: "跨页冲突", market: "US", currency: "USD", fields: { qty: "10", price: "20.00", marketValue: "200.00" } }]),
+      page([
+        { name: "跨页冲突", market: "US", currency: "USD", fields: { qty: "10", price: "HK$20.00", marketValue: "200.00" } },
+      ]),
+    );
+    const mcv = mergedConflict.view();
+    expect(mcv.state.rows).toHaveLength(1);
+    expect(rowFindings(mcv.findings, 1).find((f) => f.checkId === "currency_conflict")).toMatchObject({
+      severity: "error",
+      waivable: false,
+    });
+    expect(() =>
+      mergedConflict.ws.confirmRow(mergedConflict.draftId, 1, {
+        acceptChecks: ["currency_conflict", "currency_differs_from_page", "cross_page_duplicate_merged"],
+      }),
+    ).toThrow(DraftActionError);
+    // Explicitly editing the conflicting cell via a lineNo-anchored patch clears the merged-page error.
+    const fixed = mergedConflict.ws.applyJsonPatch(
+      mergedConflict.draftId,
+      [
+        { op: "test", path: "/rows/0/lineNo", value: 1 },
+        { op: "test", path: "/rows/0/nameShown", value: "跨页冲突" },
+        { op: "test", path: "/rows/0/fields/price", value: "20" },
+        { op: "replace", path: "/rows/0/fields/price", value: "20.00" },
+      ],
+      "user",
+    );
+    expect(fixed.ok).toBe(true);
+    expect(ids(mergedConflict.view().findings, 1)).not.toContain("error:currency_conflict");
 
     // User edits survive a rebuild; user-deleted rows stay deleted.
     const e = draftOf(
@@ -381,6 +425,29 @@ describe("[V6] adversarial review regressions (P5-a)", () => {
       (a.rows[0]?.fields.qty as { parsed: string }).parsed = "999";
     }).toThrow(TypeError);
     expect(d.ws.getState(d.draftId)?.rows[0]?.fields.qty?.parsed).toBe("100");
+
+    // view() freezes the entire DraftView including findings, nested scopes, rows and rowStatus Map.
+    const v = d.ws.view(d.draftId);
+    expect(Object.isFrozen(v)).toBe(true);
+    expect(Object.isFrozen(v.findings)).toBe(true);
+    expect(Object.isFrozen(v.rows)).toBe(true);
+    expect(Object.isFrozen(v.commitBlockers)).toBe(true);
+    expect(() => {
+      (v.findings as unknown[]).push({});
+    }).toThrow(TypeError);
+    expect(() => {
+      (v.rowStatus as Map<number, string>).set(1, "confirmed");
+    }).toThrow(TypeError);
+    expect(() => {
+      (v.rowStatus as Map<number, string>).delete(1);
+    }).toThrow(TypeError);
+    expect(() => {
+      (v.rowStatus as Map<number, string>).clear();
+    }).toThrow(TypeError);
+    expect(() => {
+      Map.prototype.set.call(v.rowStatus, 1, "confirmed");
+    }).toThrow(TypeError);
+    expect(v.rowStatus.get(1)).toBe("pending");
 
     const list = d.ws.listDrafts();
     expect(Object.isFrozen(list)).toBe(true);

@@ -371,7 +371,13 @@ export function applyGuardedJsonPatch(state: DraftState, ops: unknown, meta: Pat
       continue;
     }
     const nextValue = typeof op.value === "number" ? null : op.value;
-    if (valueMatches(state, row, parsed.field, nextValue) && currentFieldValue(state, row, parsed.field) !== null) {
+    const confirmingMergedCell =
+      isPositionField(parsed.field) && row.sources.length > 1 && row.fields[parsed.field]?.source !== "user";
+    if (
+      !confirmingMergedCell &&
+      valueMatches(state, row, parsed.field, nextValue) &&
+      currentFieldValue(state, row, parsed.field) !== null
+    ) {
       return rejection("no-op", `${rowName(row)}的这一项已经是「${nextValue ?? "空"}」`);
     }
     const outcome = changeRowField(state, row, parsed.field, nextValue);
