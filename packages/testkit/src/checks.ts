@@ -108,6 +108,17 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/ledger/test/v4-bitemporal-reproducibility.test.ts",
   },
   {
+    id: "V5",
+    description: "连接器对账（5 数据源回放落账后数量与原始币种市值零误差、partial/sourceAsOf 与行情降级）",
+    location: "CI",
+    expectedModules: ["packages/connectors/test/v5-reconciliation.test.ts"],
+    requiredTests: [
+      "[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & price router failover > syncs all 5 replay sources into SQLite ledger and reconciles every position quantity and native value with zero error",
+      "[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & price router failover > handles partial bucket failure (OKX earn), stale SnapTrade sourceAsOf (§8-L), and PriceSourceRouter failover (C3)",
+    ],
+    matchModule: (id) => id === "packages/connectors/test/v5-reconciliation.test.ts",
+  },
+  {
     id: "V7",
     description:
       "AI 锁得死（P4-a 隔离 ACP 进程：内置工具禁用即杀、标准 session/new 绑定、正常流放行、违规 deny+SIGKILL、环境变量清洗、版本锁定与决定 7；真实提供方端到端在 P6/P7 补齐）",
@@ -138,6 +149,41 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
       "[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numeric provenance verifier > [Round 2 Blocker 3 / Important 2 / Important 4] plugs zero-leakage knownAt gaps (default insertInstrument, sentinel history, null pre-history name, report knownAt/ingestedAt), metrics periodType/per-share checks, and calc dimensional algebra",
     ],
     matchModule: (id) => id === "packages/ai/test/v8-numeric-provenance.test.ts",
+  },
+  {
+    id: "V10",
+    description: "调度器与同步引擎（假时钟补跑/missed、崩溃重启、并发去重、手动同步不占槽位与默认快照时间）",
+    location: "CI",
+    expectedModules: ["packages/connectors/test/v10-scheduler-sync.test.ts"],
+    requiredTests: [
+      "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > runs on-time slot once, handles 3-day sleep wake-up catch-up with missed slot records, recovers after crash, and deduplicates concurrent triggers",
+      "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > supports manual sync deduplication without occupying scheduled slots, isolates single-source failure, and emits progress & summary notification (C12 / §8-N)",
+      "[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, manual sync (C12) & snapshot time (§8-J) > recommends default snapshot time per held markets & timezone (§8-J), including 07:00 for Asia/Shanghai US+HK+CN and intraday fallback labels",
+    ],
+    matchModule: (id) => id === "packages/connectors/test/v10-scheduler-sync.test.ts",
+  },
+  {
+    id: "V11",
+    description: "密钥不出 Keychain（金丝雀密钥在 DB/WAL/SHM/日志/事件零残留与危险权限中文警告）",
+    location: "CI",
+    expectedModules: ["packages/connectors/test/v11-secret-safety.test.ts"],
+    requiredTests: [
+      "[V11] canary secret leak prevention, Keychain boundary & dangerous key permission warnings > leaves zero canary secret remnants across SQLite DB, WAL, SHM, outbound logs, progress events, and error objects",
+      "[V11] canary secret leak prevention, Keychain boundary & dangerous key permission warnings > raises DANGEROUS_KEY_PERMISSIONS Chinese security warnings when OKX, Binance, or SnapTrade keys carry trade/withdraw permissions",
+      "[V11] canary secret leak prevention, Keychain boundary & dangerous key permission warnings > enforces MacKeychainSecretStore darwin-only guard and feeds secrets over stdin (never argv)",
+    ],
+    matchModule: (id) => id === "packages/connectors/test/v11-secret-safety.test.ts",
+  },
+  {
+    id: "V12",
+    description: "零写能力与出站域名白名单（5 连接器静态与运行时只读审计及未配置域名拦截）",
+    location: "CI",
+    expectedModules: ["packages/connectors/test/v12-readonly-network.test.ts"],
+    requiredTests: [
+      "[V12] strict read-only connector audit & outbound network domain whitelist > audits all 5 adapters statically and at runtime to confirm zero trading/write methods",
+      "[V12] strict read-only connector audit & outbound network domain whitelist > blocks unconfigured domains, unconfigured loopback/localhost ports, and non-GET methods while keeping sanitized outbound audit logs",
+    ],
+    matchModule: (id) => id === "packages/connectors/test/v12-readonly-network.test.ts",
   },
   {
     id: "V14",

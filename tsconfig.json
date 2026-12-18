@@ -4,6 +4,7 @@
     { "path": "packages/kernel" },
     { "path": "packages/host" },
     { "path": "packages/ledger" },
+    { "path": "packages/connectors" },
     { "path": "packages/mcp" },
     { "path": "packages/ai" },
     { "path": "packages/testkit" },
