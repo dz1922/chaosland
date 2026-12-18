@@ -2024,7 +2024,7 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       };
       expect(att1RunRow.state).toBe("failed");
       expect(att1RunRow.error_json).toContain("failedSourceIds=s205");
-      expect(att1RunRow.error_json).toContain("failedAccounts=s205:1");
+      expect(att1RunRow.error_json).toMatch(/failedAccountHashes=s205:[a-p]{4}\.[a-p]{4}\.[a-p]{4}\.[a-p]{4}/);
       // Verify §8-G purge discipline: no account-level PII (externalKey / label) in run.error_json
       expect(att1RunRow.error_json).not.toContain("ia-broker-B");
       expect(att1RunRow.error_json).not.toContain("首发账户 B");
@@ -2233,6 +2233,297 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       expect(finished.runPersisted).toBe(true);
     } finally {
       releaseFetch();
+      ledger.close();
+    }
+  });
+
+  it("keeps slot unsealed when unpersisted failed account B is omitted on retry even if a different new account C succeeds (Round-4 Bug 1)", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-round4-unpersisted-b-omitted-c-added.db"));
+    try {
+      const redactor = new SecretRedactor();
+      const clock = createFakeClock("2026-03-27T02:00:00.000Z");
+
+      // Block INSERT into account ONLY for external_key = 'acct-B' on attempt 1.
+      ledger.db.exec(`
+        CREATE TRIGGER block_acct_b_insert
+        BEFORE INSERT ON account
+        WHEN NEW.external_key = 'acct-B'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated account B insert failure');
+        END;
+      `);
+
+      let fetchCallCount = 0;
+      const connector: ReadOnlyConnector = {
+        id: 211,
+        kind: "snaptrade",
+        name: "MultiAcctSource",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 211,
+          kind: "snaptrade",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => {
+          fetchCallCount += 1;
+          const baseA = {
+            externalKey: "acct-A",
+            label: "账户 A",
+            asOf: clock.now(),
+            sourceAsOf: clock.now(),
+            status: "ok" as const,
+            lines: [],
+          };
+          const baseB = {
+            externalKey: "acct-B",
+            label: "账户 B",
+            asOf: clock.now(),
+            sourceAsOf: clock.now(),
+            status: "ok" as const,
+            lines: [],
+          };
+          const baseC = {
+            externalKey: "acct-C",
+            label: "账户 C",
+            asOf: clock.now(),
+            sourceAsOf: clock.now(),
+            status: "ok" as const,
+            lines: [],
+          };
+
+          if (fetchCallCount === 1) {
+            return { accounts: [baseA, baseB] };
+          }
+          if (fetchCallCount === 2) {
+            // Retry omits B and returns brand-new account C instead — MUST NOT seal slot succeeded!
+            return { accounts: [baseA, baseC] };
+          }
+          return { accounts: [baseA, baseB, baseC] };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector }],
+        redactor,
+        clock,
+      });
+
+      // Attempt 1: A succeeds, B fails INSERT account -> partial (persisted failed)
+      const first = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(first.state).toBe("partial");
+      expect(fetchCallCount).toBe(1);
+
+      // Remove write fault before Attempt 2
+      ledger.db.exec("DROP TRIGGER block_acct_b_insert");
+
+      // Attempt 2: returns A + brand-new C (still missing B!) -> MUST remain partial & unsealed!
+      const second = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(second.state).toBe("partial");
+      expect(second.skipped).toBe(false);
+      expect(fetchCallCount).toBe(2);
+
+      const secondRunRow = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(second.runId) as {
+        readonly state: string;
+      };
+      expect(secondRunRow.state).toBe("failed");
+
+      // Attempt 3: finally returns A + B + C -> recovers B and seals slot as succeeded!
+      const third = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(third.state).toBe("succeeded");
+      expect(third.skipped).toBe(false);
+      expect(fetchCallCount).toBe(3);
+
+      const thirdRunRow = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(third.runId) as {
+        readonly state: string;
+      };
+      expect(thirdRunRow.state).toBe("succeeded");
+
+      // Verify all 3 accounts (A, B, C) are persisted with exactly one ok capture each in this slot.
+      const accounts = ledger.db
+        .prepare("SELECT external_key FROM account WHERE connector_id = 211 ORDER BY external_key ASC")
+        .all() as { readonly external_key: string }[];
+      expect(accounts.map((a) => a.external_key)).toEqual(["acct-A", "acct-B", "acct-C"]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("recovers stale running Run left by an exited same-PID worker_threads Worker and allows fresh manual sync (Round-4 Bug 2)", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v10-round4-exited-worker-recovery.db");
+    const ledger = await openLedgerWriter(dbPath);
+
+    try {
+      const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+      const workerCode = `
+        import { existsSync } from "node:fs";
+        import { registerHooks } from "node:module";
+        import { fileURLToPath, pathToFileURL } from "node:url";
+        import { parentPort, threadId, workerData } from "node:worker_threads";
+
+        const pkgMap = {
+          "@chaosland/kernel": pathToFileURL(workerData.repoRoot + "packages/kernel/src/index.ts").href,
+          "@chaosland/ledger": pathToFileURL(workerData.repoRoot + "packages/ledger/src/index.ts").href,
+          "@chaosland/connectors": pathToFileURL(workerData.repoRoot + "packages/connectors/src/index.ts").href,
+          "@chaosland/host/db": pathToFileURL(workerData.repoRoot + "packages/host/src/db.ts").href,
+        };
+
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (Object.hasOwn(pkgMap, specifier)) {
+              return { url: pkgMap[specifier], shortCircuit: true };
+            }
+            if ((specifier.startsWith("./") || specifier.startsWith("../")) && specifier.endsWith(".js") && context.parentURL?.startsWith("file:")) {
+              const tsCandidate = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
+              if (existsSync(fileURLToPath(tsCandidate))) {
+                return { url: tsCandidate.href, shortCircuit: true };
+              }
+            }
+            return nextResolve(specifier, context);
+          },
+        });
+
+        const { openLedgerWriter } = await import("@chaosland/ledger");
+        const { SyncEngine } = await import("@chaosland/connectors");
+
+        const workerLedger = await openLedgerWriter(workerData.dbPath);
+        const neverEndingConnector = {
+          id: 212,
+          kind: "okx",
+          name: "StuckWorkerSource",
+          readOnly: true,
+          transportMode: "replay",
+          allowedOrigins: ["https://www.okx.com"],
+          capabilities: ["holdings"],
+          probe: async () => ({
+            ok: true,
+            connectorId: 212,
+            kind: "okx",
+            capabilities: ["holdings"],
+            permissionAudit: { status: "verified_readonly", safe: true, grantedPermissions: ["read_only"], dangerousPermissions: [], warnings: [] },
+            checkedAt: "2026-03-27T02:00:00.000Z",
+          }),
+          fetchHoldings: async () => {
+            const row = workerLedger.db.prepare("SELECT id FROM run WHERE state = 'running' ORDER BY id DESC LIMIT 1").get();
+            parentPort.postMessage({ type: "started", runId: row.id, workerThreadId: threadId });
+            await new Promise((resolve) => setTimeout(resolve, 60_000));
+            return { accounts: [] };
+          },
+        };
+
+        const workerEngine = new SyncEngine({
+          db: workerLedger.db,
+          repo: workerLedger.repo,
+          sources: [{ connector: neverEndingConnector }],
+          bootId: "exited-worker-boot",
+        });
+        const handle = workerEngine.runManualSync();
+        await handle.completion;
+      `;
+
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { dbPath, repoRoot },
+      });
+
+      const started = await new Promise<{ readonly runId: number; readonly workerThreadId: number }>((resolve, reject) => {
+        worker.once("message", (msg) => {
+          resolve(msg as { runId: number; workerThreadId: number });
+        });
+        worker.once("error", reject);
+      });
+
+      // While worker is STILL ALIVE and paused mid-fetch, main engine MUST NOT abandon its run.
+      const clock = createFakeClock("2026-03-27T02:05:00.000Z");
+      const freshConnector: ReadOnlyConnector = {
+        id: 212,
+        kind: "okx",
+        name: "RecoveredMainSource",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://www.okx.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 212,
+          kind: "okx",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => ({
+          accounts: [
+            {
+              externalKey: "recovered-acc-1",
+              label: "恢复后账户",
+              asOf: clock.now(),
+              sourceAsOf: clock.now(),
+              status: "ok",
+              lines: [],
+            },
+          ],
+        }),
+      };
+
+      const mainEngine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: freshConnector }],
+        clock,
+        bootId: "main-recovery-boot",
+      });
+
+      expect(started.workerThreadId).not.toBe(mainEngine.ownerThreadId);
+      expect(mainEngine.recoverInterruptedRuns()).toEqual([]);
+
+      // Now terminate the worker abruptly (leaving the DB row stuck in `running`)!
+      await worker.terminate();
+
+      const stuckRow = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(started.runId) as {
+        readonly state: string;
+      };
+      expect(stuckRow.state).toBe("running");
+
+      // After worker exit, recoverInterruptedRuns() MUST abandon the dead worker's Run!
+      const recovered = mainEngine.recoverInterruptedRuns();
+      expect(recovered).toEqual([started.runId]);
+
+      const abandonedRow = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(started.runId) as {
+        readonly state: string;
+      };
+      expect(abandonedRow.state).toBe("abandoned");
+
+      // Subsequent manual sync MUST create a brand-new Run and succeed (not reuse dead worker's Run).
+      const freshHandle = mainEngine.runManualSync();
+      expect(freshHandle.runId).not.toBe(started.runId);
+      expect(freshHandle.reused).toBe(false);
+      const freshResult = await freshHandle.completion;
+      expect(freshResult.state).toBe("succeeded");
+      expect(freshResult.runPersisted).toBe(true);
+    } finally {
       ledger.close();
     }
   });
