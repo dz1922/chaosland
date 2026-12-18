@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { asUntrusted, type Currency, type Instant, instantFromDate, isDecimal, type SafeError } from "@chaosland/kernel";
+import { asUntrusted, type Currency, type Instant, instantFromDate, type SafeError } from "@chaosland/kernel";
 import {
   type AccountId,
   assertValidTimeZone,
   type CaptureRecord,
   type CorporateActionRecord,
   type FundamentalPointRecord,
+  holdingsAt,
   type InstrumentClass,
   type InstrumentId,
   instantToLocalDate,
@@ -16,6 +17,7 @@ import {
   parseCalendarDate,
   type RunId,
   type RunTriggerKind,
+  resolveHiddenAccountsAt,
   type TerminalRunState,
 } from "@chaosland/ledger";
 import { describeConnectorError, isNonZeroDecimal, redactAndSanitizeError } from "./adapters/shared.js";
@@ -61,6 +63,7 @@ export type SyncNotificationPayload = {
   readonly failed: number;
   readonly summaryText: string;
   readonly finishedAt: Instant;
+  readonly persistenceError?: SafeError;
 };
 
 export type SyncSourceRegistration = {
@@ -90,6 +93,8 @@ export type SyncRunResult = {
   readonly skipped: boolean;
   readonly skipReason?: "already-succeeded" | "already-missed" | "outside-backfill-window";
   readonly state: SyncRunState;
+  readonly runPersisted?: boolean;
+  readonly persistenceError?: SafeError;
   readonly captures: readonly CaptureRecord[];
   readonly priceResult: PriceRoutingResult | null;
   readonly corporateActions: readonly CorporateActionRecord[];
@@ -146,6 +151,43 @@ type ActiveRunContext = {
 };
 
 const DEFAULT_MAX_BACKFILL_DAYS = 7;
+
+// Process-wide registry of live SyncEngine instances and executing runs (scoped per database identity)
+// so concurrent engines inside the same Node process never misclassify each other's active runs as abandoned.
+const MEMORY_DB_IDS = new WeakMap<DatabaseSync, number>();
+let nextMemoryDbId = 1;
+const PROCESS_ACTIVE_BOOTS = new Map<string, number>();
+const PROCESS_ACTIVE_RUNS = new Set<string>();
+const PROCESS_UNFINALIZED_RUNS = new Set<string>();
+
+function resolveDatabaseIdentity(db: DatabaseSync): string {
+  try {
+    const rows = db.prepare("PRAGMA database_list").all() as Array<{
+      readonly name?: string;
+      readonly file?: string;
+    }>;
+    const main = rows.find((r) => r.name === "main");
+    if (main && typeof main.file === "string" && main.file.length > 0) {
+      return `file:${main.file}`;
+    }
+  } catch {
+    // Fall back to connection-scoped identity if PRAGMA cannot be queried.
+  }
+  let id = MEMORY_DB_IDS.get(db);
+  if (id === undefined) {
+    id = nextMemoryDbId++;
+    MEMORY_DB_IDS.set(db, id);
+  }
+  return `mem:${id}`;
+}
+
+function makeBootRegistryKey(dbKey: string, pid: number, bootId: string): string {
+  return `${dbKey}|${pid}|${bootId}`;
+}
+
+function makeRunRegistryKey(dbKey: string, pid: number, bootId: string, runId: RunId): string {
+  return `${dbKey}|${pid}|${bootId}|${runId}`;
+}
 
 function defaultIsProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -221,6 +263,9 @@ export class SyncEngine {
   readonly #bootId: string;
   readonly #ownerPid: number;
   readonly #ownerTag: string;
+  readonly #dbKey: string;
+  readonly #bootRegistryKey: string;
+  #disposed = false;
   readonly #isProcessAlive: (pid: number) => boolean;
   readonly #defaultMaxBackfillDays: number;
   readonly #progressListeners = new Set<(event: SyncProgressEvent) => void>();
@@ -238,6 +283,9 @@ export class SyncEngine {
     this.#bootId = options.bootId ?? randomUUID();
     this.#ownerPid = options.ownerPid ?? process.pid;
     this.#ownerTag = encodeRunOwner(this.#ownerPid, this.#bootId);
+    this.#dbKey = resolveDatabaseIdentity(options.db);
+    this.#bootRegistryKey = makeBootRegistryKey(this.#dbKey, this.#ownerPid, this.#bootId);
+    PROCESS_ACTIVE_BOOTS.set(this.#bootRegistryKey, (PROCESS_ACTIVE_BOOTS.get(this.#bootRegistryKey) ?? 0) + 1);
     this.#isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
     this.#defaultMaxBackfillDays = options.maxBackfillDays ?? DEFAULT_MAX_BACKFILL_DAYS;
     if (options.onProgress) this.#progressListeners.add(options.onProgress);
@@ -250,6 +298,20 @@ export class SyncEngine {
 
   get ownerPid(): number {
     return this.#ownerPid;
+  }
+
+  /**
+   * Unregisters this engine's `bootId` from the process-level active registry on shutdown/disposal.
+   */
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    const prev = PROCESS_ACTIVE_BOOTS.get(this.#bootRegistryKey) ?? 0;
+    if (prev <= 1) {
+      PROCESS_ACTIVE_BOOTS.delete(this.#bootRegistryKey);
+    } else {
+      PROCESS_ACTIVE_BOOTS.set(this.#bootRegistryKey, prev - 1);
+    }
   }
 
   onProgress(listener: (event: SyncProgressEvent) => void): () => void {
@@ -307,46 +369,109 @@ export class SyncEngine {
     if (this.#activeRunIds.has(runId)) return true;
     const parsed = parseRunOwner(rawBootId);
     if (parsed.pid !== null) {
+      const runRegKey = parsed.bootId !== null ? makeRunRegistryKey(this.#dbKey, parsed.pid, parsed.bootId, runId) : null;
+      if (runRegKey !== null && PROCESS_ACTIVE_RUNS.has(runRegKey)) {
+        return true;
+      }
+      if (runRegKey !== null && PROCESS_UNFINALIZED_RUNS.has(runRegKey)) {
+        return false;
+      }
       if (parsed.pid === this.#ownerPid && parsed.bootId === this.#bootId) {
         // Same instance would be in `#activeRunIds` if still running.
         return false;
       }
+      if (parsed.pid === process.pid) {
+        return parsed.bootId !== null && PROCESS_ACTIVE_BOOTS.has(makeBootRegistryKey(this.#dbKey, parsed.pid, parsed.bootId));
+      }
       if (parsed.pid !== this.#ownerPid) {
         return this.#isProcessAlive(parsed.pid);
       }
-      // Same PID, older bootId => previous in-process engine instance finished/restarted.
+      return parsed.bootId !== null && PROCESS_ACTIVE_BOOTS.has(makeBootRegistryKey(this.#dbKey, parsed.pid, parsed.bootId));
+    }
+    // Legacy plain boot_id without `pid:` prefix.
+    if (parsed.bootId === null || parsed.bootId === this.#bootId) {
       return false;
     }
-    // Legacy plain boot_id without `pid:` prefix: only alive if matching this instance's bootId.
-    return parsed.bootId === this.#bootId;
+    const candidatePids = this.#ownerPid === process.pid ? [process.pid] : [this.#ownerPid, process.pid];
+    for (const candidatePid of candidatePids) {
+      const runRegKey = makeRunRegistryKey(this.#dbKey, candidatePid, parsed.bootId, runId);
+      if (PROCESS_ACTIVE_RUNS.has(runRegKey)) return true;
+      if (PROCESS_UNFINALIZED_RUNS.has(runRegKey)) return false;
+      if (PROCESS_ACTIVE_BOOTS.has(makeBootRegistryKey(this.#dbKey, candidatePid, parsed.bootId))) return true;
+    }
+    return false;
+  }
+
+  #clearUnfinalizedRunMarker(rawBootId: string | null, runId: RunId): void {
+    const parsed = parseRunOwner(rawBootId);
+    if (parsed.bootId === null) return;
+    if (parsed.pid !== null) {
+      PROCESS_UNFINALIZED_RUNS.delete(makeRunRegistryKey(this.#dbKey, parsed.pid, parsed.bootId, runId));
+    } else {
+      PROCESS_UNFINALIZED_RUNS.delete(makeRunRegistryKey(this.#dbKey, this.#ownerPid, parsed.bootId, runId));
+      PROCESS_UNFINALIZED_RUNS.delete(makeRunRegistryKey(this.#dbKey, process.pid, parsed.bootId, runId));
+    }
+  }
+
+  #tryAbandonRun(runId: RunId, endedAt: Instant, message: string, rawBootId: string | null): boolean {
+    try {
+      this.#withWriteTransaction(() => {
+        this.#repo.finishRun({
+          id: runId,
+          state: "abandoned",
+          endedAt,
+          error: redactAndSanitizeError("internal-error", message, this.#redactor),
+        });
+      });
+      this.#clearUnfinalizedRunMarker(rawBootId, runId);
+      return true;
+    } catch {
+      // Isolate per-row recovery persistence errors so one bad historical run never wedges recovery or future syncs.
+      return false;
+    }
+  }
+
+  #tryFinishRunWithRetry(params: {
+    readonly id: RunId;
+    readonly state: TerminalRunState;
+    readonly endedAt: Instant;
+    readonly error: SafeError | null;
+  }): { readonly persisted: true } | { readonly persisted: false; readonly error: SafeError } {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        this.#repo.finishRun(params);
+        return { persisted: true };
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    return {
+      persisted: false,
+      error: extractSafeError(lastError, this.#redactor),
+    };
   }
 
   /**
    * Recovers any orphaned `state = 'running'` runs left behind by dead processes (`!isProcessAlive(ownerPid)`
    * or prior inactive boot) by transitioning them forward-only to `'abandoned'`.
-   * Live runs owned by another active PID are preserved untouched.
+   * Live runs owned by another active PID or another live in-process engine are preserved untouched.
+   * Each stale run is recovered independently so one persistence error never aborts recovery of other runs.
    */
   recoverInterruptedRuns(): readonly RunId[] {
     const recovered: RunId[] = [];
-    this.#withWriteTransaction(() => {
-      const rows = this.#db.prepare("SELECT id, boot_id FROM run WHERE state = 'running' ORDER BY id ASC").all() as {
-        readonly id: number;
-        readonly boot_id: string | null;
-      }[];
+    const rows = this.#db.prepare("SELECT id, boot_id FROM run WHERE state = 'running' ORDER BY id ASC").all() as {
+      readonly id: number;
+      readonly boot_id: string | null;
+    }[];
 
-      const now = this.#clock.now();
-      for (const row of rows) {
-        if (this.#isOwnerAlive(row.boot_id, row.id)) continue;
-
-        this.#repo.finishRun({
-          id: row.id,
-          state: "abandoned",
-          endedAt: now,
-          error: redactAndSanitizeError("internal-error", "上次同步进程异常中断，已自动标记为中止", this.#redactor),
-        });
+    const now = this.#clock.now();
+    for (const row of rows) {
+      if (this.#isOwnerAlive(row.boot_id, row.id)) continue;
+      if (this.#tryAbandonRun(row.id, now, "上次同步进程异常中断，已自动标记为中止", row.boot_id)) {
         recovered.push(row.id);
       }
-    });
+    }
     return recovered;
   }
 
@@ -375,12 +500,7 @@ export class SyncEngine {
         if (this.#isOwnerAlive(row.boot_id, row.id)) {
           return { kind: "running", runId: row.id };
         }
-        this.#repo.finishRun({
-          id: row.id,
-          state: "abandoned",
-          endedAt: now,
-          error: redactAndSanitizeError("internal-error", "前序手动同步进程已退出，已自动标记为中止", this.#redactor),
-        });
+        this.#tryAbandonRun(row.id, now, "前序手动同步进程已退出，已自动标记为中止", row.boot_id);
       }
 
       const runRecord = this.#repo.insertRun({
@@ -417,6 +537,7 @@ export class SyncEngine {
    * Executes a single scheduled `(scheduleId, slot)` at most once with atomic SQLite slot claiming (V10 / C10 / §8-C).
    * - Concurrent calls (same process or across live instances) share/respect the active run without double-writing.
    * - If the slot already has a `succeeded` run -> skips (`already-succeeded`).
+   * - If the slot is older than `maxBackfillDays` -> rejects execution (`outside-backfill-window`) and records durable `missed` if not yet recorded.
    * - If the slot already has a `missed` run -> skips (`already-missed`) unless `allowMissedBackfill: true` AND within `maxBackfillDays`.
    * - After a crashed, failed, or partial attempt -> increments `attempt` and retries ONLY failed/missing accounts until all succeed.
    */
@@ -489,6 +610,21 @@ export class SyncEngine {
         };
       }
 
+      const now = this.#clock.now();
+      for (const row of existingRows) {
+        if (row.state !== "running") continue;
+        if (this.#isOwnerAlive(row.boot_id, row.id)) {
+          return {
+            kind: "running",
+            runId: row.id,
+            attempt: row.attempt,
+            triggerKind: row.trigger_kind,
+            backfill: row.trigger_kind === "catch-up",
+          };
+        }
+        this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止", row.boot_id);
+      }
+
       const missed = existingRows.find((r) => r.state === "missed");
       if (missed) {
         if (!options?.allowMissedBackfill) {
@@ -511,27 +647,30 @@ export class SyncEngine {
         }
       }
 
-      const now = this.#clock.now();
-      for (const row of existingRows) {
-        if (row.state !== "running") continue;
-        if (this.#isOwnerAlive(row.boot_id, row.id)) {
-          return {
-            kind: "running",
-            runId: row.id,
-            attempt: row.attempt,
-            triggerKind: row.trigger_kind,
-            backfill: row.trigger_kind === "catch-up",
-          };
-        }
-        this.#repo.finishRun({
-          id: row.id,
-          state: "abandoned",
+      const nextAttempt = existingRows.length > 0 ? Math.max(...existingRows.map((r) => r.attempt)) + 1 : 1;
+
+      // Unified backfill window enforcement regardless of whether a `missed` row already exists:
+      // never attribute today's live holdings snapshot to an ancient slot older than `maxBackfillDays`.
+      if (ageDays > maxBackfillDays) {
+        const missedRun = this.#repo.insertRun({
+          scheduleId,
+          slot,
+          attempt: nextAttempt,
+          triggerKind: "catch-up",
+          state: "missed",
+          startedAt: now,
           endedAt: now,
-          error: redactAndSanitizeError("internal-error", "前序定时同步进程已退出，已自动标记为中止", this.#redactor),
+          bootId: this.#ownerTag,
         });
+        return {
+          kind: "skipped",
+          runId: missedRun.id,
+          attempt: nextAttempt,
+          triggerKind: "catch-up",
+          skipReason: "outside-backfill-window",
+        };
       }
 
-      const nextAttempt = existingRows.length > 0 ? Math.max(...existingRows.map((r) => r.attempt)) + 1 : 1;
       const backfill = options?.backfill === true || Boolean(missed && options?.allowMissedBackfill);
       const triggerKind: RunTriggerKind = backfill ? "catch-up" : "scheduled";
 
@@ -607,8 +746,10 @@ export class SyncEngine {
    * - Recovers crashed `running` runs from dead processes first.
    * - When `fromDate` is omitted, starts from the earliest unsettled slot (never skipping unresolved slots earlier
    *   than `MAX(slot)`), falling back to the latest recorded slot or today.
+   * - Scans the full `[startDate, todayLocalDate]` range with no 366-day gap truncation.
    * - Any due slot older than `maxBackfillDays` (default 7) is permanently marked `missed` and NEVER attributed
    *   today's live holdings snapshot.
+   * - Never writes `missed` on a slot that currently has an active `running` Run owned by a live process/engine.
    * - Within the backfill window, marks all older due slots as `missed` and runs ONLY the latest due slot once.
    */
   async reconcileMissedSlots(
@@ -653,75 +794,106 @@ export class SyncEngine {
     }
     parseCalendarDate(startDate, "fromDate");
 
-    const dueSlots: { readonly slot: string; readonly scheduledMs: number }[] = [];
-    let cursor = startDate;
-    for (let guard = 0; guard < 366 && cursor <= todayLocalDate; guard += 1) {
-      const scheduledInstant = localWallTimeToInstant(cursor, schedule.time, schedule.timeZone);
-      const scheduledMs = Date.parse(scheduledInstant);
-      if (scheduledMs <= nowMs) {
-        const existing = this.#db
-          .prepare("SELECT state FROM run WHERE schedule_id = ? AND slot = ?")
-          .all(schedule.scheduleId, cursor) as { readonly state: string }[];
-        const alreadySettled = existing.some((r) => r.state === "succeeded" || r.state === "missed");
-        if (!alreadySettled) {
-          dueSlots.push({ slot: cursor, scheduledMs });
+    const totalDays = daysBetweenCalendarDates(startDate, todayLocalDate);
+    if (totalDays < 0) {
+      return { recoveredRunIds, missedSlots: [], executedRuns: [] };
+    }
+
+    // Load all already-settled slots in [startDate, todayLocalDate] in one query so multi-year gaps scan cleanly without truncation.
+    const settledRows = this.#db
+      .prepare(
+        `SELECT DISTINCT slot
+           FROM run
+          WHERE schedule_id = ?
+            AND slot >= ?
+            AND slot <= ?
+            AND state IN ('succeeded', 'missed')`,
+      )
+      .all(schedule.scheduleId, startDate, todayLocalDate) as { readonly slot: string }[];
+    const settledSlots = new Set<string>(settledRows.map((r) => r.slot));
+
+    const expiredSlots: string[] = [];
+    const eligibleSlots: { readonly slot: string; readonly scheduledMs: number }[] = [];
+
+    for (let offset = 0; offset <= totalDays; offset += 1) {
+      const cursor = addDaysToCalendarDate(startDate, offset);
+      if (settledSlots.has(cursor)) continue;
+
+      if (cursor < minBackfillDate) {
+        // Any date strictly earlier than todayLocalDate (and minBackfillDate <= todayLocalDate) is strictly due in schedule.timeZone.
+        if (cursor < todayLocalDate) {
+          expiredSlots.push(cursor);
+        } else {
+          const scheduledMs = Date.parse(localWallTimeToInstant(cursor, schedule.time, schedule.timeZone));
+          if (scheduledMs <= nowMs) {
+            expiredSlots.push(cursor);
+          }
+        }
+      } else {
+        const scheduledMs = Date.parse(localWallTimeToInstant(cursor, schedule.time, schedule.timeZone));
+        if (scheduledMs <= nowMs) {
+          eligibleSlots.push({ slot: cursor, scheduledMs });
         }
       }
-      cursor = addDaysToCalendarDate(cursor, 1);
     }
 
     const missedSlots: { readonly slot: string; readonly runId: RunId }[] = [];
     const executedRuns: SyncRunResult[] = [];
 
-    if (dueSlots.length === 0) {
+    if (expiredSlots.length === 0 && eligibleSlots.length === 0) {
       return { recoveredRunIds, missedSlots, executedRuns };
     }
 
-    // Separate slots outside the backfill window (always permanently `missed`) from eligible recent slots.
-    const expiredSlots: { readonly slot: string; readonly scheduledMs: number }[] = [];
-    const eligibleSlots: { readonly slot: string; readonly scheduledMs: number }[] = [];
-    for (const entry of dueSlots) {
-      if (entry.slot < minBackfillDate) {
-        expiredSlots.push(entry);
-      } else {
-        eligibleSlots.push(entry);
-      }
-    }
-
-    const slotsToMarkMissed = [...expiredSlots];
+    const slotsToMarkMissed: string[] = [...expiredSlots];
     const latestEligible = eligibleSlots.length > 0 ? eligibleSlots[eligibleSlots.length - 1] : undefined;
     for (let i = 0; i < eligibleSlots.length - 1; i += 1) {
       const entry = eligibleSlots[i];
-      if (entry) slotsToMarkMissed.push(entry);
+      if (entry) slotsToMarkMissed.push(entry.slot);
     }
 
-    for (const entry of slotsToMarkMissed) {
-      const inserted = this.#withWriteTransaction((): { readonly slot: string; readonly runId: RunId } | null => {
-        const existing = this.#db
-          .prepare("SELECT state FROM run WHERE schedule_id = ? AND slot = ?")
-          .all(schedule.scheduleId, entry.slot) as { readonly state: string }[];
-        if (existing.some((r) => r.state === "succeeded" || r.state === "missed")) {
-          return null;
+    // Batch-mark missed slots inside a write transaction while strictly protecting any slot with an active live `running` Run.
+    if (slotsToMarkMissed.length > 0) {
+      this.#withWriteTransaction(() => {
+        const existingStmt = this.#db.prepare(
+          "SELECT id, attempt, state, boot_id FROM run WHERE schedule_id = ? AND slot = ? ORDER BY attempt ASC",
+        );
+
+        for (const slotDate of slotsToMarkMissed) {
+          if (this.#activeRuns.has(makeScheduledRunKey(schedule.scheduleId, slotDate))) {
+            continue;
+          }
+          const existing = existingStmt.all(schedule.scheduleId, slotDate) as {
+            readonly id: number;
+            readonly attempt: number;
+            readonly state: string;
+            readonly boot_id: string | null;
+          }[];
+          if (existing.some((r) => r.state === "succeeded" || r.state === "missed")) {
+            continue;
+          }
+          // Protect slots currently held by a live `running` run (either another process or another live in-process engine).
+          if (existing.some((r) => r.state === "running" && this.#isOwnerAlive(r.boot_id, r.id))) {
+            continue;
+          }
+          for (const row of existing) {
+            if (row.state === "running") {
+              this.#tryAbandonRun(row.id, now, "前序定时同步进程已退出，已自动标记为中止", row.boot_id);
+            }
+          }
+          const nextAttempt = existing.length > 0 ? Math.max(...existing.map((r) => r.attempt)) + 1 : 1;
+          const missedRun = this.#repo.insertRun({
+            scheduleId: schedule.scheduleId,
+            slot: slotDate,
+            attempt: nextAttempt,
+            triggerKind: "catch-up",
+            state: "missed",
+            startedAt: now,
+            endedAt: now,
+            bootId: this.#ownerTag,
+          });
+          missedSlots.push({ slot: slotDate, runId: missedRun.id });
         }
-        const attemptRow = this.#db
-          .prepare("SELECT MAX(attempt) AS max_attempt FROM run WHERE schedule_id = ? AND slot = ?")
-          .get(schedule.scheduleId, entry.slot) as { readonly max_attempt: number | null } | undefined;
-        const nextAttempt = (attemptRow?.max_attempt ?? 0) + 1;
-        const missedRun = this.#repo.insertRun({
-          scheduleId: schedule.scheduleId,
-          slot: entry.slot,
-          attempt: nextAttempt,
-          triggerKind: "catch-up",
-          state: "missed",
-          startedAt: now,
-          endedAt: now,
-          bootId: this.#ownerTag,
-        });
-        return { slot: entry.slot, runId: missedRun.id };
       });
-      if (inserted) {
-        missedSlots.push(inserted);
-      }
     }
 
     if (latestEligible) {
@@ -784,6 +956,13 @@ export class SyncEngine {
     readonly backfill: boolean;
     readonly signal?: AbortSignal;
   }): ActiveRunContext {
+    let resolveCompletion!: (value: SyncRunResult) => void;
+    let rejectCompletion!: (reason?: unknown) => void;
+    const completion = new Promise<SyncRunResult>((resolve, reject) => {
+      resolveCompletion = resolve;
+      rejectCompletion = reject;
+    });
+
     const ctx: ActiveRunContext = {
       runKey: params.runKey,
       runId: params.runId,
@@ -794,14 +973,18 @@ export class SyncEngine {
       backfill: params.backfill,
       events: [],
       listeners: new Set(),
-      completion: Promise.resolve() as unknown as Promise<SyncRunResult>,
+      completion,
     };
 
-    // Reserve independent per-runKey lock synchronously before any async work begins.
+    // Reserve independent per-runKey lock AND real terminal completion Promise synchronously
+    // BEFORE #executeRun emits its first synchronous "waiting" progress event.
+    const processRunKey = makeRunRegistryKey(this.#dbKey, this.#ownerPid, this.#bootId, params.runId);
     this.#activeRuns.set(params.runKey, ctx);
     this.#activeRunIds.add(params.runId);
+    PROCESS_ACTIVE_RUNS.add(processRunKey);
+    PROCESS_UNFINALIZED_RUNS.delete(processRunKey);
 
-    ctx.completion = this.#executeRun(ctx, params.signal);
+    this.#executeRun(ctx, params.signal).then(resolveCompletion, rejectCompletion);
 
     return ctx;
   }
@@ -962,84 +1145,58 @@ export class SyncEngine {
   }
 
   /**
-   * Merges active non-zero holdings and bound instruments across ALL non-hidden ledger accounts
-   * (including manual / screenshot accounts) into price & corporate-action targets (C3 / §8-O).
+   * Merges active effective non-zero holdings (including per-bucket carried-forward positions from
+   * partial/failed captures and manual/screenshot accounts) across ALL non-hidden ledger accounts
+   * via `holdingsAt` into price & corporate-action targets (C3 / §8-O).
    */
   #collectLedgerTrackedInstruments(
     trackedQuoteRequests: Map<InstrumentId, PriceQuoteRequest>,
     nonUsdCurrencies: Set<Currency>,
   ): void {
-    const visibleAccounts = this.#db
-      .prepare(
-        `SELECT a.id AS account_id
-           FROM account a
-          WHERE COALESCE(
-            (SELECT af.hidden FROM account_flag af WHERE af.account_id = a.id ORDER BY af.recorded_at DESC LIMIT 1),
-            0
-          ) = 0`,
-      )
-      .all() as { readonly account_id: number }[];
+    const nowIso = this.#clock.now();
+    const hidden = resolveHiddenAccountsAt(this.#db, nowIso);
+    const view = holdingsAt(this.#db, {
+      cutoff: nowIso,
+      knownAt: nowIso,
+      mode: "now",
+      policy: {
+        staleRule: "market-calendar",
+        manualMaxAgeDays: 3650,
+        captureMaxAgeHours: 87_600,
+        hidden,
+        display: "USD" as Currency,
+        dayTz: "UTC",
+      },
+    });
 
-    const latestCaptureStmt = this.#db.prepare(
-      `SELECT c.id
-         FROM capture c
-        WHERE c.account_id = ?
-          AND c.status IN ('ok', 'partial')
-          AND NOT EXISTS (SELECT 1 FROM capture sup WHERE sup.supersedes = c.id)
-        ORDER BY c.as_of DESC, c.recorded_at DESC, c.id DESC
-        LIMIT 1`,
-    );
+    const venueStmt = this.#db.prepare("SELECT venue FROM instrument WHERE id = ?");
 
-    const boundLinesStmt = this.#db.prepare(
-      `SELECT pl.qty,
-              i.id AS instrument_id,
-              i.symbol,
-              i.market,
-              i.venue,
-              i.currency,
-              i.class AS instrument_class
-         FROM position_line pl
-         JOIN alias_binding ab
-           ON ab.alias_id = pl.alias_id
-          AND ab.recorded_at = (
-                SELECT MAX(ab2.recorded_at)
-                  FROM alias_binding ab2
-                 WHERE ab2.alias_id = pl.alias_id
-              )
-         JOIN instrument i ON i.id = ab.instrument_id
-        WHERE pl.capture_id = ?`,
-    );
-
-    for (const acc of visibleAccounts) {
-      const latestCap = latestCaptureStmt.get(acc.account_id) as { readonly id: number } | undefined;
-      if (!latestCap) continue;
-
-      const rows = boundLinesStmt.all(latestCap.id) as {
-        readonly qty: string;
-        readonly instrument_id: number;
-        readonly symbol: string;
-        readonly market: Market;
-        readonly venue: string;
-        readonly currency: Currency;
-        readonly instrument_class: InstrumentClass;
-      }[];
-
-      for (const row of rows) {
-        if (!isDecimal(row.qty) || !isNonZeroDecimal(row.qty)) continue;
-        if (row.currency !== "USD") {
-          nonUsdCurrencies.add(row.currency);
-        }
-        if (row.instrument_class === "cash") continue;
-        if (!trackedQuoteRequests.has(row.instrument_id)) {
-          trackedQuoteRequests.set(row.instrument_id, {
-            instrumentId: row.instrument_id,
-            symbol: row.symbol,
-            market: row.market,
-            currency: row.currency,
-            instrumentClass: row.instrument_class,
-            ...(row.venue.length > 0 ? { venue: row.venue } : {}),
-          });
-        }
+    for (const pos of view.positions) {
+      if (!isNonZeroDecimal(pos.qty)) continue;
+      if (pos.currency !== null && pos.currency !== "USD") {
+        nonUsdCurrencies.add(pos.currency);
+      }
+      if (
+        pos.instrumentId === null ||
+        pos.instrumentClass === null ||
+        pos.instrumentClass === "cash" ||
+        pos.symbol === null ||
+        pos.market === null ||
+        pos.currency === null
+      ) {
+        continue;
+      }
+      if (!trackedQuoteRequests.has(pos.instrumentId)) {
+        const instRow = venueStmt.get(pos.instrumentId) as { readonly venue: string } | undefined;
+        const venue = instRow?.venue ?? "";
+        trackedQuoteRequests.set(pos.instrumentId, {
+          instrumentId: pos.instrumentId,
+          symbol: pos.symbol,
+          market: pos.market,
+          currency: pos.currency,
+          instrumentClass: pos.instrumentClass,
+          ...(venue.length > 0 ? { venue } : {}),
+        });
       }
     }
   }
@@ -1058,6 +1215,8 @@ export class SyncEngine {
     let failedSources = 0;
     let priceResult: PriceRoutingResult | null = null;
     let finalized = false;
+    let finishAttempted = false;
+    const processRunKey = makeRunRegistryKey(this.#dbKey, this.#ownerPid, this.#bootId, ctx.runId);
 
     const emitBase = (
       connector: ReadOnlyConnector,
@@ -1130,6 +1289,14 @@ export class SyncEngine {
 
         emitBase(connector, "holdings", "fetching", `正在从 ${connector.name} 拉取持仓`);
 
+        // On retry attempts (attempt > 1) of a scheduled slot, track all known accounts that still need
+        // a successful capture so an omitted account in the retry response is never mistaken as recovered.
+        const pendingAccountIds = new Set<AccountId>(
+          ctx.scheduleId !== null && ctx.slot !== null && ctx.attempt > 1
+            ? knownAccounts.map((acc) => acc.id).filter((id) => !priorOkAccountIds.has(id))
+            : [],
+        );
+
         try {
           const result = await connector.fetchHoldings(signal);
           let sourceHasPartial = false;
@@ -1145,6 +1312,7 @@ export class SyncEngine {
             try {
               const recordedAt = this.#clock.now();
               accountId = this.#ensureAccount(connector.id, acc, recordedAt);
+              pendingAccountIds.delete(accountId);
 
               // Skip account if it already succeeded in an earlier attempt of this scheduled slot.
               if (priorOkAccountIds.has(accountId)) {
@@ -1286,24 +1454,60 @@ export class SyncEngine {
               failedSourceDetails.push(`${connector.kind}:${safeAccErr.code}`);
 
               // Fallback failed capture ONLY if this account has NOT yet written a capture in this run (C12).
-              if (
-                accountId !== null &&
-                !capturedAccountIds.has(accountId) &&
-                !this.#hasCaptureForRunAccount(ctx.runId, accountId)
-              ) {
-                const nowAt = this.#clock.now();
+              // Isolated in its own try/catch so persistent write errors on one account NEVER abort sibling accounts or later sources.
+              if (accountId !== null) {
+                try {
+                  if (!capturedAccountIds.has(accountId) && !this.#hasCaptureForRunAccount(ctx.runId, accountId)) {
+                    const nowAt = this.#clock.now();
+                    const failedCap = this.#repo.insertCapture({
+                      accountId,
+                      asOf: nowAt,
+                      recordedAt: nowAt,
+                      slot: ctx.slot,
+                      sourceAsOf: null,
+                      origin: { kind: "run", runId: ctx.runId },
+                      outcome: { status: "failed", error: safeAccErr },
+                    });
+                    capturedAccountIds.add(accountId);
+                    captures.push(failedCap);
+                  }
+                } catch (fallbackError) {
+                  const safeFallbackErr = extractSafeError(fallbackError, this.#redactor);
+                  failedSourceDetails.push(`${connector.kind}:fallback-capture-${safeFallbackErr.code}`);
+                }
+              }
+            }
+          }
+
+          // Any pending retry account omitted from this connector's response MUST be recorded as failed
+          // so the retry attempt accurately remains partial/failed and NEVER seals the slot as succeeded.
+          for (const omittedAccountId of pendingAccountIds) {
+            sourceHasFailed = true;
+            const omittedErr = redactAndSanitizeError(
+              "missing-retry-account",
+              `${connector.name} 重试响应遗漏待补拉账户`,
+              this.#redactor,
+            );
+            firstError ??= omittedErr;
+            failedSourceDetails.push(`${connector.kind}:missing-retry-account`);
+            try {
+              if (!capturedAccountIds.has(omittedAccountId) && !this.#hasCaptureForRunAccount(ctx.runId, omittedAccountId)) {
+                const recordedAt = this.#clock.now();
                 const failedCap = this.#repo.insertCapture({
-                  accountId,
-                  asOf: nowAt,
-                  recordedAt: nowAt,
+                  accountId: omittedAccountId,
+                  asOf: recordedAt,
+                  recordedAt,
                   slot: ctx.slot,
                   sourceAsOf: null,
                   origin: { kind: "run", runId: ctx.runId },
-                  outcome: { status: "failed", error: safeAccErr },
+                  outcome: { status: "failed", error: omittedErr },
                 });
-                capturedAccountIds.add(accountId);
+                capturedAccountIds.add(omittedAccountId);
                 captures.push(failedCap);
               }
+            } catch (fallbackError) {
+              const safeFallbackErr = extractSafeError(fallbackError, this.#redactor);
+              failedSourceDetails.push(`${connector.kind}:fallback-capture-${safeFallbackErr.code}`);
             }
           }
 
@@ -1345,20 +1549,26 @@ export class SyncEngine {
 
           // Write failed captures ONLY for known accounts of this connector that have NOT already written a capture
           // in this run AND did NOT already succeed in an earlier attempt of this slot (C12).
+          // Each fallback write is isolated so a persistent write failure on one account never interrupts others.
           for (const accRow of knownAccounts) {
             if (priorOkAccountIds.has(accRow.id)) continue;
-            if (capturedAccountIds.has(accRow.id) || this.#hasCaptureForRunAccount(ctx.runId, accRow.id)) continue;
-            const cap = this.#repo.insertCapture({
-              accountId: accRow.id,
-              asOf: recordedAt,
-              recordedAt,
-              slot: ctx.slot,
-              sourceAsOf: null,
-              origin: { kind: "run", runId: ctx.runId },
-              outcome: { status: "failed", error: safeError },
-            });
-            capturedAccountIds.add(accRow.id);
-            captures.push(cap);
+            try {
+              if (capturedAccountIds.has(accRow.id) || this.#hasCaptureForRunAccount(ctx.runId, accRow.id)) continue;
+              const cap = this.#repo.insertCapture({
+                accountId: accRow.id,
+                asOf: recordedAt,
+                recordedAt,
+                slot: ctx.slot,
+                sourceAsOf: null,
+                origin: { kind: "run", runId: ctx.runId },
+                outcome: { status: "failed", error: safeError },
+              });
+              capturedAccountIds.add(accRow.id);
+              captures.push(cap);
+            } catch (fallbackError) {
+              const safeFallbackErr = extractSafeError(fallbackError, this.#redactor);
+              failedSourceDetails.push(`${connector.kind}:fallback-capture-${safeFallbackErr.code}`);
+            }
           }
 
           emitBase(connector, "holdings", "failed", `${connector.name} 拉取失败：${desc.reason}`, {
@@ -1541,25 +1751,31 @@ export class SyncEngine {
               this.#redactor,
             );
 
-      this.#repo.finishRun({
+      finishAttempted = true;
+      const finishOutcome = this.#tryFinishRunWithRetry({
         id: ctx.runId,
         state: persistedRunState,
         endedAt: finishedAt,
         error: persistedError,
       });
-      finalized = true;
+      finalized = finishOutcome.persisted;
+
+      const reportedState: TerminalRunState | "partial" = finishOutcome.persisted ? logicalState : "failed";
+      const baseSummary = buildSummaryText(succeededSources, partialSources, failedSources);
+      const summaryText = finishOutcome.persisted ? baseSummary : `${baseSummary}（终态落库失败）`;
 
       const notification = this.#dispatchNotification({
         runId: ctx.runId,
         triggerKind: ctx.triggerKind,
         slot: ctx.slot,
         backfill: ctx.backfill,
-        state: logicalState,
+        state: reportedState,
         succeeded: succeededSources,
         partial: partialSources,
-        failed: failedSources,
-        summaryText: buildSummaryText(succeededSources, partialSources, failedSources),
+        failed: finishOutcome.persisted ? failedSources : Math.max(failedSources, 1),
+        summaryText,
         finishedAt,
+        ...(!finishOutcome.persisted ? { persistenceError: finishOutcome.error } : {}),
       });
 
       return {
@@ -1570,7 +1786,9 @@ export class SyncEngine {
         backfill: ctx.backfill,
         reused: false,
         skipped: false,
-        state: logicalState,
+        state: reportedState,
+        runPersisted: finishOutcome.persisted,
+        ...(!finishOutcome.persisted ? { persistenceError: finishOutcome.error } : {}),
         captures,
         priceResult,
         corporateActions,
@@ -1583,31 +1801,37 @@ export class SyncEngine {
       const safeError = extractSafeError(unexpectedError, this.#redactor);
       const effectiveState: TerminalRunState | "partial" = succeededSources > 0 || partialSources > 0 ? "partial" : "failed";
 
+      let persistenceError: SafeError | undefined;
       if (!finalized) {
-        try {
-          this.#repo.finishRun({
-            id: ctx.runId,
-            state: "failed",
-            endedAt: finishedAt,
-            error: safeError,
-          });
-          finalized = true;
-        } catch {
-          // Best-effort finalization; finally still releases in-memory active locks.
+        finishAttempted = true;
+        const finishOutcome = this.#tryFinishRunWithRetry({
+          id: ctx.runId,
+          state: "failed",
+          endedAt: finishedAt,
+          error: safeError,
+        });
+        finalized = finishOutcome.persisted;
+        if (!finishOutcome.persisted) {
+          persistenceError = finishOutcome.error;
         }
       }
+
+      const reportedState: TerminalRunState | "partial" = finalized ? effectiveState : "failed";
+      const baseSummary = buildSummaryText(succeededSources, partialSources, Math.max(failedSources, 1));
+      const summaryText = finalized ? baseSummary : `${baseSummary}（终态落库失败）`;
 
       const notification = this.#dispatchNotification({
         runId: ctx.runId,
         triggerKind: ctx.triggerKind,
         slot: ctx.slot,
         backfill: ctx.backfill,
-        state: effectiveState,
+        state: reportedState,
         succeeded: succeededSources,
         partial: partialSources,
         failed: Math.max(failedSources, 1),
-        summaryText: buildSummaryText(succeededSources, partialSources, Math.max(failedSources, 1)),
+        summaryText,
         finishedAt,
+        ...(persistenceError ? { persistenceError } : {}),
       });
 
       return {
@@ -1618,7 +1842,9 @@ export class SyncEngine {
         backfill: ctx.backfill,
         reused: false,
         skipped: false,
-        state: effectiveState,
+        state: reportedState,
+        runPersisted: finalized,
+        ...(persistenceError ? { persistenceError } : {}),
         captures,
         priceResult,
         corporateActions,
@@ -1627,22 +1853,25 @@ export class SyncEngine {
         notification,
       };
     } finally {
-      if (!finalized) {
-        try {
-          this.#repo.finishRun({
-            id: ctx.runId,
-            state: "failed",
-            endedAt: this.#clock.now(),
-            error: redactAndSanitizeError("internal-error", "同步任务异常终止", this.#redactor),
-          });
-        } catch {
-          // Ignore secondary cleanup error.
-        }
+      if (!finalized && !finishAttempted) {
+        const cleanupOutcome = this.#tryFinishRunWithRetry({
+          id: ctx.runId,
+          state: "failed",
+          endedAt: this.#clock.now(),
+          error: redactAndSanitizeError("internal-error", "同步任务异常终止", this.#redactor),
+        });
+        finalized = cleanupOutcome.persisted;
       }
       if (this.#activeRuns.get(ctx.runKey) === ctx) {
         this.#activeRuns.delete(ctx.runKey);
       }
       this.#activeRunIds.delete(ctx.runId);
+      PROCESS_ACTIVE_RUNS.delete(processRunKey);
+      if (!finalized) {
+        PROCESS_UNFINALIZED_RUNS.add(processRunKey);
+      } else {
+        PROCESS_UNFINALIZED_RUNS.delete(processRunKey);
+      }
     }
   }
 }

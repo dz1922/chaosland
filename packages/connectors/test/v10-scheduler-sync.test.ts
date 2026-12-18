@@ -420,6 +420,19 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
     expect(hkCnOnly.reason).toContain(hkCnOnly.time);
     expect(hkCnOnly.reason).not.toContain("07:00");
     expect(hkCnOnly.reason).not.toContain("美股");
+    expect(hkCnOnly.reason).not.toContain("港股收盘后");
+
+    // Nit: when fallback candidate lands in HK/CN midday lunch break (12:00), reason truthfully explains not-yet-closed / lunch break
+    const hkCnLunch = recommendSnapshotTime(["HK", "CN"], "Asia/Shanghai", {
+      referenceDate: "2026-01-14",
+      candidateTimes: ["12:00", "12:30"],
+    });
+    expect(hkCnLunch.allMarketsClosed).toBe(false);
+    expect(hkCnLunch.time).toBe("12:00");
+    expect(hkCnLunch.reason).toContain("未最终收盘");
+    expect(hkCnLunch.reason).toContain("午休");
+    expect(hkCnLunch.reason).toContain("12:00");
+    expect(hkCnLunch.reason).not.toContain("港股收盘后");
   });
 
   it("isolates duplicate-account responses & single-source write errors, guarantees terminal run state, and allows subsequent manual sync (Blocker 3)", async () => {
@@ -1002,6 +1015,714 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
       });
       const syncRes = await engine.runManualSync().completion;
       expect(syncRes.state).toBe("succeeded");
+      expect(syncRes.priceResult?.points.some((p) => p.instrumentId === aapl.id && p.price.amount === "200")).toBe(true);
+      expect(syncRes.corporateActions.some((ca) => ca.instrumentId === aapl.id && ca.kind === "split")).toBe(true);
+
+      const tdQuoteReq = replay.requests.find((r) => r.pathname === "/quote");
+      expect(tdQuoteReq?.query.symbol).toContain("AAPL");
+      expect(tdQuoteReq?.query.adjust).toBe("none");
+      expect(replay.requests.some((r) => r.pathname === "/splits")).toBe(true);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("isolates persistent per-account capture & fallback write failures without interrupting sibling accounts or later sources, and recovers cleanly after finishRun() persistence failure (Blocker 2)", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-blocker2-isolation.db"));
+
+    try {
+      const redactor = new SecretRedactor();
+      const clock = createFakeClock("2026-03-26T01:00:00.000Z");
+
+      // Pre-create source 1 accounts (acc1 will persistently fail EVERY insertCapture including fallback; acc2 must succeed!)
+      const acc1 = ledger.repo.insertAccount({
+        source: { kind: "connector", connectorId: 101, externalKey: "s1-acc-1" },
+        label: "来源一账户一",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+      const acc2 = ledger.repo.insertAccount({
+        source: { kind: "connector", connectorId: 101, externalKey: "s1-acc-2" },
+        label: "来源一账户二",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+      const acc3 = ledger.repo.insertAccount({
+        source: { kind: "connector", connectorId: 102, externalKey: "s2-acc-1" },
+        label: "来源二账户一",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+
+      const makeAccountPayload = (externalKey: string, label: string) => ({
+        externalKey,
+        label,
+        asOf: "2026-03-26T00:55:00.000Z" as Instant,
+        sourceAsOf: "2026-03-26T00:55:00.000Z" as Instant,
+        status: "ok" as const,
+        lines: [
+          {
+            rawKey: `k:${externalKey}:USD`,
+            symbol: "USD",
+            instrumentClass: "cash" as const,
+            market: "US" as const,
+            currency: "USD" as Currency,
+            bucket: "cash",
+            qty: "500" as Decimal,
+          },
+        ],
+      });
+
+      const source1: ReadOnlyConnector = {
+        id: 101,
+        kind: "snaptrade",
+        name: "SourceOne",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 101,
+          kind: "snaptrade",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => ({
+          accounts: [makeAccountPayload("s1-acc-1", "来源一账户一"), makeAccountPayload("s1-acc-2", "来源一账户二")],
+        }),
+      };
+
+      const source2: ReadOnlyConnector = {
+        id: 102,
+        kind: "okx",
+        name: "SourceTwo",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://www.okx.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 102,
+          kind: "okx",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => ({
+          accounts: [makeAccountPayload("s2-acc-1", "来源二账户一")],
+        }),
+      };
+
+      let failFinishRunIds = new Set<number>();
+      let finishCallCount = 0;
+
+      const faultyRepo: typeof ledger.repo = {
+        ...ledger.repo,
+        insertCapture: (input) => {
+          if (input.accountId === acc1.id) {
+            throw new Error("SQLITE_IOERR: persistent write failure on acc1");
+          }
+          return ledger.repo.insertCapture(input);
+        },
+        finishRun: (input) => {
+          finishCallCount += 1;
+          if (failFinishRunIds.has(input.id)) {
+            throw new Error(`SQLITE_BUSY: injected finishRun failure for run ${input.id}`);
+          }
+          return ledger.repo.finishRun(input);
+        },
+      };
+
+      // 1) Persistent write failure on acc1 (both primary and fallback capture) MUST NOT block acc2 or source2!
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: faultyRepo,
+        sources: [{ connector: source1 }, { connector: source2 }],
+        redactor,
+        clock,
+      });
+
+      const res1 = await engine.runManualSync().completion;
+      expect(res1.state).toBe("partial");
+      expect(res1.runPersisted).toBe(true);
+      const writtenAccountIds = res1.captures.map((c) => c.accountId);
+      expect(writtenAccountIds).not.toContain(acc1.id);
+      expect(writtenAccountIds).toContain(acc2.id);
+      expect(writtenAccountIds).toContain(acc3.id);
+      expect(res1.captures.filter((c) => c.status === "ok")).toHaveLength(2);
+
+      // 2) Inject persistent finishRun() failure on a clean run -> retried once, honestly reported as failed with persistenceError
+      const cleanEngine = new SyncEngine({
+        db: ledger.db,
+        repo: faultyRepo,
+        sources: [{ connector: source2 }],
+        redactor,
+        clock,
+      });
+
+      // Predict next runId (res1.runId + 1) and fail finishRun for it
+      const nextExpectedRunId = res1.runId + 1;
+      failFinishRunIds = new Set([nextExpectedRunId]);
+      finishCallCount = 0;
+
+      const failFinishRes = await cleanEngine.runManualSync().completion;
+      expect(failFinishRes.runId).toBe(nextExpectedRunId);
+      expect(finishCallCount).toBe(2); // Initial attempt + 1 safe retry
+      expect(failFinishRes.runPersisted).toBe(false);
+      expect(failFinishRes.state).toBe("failed");
+      expect(failFinishRes.persistenceError).toBeDefined();
+      expect(failFinishRes.notification?.state).toBe("failed");
+      expect(failFinishRes.notification?.summaryText).toContain("终态落库失败");
+      expect(failFinishRes.notification?.persistenceError).toBeDefined();
+
+      // DB still holds run in `running` because finishRun failed both attempts
+      const stuckRow = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(nextExpectedRunId) as {
+        readonly state: string;
+      };
+      expect(stuckRow.state).toBe("running");
+
+      // Insert a second dead stale run so we can verify per-row recovery isolation when one historical run still fails finishRun
+      const anotherDeadRun = ledger.repo.insertRun({
+        scheduleId: "daily-snapshot",
+        slot: "2026-03-25",
+        attempt: 1,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: clock.now(),
+        bootId: "pid:999999:dead-boot",
+      });
+
+      // Even while nextExpectedRunId STILL fails finishRun(), recoverInterruptedRuns() does NOT throw and STILL recovers anotherDeadRun,
+      // AND a new runManualSync() STILL succeeds without wedging!
+      const partialRecovered = cleanEngine.recoverInterruptedRuns();
+      expect(partialRecovered).toEqual([anotherDeadRun.id]);
+
+      const unblockedManual = await cleanEngine.runManualSync().completion;
+      expect(unblockedManual.runId).not.toBe(nextExpectedRunId);
+      expect(unblockedManual.state).toBe("succeeded");
+      expect(unblockedManual.runPersisted).toBe(true);
+
+      // Once DB write heals, recoverInterruptedRuns() cleanly transitions nextExpectedRunId to abandoned!
+      failFinishRunIds.clear();
+      const healedRecovered = cleanEngine.recoverInterruptedRuns();
+      expect(healedRecovered).toContain(nextExpectedRunId);
+      const abandonedRow = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(nextExpectedRunId) as {
+        readonly state: string;
+      };
+      expect(abandonedRow.state).toBe("abandoned");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("protects concurrent same-PID SyncEngine instances from abandoning/double-claiming active runs and returns full terminal handle on re-entrant runManualSync inside onProgress (Important 2)", async () => {
+    const replay = await startReplayServer({ asOf: "2026-03-26T22:00:00.000Z", delayMs: 60 });
+    serversToClose.push(replay);
+
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v10-same-pid.db");
+    const ledgerA = await openLedgerWriter(dbPath);
+    const ledgerB = await openLedgerWriter(dbPath);
+
+    try {
+      const redactor = new SecretRedactor();
+      const secrets = new InMemorySecretStore({ redactor });
+      await seedSecrets(secrets);
+      const clock = createFakeClock("2026-03-26T23:00:05.000Z");
+      const guard = new OutboundNetworkGuard({
+        allowLoopback: true,
+        allowedOrigins: [replay.origin],
+        redactor,
+        clock,
+      });
+
+      const okx = createOkxConnector({
+        id: 1,
+        baseUrl: replay.origin,
+        secretStore: secrets,
+        secretRefs: { apiKeyRef: "okx:apiKey", secretKeyRef: "okx:secretKey", passphraseRef: "okx:passphrase" },
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+
+      // 1) Two SyncEngine instances inside the SAME Node process (default ownerPid === process.pid, distinct bootIds)
+      const engineA = new SyncEngine({
+        db: ledgerA.db,
+        repo: ledgerA.repo,
+        sources: [{ connector: okx }],
+        redactor,
+        clock,
+        bootId: "same-pid-boot-A",
+      });
+      const engineB = new SyncEngine({
+        db: ledgerB.db,
+        repo: ledgerB.repo,
+        sources: [{ connector: okx }],
+        redactor,
+        clock,
+        bootId: "same-pid-boot-B",
+      });
+
+      const slotHandleA = engineA.runScheduledSlot("daily-snapshot", "2026-03-27");
+      // While engineA is actively running in the same PID, engineB MUST NOT mark it abandoned or double-claim the slot!
+      expect(engineB.recoverInterruptedRuns()).toEqual([]);
+      const slotHandleB = engineB.runScheduledSlot("daily-snapshot", "2026-03-27");
+      expect(slotHandleB.reused).toBe(true);
+      expect(slotHandleB.runId).toBe(slotHandleA.runId);
+
+      const [slotResA, slotResB] = await Promise.all([slotHandleA.completion, slotHandleB.completion]);
+      expect(slotResA.state).toBe("succeeded");
+      expect(slotResB.reused).toBe(true);
+      expect(slotResB.runId).toBe(slotResA.runId);
+
+      const slotRuns = ledgerA.db
+        .prepare("SELECT id, state FROM run WHERE schedule_id = 'daily-snapshot' AND slot = '2026-03-27'")
+        .all() as { readonly id: number; readonly state: string }[];
+      expect(slotRuns).toHaveLength(1);
+      expect(slotRuns[0]?.state).toBe("succeeded");
+
+      // After engineA is disposed, an orphaned row with engineA's bootId IS cleanly recovered by engineB
+      engineA.dispose();
+      const orphanAfterDispose = ledgerA.repo.insertRun({
+        scheduleId: "daily-snapshot",
+        slot: "2026-03-28",
+        attempt: 1,
+        triggerKind: "scheduled",
+        state: "running",
+        startedAt: clock.now(),
+        bootId: `pid:${process.pid}:same-pid-boot-A`,
+      });
+      expect(engineB.recoverInterruptedRuns()).toEqual([orphanAfterDispose.id]);
+
+      // 2) Re-entrant runManualSync() invoked synchronously inside the very first "waiting" onProgress callback
+      let reentrantHandle: ReturnType<SyncEngine["runManualSync"]> | null = null;
+      const reentrantEngine = new SyncEngine({
+        db: ledgerA.db,
+        repo: ledgerA.repo,
+        sources: [{ connector: okx }],
+        redactor,
+        clock,
+        bootId: "reentrant-boot",
+        onProgress: (ev) => {
+          if (ev.status === "waiting" && reentrantHandle === null) {
+            reentrantHandle = reentrantEngine.runManualSync();
+          }
+        },
+      });
+
+      const primaryHandle = reentrantEngine.runManualSync();
+      if (reentrantHandle === null) {
+        throw new Error("Expected re-entrant runManualSync() to be captured inside waiting callback");
+      }
+      const capturedReentrant: ReturnType<SyncEngine["runManualSync"]> = reentrantHandle;
+      expect(capturedReentrant.reused).toBe(true);
+      expect(capturedReentrant.runId).toBe(primaryHandle.runId);
+
+      const [primaryResult, reentrantResult] = await Promise.all([primaryHandle.completion, capturedReentrant.completion]);
+      expect(primaryResult.state).toBe("succeeded");
+      expect(reentrantResult.reused).toBe(true);
+      expect(reentrantResult.runId).toBe(primaryResult.runId);
+      expect(reentrantResult.state).toBe("succeeded");
+      expect(reentrantResult.captures.length).toBeGreaterThanOrEqual(1);
+      expect(reentrantResult.notification?.runId).toBe(primaryResult.runId);
+
+      engineB.dispose();
+      reentrantEngine.dispose();
+    } finally {
+      ledgerB.close();
+      ledgerA.close();
+    }
+  });
+
+  it("never seals a retried scheduled slot as succeeded when a pending retry account is omitted from the connector response (Important 3)", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-important3-omitted.db"));
+
+    try {
+      const redactor = new SecretRedactor();
+      const clock = createFakeClock("2026-03-26T23:00:05.000Z");
+
+      let callNo = 0;
+      const multiAccConnector: ReadOnlyConnector = {
+        id: 105,
+        kind: "snaptrade",
+        name: "MultiAccBroker",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 105,
+          kind: "snaptrade",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => {
+          callNo += 1;
+          const accA = {
+            externalKey: "broker-A",
+            label: "账户 A",
+            asOf: clock.now(),
+            sourceAsOf: clock.now(),
+            status: "ok" as const,
+            lines: [
+              {
+                rawKey: "broker:A:USD",
+                symbol: "USD",
+                instrumentClass: "cash" as const,
+                market: "US" as const,
+                currency: "USD" as Currency,
+                bucket: "cash",
+                qty: "1000" as Decimal,
+              },
+            ],
+          };
+          if (callNo === 1) {
+            // Attempt 1: A ok, B failed
+            return {
+              accounts: [
+                accA,
+                {
+                  externalKey: "broker-B",
+                  label: "账户 B",
+                  asOf: clock.now(),
+                  sourceAsOf: null,
+                  status: "failed" as const,
+                  lines: [],
+                  error: { code: "connector-http-503", message: "账户 B 临时不可用" },
+                },
+              ],
+            };
+          }
+          if (callNo === 2) {
+            // Attempt 2: response OMITS pending account B and only returns already-succeeded A!
+            return { accounts: [accA] };
+          }
+          // Attempt 3: B finally returns ok
+          return {
+            accounts: [
+              accA,
+              {
+                externalKey: "broker-B",
+                label: "账户 B",
+                asOf: clock.now(),
+                sourceAsOf: clock.now(),
+                status: "ok" as const,
+                lines: [
+                  {
+                    rawKey: "broker:B:USD",
+                    symbol: "USD",
+                    instrumentClass: "cash" as const,
+                    market: "US" as const,
+                    currency: "USD" as Currency,
+                    bucket: "cash",
+                    qty: "2000" as Decimal,
+                  },
+                ],
+              },
+            ],
+          };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: multiAccConnector }],
+        redactor,
+        clock,
+      });
+
+      const att1 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att1.attempt).toBe(1);
+      expect(att1.state).toBe("partial");
+
+      // Attempt 2 omits B -> MUST NOT seal slot as succeeded; MUST record failed capture for omitted B!
+      const att2 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att2.attempt).toBe(2);
+      expect(att2.state).toBe("partial");
+      const att2Row = ledger.db.prepare("SELECT state, error_json FROM run WHERE id = ?").get(att2.runId) as {
+        readonly state: string;
+        readonly error_json: string | null;
+      };
+      expect(att2Row.state).toBe("failed");
+      expect(att2Row.error_json).toContain("missing-retry-account");
+      expect(att2.captures.some((c) => c.status === "failed")).toBe(true);
+
+      // Attempt 3 recovers B -> now seals the slot as succeeded
+      const att3 = await engine.runScheduledSlot("daily-snapshot", "2026-03-27").completion;
+      expect(att3.attempt).toBe(3);
+      expect(att3.state).toBe("succeeded");
+      const att3Row = ledger.db.prepare("SELECT state FROM run WHERE id = ?").get(att3.runId) as { readonly state: string };
+      expect(att3Row.state).toBe("succeeded");
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("enforces maxBackfillDays on direct runScheduledSlot without prior missed record, scans >366-day gaps without truncation, and never marks an active running slot as missed (Important 4)", async () => {
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-important4-gaps.db"));
+
+    try {
+      const redactor = new SecretRedactor();
+      // Today is 2026-03-26 07:30 Asia/Shanghai == 2026-03-25T23:30:00.000Z
+      const clock = createFakeClock("2026-03-25T23:30:00.000Z");
+
+      let fetchCalls = 0;
+      const simpleConnector: ReadOnlyConnector = {
+        id: 106,
+        kind: "okx",
+        name: "SimpleSource",
+        readOnly: true,
+        transportMode: "replay",
+        allowedOrigins: ["https://www.okx.com"],
+        capabilities: ["holdings"],
+        probe: async () => ({
+          ok: true,
+          connectorId: 106,
+          kind: "okx",
+          capabilities: ["holdings"],
+          permissionAudit: {
+            status: "verified_readonly",
+            safe: true,
+            grantedPermissions: ["read_only"],
+            dangerousPermissions: [],
+            warnings: [],
+          },
+          checkedAt: clock.now(),
+        }),
+        fetchHoldings: async () => {
+          fetchCalls += 1;
+          return {
+            accounts: [
+              {
+                externalKey: "simple-1",
+                label: "简单测试账户",
+                asOf: clock.now(),
+                sourceAsOf: clock.now(),
+                status: "ok",
+                lines: [],
+              },
+            ],
+          };
+        },
+      };
+
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: simpleConnector }],
+        redactor,
+        clock,
+        maxBackfillDays: 7,
+        isProcessAlive: (pid) => pid === 77777,
+      });
+
+      // 1) Direct runScheduledSlot on a 25-day-old slot with NO existing missed record -> rejected & recorded as `missed`!
+      const ancientDirect = await engine.runScheduledSlot("direct-ancient", "2026-03-01", {
+        maxBackfillDays: 7,
+        timeZone: "Asia/Shanghai",
+      }).completion;
+      expect(ancientDirect.skipped).toBe(true);
+      expect(ancientDirect.skipReason).toBe("outside-backfill-window");
+      expect(fetchCalls).toBe(0);
+      const recordedMissed = ledger.db
+        .prepare("SELECT state FROM run WHERE schedule_id = 'direct-ancient' AND slot = '2026-03-01'")
+        .get() as { readonly state: string } | undefined;
+      expect(recordedMissed?.state).toBe("missed");
+
+      // 2) >366-day gap (~450 days from 2024-12-31 to 2026-03-26): reconcileMissedSlots MUST NOT truncate at 366 days!
+      // Also plant an active live `running` run owned by live PID 77777 on 2026-03-24 -> MUST NOT be marked `missed`!
+      ledger.repo.insertRun({
+        scheduleId: "long-gap",
+        slot: "2026-03-24",
+        attempt: 1,
+        triggerKind: "catch-up",
+        state: "running",
+        startedAt: "2026-03-25T23:25:00.000Z" as Instant,
+        bootId: "pid:77777:live-foreign-boot",
+      });
+
+      const longGapRes = await engine.reconcileMissedSlots(
+        {
+          scheduleId: "long-gap",
+          time: "07:00",
+          timeZone: "Asia/Shanghai",
+          maxBackfillDays: 7,
+        },
+        { fromDate: "2024-12-31" },
+      );
+
+      // Total days from 2024-12-31 to 2026-03-26 inclusive = 451 days.
+      // 2026-03-26 executed (1), 2026-03-24 skipped because live running (1) => 449 slots marked missed!
+      expect(longGapRes.missedSlots).toHaveLength(449);
+      expect(longGapRes.missedSlots.some((m) => m.slot === "2025-01-01")).toBe(true);
+      expect(longGapRes.missedSlots.some((m) => m.slot === "2026-02-15")).toBe(true); // past 366-day mark!
+      expect(longGapRes.missedSlots.some((m) => m.slot === "2026-03-25")).toBe(true);
+      expect(longGapRes.missedSlots.some((m) => m.slot === "2026-03-24")).toBe(false); // active running slot protected!
+      expect(longGapRes.executedRuns).toHaveLength(1);
+      expect(longGapRes.executedRuns[0]?.slot).toBe("2026-03-26");
+      expect(longGapRes.executedRuns[0]?.state).toBe("succeeded");
+
+      // Confirm 2026-03-24 still has ONLY the live `running` row and ZERO `missed` rows!
+      const activeSlotRows = ledger.db
+        .prepare("SELECT state FROM run WHERE schedule_id = 'long-gap' AND slot = '2026-03-24'")
+        .all() as { readonly state: string }[];
+      expect(activeSlotRows).toEqual([{ state: "running" }]);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it("carries forward equity positions from prior good capture when a manual/screenshot account's latest capture is partial and missing the equity bucket (Important 5)", async () => {
+    const replay = await startReplayServer({ asOf: "2026-03-21T22:00:00.000Z" });
+    serversToClose.push(replay);
+
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const ledger = await openLedgerWriter(join(dir, "v10-important5-carryforward.db"));
+
+    try {
+      const redactor = new SecretRedactor();
+      const secrets = new InMemorySecretStore({ redactor });
+      await seedSecrets(secrets);
+      const clock = createFakeClock("2026-03-21T23:00:00.000Z");
+      const guard = new OutboundNetworkGuard({
+        allowLoopback: true,
+        allowedOrigins: [replay.origin],
+        redactor,
+        clock,
+      });
+
+      const twelveData = createTwelveDataConnector({
+        id: 5,
+        baseUrl: replay.origin,
+        secretStore: secrets,
+        secretRefs: { apiKeyRef: "twelvedata:apiKey" },
+        networkGuard: guard,
+        redactor,
+        clock,
+      });
+
+      const manualAccount = ledger.repo.insertAccount({
+        source: { kind: "manual", manualKind: "screenshot" },
+        label: "截图分桶沿用测试账户",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+      const aapl = ledger.repo.insertInstrument({
+        class: "equity",
+        symbol: "AAPL",
+        venue: "NASDAQ",
+        market: "US",
+        currency: "USD" as Currency,
+        name: "Apple Inc.",
+      });
+      const usd = ledger.repo.insertInstrument({
+        class: "cash",
+        symbol: "USD",
+        venue: "",
+        market: "US",
+        currency: "USD" as Currency,
+        name: "USD Cash",
+      });
+      const aaplAlias = ledger.repo.insertAlias({
+        scope: { kind: "account", ref: String(manualAccount.id) },
+        rawKey: "shot:AAPL",
+        rawName: asUntrusted("Apple Inc."),
+      });
+      const usdAlias = ledger.repo.insertAlias({
+        scope: { kind: "account", ref: String(manualAccount.id) },
+        rawKey: "shot:USD",
+        rawName: asUntrusted("USD Cash"),
+      });
+      ledger.repo.insertAliasBinding({
+        aliasId: aaplAlias.id,
+        recordedAt: "2026-03-01T00:00:00.000Z" as Instant,
+        instrumentId: aapl.id,
+        by: { kind: "user" },
+      });
+      ledger.repo.insertAliasBinding({
+        aliasId: usdAlias.id,
+        recordedAt: "2026-03-01T00:00:00.000Z" as Instant,
+        instrumentId: usd.id,
+        by: { kind: "user" },
+      });
+
+      // Capture 1 (ok): has BOTH brokerage (AAPL) and cash (USD) buckets
+      ledger.repo.insertCapture({
+        accountId: manualAccount.id,
+        asOf: "2026-03-20T21:00:00.000Z" as Instant,
+        recordedAt: "2026-03-20T21:05:00.000Z" as Instant,
+        slot: null,
+        sourceAsOf: "2026-03-20T21:00:00.000Z" as Instant,
+        origin: { kind: "import", draftId: "shot-good-1" },
+        outcome: {
+          status: "ok",
+          lines: [
+            { aliasId: aaplAlias.id, bucket: "brokerage", qty: "15" as Decimal },
+            { aliasId: usdAlias.id, bucket: "cash", qty: "1000" as Decimal },
+          ],
+        },
+      });
+
+      // Capture 2 (partial): has ONLY cash bucket; brokerage (equity) bucket is MISSING!
+      ledger.repo.insertCapture({
+        accountId: manualAccount.id,
+        asOf: "2026-03-21T21:00:00.000Z" as Instant,
+        recordedAt: "2026-03-21T21:05:00.000Z" as Instant,
+        slot: null,
+        sourceAsOf: "2026-03-21T21:00:00.000Z" as Instant,
+        origin: { kind: "import", draftId: "shot-partial-2" },
+        outcome: {
+          status: "partial",
+          lines: [{ aliasId: usdAlias.id, bucket: "cash", qty: "1200" as Decimal }],
+          missing: [
+            {
+              bucket: "brokerage",
+              error: { code: "capture-partial", message: "本次截图缺少股票分桶" },
+            },
+          ],
+        },
+      });
+
+      replay.clearRequests();
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: twelveData, pricePriority: 1 }],
+        redactor,
+        clock,
+      });
+
+      const syncRes = await engine.runManualSync().completion;
+      expect(syncRes.state).toBe("succeeded");
+      // AAPL carried forward from Capture 1 MUST still trigger unadjusted price & split fetches!
       expect(syncRes.priceResult?.points.some((p) => p.instrumentId === aapl.id && p.price.amount === "200")).toBe(true);
       expect(syncRes.corporateActions.some((ca) => ca.instrumentId === aapl.id && ca.kind === "split")).toBe(true);
 

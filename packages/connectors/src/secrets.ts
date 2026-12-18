@@ -3,13 +3,16 @@ import { type SafeError, sanitizeError } from "@chaosland/kernel";
 import type { ConnectorKind, PermissionAuditResult, PermissionAuditStatus, PermissionAuditWarning } from "./types.js";
 
 const REDACTED = "[redacted]";
-const MIN_SECRET_LENGTH_TO_REDACT = 4;
 const MAX_EPHEMERAL_SECRETS = 512;
 const MAX_ERROR_CAUSE_DEPTH = 4;
 const MAX_SECURITY_INTERACTIVE_LINE_BYTES = 4096;
 const SAFE_SERVICE_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
 const SAFE_ACCOUNT_REF_PATTERN = /^[A-Za-z0-9._:@/-]{1,256}$/;
 const HEX_SECRET_PATTERN = /^[0-9a-fA-F]{8,}$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 function hasAsciiControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i++) {
@@ -34,20 +37,20 @@ export class SecretStoreError extends Error {
 }
 
 function addPercentCaseVariants(target: Set<string>, encoded: string): void {
-  if (encoded.length < MIN_SECRET_LENGTH_TO_REDACT) return;
+  if (encoded.length === 0) return;
   target.add(encoded);
   const lowerPct = encoded.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
-  if (lowerPct.length >= MIN_SECRET_LENGTH_TO_REDACT) {
+  if (lowerPct.length > 0) {
     target.add(lowerPct);
   }
   const upperPct = encoded.replace(/%[0-9a-f]{2}/g, (m) => m.toUpperCase());
-  if (upperPct.length >= MIN_SECRET_LENGTH_TO_REDACT) {
+  if (upperPct.length > 0) {
     target.add(upperPct);
   }
 }
 
 function collectSecretVariants(target: Set<string>, raw: string): void {
-  if (raw.length < MIN_SECRET_LENGTH_TO_REDACT) return;
+  if (raw.length === 0) return;
   target.add(raw);
 
   if (HEX_SECRET_PATTERN.test(raw)) {
@@ -69,17 +72,17 @@ function collectSecretVariants(target: Set<string>, raw: string): void {
 
   const utf8Buf = Buffer.from(raw, "utf8");
   const base64 = utf8Buf.toString("base64");
-  if (base64.length >= MIN_SECRET_LENGTH_TO_REDACT) {
+  if (base64.length > 0) {
     target.add(base64);
     addPercentCaseVariants(target, encodeURIComponent(base64));
     const base64NoPad = base64.replace(/=+$/, "");
-    if (base64NoPad.length >= MIN_SECRET_LENGTH_TO_REDACT) {
+    if (base64NoPad.length > 0) {
       target.add(base64NoPad);
     }
   }
 
   const base64Url = utf8Buf.toString("base64url");
-  if (base64Url.length >= MIN_SECRET_LENGTH_TO_REDACT) {
+  if (base64Url.length > 0) {
     target.add(base64Url);
   }
 }
@@ -92,9 +95,10 @@ export class SecretRedactor {
   readonly #secrets = new Set<string>();
   readonly #ephemeralSecrets = new Set<string>();
   #variants: string[] = [];
+  #variantRegex: RegExp | null = null;
 
   register(secret: string | null | undefined): void {
-    if (typeof secret !== "string" || secret.length < MIN_SECRET_LENGTH_TO_REDACT) {
+    if (typeof secret !== "string" || secret.length === 0) {
       return;
     }
     if (this.#secrets.has(secret)) return;
@@ -108,7 +112,7 @@ export class SecretRedactor {
    * with a bounded FIFO ring so derived request signatures are never leaked in logs/errors/DB.
    */
   registerEphemeral(secret: string | null | undefined): void {
-    if (typeof secret !== "string" || secret.length < MIN_SECRET_LENGTH_TO_REDACT) {
+    if (typeof secret !== "string" || secret.length === 0) {
       return;
     }
     if (this.#secrets.has(secret) || this.#ephemeralSecrets.has(secret)) return;
@@ -125,7 +129,7 @@ export class SecretRedactor {
   registerMany(secrets: Iterable<string | null | undefined>): void {
     let changed = false;
     for (const secret of secrets) {
-      if (typeof secret === "string" && secret.length >= MIN_SECRET_LENGTH_TO_REDACT && !this.#secrets.has(secret)) {
+      if (typeof secret === "string" && secret.length > 0 && !this.#secrets.has(secret)) {
         this.#secrets.add(secret);
         this.#ephemeralSecrets.delete(secret);
         changed = true;
@@ -148,6 +152,7 @@ export class SecretRedactor {
     this.#secrets.clear();
     this.#ephemeralSecrets.clear();
     this.#variants = [];
+    this.#variantRegex = null;
   }
 
   get registeredCount(): number {
@@ -165,19 +170,14 @@ export class SecretRedactor {
 
     // Longest first prevents partial matches from obscuring a longer encoded needle.
     this.#variants = [...all].sort((a, b) => b.length - a.length);
+    this.#variantRegex = this.#variants.length === 0 ? null : new RegExp(this.#variants.map(escapeRegExp).join("|"), "g");
   }
 
   redactText(input: string): string {
-    if (typeof input !== "string" || input.length === 0 || this.#variants.length === 0) {
+    if (typeof input !== "string" || input.length === 0 || this.#variantRegex === null) {
       return input;
     }
-    let output = input;
-    for (const needle of this.#variants) {
-      if (output.includes(needle)) {
-        output = output.replaceAll(needle, REDACTED);
-      }
-    }
-    return output;
+    return input.replace(this.#variantRegex, () => REDACTED);
   }
 
   redactSafeError(error: SafeError): SafeError {
@@ -247,7 +247,7 @@ export class SecretRedactor {
       }
       for (const [k, v] of Object.entries(value)) {
         if (k === "stack" || k === "name" || k === "message" || k === "code" || k === "cause") continue;
-        out[k] = this.#redactInternal(v, seen, depth + 1);
+        out[this.redactText(k)] = this.#redactInternal(v, seen, depth + 1);
       }
       return out;
     }
@@ -265,7 +265,7 @@ export class SecretRedactor {
     seen.set(value, out);
     for (const [k, v] of Object.entries(value)) {
       if (k === "stack" && typeof v === "string") continue;
-      out[k] = this.#redactInternal(v, seen, depth + 1);
+      out[this.redactText(k)] = this.#redactInternal(v, seen, depth + 1);
     }
     return out;
   }

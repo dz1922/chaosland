@@ -598,5 +598,163 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
     const stConnSafe = await snaptrade.probe();
     expect(stConnSafe.permissionAudit.status).toBe("verified_readonly");
     expect(stConnSafe.permissionAudit.safe).toBe(true);
+
+    // Important 1: SnapTrade audits every connection independently and aggregates by strictest status.
+    // Connection 1 is read-only, Connection 2 omits permission fields => MUST be unverified (safe: false) with Chinese reminder!
+    replay.setScenario({
+      permissions: {
+        snapTradePermissions: null,
+        snapTradeConnections: [{ id: "conn-read", brokerage_authorization: { type: "read" } }, { id: "conn-missing" }],
+      },
+    });
+    const stMixedMissing = await snaptrade.probe();
+    expect(stMixedMissing.permissionAudit.status).toBe("unverified");
+    expect(stMixedMissing.permissionAudit.safe).toBe(false);
+    expect(stMixedMissing.permissionAudit.warnings.some((w) => w.code === "UNVERIFIED_KEY_PERMISSIONS")).toBe(true);
+    expect(stMixedMissing.permissionAudit.warnings[0]?.message).toContain("未返回明确的只读权限信息");
+
+    // Even when top-level permissions says ["read"], a connection missing permission fields still forces unverified!
+    replay.setScenario({
+      permissions: {
+        snapTradePermissions: ["read"],
+        snapTradeConnections: [{ id: "conn-read", brokerage_authorization: { type: "read" } }, { id: "conn-missing" }],
+      },
+    });
+    const stTopReadConnMissing = await snaptrade.probe();
+    expect(stTopReadConnMissing.permissionAudit.status).toBe("unverified");
+    expect(stTopReadConnMissing.permissionAudit.safe).toBe(false);
+
+    // One read-only + one dangerous connection => aggregate dangerous!
+    replay.setScenario({
+      permissions: {
+        snapTradePermissions: null,
+        snapTradeConnections: [
+          { id: "conn-read", brokerage_authorization: { type: "read" } },
+          { id: "conn-trade", brokerage_authorization: { type: "trade" } },
+        ],
+      },
+    });
+    const stMixedDangerous = await snaptrade.probe();
+    expect(stMixedDangerous.permissionAudit.status).toBe("dangerous");
+    expect(stMixedDangerous.permissionAudit.safe).toBe(false);
+    expect(stMixedDangerous.permissionAudit.dangerousPermissions).toContain("trade");
+
+    // Both connections explicitly verified read-only => verified_readonly!
+    replay.setScenario({
+      permissions: {
+        snapTradePermissions: null,
+        snapTradeConnections: [
+          { id: "conn-read-1", brokerage_authorization: { type: "read" } },
+          { id: "conn-read-2", readOnly: true },
+        ],
+      },
+    });
+    const stAllRead = await snaptrade.probe();
+    expect(stAllRead.permissionAudit.status).toBe("verified_readonly");
+    expect(stAllRead.permissionAudit.safe).toBe(true);
+  });
+
+  it("redacts 1-3 character secrets accepted by SecretStore and redacts object property names across capture.error_json, progress events, and structured payloads (Blocker 1)", async () => {
+    const redactor = new SecretRedactor();
+    const secrets = new InMemorySecretStore({ redactor });
+
+    const threeCharSecret = "K9!";
+    const threeCharUrl = encodeURIComponent(threeCharSecret); // K9%21
+    const threeCharB64 = Buffer.from(threeCharSecret, "utf8").toString("base64"); // Szkh
+    await secrets.set("short:s3", threeCharSecret);
+    expect(redactor.registeredCount).toBe(1);
+
+    // 1) Object property names (keys) and values (including nested objects and custom Error enumerable keys)
+    const objWithSecretKeys = {
+      [`hdr_${threeCharSecret}`]: `val_${threeCharSecret}`,
+      nested: {
+        [`enc_${threeCharUrl}`]: `b64_${threeCharB64}`,
+      },
+    };
+    const redactedObj = redactor.redactValue(objWithSecretKeys);
+    const redactedObjJson = JSON.stringify(redactedObj);
+    expect(redactedObjJson).not.toContain(threeCharSecret);
+    expect(redactedObjJson).not.toContain(threeCharUrl);
+    expect(redactedObjJson).not.toContain(threeCharB64);
+    expect(Object.keys(redactedObj)).toContain("hdr_[redacted]");
+    expect(Object.keys(redactedObj.nested)).toContain("enc_[redacted]");
+
+    const customErr = Object.assign(new Error(`err with ${threeCharSecret}`), {
+      [`meta_${threeCharSecret}`]: `payload_${threeCharB64}`,
+    });
+    const redactedCustomErr = redactor.redactValue(customErr) as unknown as Record<string, unknown>;
+    const errJson = JSON.stringify(redactedCustomErr);
+    expect(errJson).not.toContain(threeCharSecret);
+    expect(errJson).not.toContain(threeCharB64);
+    expect("meta_[redacted]" in redactedCustomErr).toBe(true);
+
+    // 2) End-to-end SyncEngine check: 3-char secret in connector failure leaves ZERO remnants in capture.error_json, DB/WAL, or progress events
+    const dir = createTempDir();
+    dirsToCleanup.push(dir);
+    const dbPath = join(dir, "v11-short-secret.db");
+    const ledger = await openLedgerWriter(dbPath);
+
+    try {
+      ledger.repo.insertAccount({
+        source: { kind: "connector", connectorId: 77, externalKey: "short-secret-acc" },
+        label: "短密钥测试账户",
+        createdAt: "2026-03-01T00:00:00.000Z" as Instant,
+      });
+
+      const leakingConnector = {
+        id: 77,
+        kind: "snaptrade" as const,
+        name: `ShortSecretSource_${threeCharSecret}`,
+        readOnly: true as const,
+        transportMode: "replay" as const,
+        allowedOrigins: ["https://api.snaptrade.com"],
+        capabilities: ["holdings" as const],
+        probe: async () => ({
+          ok: true,
+          connectorId: 77,
+          kind: "snaptrade" as const,
+          capabilities: ["holdings" as const],
+          permissionAudit: auditKeyPermissions("snaptrade", ["read"]),
+          checkedAt: "2026-03-20T00:00:00.000Z" as Instant,
+        }),
+        fetchHoldings: async () => {
+          throw new Error(`upstream rejected token=${threeCharSecret} enc=${threeCharUrl} b64=${threeCharB64}`);
+        },
+      };
+
+      const progressEvents: SyncProgressEvent[] = [];
+      const engine = new SyncEngine({
+        db: ledger.db,
+        repo: ledger.repo,
+        sources: [{ connector: leakingConnector }],
+        redactor,
+        clock: { now: () => "2026-03-20T00:00:01.000Z" as Instant },
+        onProgress: (ev) => progressEvents.push(ev),
+      });
+
+      const runRes = await engine.runManualSync().completion;
+      expect(runRes.state).toBe("failed");
+
+      const capRow = ledger.db.prepare("SELECT error_json FROM capture WHERE run_id = ?").get(runRes.runId) as
+        | { readonly error_json: string | null }
+        | undefined;
+      expect(capRow?.error_json).toBeTruthy();
+
+      const combined = JSON.stringify({
+        errorJson: capRow?.error_json,
+        progressEvents,
+        runRes,
+      });
+      expect(combined).not.toContain(threeCharSecret);
+      expect(combined).not.toContain(threeCharUrl);
+      expect(combined).not.toContain(threeCharB64);
+      expect(redactor.containsAnySecret(combined)).toBe(false);
+
+      const dbFiles = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].filter((f) => existsSync(f));
+      const scan = scanFilesForSensitiveNeedles(dbFiles, [threeCharSecret, threeCharUrl, threeCharB64]);
+      expect(scan.matches).toEqual([]);
+    } finally {
+      ledger.close();
+    }
   });
 });

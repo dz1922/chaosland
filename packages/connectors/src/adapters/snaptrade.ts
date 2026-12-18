@@ -8,6 +8,8 @@ import type {
   ConnectorPositionLine,
   ConnectorProbeResult,
   HoldingsFetchResult,
+  PermissionAuditResult,
+  PermissionAuditWarning,
   ReadOnlyConnector,
 } from "../types.js";
 import {
@@ -110,13 +112,92 @@ function collectSnapTradeAuthorizationFields(rec: SnapTradeAuthorizationFields |
   }
 }
 
-function collectSnapTradeConnectionPermissions(records: readonly SnapTradeAuthorizationPayload[] | undefined): string[] {
-  const out: string[] = [];
-  for (const rec of records ?? []) {
-    collectSnapTradeAuthorizationFields(rec, out);
-    collectSnapTradeAuthorizationFields(rec.brokerage_authorization, out);
+function auditSnapTradeStatusPermissions(data: SnapTradeStatusResponse): PermissionAuditResult {
+  const topLevelPerms = Array.isArray(data.permissions) ? data.permissions : [];
+  const connectionRecords: readonly SnapTradeAuthorizationPayload[] = [
+    ...(data.connections ?? []),
+    ...(data.authorizations ?? []),
+  ];
+
+  if (connectionRecords.length === 0) {
+    return auditKeyPermissions("snaptrade", topLevelPerms);
   }
-  return out;
+
+  const allGranted = new Set<string>();
+  const allDangerous = new Set<string>();
+  let anyDangerous = false;
+  let anyUnverified = false;
+  let unverifiedConnectionCount = 0;
+
+  if (topLevelPerms.length > 0) {
+    const topAudit = auditKeyPermissions("snaptrade", topLevelPerms);
+    for (const p of topAudit.grantedPermissions) allGranted.add(p);
+    for (const d of topAudit.dangerousPermissions) allDangerous.add(d);
+    if (topAudit.status === "dangerous") {
+      anyDangerous = true;
+    }
+  }
+
+  for (const rec of connectionRecords) {
+    const connPerms: string[] = [];
+    collectSnapTradeAuthorizationFields(rec, connPerms);
+    collectSnapTradeAuthorizationFields(rec.brokerage_authorization, connPerms);
+    const connAudit = auditKeyPermissions("snaptrade", connPerms);
+
+    for (const p of connAudit.grantedPermissions) allGranted.add(p);
+    for (const d of connAudit.dangerousPermissions) allDangerous.add(d);
+
+    if (connAudit.status === "dangerous") {
+      anyDangerous = true;
+    } else if (connAudit.status === "unverified") {
+      anyUnverified = true;
+      unverifiedConnectionCount += 1;
+    }
+  }
+
+  const grantedPermissions = [...allGranted];
+  const dangerousPermissions = [...allDangerous];
+  const warnings: PermissionAuditWarning[] = [];
+
+  if (anyDangerous) {
+    warnings.push({
+      level: "warning",
+      code: "DANGEROUS_KEY_PERMISSIONS",
+      dangerousPermissions,
+      message: `安全警告：检测到该密钥或关联连接包含高风险权限（${dangerousPermissions.join("、")}）。chaosland 本身没有任何下单、交易或资金划转能力，为降低密钥泄露风险，强烈建议更换为仅含只读权限的密钥。`,
+    });
+    return {
+      status: "dangerous",
+      safe: false,
+      grantedPermissions,
+      dangerousPermissions,
+      warnings,
+    };
+  }
+
+  if (anyUnverified) {
+    warnings.push({
+      level: "warning",
+      code: "UNVERIFIED_KEY_PERMISSIONS",
+      dangerousPermissions: [],
+      message: `安全提醒：检测到 SnapTrade 有 ${unverifiedConnectionCount} 条券商连接未返回明确的只读权限信息，无法自动核验全部连接均为只读权限。请人工核对并确认每条连接均未开启交易、下单或资金划转权限。`,
+    });
+    return {
+      status: "unverified",
+      safe: false,
+      grantedPermissions,
+      dangerousPermissions: [],
+      warnings,
+    };
+  }
+
+  return {
+    status: "verified_readonly",
+    safe: true,
+    grantedPermissions,
+    dangerousPermissions: [],
+    warnings: [],
+  };
 }
 
 export function createSnapTradeConnector(config: SnapTradeConnectorConfig): ReadOnlyConnector {
@@ -191,14 +272,7 @@ export function createSnapTradeConnector(config: SnapTradeConnectorConfig): Read
         };
       }
 
-      const granted: string[] = [];
-      if (Array.isArray(res.data.permissions)) {
-        granted.push(...res.data.permissions);
-      }
-      granted.push(...collectSnapTradeConnectionPermissions(res.data.connections));
-      granted.push(...collectSnapTradeConnectionPermissions(res.data.authorizations));
-
-      const permissionAudit = auditKeyPermissions("snaptrade", granted);
+      const permissionAudit = auditSnapTradeStatusPermissions(res.data);
       return {
         ok: res.data.online !== false,
         connectorId: config.id,

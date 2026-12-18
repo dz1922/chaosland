@@ -451,11 +451,24 @@ export function recommendSnapshotTime(
     }
   }
 
+  const anchorIsClosedAtFallback = refDates.every(
+    (d) => !inspectMarketDayProgress(anchorMarket, localWallTimeToInstant(d, fallbackTime, timeZone)).beforeFinalClose,
+  );
+  const anyMiddayBreak = refDates.some((d) =>
+    exchangeMarkets.some((m) => inspectMarketDayProgress(m, localWallTimeToInstant(d, fallbackTime, timeZone)).isMiddayBreak),
+  );
+
+  const reason = anyMiddayBreak
+    ? `当前候选时间仍有市场未最终收盘（如午休），已按最接近收盘窗口选取 ${fallbackTime} 并按市场标注收盘/盘中状态`
+    : anchorIsClosedAtFallback
+      ? `当前候选时间仍有市场未最终收盘，已按${anchorMarketName}收盘后选取 ${fallbackTime} 并按市场标注收盘/盘中状态`
+      : `当前候选时间仍有市场未最终收盘，已按最接近收盘窗口选取 ${fallbackTime} 并按市场标注收盘/盘中状态`;
+
   return {
     time: fallbackTime,
     timeZone,
     allMarketsClosed: false,
     marketLabels: describeMarketsAtSnapshotTime(uniqueMarkets, fallbackTime, timeZone, labelRefDate),
-    reason: `未找到所有市场同时收盘的窗口，已按${anchorMarketName}收盘后选取 ${fallbackTime} 并按市场标注收盘/盘中状态`,
+    reason,
   };
 }
