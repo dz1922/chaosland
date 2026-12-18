@@ -461,17 +461,41 @@ function parseCountTag(token: string): number | null {
   return null;
 }
 
-function serializeUnpersistedRetryRecords(unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>): string | null {
-  const entries: Array<[number, number, string[]]> = [];
-  for (const [sourceId, rec] of [...unpersistedBySource.entries()].sort((a, b) => a[0] - b[0])) {
+type SerializedRetryMetadata = {
+  readonly v: 2;
+  readonly failedSourceIds: readonly number[];
+  readonly unpersisted: readonly [number, number, readonly string[]][];
+  readonly overflowSourceIds: readonly number[];
+  readonly slotOverflow: boolean;
+};
+
+function serializeUnpersistedRetryRecords(params: {
+  readonly failedSourceIds: ReadonlySet<number>;
+  readonly unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>;
+  readonly overflowSourceIds: ReadonlySet<number>;
+  readonly slotOverflow: boolean;
+}): string | null {
+  const unpersisted: [number, number, string[]][] = [];
+  for (const [sourceId, rec] of [...params.unpersistedBySource.entries()].sort((a, b) => a[0] - b[0])) {
     const hashes = [...rec.hashes].sort();
     const totalCount = Math.max(rec.totalCount, hashes.length);
     if (totalCount > 0 || hashes.length > 0) {
-      entries.push([sourceId, totalCount, hashes]);
+      unpersisted.push([sourceId, totalCount, hashes]);
     }
   }
-  if (entries.length === 0) return null;
-  return JSON.stringify(entries);
+  const failedSourceIds = [...params.failedSourceIds].sort((a, b) => a - b);
+  const overflowSourceIds = [...params.overflowSourceIds].sort((a, b) => a - b);
+  if (failedSourceIds.length === 0 && unpersisted.length === 0 && overflowSourceIds.length === 0 && !params.slotOverflow) {
+    return null;
+  }
+  const payload: SerializedRetryMetadata = {
+    v: 2,
+    failedSourceIds,
+    unpersisted,
+    overflowSourceIds,
+    slotOverflow: params.slotOverflow,
+  };
+  return JSON.stringify(payload);
 }
 
 function parseUnpersistedRetryRecords(
@@ -479,47 +503,84 @@ function parseUnpersistedRetryRecords(
   failedSourceIds: Set<number>,
   unpersistedHashes: Map<number, Set<string>>,
   unpersistedCounts: Map<number, number>,
-): boolean {
-  if (!raw) return false;
+  unpersistedOverflowSources: Set<number>,
+): { readonly loadedAny: boolean; readonly slotOverflow: boolean } {
+  if (!raw) return { loadedAny: false, slotOverflow: false };
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return false;
     let loadedAny = false;
-    for (const item of parsed) {
-      if (!Array.isArray(item) || item.length < 3) continue;
-      const sourceId = item[0];
-      const totalCount = item[1];
-      const hashes = item[2];
-      if (
-        typeof sourceId !== "number" ||
-        !Number.isSafeInteger(sourceId) ||
-        sourceId < 0 ||
-        typeof totalCount !== "number" ||
-        !Number.isSafeInteger(totalCount) ||
-        totalCount < 0 ||
-        !Array.isArray(hashes)
-      ) {
-        continue;
-      }
-      const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
-      for (const h of hashes) {
-        if (typeof h === "string" && HASH_FINGERPRINT_PATTERN.test(h)) {
-          set.add(h);
+    let slotOverflow = false;
+
+    const loadEntries = (items: readonly unknown[]): void => {
+      for (const item of items) {
+        if (!Array.isArray(item) || item.length < 3) continue;
+        const sourceId = item[0];
+        const totalCount = item[1];
+        const hashes = item[2];
+        if (
+          typeof sourceId !== "number" ||
+          !Number.isSafeInteger(sourceId) ||
+          sourceId < 0 ||
+          typeof totalCount !== "number" ||
+          !Number.isSafeInteger(totalCount) ||
+          totalCount < 0 ||
+          !Array.isArray(hashes)
+        ) {
+          continue;
+        }
+        const set = unpersistedHashes.get(sourceId) ?? new Set<string>();
+        for (const h of hashes) {
+          if (typeof h === "string" && HASH_FINGERPRINT_PATTERN.test(h)) {
+            set.add(h);
+          }
+        }
+        const effectiveCount = Math.max(totalCount, set.size);
+        if (effectiveCount > 0 || set.size > 0) {
+          failedSourceIds.add(sourceId);
+          if (set.size > 0) {
+            unpersistedHashes.set(sourceId, set);
+          }
+          unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, effectiveCount));
+          loadedAny = true;
         }
       }
-      const effectiveCount = Math.max(totalCount, set.size);
-      if (effectiveCount > 0 || set.size > 0) {
-        failedSourceIds.add(sourceId);
-        if (set.size > 0) {
-          unpersistedHashes.set(sourceId, set);
+    };
+
+    if (Array.isArray(parsed)) {
+      loadEntries(parsed);
+      return { loadedAny, slotOverflow: false };
+    }
+
+    if (typeof parsed === "object" && parsed !== null) {
+      const obj = parsed as Partial<SerializedRetryMetadata>;
+      if (Array.isArray(obj.failedSourceIds)) {
+        for (const id of obj.failedSourceIds) {
+          if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
+            failedSourceIds.add(id);
+            loadedAny = true;
+          }
         }
-        unpersistedCounts.set(sourceId, Math.max(unpersistedCounts.get(sourceId) ?? 0, effectiveCount));
+      }
+      if (Array.isArray(obj.unpersisted)) {
+        loadEntries(obj.unpersisted);
+      }
+      if (Array.isArray(obj.overflowSourceIds)) {
+        for (const id of obj.overflowSourceIds) {
+          if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) {
+            failedSourceIds.add(id);
+            unpersistedOverflowSources.add(id);
+            loadedAny = true;
+          }
+        }
+      }
+      if (obj.slotOverflow === true) {
+        slotOverflow = true;
         loadedAny = true;
       }
     }
-    return loadedAny;
+    return { loadedAny, slotOverflow };
   } catch {
-    return false;
+    return { loadedAny: false, slotOverflow: false };
   }
 }
 
@@ -528,7 +589,10 @@ function encodeRetryFailureCause(
   unpersistedBySource: ReadonlyMap<number, UnpersistedSourceRetryRecord>,
   explicitOverflowSources?: ReadonlySet<number>,
   includeOverflowMarker = false,
-): { readonly cause: SafeError; readonly overflowSourceIds: ReadonlySet<number> } {
+  slotOverflow = false,
+): { readonly cause: SafeError; readonly overflowSourceIds: ReadonlySet<number>; readonly firstFrameTruncated: boolean } {
+  // Always place `retryOverflow=y;` at byte 0 of Frame 0 when set so SanitizeError's 500-char cap can NEVER truncate it.
+  const slotOverflowPrefix = slotOverflow ? "retryOverflow=y;" : "";
   const headerPart =
     failedSourceIds.size > 0
       ? `failedSourceIds=${[...failedSourceIds]
@@ -542,22 +606,24 @@ function encodeRetryFailureCause(
     .sort((a, b) => a[0] - b[0]);
 
   const initialOverflow = new Set<number>(explicitOverflowSources ?? []);
-  const overflowPart =
+  const overflowPrefix =
     includeOverflowMarker && initialOverflow.size > 0
-      ? `;failedAccountOverflow=${[...initialOverflow]
+      ? `failedAccountOverflow=${[...initialOverflow]
           .sort((a, b) => a - b)
           .map((id) => encodeSourceTag(id))
-          .join(",")}`
+          .join(",")};`
       : "";
 
   if (activeSources.length === 0) {
+    const msg = `${slotOverflowPrefix}${overflowPrefix}${headerPart}`;
     return {
-      cause: { code: "connector-error", message: `${headerPart}${overflowPart}` },
+      cause: { code: "connector-error", message: msg },
       overflowSourceIds: initialOverflow,
+      firstFrameTruncated: msg.length > MAX_RETRY_CAUSE_MESSAGE_CHARS,
     };
   }
 
-  // Always preserve exact totalCount per source first (`failedAccountCounts=<sourceTag>:n<letterCount>,...`),
+  // Always preserve exact totalCount per source (`failedAccountCounts=<sourceTag>:n<letterCount>,...`),
   // then pack as many exact fingerprints as fit cleanly below sanitizeError's 500-char limit across up to 3 cause frames.
   const countPart = `failedAccountCounts=${activeSources
     .map(([id, rec]) => `${encodeSourceTag(id)}:n${encodeLetterInt(Math.max(rec.totalCount, rec.hashes.size))}`)
@@ -572,7 +638,8 @@ function encodeRetryFailureCause(
 
   // Pack hash chunks across up to 3 cause messages (root retryCause + 2 nested causes, total depth <= 3 < MAX_CAUSE_DEPTH=4).
   const chunks: string[] = [];
-  const firstFramePrefix = `${headerPart};${countPart}${overflowPart}`;
+  const firstFramePrefix = `${slotOverflowPrefix}${overflowPrefix}${headerPart};${countPart}`;
+  const firstFrameTruncated = firstFramePrefix.length > MAX_RETRY_CAUSE_MESSAGE_CHARS;
   let currentFramePrefix = firstFramePrefix;
   let tokenIdx = 0;
 
@@ -632,6 +699,7 @@ function encodeRetryFailureCause(
   return {
     cause: causeChain ?? { code: "connector-error", message: firstFramePrefix },
     overflowSourceIds,
+    firstFrameTruncated,
   };
 }
 
@@ -641,9 +709,15 @@ function parseRetryFailureText(
   unpersistedHashes: Map<number, Set<string>>,
   unpersistedCounts: Map<number, number>,
   unpersistedOverflowSources: Set<number>,
-): { readonly foundMarker: boolean; readonly redactedMarker: boolean } {
+): { readonly foundMarker: boolean; readonly redactedMarker: boolean; readonly slotOverflow: boolean } {
   let foundMarker = false;
   let redactedMarker = false;
+  let slotOverflow = false;
+
+  if (/\bretryOverflow=y\b/.test(text)) {
+    foundMarker = true;
+    slotOverflow = true;
+  }
 
   const srcMatch = /failedSourceIds=([^;\s]+)/.exec(text);
   if (srcMatch?.[1]) {
@@ -754,7 +828,7 @@ function parseRetryFailureText(
     }
   }
 
-  return { foundMarker, redactedMarker };
+  return { foundMarker, redactedMarker, slotOverflow };
 }
 
 function makeManualRunKey(): string {
@@ -1747,6 +1821,7 @@ export class SyncEngine {
     readonly unpersistedFailedAccountHashes: ReadonlyMap<number, ReadonlySet<string>>;
     readonly unpersistedFailedAccountCounts: ReadonlyMap<number, number>;
     readonly unpersistedOverflowSources: ReadonlySet<number>;
+    readonly slotOverflow: boolean;
   } {
     const rows = this.#db
       .prepare(
@@ -1763,6 +1838,7 @@ export class SyncEngine {
     const unpersistedFailedAccountHashes = new Map<number, Set<string>>();
     const unpersistedFailedAccountCounts = new Map<number, number>();
     const unpersistedOverflowSources = new Set<number>();
+    let slotOverflow = false;
     if (rows.length === 0) {
       return {
         forceRerunAllSources: false,
@@ -1770,72 +1846,148 @@ export class SyncEngine {
         unpersistedFailedAccountHashes,
         unpersistedFailedAccountCounts,
         unpersistedOverflowSources,
+        slotOverflow,
       };
     }
 
     const latest = rows[0];
     let forceRerunAllSources = !latest || latest.state === "abandoned";
 
-    const loadUnpersistedSetting = (runId: RunId): boolean => {
+    const loadUnpersistedSetting = (
+      runId: RunId,
+      targetFailed: Set<number>,
+      targetHashes: Map<number, Set<string>>,
+      targetCounts: Map<number, number>,
+      targetOverflow: Set<number>,
+    ): { readonly loadedAny: boolean; readonly slotOverflow: boolean } => {
       try {
         const raw = this.#repo.getSetting(retryUnpersistedSettingKey(runId));
-        return parseUnpersistedRetryRecords(raw, failedSourceIds, unpersistedFailedAccountHashes, unpersistedFailedAccountCounts);
+        return parseUnpersistedRetryRecords(raw, targetFailed, targetHashes, targetCounts, targetOverflow);
       } catch {
-        return false;
+        return { loadedAny: false, slotOverflow: false };
       }
     };
 
-    const extractFromErrorJson = (rawJson: string | null): { readonly found: boolean; readonly redacted: boolean } => {
-      if (!rawJson) return { found: false, redacted: false };
+    const extractFromErrorJson = (
+      rawJson: string | null,
+      targetFailed: Set<number>,
+      targetHashes: Map<number, Set<string>>,
+      targetCounts: Map<number, number>,
+      targetOverflow: Set<number>,
+    ): { readonly found: boolean; readonly redacted: boolean; readonly slotOverflow: boolean } => {
+      if (!rawJson) return { found: false, redacted: false, slotOverflow: false };
       try {
         type ErrorNode = { readonly message?: unknown; readonly cause?: ErrorNode };
         let node: ErrorNode | undefined = JSON.parse(rawJson) as ErrorNode;
         let found = false;
         let redacted = false;
+        let nodeSlotOverflow = false;
         let depth = 0;
         while (node && depth < 8) {
           if (typeof node.message === "string") {
-            const r = parseRetryFailureText(
-              node.message,
-              failedSourceIds,
-              unpersistedFailedAccountHashes,
-              unpersistedFailedAccountCounts,
-              unpersistedOverflowSources,
-            );
+            const r = parseRetryFailureText(node.message, targetFailed, targetHashes, targetCounts, targetOverflow);
             found = found || r.foundMarker;
             redacted = redacted || r.redactedMarker;
+            nodeSlotOverflow = nodeSlotOverflow || r.slotOverflow;
           }
           node = node.cause;
           depth += 1;
         }
-        return { found, redacted };
+        return { found, redacted, slotOverflow: nodeSlotOverflow };
       } catch {
-        return { found: false, redacted: false };
+        return { found: false, redacted: false, slotOverflow: false };
       }
     };
 
     if (latest && latest.state === "failed") {
-      // Merge unbounded exact non-PII fingerprints from `setting` AND structured retry metadata from `error_json`.
-      const loadedSetting = loadUnpersistedSetting(latest.id);
-      const latestParsed = extractFromErrorJson(latest.error_json);
-      if (latestParsed.redacted || (!latestParsed.found && !loadedSetting)) {
+      // Merge unbounded exact non-PII retry metadata from `setting` AND structured retry metadata from `error_json`.
+      const loadedSetting = loadUnpersistedSetting(
+        latest.id,
+        failedSourceIds,
+        unpersistedFailedAccountHashes,
+        unpersistedFailedAccountCounts,
+        unpersistedOverflowSources,
+      );
+      const latestParsed = extractFromErrorJson(
+        latest.error_json,
+        failedSourceIds,
+        unpersistedFailedAccountHashes,
+        unpersistedFailedAccountCounts,
+        unpersistedOverflowSources,
+      );
+      if (loadedSetting.slotOverflow || latestParsed.slotOverflow) {
+        slotOverflow = true;
+      }
+      if (latestParsed.redacted || (!latestParsed.found && !loadedSetting.loadedAny)) {
         forceRerunAllSources = true;
       }
     } else if (latest) {
       // Latest prior attempt was abandoned (e.g. crashed mid-flight OR `setting` persisted but `finishRun()` failed).
-      // ALWAYS load `latest`'s own `setting` first so fingerprints written before `finishRun()` failed are enforced;
+      // Load `latest`'s own `setting` first so fingerprints written before `finishRun()` failed are enforced;
       // if `latest` had no `setting`, fall back to the most recent prior `failed` or `abandoned` run that did.
-      const loadedLatestSetting = loadUnpersistedSetting(latest.id);
-      if (!loadedLatestSetting) {
+      const loadedLatestSetting = loadUnpersistedSetting(
+        latest.id,
+        failedSourceIds,
+        unpersistedFailedAccountHashes,
+        unpersistedFailedAccountCounts,
+        unpersistedOverflowSources,
+      );
+      if (loadedLatestSetting.slotOverflow) {
+        slotOverflow = true;
+      }
+      if (!loadedLatestSetting.loadedAny) {
         for (const prev of rows.slice(1)) {
-          const loadedPrevSetting = loadUnpersistedSetting(prev.id);
+          const loadedPrevSetting = loadUnpersistedSetting(
+            prev.id,
+            failedSourceIds,
+            unpersistedFailedAccountHashes,
+            unpersistedFailedAccountCounts,
+            unpersistedOverflowSources,
+          );
           const parsedPrevError =
-            prev.state === "failed" ? extractFromErrorJson(prev.error_json) : { found: false, redacted: false };
-          if (loadedPrevSetting || parsedPrevError.found) {
+            prev.state === "failed"
+              ? extractFromErrorJson(
+                  prev.error_json,
+                  failedSourceIds,
+                  unpersistedFailedAccountHashes,
+                  unpersistedFailedAccountCounts,
+                  unpersistedOverflowSources,
+                )
+              : { found: false, redacted: false, slotOverflow: false };
+          if (loadedPrevSetting.slotOverflow || parsedPrevError.slotOverflow) {
+            slotOverflow = true;
+          }
+          if (loadedPrevSetting.loadedAny || parsedPrevError.found) {
             break;
           }
         }
       }
+    }
+
+    // Overflow is a monotone fail-closed property of the slot: once any earlier failed/abandoned attempt
+    // lost unpersisted account fingerprints (overflowSourceIds or slotOverflow), ALWAYS propagate it across
+    // subsequent abandoned/failed runs so a later attempt with a writable `setting` can never drop prior overflow.
+    for (const row of rows.slice(1)) {
+      const dummyFailed = new Set<number>();
+      const dummyHashes = new Map<number, Set<string>>();
+      const dummyCounts = new Map<number, number>();
+      const rowOverflow = new Set<number>();
+      const s = loadUnpersistedSetting(row.id, dummyFailed, dummyHashes, dummyCounts, rowOverflow);
+      const e =
+        row.state === "failed"
+          ? extractFromErrorJson(row.error_json, dummyFailed, dummyHashes, dummyCounts, rowOverflow)
+          : { found: false, redacted: false, slotOverflow: false };
+      for (const srcId of rowOverflow) {
+        failedSourceIds.add(srcId);
+        unpersistedOverflowSources.add(srcId);
+      }
+      if (s.slotOverflow || e.slotOverflow) {
+        slotOverflow = true;
+      }
+    }
+
+    if (slotOverflow) {
+      forceRerunAllSources = true;
     }
 
     return {
@@ -1844,6 +1996,7 @@ export class SyncEngine {
       unpersistedFailedAccountHashes,
       unpersistedFailedAccountCounts,
       unpersistedOverflowSources,
+      slotOverflow,
     };
   }
 
@@ -2061,6 +2214,7 @@ export class SyncEngine {
               unpersistedFailedAccountHashes: new Map<number, ReadonlySet<string>>() as ReadonlyMap<number, ReadonlySet<string>>,
               unpersistedFailedAccountCounts: new Map<number, number>() as ReadonlyMap<number, number>,
               unpersistedOverflowSources: new Set<number>() as ReadonlySet<number>,
+              slotOverflow: false,
             };
       const propagatedOverflowSources = new Set<number>();
 
@@ -2078,7 +2232,8 @@ export class SyncEngine {
           priorRetryMeta.unpersistedFailedAccountCounts.get(connector.id) ?? 0,
           priorUnpersistedHashes?.size ?? 0,
         );
-        const priorUnpersistedOverflow = priorRetryMeta.unpersistedOverflowSources.has(connector.id);
+        const priorUnpersistedOverflow =
+          priorRetryMeta.slotOverflow || priorRetryMeta.unpersistedOverflowSources.has(connector.id);
         const mustRetrySource =
           priorRetryMeta.forceRerunAllSources ||
           priorRetryMeta.failedSourceIds.has(connector.id) ||
@@ -2601,6 +2756,10 @@ export class SyncEngine {
         }
       }
 
+      if (priorRetryMeta.slotOverflow && !failedSourceDetails.includes("slot:retry-metadata-overflow")) {
+        failedSourceDetails.push("slot:retry-metadata-overflow");
+      }
+
       // 5. Finalize Run in ledger & dispatch summary notification payload
       const finishedAt = this.#clock.now();
       const hasUnresolvedPrices = Boolean(priceResult && priceResult.failedInstrumentIds.length > 0);
@@ -2615,16 +2774,21 @@ export class SyncEngine {
       const persistedRunState: TerminalRunState = logicalState === "succeeded" ? "succeeded" : "failed";
       const detailText = failedSourceDetails.length > 0 ? `（异常项：${[...new Set(failedSourceDetails)].join(", ")}）` : "";
 
-      // Persist unbounded exact 128-bit non-PII fingerprints of any unpersisted failed accounts in `setting`
-      // (keyed by runId) BEFORE finalizing the run so large-scale retries (e.g. 120+ failed accounts) never lose
-      // a single hash. If `setting` persistence fails AND `error_json` cannot fit all hashes, mark the affected
-      // sources with `failedAccountOverflow` in `error_json` so subsequent retries fail closed instead of sealing.
+      // Persist unbounded exact 128-bit non-PII fingerprints & overflow markers in `setting` (keyed by runId)
+      // BEFORE finalizing the run so large-scale retries (120+ failed accounts or 48+ failing sources) never lose
+      // metadata even if `finishRun()` later fails. If `setting` write fails AND `error_json` cannot fit every
+      // source/count/hash losslessly, prepend `retryOverflow=y;` at byte 0 of Frame 0 so subsequent retries fail closed.
       let settingPersisted = true;
-      if (logicalState !== "succeeded" && unpersistedBySource.size > 0) {
-        const serializedUnpersisted = serializeUnpersistedRetryRecords(unpersistedBySource);
-        if (serializedUnpersisted !== null) {
+      if (logicalState !== "succeeded") {
+        const serializedRetryMeta = serializeUnpersistedRetryRecords({
+          failedSourceIds: failedHoldingsSourceIds,
+          unpersistedBySource,
+          overflowSourceIds: propagatedOverflowSources,
+          slotOverflow: priorRetryMeta.slotOverflow,
+        });
+        if (serializedRetryMeta !== null) {
           try {
-            this.#repo.setSetting(retryUnpersistedSettingKey(ctx.runId), serializedUnpersisted);
+            this.#repo.setSetting(retryUnpersistedSettingKey(ctx.runId), serializedRetryMeta);
           } catch {
             settingPersisted = false;
           }
@@ -2636,6 +2800,7 @@ export class SyncEngine {
         unpersistedBySource,
         propagatedOverflowSources,
         false,
+        priorRetryMeta.slotOverflow,
       );
       const effectiveOverflowSources = new Set<number>(propagatedOverflowSources);
       if (!settingPersisted) {
@@ -2643,10 +2808,31 @@ export class SyncEngine {
           effectiveOverflowSources.add(srcId);
         }
       }
-      const retryCause =
-        effectiveOverflowSources.size > 0
-          ? encodeRetryFailureCause(failedHoldingsSourceIds, unpersistedBySource, effectiveOverflowSources, true).cause
-          : initialEncoded.cause;
+      let effectiveSlotOverflow =
+        priorRetryMeta.slotOverflow ||
+        (!settingPersisted && (initialEncoded.firstFrameTruncated || initialEncoded.overflowSourceIds.size > 0));
+
+      let retryEncoded = initialEncoded;
+      if (effectiveOverflowSources.size > 0 || effectiveSlotOverflow) {
+        retryEncoded = encodeRetryFailureCause(
+          failedHoldingsSourceIds,
+          unpersistedBySource,
+          effectiveOverflowSources,
+          effectiveOverflowSources.size > 0,
+          effectiveSlotOverflow,
+        );
+        if (!effectiveSlotOverflow && retryEncoded.firstFrameTruncated) {
+          effectiveSlotOverflow = true;
+          retryEncoded = encodeRetryFailureCause(
+            failedHoldingsSourceIds,
+            unpersistedBySource,
+            effectiveOverflowSources,
+            effectiveOverflowSources.size > 0,
+            true,
+          );
+        }
+      }
+      const retryCause = retryEncoded.cause;
 
       const persistedError =
         logicalState === "succeeded"
