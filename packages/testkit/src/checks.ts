@@ -119,6 +119,24 @@ export const REGISTERED_CHECKS: readonly CheckDefinition[] = [
     matchModule: (id) => id === "packages/connectors/test/v5-reconciliation.test.ts",
   },
   {
+    id: "V6",
+    description:
+      "截图抄写不会悄悄读错（B2 严格转写、11 条确定性校验、合成退化评测静默错读为 0、变异测试、§8-P 多页草稿与带前置条件的对话补丁、导入入账与豁免持久化）",
+    location: "CI",
+    expectedModules: [
+      "packages/screenshot/test/v6-screenshot-import.test.ts",
+      "packages/screenshot/test/screenshot-units.test.ts",
+    ],
+    requiredTests: [
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > synthetic degradation eval (clear, blur, compress, crop, 40%/28% small fonts, unreadable) has zero silent misreads and flags every illegible cell as pending",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > mutation test: deterministic checks catch single-figure tampering across every row and field",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > §8-P multi-page draft merges cross-page duplicates, checks totals from any page and commits one import capture",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > guarded chat patches reject row-order drift and ambiguous targets, reset rows to pending, re-run checks and interoperate with packages/ai MCP draft tools",
+      "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > re-upload for the same account creates a new capture, keeps the old snapshot immutable and persists waivers in capture_waiver",
+    ],
+    matchModule: (id) => id.startsWith("packages/screenshot/test/"),
+  },
+  {
     id: "V7",
     description:
       "AI 锁得死（P4-a 隔离 ACP 进程：内置工具禁用即杀、标准 session/new 绑定、正常流放行、违规 deny+SIGKILL、环境变量清洗、版本锁定与决定 7；真实提供方端到端在 P6/P7 补齐）",

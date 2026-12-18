@@ -25,6 +25,14 @@ const V5_REQUIRED_TESTS = [
   "[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & price router failover > handles partial bucket failure (OKX earn), stale SnapTrade sourceAsOf (§8-L), and PriceSourceRouter failover (C3)",
 ] as const;
 
+const V6_REQUIRED_TESTS = [
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > synthetic degradation eval (clear, blur, compress, crop, 40%/28% small fonts, unreadable) has zero silent misreads and flags every illegible cell as pending",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > mutation test: deterministic checks catch single-figure tampering across every row and field",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > §8-P multi-page draft merges cross-page duplicates, checks totals from any page and commits one import capture",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > guarded chat patches reject row-order drift and ambiguous targets, reset rows to pending, re-run checks and interoperate with packages/ai MCP draft tools",
+  "[V6] screenshot import: B2 transcription, deterministic checks, §8-P multi-page drafts & guarded patches > re-upload for the same account creates a new capture, keeps the old snapshot immutable and persists waivers in capture_waiver",
+] as const;
+
 const V7_REQUIRED_TESTS = [
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools",
   "[V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > denies all unauthorized command, file read/write, and web fetch requests via runtime fallback gate",
@@ -152,6 +160,16 @@ function createAllPassingModules(): CollectedTestSummary[] {
       tests: V5_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
     },
     {
+      relativeModuleId: "packages/screenshot/test/v6-screenshot-import.test.ts",
+      ok: true,
+      tests: V6_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
+    },
+    {
+      relativeModuleId: "packages/screenshot/test/screenshot-units.test.ts",
+      ok: true,
+      tests: [{ fullName: "screenshotUnits", state: "passed" }],
+    },
+    {
       relativeModuleId: "packages/ai/test/v7-ai-lockdown.test.ts",
       ok: true,
       tests: V7_REQUIRED_TESTS.map((fullName) => ({ fullName, state: "passed" as const })),
@@ -219,7 +237,7 @@ describe("testkit fixtures and mock connector", () => {
 });
 
 describe("check reporter evaluation and formatting", () => {
-  it("reports PASS for all 19 checks including V1-V5, V7, V8, V10-V12, V14, V15, and P3-UI with zero stubs", () => {
+  it("reports PASS for all 20 checks including V1-V8, V10-V12, V14, V15, and P3-UI with zero stubs", () => {
     const clean = evaluateChecks(createAllPassingModules(), 0);
 
     expect(clean.hasFailure).toBe(false);
@@ -235,6 +253,7 @@ describe("check reporter evaluation and formatting", () => {
       ["V3", "PASS", "CI"],
       ["V4", "PASS", "CI"],
       ["V5", "PASS", "CI"],
+      ["V6", "PASS", "CI"],
       ["V7", "PASS", "CI"],
       ["V8", "PASS", "CI"],
       ["V10", "PASS", "CI"],
@@ -253,6 +272,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V3");
     expect(table).toContain("V4");
     expect(table).toContain("V5");
+    expect(table).toContain("V6");
     expect(table).toContain("V7");
     expect(table).toContain("V8");
     expect(table).toContain("V10");
@@ -261,7 +281,7 @@ describe("check reporter evaluation and formatting", () => {
     expect(table).toContain("V14");
     expect(table).toContain("V15");
     expect(table).toContain("P3-UI");
-    expect(table).toContain("汇总：PASS 19 | FAIL 0 | STUB 0");
+    expect(table).toContain("汇总：PASS 20 | FAIL 0 | STUB 0");
   });
 
   it("fails when an expected test module is missing or a non-stub check contains skipped/pending/failed tests", () => {
@@ -343,6 +363,26 @@ describe("check reporter evaluation and formatting", () => {
     );
     expect(v2MissingRequiredCoreTest.hasFailure).toBe(true);
     expect(v2MissingRequiredCoreTest.rows.find((row) => row.id === "V2")?.status).toBe("FAIL");
+
+    const v6MissingRequiredTest = evaluateChecks(
+      createAllPassingModules().map((mod) =>
+        mod.relativeModuleId === "packages/screenshot/test/v6-screenshot-import.test.ts"
+          ? {
+              ...mod,
+              tests: V6_REQUIRED_TESTS.slice(1).map((fullName) => ({ fullName, state: "passed" as const })),
+            }
+          : mod,
+      ),
+      0,
+    );
+    expect(v6MissingRequiredTest.hasFailure).toBe(true);
+    expect(v6MissingRequiredTest.rows.find((row) => row.id === "V6")?.status).toBe("FAIL");
+
+    const v6MissingUnitsModule = evaluateChecks(
+      createAllPassingModules().filter((mod) => mod.relativeModuleId !== "packages/screenshot/test/screenshot-units.test.ts"),
+      0,
+    );
+    expect(v6MissingUnitsModule.rows.find((row) => row.id === "V6")?.status).toBe("FAIL");
 
     const v7MissingRequiredTest = evaluateChecks(
       createAllPassingModules().map((mod) =>
