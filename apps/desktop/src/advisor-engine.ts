@@ -72,6 +72,7 @@ export type FactDrawerDetail = {
   readonly dataTime: string;
   readonly pricingLabel: string;
   readonly fxLabel: null;
+  readonly instrumentSymbol?: string;
   readonly accounts: readonly FactAccountDetail[];
   readonly breakdown: readonly { readonly label: string; readonly value: string }[];
   readonly note: string | null;
@@ -444,7 +445,12 @@ export function factDetailView(record: FactRecord, timeZone: string, options: Fa
   const asOf = record.asOf ?? null;
   const scale = options.scoreFacts?.get(record.factId);
   const holdingIds = lineage.kind === "holding" ? (lineage.holdingIds ?? []) : [];
-  const singleInstrument = typeof lineage.sourceIds?.instrument_id === "number";
+  const instrumentId = lineage.sourceIds?.instrument_id;
+  const singleInstrument = typeof instrumentId === "number";
+  const instrumentSymbol =
+    singleInstrument && options.db
+      ? options.db.prepare("SELECT symbol FROM instrument WHERE id = ?").get(instrumentId)?.symbol
+      : undefined;
   const accounts =
     options.db && holdingIds.length > 0 ? snapshotAccountsFor(options.db, holdingIds, timeZone, singleInstrument) : [];
   const accountName =
@@ -467,6 +473,7 @@ export function factDetailView(record: FactRecord, timeZone: string, options: Fa
     dataTime: asOf ? formatLocalTime(asOf, timeZone) : "—",
     pricingLabel: lineage.kind === "derived" || lineage.kind === "metric" ? "由账本数据按固定公式计算" : "直接取自本机账本",
     fxLabel: null,
+    ...(typeof instrumentSymbol === "string" ? { instrumentSymbol } : {}),
     accounts,
     breakdown,
     note: "这个数字来自本机账本，在本次分析锁定的时间点之前就已经记录；不会读取之后才写入的数据。",
@@ -965,7 +972,7 @@ export class QaEngine {
     this.#displayCurrency = options.displayCurrency;
   }
 
-  async answer(question: string, knownAt: Instant): Promise<QaAnswer> {
+  async answer(question: string, knownAt: Instant, cutoff?: Instant): Promise<QaAnswer> {
     const registry = new SessionFactRegistry();
     const { tools } = createReadOnlyMcpTools({
       db: this.#db,
@@ -998,7 +1005,7 @@ export class QaEngine {
       }
     };
 
-    const holdingsPayload = await call("holdings_get", { mode: "day" });
+    const holdingsPayload = await call("holdings_get", { mode: "day", ...(cutoff ? { date: cutoff } : {}) });
     const holdings = ((holdingsPayload?.holdings as HoldingRow[] | undefined) ?? []).filter((h) => h.symbol !== null);
     const total = holdingsPayload?.total as { usd?: { value: string; factId: string } } | undefined;
     const lines: string[] = [];
@@ -1009,7 +1016,10 @@ export class QaEngine {
     if (!holdingsPayload || !total?.usd) {
       lines.push("账本里还没有可以回答的持仓数据。可以先连接数据来源，或者用截图导入一份持仓。");
     } else if (target && /市盈率|估值|PEG|增速|盈利|负债|指标/i.test(q)) {
-      const metrics = target.instrumentId !== null ? await call("metrics_get", { instrumentId: target.instrumentId }) : null;
+      const metrics =
+        target.instrumentId !== null
+          ? await call("metrics_get", { instrumentId: target.instrumentId, ...(cutoff ? { asOf: cutoff } : {}) })
+          : null;
       const m = metrics?.metrics as
         | Record<string, { status: string; factId?: string; value?: string; precision?: number; reason?: string }>
         | undefined;
@@ -1035,7 +1045,7 @@ export class QaEngine {
       const name = target.name ?? target.symbol ?? "这个标的";
       lines.push(`你合计持有${name}，${quantity(target)}。`);
       if (target.usd) {
-        lines.push(`按最新价格折算市值 ${usd(target.usd.value, target.usd.factId)}。`);
+        lines.push(`按${cutoff ? "当日" : "最新"}价格折算市值 ${usd(target.usd.value, target.usd.factId)}。`);
         const share = await call("calc", {
           expression: `(${target.usd.factId} / ${total.usd.factId}) * 100`,
           factIds: [target.usd.factId, total.usd.factId],

@@ -48,6 +48,7 @@ import {
   slotReportId,
 } from "../src/advisor-service.js";
 import { AssistantBridge, AssistantUserError, locatePinnedAdapter, transcriptionFromReply } from "../src/ai-bridge.js";
+import { createChatHostHandlers, createChatReaderHandlers } from "../src/chat-service.js";
 import {
   CognitionHostService,
   formatLocalTime,
@@ -294,10 +295,15 @@ describe("[P7] desktop feature wiring", () => {
   it("keeps the reader read-only and the command tables disjoint", async () => {
     const env = await demoEnv();
     const reader = readerHandlers(env);
+    const chatReader = createChatReaderHandlers(env.dataDir);
     const host = hostHandlers(env);
-    expect(Object.keys(reader).sort()).toEqual([...FEATURE_READER_COMMANDS].sort());
-    expect(Object.keys(host).sort()).toEqual([...FEATURE_WRITER_COMMANDS].sort());
-    for (const cmd of Object.keys(reader)) expect(FEATURE_WRITER_COMMANDS as readonly string[]).not.toContain(cmd);
+    const chatHost = createChatHostHandlers(env.dataDir, async () => {
+      throw new Error("unexpected action");
+    });
+    const readerCommands = Object.keys({ ...reader, ...chatReader });
+    expect(readerCommands.sort()).toEqual([...FEATURE_READER_COMMANDS].sort());
+    expect(Object.keys({ ...host, ...chatHost }).sort()).toEqual([...FEATURE_WRITER_COMMANDS].sort());
+    for (const cmd of readerCommands) expect(FEATURE_WRITER_COMMANDS as readonly string[]).not.toContain(cmd);
     for (const route of Object.values(FEATURE_CHANNELS)) {
       const list: readonly string[] = route.target === "reader" ? FEATURE_READER_COMMANDS : FEATURE_WRITER_COMMANDS;
       expect(list).toContain(route.cmd);
@@ -310,6 +316,7 @@ describe("[P7] desktop feature wiring", () => {
     await reader["advisor.lynch"]?.({ mode: "demo", instrumentId: instrumentIdOf(env.reader, "AAPL") });
     await reader["advisor.reports"]?.({ mode: "demo" });
     await reader["sources.list"]?.({ mode: "demo" });
+    chatReader["chat.list"]({ mode: "demo" });
     expect(readdirSync(env.dataDir).sort()).toEqual(before);
 
     // Static guard: the reader entry never pulls in writer-only modules.
@@ -343,7 +350,7 @@ describe("[P7] desktop feature wiring", () => {
     // Writer commands go through the mode guard; reader commands drop every routing key (mode, path, …).
     expect(block).toContain('route.target === "host" ? guardWrite(rawParams) : stripReadRoutingKeys(rawParams)');
     // The ledger is fixed by main (never by the window); writes are additionally bound to the checked generation.
-    expect(block).toContain('route.target === "host" ? await forActiveEpoch(send) : await send(activeMode)');
+    expect(block).toContain('route.target === "host" || route.cmd.startsWith("chat.") ? await forActiveEpoch(send)');
     expect(main).toMatch(
       /ipcMain\.handle\("files:pick-screenshots", async \(event, rawParams\?: unknown\) => \{\s*assertTrustedSender\(event\);[\s\S]{0,200}guardWrite\(rawParams\);/,
     );
@@ -718,6 +725,7 @@ describe("[P7] desktop feature wiring", () => {
       "mode-guard.ts",
       "image-file.ts",
       "data-layout.ts",
+      "chat-service.ts",
     ]) {
       const source = readFileSync(join(APP_DIR, "src", file), "utf8");
       const literals = Array.from(source.matchAll(/"([^"\n]*)"|`([^`]*)`/g), (m) => m[1] ?? m[2] ?? "").filter((s) =>
@@ -1651,7 +1659,7 @@ describe("[P7-a review 2] regressions", () => {
     // The main process checks the pair on every write, on picking and on dropping files, and drops a picked file
     // of the other ledger.
     const main = srcOf("src", "main.ts");
-    expect(main).toContain('route.target === "host" ? await forActiveEpoch(send) : await send(activeMode)');
+    expect(main).toContain('route.target === "host" || route.cmd.startsWith("chat.") ? await forActiveEpoch(send)');
     expect(main).toContain("const image = validateDroppedImage(guardWrite(payload));");
     expect(main).toMatch(/if \(picked\.epoch !== activeModeEpoch\) \{[\s\S]{0,120}throw new ModeSwitchedError\(\);/);
     expect(main).toMatch(

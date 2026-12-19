@@ -4,31 +4,55 @@
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:" />
     <title>chaosland</title>
+    <script src="theme.js"></script>
     <link rel="stylesheet" href="index.css" />
   </head>
   <body>
     <div id="mode-switch-overlay" class="mode-switch-overlay" role="status" aria-live="polite" hidden>
       <div class="mode-switch-card">正在切换账本，请稍候…</div>
     </div>
-    <div class="app-shell">
-      <header class="topbar">
-        <div class="topbar-brand">
-          <span class="brand-mark" aria-hidden="true">C</span>
-          <div class="brand-text">
-            <h1 class="brand-name">chaosland</h1>
-            <output id="health" class="health-badge" data-status="pending">正在启动…</output>
+    <div id="workbench" class="app-shell">
+      <aside class="workbench-sidebar" aria-label="对话与工作区">
+        <header class="sidebar-header">
+          <h1 class="brand-name">chaosland</h1>
+          <output id="health" class="health-badge" data-status="pending">正在启动…</output>
+        </header>
+        <section class="sidebar-threads" aria-labelledby="chat-list-title">
+          <button type="button" id="chat-new" class="secondary-btn">＋ 新建对话</button>
+          <h2 id="chat-list-title" class="sidebar-label">对话记录</h2>
+          <div id="chat-list"></div>
+        </section>
+        <div class="sidebar-navigation">
+          <h2 class="sidebar-label">工作区</h2>
+          <div class="nav-tabs" role="tablist" aria-label="工作区" aria-orientation="vertical">
+            <button type="button" role="tab" class="nav-tab is-active" data-tab="portfolio" aria-selected="true">持仓与变化</button>
+            <button type="button" role="tab" class="nav-tab" data-tab="screenshot" aria-selected="false">截图导入</button>
+            <button type="button" role="tab" class="nav-tab" data-tab="notes" aria-selected="false">持仓逻辑</button>
+            <button type="button" role="tab" class="nav-tab" data-tab="advisor" aria-selected="false">投资顾问</button>
+            <button type="button" role="tab" class="nav-tab" data-tab="sync" aria-selected="false">同步</button>
+            <button type="button" role="tab" class="nav-tab" data-tab="settings" aria-selected="false">设置</button>
           </div>
         </div>
+        <footer class="sidebar-footer">
+          <div class="sidebar-footer-row">
+            <span id="ledger-current" class="sidebar-label">正式账本</span>
+            <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">体验演示账本</button>
+          </div>
+          <div class="sidebar-footer-row">
+            <label for="sidebar-theme" class="sidebar-label">外观</label>
+            <select id="sidebar-theme" class="form-control" data-theme-choice>
+              <option value="system">跟随系统</option>
+              <option value="dark">深色</option>
+              <option value="light">浅色</option>
+            </select>
+          </div>
+          <p id="sidebar-sync" class="sidebar-sync">正在读取上次同步…</p>
+        </footer>
+      </aside>
 
-        <div class="nav-tabs" role="tablist" aria-label="主导航">
-          <button type="button" role="tab" class="nav-tab is-active" data-tab="portfolio" aria-selected="true">持仓与变化</button>
-          <button type="button" role="tab" class="nav-tab" data-tab="screenshot" aria-selected="false">截图导入</button>
-          <button type="button" role="tab" class="nav-tab" data-tab="notes" aria-selected="false">持仓逻辑</button>
-          <button type="button" role="tab" class="nav-tab" data-tab="advisor" aria-selected="false">投资顾问</button>
-          <button type="button" role="tab" class="nav-tab" data-tab="sync" aria-selected="false">同步</button>
-          <button type="button" role="tab" class="nav-tab" data-tab="settings" aria-selected="false">设置</button>
-        </div>
-
+      <div class="workbench-workspace">
+      <header class="topbar">
+        <div id="workspace-title" class="workspace-title">持仓与变化</div>
         <div class="topbar-controls">
           <label class="control-field" for="date-select">
             <span class="control-label">历史日期</span>
@@ -38,8 +62,8 @@
             <span class="control-label">显示币种</span>
             <select id="currency-select" aria-label="选择显示币种"></select>
           </label>
-          <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">体验演示账本</button>
           <button type="button" id="top-sync-btn" class="primary-btn">立即同步</button>
+          <button type="button" id="chat-expand" class="secondary-btn" aria-controls="ai-panel" hidden>展开 AI</button>
         </div>
       </header>
 
@@ -124,14 +148,14 @@
             <div id="holdings-groups" class="groups-stack"></div>
           </section>
 
-          <section class="section-block" aria-label="每日变化">
-            <div class="section-header">
+          <details class="section-block changes-section" open>
+            <summary class="section-header">
               <div>
                 <h2 class="section-title">每日变化</h2>
                 <p id="changes-range" class="section-desc">相对上一记录日的逐项变化</p>
               </div>
               <div id="changes-rounding-note" class="conservation-badge">等待核对</div>
-            </div>
+            </summary>
 
             <div id="changes-fx-warning" class="fx-warning-banner" role="status" hidden></div>
 
@@ -157,7 +181,7 @@
                 <div id="changes-match-pill" class="match-pill" data-matched="na">不适用</div>
               </div>
             </div>
-          </section>
+          </details>
           </div>
         </section>
 
@@ -530,6 +554,14 @@
             </form>
 
             <aside class="card settings-card">
+              <h2 class="section-title">外观</h2>
+              <label for="settings-theme" class="form-label">颜色主题</label>
+              <select id="settings-theme" class="form-control" data-theme-choice>
+                <option value="system">跟随系统</option>
+                <option value="dark">深色</option>
+                <option value="light">浅色</option>
+              </select>
+              <div class="notice-divider"></div>
               <h2 id="settings-backup-title" class="section-title">本地账本安全保护</h2>
               <p id="settings-backup-notice" class="body-copy">—</p>
               <div class="notice-divider"></div>
@@ -539,11 +571,39 @@
           </div>
         </section>
       </main>
-    </div>
+      </div>
 
-    <!-- 出处抽屉 -->
+    <aside id="ai-panel" class="workbench-ai" aria-label="AI 对话与数字出处">
+      <header class="ai-header">
+        <h2 id="chat-title">新对话</h2>
+        <div class="ai-tabs" role="tablist" aria-label="右侧面板">
+          <button type="button" id="chat-tab" role="tab" aria-controls="chat-panel" aria-selected="true">AI 对话</button>
+          <button type="button" id="source-tab" role="tab" aria-controls="source-panel" aria-selected="false">数字出处</button>
+        </div>
+        <button type="button" id="chat-collapse" class="icon-btn" aria-controls="ai-panel" aria-label="折叠 AI 面板" title="折叠 AI 面板">›</button>
+      </header>
+      <div id="chat-context" class="ai-context">当前视野：持仓与变化</div>
+      <section id="chat-panel" class="ai-content" role="tabpanel" aria-labelledby="chat-tab">
+        <div id="chat-messages" class="ai-messages" aria-live="polite"></div>
+        <p id="chat-feedback" class="ai-feedback" role="status"></p>
+        <form id="chat-form" class="ai-composer">
+          <textarea id="chat-input" rows="3" maxlength="200" aria-label="对话内容" placeholder="问问当前页面，或让我帮你切换视图…"></textarea>
+          <div class="ai-shortcuts">
+            <button type="button" id="chat-current" class="secondary-btn" disabled>＋ 当前选中</button>
+            <button type="button" id="chat-lynch" class="secondary-btn">林奇评估</button>
+            <button type="button" id="chat-currency" class="secondary-btn">换币种</button>
+            <button type="button" id="chat-screenshot" class="secondary-btn">传截图</button>
+          </div>
+          <div class="ai-composer-footer">
+            <span id="chat-ready" class="health-badge" data-status="pending">正在检查本机 AI…</span>
+            <button type="submit" id="chat-send" class="primary-btn">发送</button>
+          </div>
+        </form>
+      </section>
+      <section id="source-panel" class="ai-content" role="tabpanel" aria-labelledby="source-tab" hidden>
+        <p id="source-empty" class="ai-empty">点击持仓里的数字或回答里的「出处」，在这里核对来源。</p>
     <div id="lineage-backdrop" class="drawer-backdrop" hidden></div>
-    <aside id="lineage-drawer" class="lineage-drawer" role="dialog" aria-modal="true" aria-labelledby="lineage-title" hidden>
+    <section id="lineage-drawer" class="lineage-drawer" aria-labelledby="lineage-title" hidden>
       <div class="drawer-header">
         <div>
           <div class="drawer-eyebrow">数字出处</div>
@@ -601,7 +661,10 @@
           <p id="lineage-note"></p>
         </div>
       </div>
+    </section>
+    </section>
     </aside>
+    </div>
 
     <script src="renderer.js"></script>
     <script src="feature-common.js"></script>
@@ -609,5 +672,7 @@
     <script src="notes.js"></script>
     <script src="advisor.js"></script>
     <script src="sources.js"></script>
+    <script src="workbench-routing.js"></script>
+    <script src="workbench.js"></script>
   </body>
 </html>

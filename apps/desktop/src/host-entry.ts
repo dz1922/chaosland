@@ -8,6 +8,7 @@ import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@ch
 import type { MessagePortMain } from "electron";
 import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
+import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
 import { ConnectorHostService, createSecretStoreForMode, demoProbeFactory, realProbeFactory } from "./connector-service.js";
 import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
@@ -250,6 +251,37 @@ function health(): Health {
   };
 }
 
+function triggerSync(mode: LedgerMode) {
+  if (mode === "demo") {
+    if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
+    return demoWriter.triggerSync();
+  }
+  if (liveWriterStale) refreshLiveWriter();
+  liveSyncsInFlight += 1;
+  return liveWriter.triggerSync().finally(() => {
+    liveSyncsInFlight -= 1;
+  });
+}
+
+const featureHandlers = createHostFeatureHandlers({
+  getServices: async (mode) => {
+    if (mode === "live") return liveServices;
+    if (!demoServices) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
+    return demoServices;
+  },
+  onSourcesChanged: (mode) => {
+    if (mode === "live") refreshLiveWriter();
+  },
+  stubProviders: isSmoke,
+  timeZone,
+});
+const chatHandlers = createChatHostHandlers(dataDir, async (command, params, context) => {
+  if (command === "sync.trigger") return triggerSync(validateModeOnlyParams(params).mode);
+  const handler = featureHandlers[command];
+  if (!handler) throw new HostCommandError("failed", "找不到这项操作");
+  return handler(params, context);
+});
+
 const socketPath = join(runtimeDir, "host.sock");
 await startHostServer(
   socketPath,
@@ -272,30 +304,9 @@ await startHostServer(
       }
       return liveWriter.updateSettings(validated);
     },
-    ...createHostFeatureHandlers({
-      getServices: async (mode) => {
-        if (mode === "live") return liveServices;
-        if (!demoServices) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
-        return demoServices;
-      },
-      onSourcesChanged: (mode) => {
-        if (mode === "live") refreshLiveWriter();
-      },
-      stubProviders: isSmoke,
-      timeZone,
-    }),
-    "sync.trigger": (params) => {
-      const { mode } = validateModeOnlyParams(params);
-      if (mode === "demo") {
-        if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
-        return demoWriter.triggerSync();
-      }
-      if (liveWriterStale) refreshLiveWriter();
-      liveSyncsInFlight += 1;
-      return liveWriter.triggerSync().finally(() => {
-        liveSyncsInFlight -= 1;
-      });
-    },
+    ...featureHandlers,
+    ...chatHandlers,
+    "sync.trigger": (params) => triggerSync(validateModeOnlyParams(params).mode),
   },
   {
     authToken: ipcAuthToken,

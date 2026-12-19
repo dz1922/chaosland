@@ -57,6 +57,7 @@ const host = (cmd: string) => (params?: Record<string, unknown>) => guarded(`fea
 
 electron.contextBridge.exposeInMainWorld("chaosland", {
   health: () => electron.ipcRenderer.invoke("host:health"),
+  macTitleBar: process.platform === "darwin",
   getModeState: async () => {
     const result = await electron.ipcRenderer.invoke("app:mode-state");
     applyModeResult(result);
@@ -74,6 +75,14 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     electron.ipcRenderer.on("chaosland:navigate", (_event, target: { tab: string }) => {
       if (target && typeof target.tab === "string") callback({ tab: target.tab });
     });
+  },
+  chat: {
+    list: reader("chat.list"),
+    get: reader("chat.get"),
+    create: host("chat.create"),
+    append: host("chat.append"),
+    updateAction: host("chat.updateAction"),
+    delete: host("chat.delete"),
   },
   notes: {
     list: reader("notes.list"),

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -394,6 +394,156 @@ describe("desktop shell", () => {
     expect(await page.locator("#lineage-accounts .lineage-account-card").count()).toBeGreaterThan(0);
   });
 
+  it("AI workbench: theme, history isolation, undo, provenance, and explicit guarded actions", async () => {
+    const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-ai-smoke-"));
+    let isolatedApp: ElectronApplication | undefined;
+    try {
+      const args =
+        isLinux && (process.env.CI || process.env.CHAOSLAND_ELECTRON_NO_SANDBOX === "1") ? ["--no-sandbox", APP_DIR] : [APP_DIR];
+      isolatedApp = await _electron.launch({
+        executablePath: electronPath,
+        args,
+        env: { ...process.env, CHAOSLAND_DATA_DIR: isolatedDir, CHAOSLAND_SMOKE_TEST: "1" },
+      });
+      const page = await isolatedApp.firstWindow();
+      const chat = page.locator("#chat-messages");
+      const input = page.locator("#chat-input");
+      const rows = page.locator("#chat-list [data-thread-id]");
+      const send = async (text: string) => {
+        await input.fill(text);
+        await input.press("Enter");
+      };
+      const theme = () => page.locator("html").getAttribute("data-theme");
+      const visibleText = async () => (await chat.textContent()) ?? "";
+      const attribute = (selector: string, name: string) => page.locator(selector).getAttribute(name);
+      await page.locator('#health[data-status="ok"]').waitFor();
+      expect(await page.locator(".workbench-sidebar").evaluate((node) => node.clientWidth)).toBe(243);
+      expect(await page.locator("#ai-panel").evaluate((node) => node.clientWidth)).toBe(409);
+      expect(await page.locator(".workbench-workspace").isVisible()).toBe(true);
+      await page.locator("#chat-collapse").click();
+      expect(await page.locator("#ai-panel").isVisible()).toBe(false);
+      await page.locator("#chat-expand").click();
+      expect(await page.locator("#ai-panel").isVisible()).toBe(true);
+
+      await page.locator("#sidebar-theme").selectOption("dark");
+      expect(await theme()).toBe("dark");
+      await page.locator('button[data-tab="settings"]').click();
+      expect(await page.locator("#settings-theme").inputValue()).toBe("dark");
+      await page.locator("#settings-theme").selectOption("light");
+      expect(await theme()).toBe("light");
+      expect(await page.locator("#sidebar-theme").inputValue()).toBe("light");
+      await page.locator("#settings-theme").selectOption("system");
+      expect(await theme()).toBe(
+        await page.evaluate(() => (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")),
+      );
+      await page.locator('button[data-tab="portfolio"]').click();
+
+      await send("打开设置");
+      await expect.poll(visibleText).toContain("已替你切换视图：打开设置");
+      const formalId = await rows.first().getAttribute("data-thread-id");
+      expect(formalId).toBeTruthy();
+      await page.locator("#chat-new").click();
+      await expect.poll(() => rows.count()).toBe(2);
+      expect(await visibleText()).not.toContain("打开设置");
+      await rows.getByText("打开设置", { exact: true }).click();
+      await expect.poll(visibleText).toContain("已替你切换视图：打开设置");
+      await input.fill("不要带到演示账本的草稿");
+      await page.locator("#ledger-mode-toggle-btn").click();
+      await page.locator("#demo-mode-banner").waitFor();
+      await expect.poll(() => rows.count()).toBe(0);
+      expect(await input.inputValue()).toBe("");
+      expect(await visibleText()).not.toContain("打开设置");
+      const formalFile = join(isolatedDir, "chat-threads.json");
+      const demoFile = join(isolatedDir, "demo-chat-threads.json");
+      const formal = readFileSync(formalFile, "utf8");
+
+      await page.locator('button[data-tab="portfolio"]').click();
+      await page.locator("#holdings-groups button[data-lineage-key]").first().waitFor();
+      // A pending card is intentionally not written to disk, even the first time a chat is used.
+      await send("立即同步一次");
+      await chat.locator('.ai-action[data-status="pending"]').waitFor();
+      expect(existsSync(demoFile)).toBe(false);
+      expect(await visibleText()).toContain("目标：演示账本");
+      await chat.getByRole("button", { name: "取消" }).click();
+      await chat.locator('.ai-action[data-status="cancelled"]').waitFor();
+      expect(readFileSync(demoFile, "utf8")).toContain('"cancelled"');
+
+      await send("按市场分组");
+      await expect.poll(() => attribute('[data-group-by="market"]', "aria-pressed")).toBe("true");
+      await chat.getByRole("button", { name: "撤销" }).click();
+      await expect.poll(() => attribute('[data-group-by="instrument"]', "aria-pressed")).toBe("true");
+      await expect.poll(visibleText).toContain("已恢复之前的视图");
+      const holding = page.locator('tr[data-holding-symbol="AAPL"]');
+      await holding.locator(".holding-select").click();
+      expect(await page.locator("#chat-context").textContent()).toContain("苹果");
+      await send("评估当前选中标的的林奇分数");
+      await chat.locator("button[data-fact-id]").first().waitFor();
+      await holding.locator(".holding-ai-tag").waitFor();
+      await chat.locator("button[data-fact-id]").first().click();
+      await page.locator("#lineage-drawer").waitFor();
+      expect(await attribute("#source-tab", "aria-selected")).toBe("true");
+      await page.locator("#lineage-close").click();
+      expect(await page.locator("#lineage-drawer").isVisible()).toBe(false);
+
+      await send("帮我保存刚才的林奇报告");
+      await chat.locator('.ai-action[data-status="pending"]').waitFor();
+      const before = readFileSync(demoFile, "utf8");
+      expect(before).not.toContain("保存刚才的林奇报告");
+      await chat.getByRole("button", { name: "确认执行" }).click();
+      await chat.locator('.ai-action[data-status="confirmed"]').waitFor();
+      expect(readFileSync(demoFile, "utf8")).toContain('"confirmed"');
+      expect(readdirSync(join(isolatedDir, "demo-reports")).length).toBeGreaterThan(0);
+      expect(readFileSync(formalFile, "utf8")).toBe(formal);
+
+      await send("帮我买入苹果");
+      await expect.poll(visibleText).toContain("只做研究和记账");
+      expect(await chat.locator('.ai-action[data-status="pending"]').count()).toBe(0);
+
+      await send("立即同步一次");
+      await chat.locator('.ai-action[data-status="pending"]').waitFor();
+      const beforeSwitch = readFileSync(demoFile, "utf8");
+      const oldGuard = await page.evaluate(async () => {
+        const bridge = (window as Window & { chaosland?: { getModeState(): Promise<{ mode: string; modeEpoch: number }> } })
+          .chaosland;
+        if (!bridge) throw new Error("missing bridge");
+        const mode = await bridge.getModeState();
+        return { expectedMode: mode.mode, modeEpoch: mode.modeEpoch };
+      });
+      await page.locator("#ledger-mode-toggle-btn").click();
+      await expect.poll(() => rows.count()).toBe(2);
+      expect(await chat.locator('.ai-action[data-status="pending"]').count()).toBe(0);
+      expect(await visibleText()).not.toContain("买入苹果");
+      expect(await input.inputValue()).toBe("");
+      const refused = await page.evaluate(async (guard) => {
+        const bridge = (window as Window & { chaosland?: { chat: { updateAction(p: object): Promise<unknown> } } }).chaosland;
+        if (!bridge) throw new Error("missing bridge");
+        try {
+          await bridge.chat.updateAction({
+            ...guard,
+            actionId: "stale-demo-action",
+            threadId: null,
+            command: "sync.trigger",
+            decision: "confirm",
+            args: {},
+            question: "立即同步一次",
+            detail: "只更新演示账本。",
+          });
+          return "unexpected success";
+        } catch (err) {
+          return String(err);
+        }
+      }, oldGuard);
+      expect(refused).toContain("账本模式刚刚切换");
+      expect(readFileSync(demoFile, "utf8")).toBe(beforeSwitch);
+      expect(readFileSync(formalFile, "utf8")).toBe(formal);
+      await rows.getByText("打开设置", { exact: true }).click();
+      await expect.poll(visibleText).toContain("已替你切换视图：打开设置");
+    } finally {
+      await isolatedApp?.close();
+      rmSync(isolatedDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   it("Blocker regression: corrupted demo-ledger.db never blocks healthy chaosland.db startup or crashes reader/host", async () => {
     const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-corrupt-demo-"));
     let isolatedApp: ElectronApplication | undefined;
@@ -459,7 +609,7 @@ describe("desktop shell", () => {
       expect(await page.locator("#holdings-groups").textContent()).toContain("苹果公司");
       expect(await page.locator("#empty-live-state").isVisible()).toBe(false);
 
-      // Persistent topbar toggle button remains visible even when real holdings exist!
+      // The persistent ledger toggle remains visible even when real holdings exist.
       const toggleBtn = page.locator("#ledger-mode-toggle-btn");
       expect(await toggleBtn.isVisible()).toBe(true);
       expect(await toggleBtn.textContent()).toBe("体验演示账本");

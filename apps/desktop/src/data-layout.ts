@@ -38,6 +38,7 @@ export type LedgerLayout = {
   readonly tasksFile: string;
   /** Per-slot run records of the scheduled tasks (`taskId:date` → pending / running / ok / missed / failed). */
   readonly taskRunsFile: string;
+  readonly chatFile: string;
 };
 
 export function ledgerLayout(dataDir: string, mode: LedgerMode): LedgerLayout {
@@ -53,6 +54,7 @@ export function ledgerLayout(dataDir: string, mode: LedgerMode): LedgerLayout {
       reportsDir: join(dataDir, "demo-reports"),
       tasksFile: join(dataDir, "demo-analysis-tasks.json"),
       taskRunsFile: join(dataDir, "demo-analysis-task-runs.json"),
+      chatFile: join(dataDir, "demo-chat-threads.json"),
     };
   }
   return {
@@ -66,6 +68,7 @@ export function ledgerLayout(dataDir: string, mode: LedgerMode): LedgerLayout {
     reportsDir: join(dataDir, "reports"),
     tasksFile: join(dataDir, "analysis-tasks.json"),
     taskRunsFile: join(dataDir, "analysis-task-runs.json"),
+    chatFile: join(dataDir, "chat-threads.json"),
   };
 }
 
@@ -86,6 +89,7 @@ const LAYOUT_KEYS = [
   "reportsDir",
   "tasksFile",
   "taskRunsFile",
+  "chatFile",
 ] as const;
 
 /**
@@ -115,7 +119,7 @@ export function assertNoSymlinkBelow(dataDir: string, target: string): void {
 
 type PhysicalId = { readonly real: string; readonly dev: number; readonly ino: number };
 
-function physicalId(path: string, realRoot: string): PhysicalId | null {
+function physicalId(path: string, realRoot: string, mustBeFile: boolean): PhysicalId | null {
   let st: ReturnType<typeof statSync>;
   let real: string;
   try {
@@ -128,6 +132,7 @@ function physicalId(path: string, realRoot: string): PhysicalId | null {
   // The real location must stay inside the data folder (no alias of any kind may lead outside).
   const rel = relative(realRoot, real);
   if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) throw new DataLayoutError("数据文件不在应用的数据文件夹里");
+  if (mustBeFile && !st.isFile()) throw new DataLayoutError("数据记录必须是普通文件，为保护账本已停止打开");
   // A data file with a second name (hard link) could be the same file as something outside, or as the other ledger.
   if (st.isFile() && st.nlink !== 1) throw new DataLayoutError("数据文件同时存在于别的位置，为保护账本已停止打开");
   return { real, dev: st.dev, ino: st.ino };
@@ -158,7 +163,7 @@ export function assertSafeDataLayout(dataDir: string): void {
     for (const key of LAYOUT_KEYS) {
       const path = layout[key];
       assertNoSymlinkBelow(dataDir, path);
-      const id = physicalId(path, realRoot);
+      const id = physicalId(path, realRoot, key === "chatFile");
       if (id) ids.push({ mode: layout.mode, key, id });
     }
   }
@@ -408,6 +413,7 @@ function assertAnchoredFile(anchor: AnchoredFolder, st: ReturnType<typeof fstatS
  * rename the target is reopened without following links and must be exactly the file just written.
  */
 export function writeStructuredFileInside(root: string, path: string, value: unknown): void {
+  assertNoParentTraversal(path);
   const name = assertPlainFileName(basename(path));
   const anchor = anchorFolder(root, dirname(path), true);
   if (anchor === null) throw new DataLayoutError("数据文件夹位置不正确");
@@ -533,15 +539,27 @@ export function removeFileInside(root: string, path: string): void {
  * Read-only twin of `writeStructuredFileInside`: the folder chain is verified first (nothing is created), the folder
  * is held open and its identity re-checked after reading, the file is opened without following links and must be a
  * plain single-name file of this user on the folder's device, and the path must still name the opened file after
- * reading (nothing swapped in between). Anything unexpected gives `fallback`.
+ * reading (nothing swapped in between). A missing file gives `fallback`; strict readers reject other failures.
  */
-export function readStructuredFileInside<T>(root: string, path: string, fallback: T, guard: (value: unknown) => value is T): T {
+function assertNoParentTraversal(path: string): void {
+  if (path.split(sep).includes("..")) throw new DataLayoutError("数据文件位置不正确");
+}
+
+export function readStructuredFileInside<T>(
+  root: string,
+  path: string,
+  fallback: T,
+  guard: (value: unknown) => value is T,
+  options?: { readonly strict: boolean; readonly maxBytes: number },
+): T {
   let name: string;
   let anchor: AnchoredFolder | null;
   try {
+    assertNoParentTraversal(path);
     name = assertPlainFileName(basename(path));
     anchor = anchorFolder(root, dirname(path), false);
-  } catch {
+  } catch (error) {
+    if (options?.strict) throw error;
     return fallback;
   }
   if (anchor === null) return fallback;
@@ -552,6 +570,7 @@ export function readStructuredFileInside<T>(root: string, path: string, fallback
     fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const before = fstatSync(fd);
     assertAnchoredFile(anchor, before);
+    if (options && before.size > options.maxBytes) throw new DataLayoutError("数据记录太大，暂时无法打开");
     const text = readFileSync(fd, "utf8");
     const after = fstatSync(fd);
     const viaPath = lstatSync(target);
@@ -565,11 +584,13 @@ export function readStructuredFileInside<T>(root: string, path: string, fallback
       viaPath.dev !== before.dev ||
       viaPath.ino !== before.ino
     ) {
-      return fallback;
+      throw new DataLayoutError(FOLDER_SWAPPED_MESSAGE);
     }
     const parsed: unknown = JSON.parse(text);
-    return guard(parsed) ? parsed : fallback;
-  } catch {
+    if (guard(parsed)) return parsed;
+    throw new DataLayoutError("数据记录格式不正确");
+  } catch (error) {
+    if (options?.strict && !(fd === null && (error as NodeJS.ErrnoException).code === "ENOENT")) throw error;
     return fallback;
   } finally {
     if (fd !== null) closeSync(fd);

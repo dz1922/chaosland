@@ -13,6 +13,7 @@ import {
   MessageChannelMain,
   Notification,
   nativeImage,
+  nativeTheme,
   Tray,
   type UtilityProcess,
   utilityProcess,
@@ -126,6 +127,7 @@ function guardWrite(rawParams: unknown): Record<string, unknown> {
  * the previous ledger and is not handed to the (already switched) page.
  */
 async function forActiveEpoch<T>(run: (mode: LedgerMode) => Promise<T>): Promise<T> {
+  if (modeSwitchInFlight) throw new ModeSwitchedError();
   const epoch = activeModeEpoch;
   const mode = activeMode;
   const result = await run(mode);
@@ -265,12 +267,16 @@ function createSessionControl(hostProc: UtilityProcess): SessionControl {
 }
 
 function createWindow(): BrowserWindow {
+  const backgroundColor = () => (nativeTheme.shouldUseDarkColors ? "#0b0b0c" : "#f2f2f4");
   const created = new BrowserWindow({
-    width: 1180,
-    height: 780,
-    minWidth: 920,
+    width: 1440,
+    height: 880,
+    minWidth: 1120,
     minHeight: 620,
+    show: false,
     title: "chaosland",
+    backgroundColor: backgroundColor(),
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
       sandbox: true,
@@ -278,6 +284,9 @@ function createWindow(): BrowserWindow {
       nodeIntegration: false,
     },
   });
+  const updateBackground = () => created.setBackgroundColor(backgroundColor());
+  nativeTheme.on("updated", updateBackground);
+  created.once("closed", () => nativeTheme.removeListener("updated", updateBackground));
   created.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   created.webContents.on("will-navigate", (event) => event.preventDefault());
   created.on("close", (event) => {
@@ -549,7 +558,7 @@ async function boot(): Promise<void> {
       const send = (mode: LedgerMode) =>
         requestFeature(socket, route.cmd, { ...params, mode }, route.timeoutMs, ipcAuthToken, route.maxResponseBytes);
       try {
-        return route.target === "host" ? await forActiveEpoch(send) : await send(activeMode);
+        return route.target === "host" || route.cmd.startsWith("chat.") ? await forActiveEpoch(send) : await send(activeMode);
       } catch (error) {
         if (error instanceof ModeSwitchedError) throw error;
         wrapIpcError(error, route.target === "reader" ? "reader-unavailable" : "host-unavailable");
