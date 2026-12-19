@@ -9,10 +9,35 @@
   },
   "include": ["test/**/*.ts"],
   "references": [
-    { "path": "." },
-    { "path": "../../packages/kernel" },
-    { "path": "../../packages/host" },
-    { "path": "../../packages/ledger" },
-    { "path": "../../packages/mcp" }
+    {
+      "path": "."
+    },
+    {
+      "path": "../../packages/kernel"
+    },
+    {
+      "path": "../../packages/host"
+    },
+    {
+      "path": "../../packages/ledger"
+    },
+    {
+      "path": "../../packages/mcp"
+    },
+    {
+      "path": "../../packages/ai"
+    },
+    {
+      "path": "../../packages/cognition"
+    },
+    {
+      "path": "../../packages/connectors"
+    },
+    {
+      "path": "../../packages/lynch"
+    },
+    {
+      "path": "../../packages/screenshot"
+    }
   ]
 }

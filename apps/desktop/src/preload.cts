@@ -1,13 +1,148 @@
 import electron = require("electron");
 
+// Fixed, explicit API surface. Each P7 method reaches exactly one main-process channel; the renderer never sees
+// file locations (only opaque tokens) and never chooses which ledger a command runs on.
+//
+// Ledger-mode guard (P1-1): every write carries `{ expectedMode, modeEpoch }`. The page may pass the pair it
+// captured when it rendered the item being acted on; otherwise the pair the page currently holds is attached here.
+// While a switch between the 正式 and 演示 ledgers is running, writes are refused right away.
+
+const MODE_SWITCHED_MESSAGE = "账本模式刚刚切换，请刷新后再操作";
+const MAX_DROPPED_IMAGE_BYTES = 20 * 1024 * 1024;
+
+type ModeState = { mode: "live" | "demo"; modeEpoch: number };
+
+let modeState: ModeState | null = null;
+let switching = false;
+
+function applyModeResult(result: unknown): void {
+  if (typeof result !== "object" || result === null) return;
+  const r = result as { mode?: unknown; modeEpoch?: unknown };
+  if ((r.mode === "live" || r.mode === "demo") && typeof r.modeEpoch === "number") {
+    modeState = { mode: r.mode, modeEpoch: r.modeEpoch };
+  }
+}
+
+async function currentModeState(): Promise<ModeState> {
+  if (!modeState) applyModeResult(await electron.ipcRenderer.invoke("app:mode-state"));
+  if (!modeState) throw new Error(MODE_SWITCHED_MESSAGE);
+  return modeState;
+}
+
+async function guarded(channel: string, params?: Record<string, unknown>): Promise<unknown> {
+  if (switching) throw new Error(MODE_SWITCHED_MESSAGE);
+  const current = await currentModeState();
+  const base = params ?? {};
+  const expectedMode = base.expectedMode === "live" || base.expectedMode === "demo" ? base.expectedMode : current.mode;
+  const modeEpoch = typeof base.modeEpoch === "number" ? base.modeEpoch : current.modeEpoch;
+  if (expectedMode !== current.mode || modeEpoch !== current.modeEpoch) throw new Error(MODE_SWITCHED_MESSAGE);
+  return electron.ipcRenderer.invoke(channel, { ...base, expectedMode, modeEpoch });
+}
+
+async function switchMode(channel: string): Promise<unknown> {
+  switching = true;
+  modeState = null;
+  try {
+    const result = await electron.ipcRenderer.invoke(channel);
+    applyModeResult(result);
+    return result;
+  } finally {
+    switching = false;
+  }
+}
+
+const reader = (cmd: string) => (params?: Record<string, unknown>) =>
+  electron.ipcRenderer.invoke(`feature:reader:${cmd}`, params);
+const host = (cmd: string) => (params?: Record<string, unknown>) => guarded(`feature:host:${cmd}`, params);
+
 electron.contextBridge.exposeInMainWorld("chaosland", {
   health: () => electron.ipcRenderer.invoke("host:health"),
+  getModeState: async () => {
+    const result = await electron.ipcRenderer.invoke("app:mode-state");
+    applyModeResult(result);
+    return result;
+  },
   getPortfolioOverview: (params?: Record<string, unknown>) => electron.ipcRenderer.invoke("reader:portfolio-overview", params),
   getPortfolioLineage: (params: Record<string, unknown>) => electron.ipcRenderer.invoke("reader:portfolio-lineage", params),
   getSyncHistory: () => electron.ipcRenderer.invoke("reader:sync-history"),
-  triggerSync: () => electron.ipcRenderer.invoke("host:sync-trigger"),
+  triggerSync: (params?: Record<string, unknown>) => guarded("host:sync-trigger", params),
   getSettings: () => electron.ipcRenderer.invoke("reader:settings-get"),
-  updateSettings: (params: Record<string, unknown>) => electron.ipcRenderer.invoke("host:settings-update", params),
-  activateDemoMode: () => electron.ipcRenderer.invoke("host:demo-activate"),
-  exitDemoMode: () => electron.ipcRenderer.invoke("host:demo-exit"),
+  updateSettings: (params: Record<string, unknown>) => guarded("host:settings-update", params),
+  activateDemoMode: () => switchMode("host:demo-activate"),
+  exitDemoMode: () => switchMode("host:demo-exit"),
+  onNavigate: (callback: (target: { tab: string }) => void) => {
+    electron.ipcRenderer.on("chaosland:navigate", (_event, target: { tab: string }) => {
+      if (target && typeof target.tab === "string") callback({ tab: target.tab });
+    });
+  },
+  notes: {
+    list: reader("notes.list"),
+    get: reader("notes.get"),
+    ref: reader("notes.ref"),
+    history: reader("notes.history"),
+    diff: reader("notes.diff"),
+    health: host("notes.health"),
+    save: host("notes.save"),
+    restore: host("notes.restore"),
+    archive: host("notes.archive"),
+    suggest: host("notes.suggest"),
+    proposals: host("notes.proposals"),
+    acceptProposal: host("notes.proposal.accept"),
+    rejectProposal: host("notes.proposal.reject"),
+  },
+  screenshot: {
+    accounts: reader("screenshot.accounts"),
+    create: host("screenshot.create"),
+    view: host("screenshot.view"),
+    addSample: host("screenshot.sample"),
+    addFile: host("screenshot.file"),
+    addManual: host("screenshot.manual"),
+    imagePreview: host("screenshot.imagePreview"),
+    finishImage: host("screenshot.finishImage"),
+    removeImage: host("screenshot.removeImage"),
+    confirmInstrument: host("screenshot.confirmInstrument"),
+    confirmRow: host("screenshot.confirmRow"),
+    acceptChecks: host("screenshot.acceptChecks"),
+    edit: host("screenshot.edit"),
+    previewCorrection: host("screenshot.previewCorrection"),
+    applyCorrection: host("screenshot.applyCorrection"),
+    discard: host("screenshot.discard"),
+    commit: host("screenshot.commit"),
+    // Both are bound to the ledger the page showed (`{ expectedMode, modeEpoch }`), like every other write.
+    pickFiles: (params?: Record<string, unknown>) => guarded("files:pick-screenshots", params),
+    // Only the picture's bytes are handed over (read by the page from the dropped picture); never a file location.
+    dropImage: (payload: { name?: unknown; bytes?: unknown; expectedMode?: unknown; modeEpoch?: unknown }) => {
+      const bytes = payload?.bytes;
+      if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0 || bytes.byteLength > MAX_DROPPED_IMAGE_BYTES) {
+        return Promise.reject(new Error("只能导入 PNG 或 JPG 格式的截图（单张不超过 20MB）。"));
+      }
+      const name = typeof payload.name === "string" ? payload.name.slice(0, 120) : "";
+      return guarded("files:drop-screenshot", {
+        name,
+        bytes,
+        ...(payload.expectedMode !== undefined ? { expectedMode: payload.expectedMode } : {}),
+        ...(payload.modeEpoch !== undefined ? { modeEpoch: payload.modeEpoch } : {}),
+      });
+    },
+  },
+  advisor: {
+    providers: host("advisor.providers"),
+    candidates: reader("advisor.candidates"),
+    lynch: reader("advisor.lynch"),
+    ask: host("advisor.ask"),
+    reports: reader("advisor.reports"),
+    report: reader("advisor.report"),
+    tasks: reader("advisor.tasks"),
+    saveLynch: host("advisor.saveLynch"),
+    addTask: host("advisor.tasks.add"),
+    toggleTask: host("advisor.tasks.toggle"),
+    deleteTask: host("advisor.tasks.delete"),
+    runTask: host("advisor.tasks.run"),
+  },
+  sources: {
+    list: reader("sources.list"),
+    add: host("sources.add"),
+    test: host("sources.test"),
+    remove: host("sources.remove"),
+  },
 });

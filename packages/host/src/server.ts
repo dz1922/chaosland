@@ -4,7 +4,18 @@ import { createServer, type Server, type Socket } from "node:net";
 import { dirname } from "node:path";
 import { type Health, HostCommandError, type HostResponse, MAX_FRAME_BYTES } from "./protocol.js";
 
-export type SocketCommandHandler = (params: Record<string, unknown> | undefined) => unknown | Promise<unknown>;
+/**
+ * Per-request context. `signal` fires when the caller goes away (the connection closes) before the answer was sent,
+ * so long-running work (e.g. a local assistant process) can be stopped instead of finishing for nobody.
+ */
+export type SocketCommandContext = {
+  readonly signal: AbortSignal;
+};
+
+export type SocketCommandHandler = (
+  params: Record<string, unknown> | undefined,
+  context?: SocketCommandContext,
+) => unknown | Promise<unknown>;
 
 export type HostHandlers = {
   readonly health: (params?: Record<string, unknown>) => Health | Promise<Health>;
@@ -18,6 +29,11 @@ export type HostServerOptions = {
   readonly readTimeoutMs?: number;
   readonly authToken?: string;
   readonly publicCommands?: ReadonlySet<string>;
+  /**
+   * Read-only callers (e.g. the reader process): only verify that the socket's folder already exists, is a real
+   * folder owned by this user and not writable by anyone else. Nothing is created and no permission is changed.
+   */
+  readonly verifyDirOnly?: boolean;
 };
 
 const ALLOWED_REQUEST_KEYS = new Set(["id", "cmd", "params", "auth"]);
@@ -47,6 +63,28 @@ export function ensurePrivateDir(dirPath: string): void {
     throw new Error(`refusing to use directory not owned by current user: ${dirPath}`);
   }
   chmodSync(dirPath, 0o700);
+}
+
+/**
+ * Verifies, without changing anything, that a runtime directory already exists, is a real directory (not a symlink),
+ * belongs to the current user and cannot be written by group or others. Never creates it and never changes its mode.
+ */
+export function verifyPrivateDir(dirPath: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(dirPath);
+  } catch {
+    throw new Error(`refusing to use missing runtime directory: ${dirPath}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`refusing to use non-directory or symlink path: ${dirPath}`);
+  }
+  if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+    throw new Error(`refusing to use directory not owned by current user: ${dirPath}`);
+  }
+  if ((stat.mode & 0o022) !== 0) {
+    throw new Error(`refusing to use directory writable by group or others: ${dirPath}`);
+  }
 }
 
 function removeStaleSocket(socketPath: string): void {
@@ -81,7 +119,8 @@ export async function startSocketServer(
     publicCommands: options?.publicCommands ?? DEFAULT_PUBLIC_COMMANDS,
   };
 
-  ensurePrivateDir(dirname(socketPath));
+  if (options?.verifyDirOnly) verifyPrivateDir(dirname(socketPath));
+  else ensurePrivateDir(dirname(socketPath));
   removeStaleSocket(socketPath);
 
   const server = createServer((socket) => serve(socket, handlers, maxFrameBytes, readTimeoutMs, authConfig));
@@ -109,8 +148,11 @@ function serve(
   const chunks: Buffer[] = [];
   let totalBytes = 0;
   let handled = false;
+  let responded = false;
+  const disconnected = new AbortController();
 
   const respondAndClose = (response: HostResponse) => {
+    responded = true;
     if (socket.destroyed) return;
     socket.end(`${JSON.stringify(response)}\n`, () => {
       if (!socket.destroyed) socket.destroy();
@@ -135,7 +177,10 @@ function serve(
     socket.destroy();
   });
 
-  socket.on("close", clearDeadline);
+  socket.on("close", () => {
+    clearDeadline();
+    if (!responded) disconnected.abort();
+  });
 
   socket.on("data", (chunk: Buffer) => {
     if (handled) return;
@@ -178,7 +223,7 @@ function serve(
       raw = raw.subarray(0, raw.length - 1);
     }
 
-    void handle(raw.toString("utf8"), handlers, authConfig)
+    void handle(raw.toString("utf8"), handlers, authConfig, { signal: disconnected.signal })
       .catch(
         (error: unknown): HostResponse => ({
           id: -1,
@@ -201,7 +246,12 @@ function serve(
   });
 }
 
-async function handle(line: string, handlers: SocketHandlers, authConfig: AuthConfig): Promise<HostResponse> {
+async function handle(
+  line: string,
+  handlers: SocketHandlers,
+  authConfig: AuthConfig,
+  context: SocketCommandContext,
+): Promise<HostResponse> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -249,7 +299,7 @@ async function handle(line: string, handlers: SocketHandlers, authConfig: AuthCo
     return { id, ok: false, error: { code: "bad-request", message: "health does not accept parameters" } };
   }
   try {
-    return { id, ok: true, result: await handler(params) };
+    return { id, ok: true, result: await handler(params, context) };
   } catch (error) {
     if (error instanceof HostCommandError) {
       return { id, ok: false, error: { code: error.code, message: error.message } };

@@ -26,8 +26,8 @@ export type LockedAdapterSpec = {
 export const LOCKED_ADAPTER_VERSIONS: Readonly<Record<AiProviderId, LockedAdapterSpec>> = Object.freeze({
   claude: Object.freeze({
     provider: "claude",
-    packageOrBinary: "@zed-industries/claude-code-acp",
-    exactVersion: "0.14.2",
+    packageOrBinary: "@agentclientprotocol/claude-agent-acp",
+    exactVersion: "0.118.1",
     runtimeKind: "bundled-signed-node",
   }),
   codex: Object.freeze({

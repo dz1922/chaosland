@@ -193,6 +193,8 @@ function readVerified(target: string, sha256: string): Uint8Array {
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new BlobStoreError("path-escape", "截图文件不是普通文件");
+    // A second name (hard link) could make the stored picture the same file as something outside the store.
+    if (st.nlink !== 1) throw new BlobStoreError("path-escape", "截图文件同时存在于别的位置");
     if (st.size > MAX_BLOB_BYTES) throw new BlobStoreError("too-large", "截图文件太大");
     const buf = Buffer.alloc(st.size);
     let off = 0;
@@ -206,6 +208,11 @@ function readVerified(target: string, sha256: string): Uint8Array {
       throw new BlobStoreError("hash-mismatch", "截图文件已损坏");
     }
     if (sha256Hex(buf) !== sha256) throw new BlobStoreError("hash-mismatch", "截图文件已损坏");
+    // Still the same single-name file after reading (not swapped or given another name meanwhile).
+    const after = fstatSync(fd);
+    if (after.ino !== st.ino || after.dev !== st.dev || after.nlink !== 1 || after.size !== st.size) {
+      throw new BlobStoreError("path-escape", "截图文件在读取时被替换了");
+    }
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   } finally {
     closeSync(fd);
@@ -228,7 +235,9 @@ export type StoredBlob = {
  * Writes go to a fresh temp file opened `O_CREAT|O_EXCL|O_WRONLY|O_NOFOLLOW` (`0o600`), written in a
  * loop until every byte is down (no short writes), checked to be a regular file via `fstat` on the
  * descriptor, `fsync`ed, then atomically renamed to `<sha256>`; the directory is `fsync`ed best
- * effort. Any failure removes the temp file.
+ * effort, and the stored name is reopened without following links and must be that very file with a
+ * single name. Any failure removes the temp file. Reads and writes both refuse symbolic links and
+ * hard-link aliases (`nlink > 1`).
  */
 export function storeScreenshotBlob(blobDir: string, bytes: Uint8Array, expectedSha256?: string): StoredBlob {
   if (!(bytes instanceof Uint8Array)) throw new BlobStoreError("write-failed", "截图内容格式不对");
@@ -257,7 +266,8 @@ export function storeScreenshotBlob(blobDir: string, bytes: Uint8Array, expected
   let renamed = false;
   try {
     fd = openSync(tmp, WRITE_FLAGS, 0o600);
-    if (!fstatSync(fd).isFile()) throw new BlobStoreError("path-escape", "临时文件不是普通文件");
+    const tmpStat = fstatSync(fd);
+    if (!tmpStat.isFile() || tmpStat.nlink !== 1) throw new BlobStoreError("path-escape", "临时文件不是普通文件");
     let off = 0;
     while (off < bytes.byteLength) {
       const n = writeSync(fd, bytes, off, bytes.byteLength - off);
@@ -272,6 +282,21 @@ export function storeScreenshotBlob(blobDir: string, bytes: Uint8Array, expected
     renameSync(tmp, target);
     renamed = true;
     fsyncDirBestEffort(realDir);
+    // The stored name must now be exactly the file just written (no link, no second name).
+    let check: number;
+    try {
+      check = openSync(target, READ_FLAGS);
+    } catch {
+      throw new BlobStoreError("path-escape", "截图文件不是普通文件");
+    }
+    try {
+      const st = fstatSync(check);
+      if (!st.isFile() || st.nlink !== 1 || st.ino !== tmpStat.ino || st.dev !== tmpStat.dev) {
+        throw new BlobStoreError("path-escape", "截图文件写入后被替换了");
+      }
+    } finally {
+      closeSync(check);
+    }
   } finally {
     if (fd !== undefined) {
       try {

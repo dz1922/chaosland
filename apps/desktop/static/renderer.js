@@ -1,14 +1,68 @@
-const api = window.chaosland;
+const rawApi = window.chaosland;
+
+// Ledger-mode guard (P1-1): every action carries the ledger mode and generation this page is showing — either the pair
+// captured when the item being acted on was rendered (passed explicitly), or the page's current pair. The preload and
+// the main process refuse it when the ledger was switched in between, so an action from an old page can never land
+// in the other ledger.
+function withPageMode(params) {
+  if (!(state.modeEpoch > 0)) return params;
+  const base = params && typeof params === "object" ? params : {};
+  if (base.expectedMode !== undefined || base.modeEpoch !== undefined) return base;
+  return { ...base, expectedMode: state.ledgerMode, modeEpoch: state.modeEpoch };
+}
+
+/** The pair to bind to something rendered now (pass it back with the action on that item). */
+function renderedModeGuard() {
+  return state.modeEpoch > 0 ? { expectedMode: state.ledgerMode, modeEpoch: state.modeEpoch } : {};
+}
+
+// Every write method (including picking or dropping screenshots) carries the ledger guard.
+const READ_METHODS = new Set([
+  "list",
+  "get",
+  "ref",
+  "history",
+  "diff",
+  "accounts",
+  "candidates",
+  "lynch",
+  "reports",
+  "report",
+  "tasks",
+]);
+
+function guardNamespace(ns) {
+  const out = {};
+  for (const [name, fn] of Object.entries(ns || {})) {
+    out[name] = READ_METHODS.has(name) ? fn : (params) => fn(withPageMode(params));
+  }
+  return Object.freeze(out);
+}
+
+const api = Object.freeze({
+  ...rawApi,
+  triggerSync: (params) => rawApi.triggerSync(withPageMode(params)),
+  updateSettings: (params) => rawApi.updateSettings(withPageMode(params)),
+  notes: guardNamespace(rawApi.notes),
+  screenshot: guardNamespace(rawApi.screenshot),
+  advisor: guardNamespace(rawApi.advisor),
+  sources: guardNamespace(rawApi.sources),
+});
 
 const state = {
   activeTab: "portfolio",
   ledgerMode: "live",
+  /** Ledger-mode generation reported by the main process (changes on every switch). */
+  modeEpoch: 0,
+  modeSwitching: false,
   selectedDate: null,
   displayCurrency: null,
   groupBy: "instrument",
   overview: null,
   syncHistory: null,
   settings: null,
+  /** `{ expectedMode, modeEpoch }` of the ledger the settings form was loaded from. */
+  settingsGuard: null,
   toastTimer: null,
   overviewRequestSeq: 0,
   lineageRequestSeq: 0,
@@ -99,6 +153,49 @@ function updateModeChrome(ledgerMode) {
     syncHint.textContent = isDemo
       ? "当前为独立演示账本，手动触发将执行模拟同步，不会影响您的正式账本。"
       : "正式账本在接入真实券商或行情数据源后可执行同步；单个来源失败不影响其他账户，也绝不会被误算为 0。";
+  }
+  document.dispatchEvent(
+    new CustomEvent("chaosland:mode", { detail: { mode: ledgerMode, epoch: state.modeEpoch, switching: state.modeSwitching } }),
+  );
+}
+
+function applyModeState(result) {
+  if (result && (result.mode === "live" || result.mode === "demo") && typeof result.modeEpoch === "number") {
+    state.ledgerMode = result.mode;
+    state.modeEpoch = result.modeEpoch;
+  }
+}
+
+/** Locks the whole window while the ledger switches: no action can start, and in-flight results are dropped. */
+function beginModeSwitch() {
+  state.modeSwitching = true;
+  // The settings form loaded for the previous ledger can no longer be saved (it is reloaded for the new one).
+  state.settingsGuard = null;
+  const settingsFeedback = el("settings-feedback");
+  if (settingsFeedback) settingsFeedback.textContent = "";
+  state.overviewRequestSeq += 1;
+  state.lineageRequestSeq += 1;
+  state.syncHistoryRequestSeq += 1;
+  state.settingsRequestSeq += 1;
+  const overlay = el("mode-switch-overlay");
+  if (overlay) overlay.hidden = false;
+  document.body.classList.add("is-mode-switching");
+  document.dispatchEvent(new CustomEvent("chaosland:mode-switching"));
+}
+
+function endModeSwitch() {
+  state.modeSwitching = false;
+  const overlay = el("mode-switch-overlay");
+  if (overlay) overlay.hidden = true;
+  document.body.classList.remove("is-mode-switching");
+  updateModeChrome(state.ledgerMode);
+}
+
+async function resyncModeState() {
+  try {
+    applyModeState(await api.getModeState());
+  } catch {
+    // Keep the last known state; writes stay refused by the main process if it is stale.
   }
 }
 
@@ -263,7 +360,19 @@ function createHoldingRowNode() {
   nameWrap.append(nameText, splitEl, staleEl);
   const symbolEl = document.createElement("div");
   symbolEl.className = "holding-symbol";
-  nameCell.append(nameWrap, symbolEl);
+  const actionsEl = document.createElement("div");
+  actionsEl.className = "holding-actions";
+  actionsEl.hidden = true;
+  const noteBtn = document.createElement("button");
+  noteBtn.type = "button";
+  noteBtn.className = "link-btn holding-note-btn";
+  noteBtn.textContent = "持仓逻辑";
+  const lynchBtn = document.createElement("button");
+  lynchBtn.type = "button";
+  lynchBtn.className = "link-btn holding-lynch-btn";
+  lynchBtn.textContent = "林奇评估";
+  actionsEl.append(noteBtn, lynchBtn);
+  nameCell.append(nameWrap, symbolEl, actionsEl);
   tdName.appendChild(nameCell);
 
   const tdAcc = document.createElement("td");
@@ -308,6 +417,9 @@ function createHoldingRowNode() {
     splitEl,
     staleEl,
     symbolEl,
+    actionsEl,
+    noteBtn,
+    lynchBtn,
     accEl,
     mktEl,
     qtyBtn,
@@ -342,6 +454,15 @@ function updateHoldingRowNode(node, row, ctx) {
   if (p.stale !== row.stale) {
     node.staleEl.hidden = !row.stale;
     p.stale = row.stale;
+  }
+  const actionable = Boolean(row.symbol) && row.assetClassLabel !== "现金";
+  const actionSymbol = actionable ? row.symbol : "";
+  if (p.actionSymbol !== actionSymbol) {
+    node.actionsEl.hidden = !actionable;
+    node.noteBtn.dataset.noteSymbol = actionSymbol;
+    node.lynchBtn.dataset.lynchSymbol = actionSymbol;
+    node.lynchBtn.hidden = row.assetClassLabel !== "股票";
+    p.actionSymbol = actionSymbol;
   }
   const symLine = `${row.symbol} · ${row.assetClassLabel}`;
   if (p.symLine !== symLine) {
@@ -864,6 +985,8 @@ function renderSyncHistory(history) {
 
 function renderSettings(settings) {
   state.settings = settings;
+  // The settings form belongs to the ledger it was loaded from; saving it later is bound to that ledger.
+  state.settingsGuard = renderedModeGuard();
   updateModeChrome(settings.ledgerMode);
   const select = el("settings-currency");
   clear(select);
@@ -944,15 +1067,18 @@ async function handleTriggerSync() {
   topBtn.textContent = isDemo ? "演示同步中…" : "同步中…";
   syncBtn.textContent = isDemo ? "演示同步中…" : "同步中…";
 
+  const startedEpoch = state.modeEpoch;
   try {
     hideErrorBanner();
     const result = await api.triggerSync();
+    if (startedEpoch !== state.modeEpoch) return;
     feedback.textContent = result.summary;
     feedback.dataset.tone = result.status === "ok" ? "ok" : "warning";
     feedback.hidden = false;
     showToast(result.summary);
     await Promise.all([refreshSyncHistory(), refreshPortfolio({ date: null })]);
   } catch (err) {
+    if (startedEpoch !== state.modeEpoch) return;
     const msg = extractFriendlyError(err);
     showErrorBanner(msg);
     feedback.textContent = msg;
@@ -976,29 +1102,29 @@ async function handleEnterDemo() {
     toggleBtn.disabled = true;
     toggleBtn.textContent = "正在准备演示账本…";
   }
+  beginModeSwitch();
+  let switched = false;
   try {
     hideErrorBanner();
-    await api.activateDemoMode();
-    state.overviewRequestSeq += 1;
-    state.lineageRequestSeq += 1;
-    state.syncHistoryRequestSeq += 1;
-    state.settingsRequestSeq += 1;
-    state.selectedDate = null;
-    state.displayCurrency = null;
-    closeLineageDrawer();
+    applyModeState(await api.activateDemoMode());
+    switched = true;
+  } catch (err) {
+    await resyncModeState();
+    showErrorBanner(extractFriendlyError(err));
+  }
+  state.selectedDate = null;
+  state.displayCurrency = null;
+  closeLineageDrawer();
+  // Clear everything shown for the previous ledger before any new data arrives, then unlock.
+  endModeSwitch();
+  if (onboardingBtn) {
+    onboardingBtn.disabled = false;
+    onboardingBtn.textContent = "体验演示账本";
+  }
+  if (toggleBtn) toggleBtn.disabled = false;
+  if (switched) {
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
     showToast("已切换至独立的演示账本（模拟数据）");
-  } catch (err) {
-    showErrorBanner(extractFriendlyError(err));
-  } finally {
-    if (onboardingBtn) {
-      onboardingBtn.disabled = false;
-      onboardingBtn.textContent = "体验演示账本";
-    }
-    if (toggleBtn) {
-      toggleBtn.disabled = false;
-    }
-    updateModeChrome(state.ledgerMode);
   }
 }
 
@@ -1007,24 +1133,25 @@ async function handleExitDemo() {
   const toggleBtn = el("ledger-mode-toggle-btn");
   if (exitBtn) exitBtn.disabled = true;
   if (toggleBtn) toggleBtn.disabled = true;
+  beginModeSwitch();
+  let switched = false;
   try {
     hideErrorBanner();
-    await api.exitDemoMode();
-    state.overviewRequestSeq += 1;
-    state.lineageRequestSeq += 1;
-    state.syncHistoryRequestSeq += 1;
-    state.settingsRequestSeq += 1;
-    state.selectedDate = null;
-    state.displayCurrency = null;
-    closeLineageDrawer();
+    applyModeState(await api.exitDemoMode());
+    switched = true;
+  } catch (err) {
+    await resyncModeState();
+    showErrorBanner(extractFriendlyError(err));
+  }
+  state.selectedDate = null;
+  state.displayCurrency = null;
+  closeLineageDrawer();
+  endModeSwitch();
+  if (exitBtn) exitBtn.disabled = false;
+  if (toggleBtn) toggleBtn.disabled = false;
+  if (switched) {
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
     showToast("已返回您的正式账本");
-  } catch (err) {
-    showErrorBanner(extractFriendlyError(err));
-  } finally {
-    if (exitBtn) exitBtn.disabled = false;
-    if (toggleBtn) toggleBtn.disabled = false;
-    updateModeChrome(state.ledgerMode);
   }
 }
 
@@ -1042,6 +1169,7 @@ function switchTab(tab) {
   }
   if (tab === "sync") void refreshSyncHistory();
   if (tab === "settings") void refreshSettings();
+  document.dispatchEvent(new CustomEvent("chaosland:tab", { detail: { tab } }));
 }
 
 function bindEvents() {
@@ -1126,10 +1254,18 @@ function bindEvents() {
     const feedback = el("settings-feedback");
     const displayCurrency = el("settings-currency").value;
     const dailySnapshotTime = el("settings-snapshot-time").value;
+    // Only a form loaded for the ledger shown now can be saved (never with the page's newer pair).
+    const guard = state.settingsGuard;
+    if (!guard) {
+      feedback.textContent = "账本模式刚刚切换，请刷新后再操作";
+      return;
+    }
     feedback.textContent = "正在保存…";
+    const startedEpoch = state.modeEpoch;
     try {
       hideErrorBanner();
-      const updated = await api.updateSettings({ displayCurrency, dailySnapshotTime });
+      const updated = await api.updateSettings({ displayCurrency, dailySnapshotTime, ...guard });
+      if (startedEpoch !== state.modeEpoch) return;
       renderSettings(updated);
       state.displayCurrency = updated.displayCurrency;
       await refreshPortfolio({ displayCurrency: updated.displayCurrency });
@@ -1145,6 +1281,12 @@ function bindEvents() {
 
 async function boot() {
   bindEvents();
+  if (typeof api.onNavigate === "function") {
+    api.onNavigate((target) => {
+      if (target && ["portfolio", "screenshot", "notes", "advisor", "sync", "settings"].includes(target.tab))
+        switchTab(target.tab);
+    });
+  }
   const healthEl = el("health");
   try {
     const info = await api.health();
@@ -1157,6 +1299,8 @@ async function boot() {
     showErrorBanner(extractFriendlyError(err));
   }
 
+  await resyncModeState();
+  updateModeChrome(state.ledgerMode);
   // Always load read-only views via independent chaosland-reader even if chaosland-host is unavailable!
   await Promise.all([refreshPortfolio(), refreshSettings()]);
 }
