@@ -895,7 +895,7 @@ describe("[P7-a review] regressions", () => {
     expect(checked.message).toMatch(/危险/);
     const view = checked.sources.sources.find((s) => s.id === target?.id);
     expect(view?.enabled).toBe(false);
-    expect(view?.dangerWarning).toMatch(/已自动停用/);
+    expect(view?.dangerWarning).toMatch(/已停用/);
     const stored = readSources(env.layout.connectorsFile).find((s) => s.id === target?.id);
     expect(stored?.auditStatus).toBe("dangerous");
     expect(stored?.enabled).toBe(false);
@@ -1152,7 +1152,7 @@ describe("[P7-a review] regressions", () => {
     });
     expect(v2.rows).toHaveLength(0);
     expect(v2.pendingImages).toHaveLength(1);
-    expect(v2.notice).toContain("本机 AI 助手这次没能识别");
+    expect(v2.notice).toContain("本机 AI 助手未能识别");
     const mismatch = shot.createDraft({ newAccountLabel: "我的手动账户" });
     const v3 = await shot.addImage(mismatch.draftId, png, "持仓.png", {
       kind: "ready",
@@ -1169,7 +1169,7 @@ describe("[P7-a review] regressions", () => {
       imageBase64: Buffer.from(png).toString("base64"),
       name: "持仓.png",
     })) as { notice: string; pendingImages: unknown[]; rows: unknown[] };
-    expect(viaCommand.notice).toContain("本机 AI 助手现在用不了");
+    expect(viaCommand.notice).toContain("本机 AI 不可用");
     expect(viaCommand.pendingImages).toHaveLength(1);
     expect(viaCommand.rows).toHaveLength(0);
     expectPlainLanguage(viaCommand);
@@ -1198,7 +1198,7 @@ describe("[P7-a review] regressions", () => {
     const answer = (await ready["advisor.ask"]?.({ mode: "live", question: "我现在一共有多少钱？" })) as QaAnswer;
     expect(answer.engine).toBe("offline");
     expect(answer.modeLabel).toBe(OFFLINE_QA_LABEL);
-    expect(answer.usage).toContain("本机 AI 助手这次没有响应");
+    expect(answer.usage).toContain("本机 AI 未响应");
     env.services.cognition.save(
       {
         instrument: "MSFT",
@@ -1213,18 +1213,18 @@ describe("[P7-a review] regressions", () => {
       0,
     );
     const suggested = (await ready["notes.suggest"]?.({ mode: "live", instrument: "MSFT" })) as { message: string };
-    expect(suggested.message).toContain("本机 AI 助手这次没有响应");
-    expect(suggested.message).toContain("本地固定规则");
+    expect(suggested.message).toContain("本机 AI 未响应");
+    expect(suggested.message).toContain("本地规则");
     const pictureFallback = (await ready["screenshot.file"]?.({
       mode: "live",
       draftId: shot.createDraft({ newAccountLabel: "我的手动账户" }).draftId,
       imageBase64: Buffer.from(png).toString("base64"),
     })) as { notice: string; rows: unknown[] };
-    expect(pictureFallback.notice).toContain("本机 AI 助手这次没能识别");
+    expect(pictureFallback.notice).toContain("本机 AI 助手未能识别");
     expect(pictureFallback.rows).toHaveLength(0);
     // Assistant not ready at all in the formal ledger: the suggestions say so.
     const notReady = (await hostHandlers(env)["notes.suggest"]?.({ mode: "live", instrument: "MSFT" })) as { message: string };
-    expect(notReady.message).toContain("本机 AI 助手现在用不了");
+    expect(notReady.message).toContain("本机 AI 不可用");
   });
 
   it("P2-1: the reader never writes, changes permissions or starts other programs", async () => {
@@ -1987,7 +1987,7 @@ describe("[P7-a review 2] regressions", () => {
         .transcribe(picture())
         .catch((e: unknown) => e);
       expect(noImage).toBeInstanceOf(AssistantUserError);
-      expect((noImage as AssistantUserError).userMessage).toContain("不支持读取图片");
+      expect((noImage as AssistantUserError).userMessage).toContain("不能读图");
       expect(
         logged()
           .slice(before)
@@ -2377,7 +2377,7 @@ describe("[P7-a review 3] regressions", () => {
         port: null,
         credentials: { apiKey: "k", secretKey: "s" },
       }),
-    ).rejects.toThrow("编号已达上限");
+    ).rejects.toThrow("数量已达上限");
     expect(readFileSync(env.layout.connectorsFile, "utf8")).toBe(maxText);
     expect(readSourcesFile(env.layout.connectorsFile).nextSourceId).toBe(Number.MAX_SAFE_INTEGER);
 
@@ -2600,7 +2600,7 @@ describe("[P7-a review 3] regressions", () => {
     const elapsed = Date.now() - started;
     expect(elapsed).toBeLessThan(8_000);
     expect(res.rows).toHaveLength(0);
-    expect(res.notice).toContain("已取消这次本机 AI 助手的处理");
+    expect(res.notice).toContain("已取消识别");
     expect(existsSync(logFile)).toBe(true);
     const startEntry = readFileSync(logFile, "utf8")
       .trim()

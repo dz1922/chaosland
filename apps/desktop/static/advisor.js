@@ -49,8 +49,8 @@ function advisorGuardOrRefuse() {
   return null;
 }
 
-const OFFLINE_QA_LABEL = "本地离线规则核验（只读）";
-const ASSISTANT_QA_LABEL = "本机 AI 助手（已锁定只读）";
+const OFFLINE_QA_LABEL = "本地问答（只读）";
+const ASSISTANT_QA_LABEL = "本机 AI（只读）";
 
 async function loadProviders(refresh) {
   const epoch = currentEpoch();
@@ -69,8 +69,8 @@ async function loadProviders(refresh) {
   // The label only says which engine answers; each answer shows the engine that actually produced it.
   const assistantPossible = result.anyReady && features.mode === "live";
   el("qa-mode-label").textContent = assistantPossible
-    ? `${ASSISTANT_QA_LABEL}：已就绪时由它回答，不可用时自动改用${OFFLINE_QA_LABEL}。回答里的每个数字都先在本机账本核对出处。`
-    : `${OFFLINE_QA_LABEL}：回答里的每个数字都来自本机账本，并附有出处。`;
+    ? `${ASSISTANT_QA_LABEL} · 不可用时改用本地问答 · 数字均核对出处`
+    : `${OFFLINE_QA_LABEL} · 数字均附出处`;
 }
 
 async function loadCandidates() {
@@ -81,7 +81,7 @@ async function loadCandidates() {
     const prev = select.value;
     clear(select);
     for (const c of result.candidates) {
-      const opt = create("option", "", c.hasFundamentals ? c.displayName : `${c.displayName}（缺财报数据）`);
+      const opt = create("option", "", c.hasFundamentals ? c.displayName : `${c.displayName}（缺财报）`);
       opt.value = String(c.instrumentId);
       opt.dataset.symbol = c.symbol;
       select.appendChild(opt);
@@ -107,7 +107,7 @@ async function loadCandidates() {
   advisor.formGuard = captureFormGuard();
   if (result.candidates.length === 0) {
     el("lynch-run-btn").disabled = true;
-    el("lynch-run-btn").title = "账本里还没有股票，暂时无法评估";
+    el("lynch-run-btn").title = "还没有股票";
   } else {
     el("lynch-run-btn").disabled = false;
     el("lynch-run-btn").title = "";
@@ -126,7 +126,7 @@ function renderLynch(view) {
     scoreBtn.onclick = null;
     scoreBtn.disabled = true;
     el("lynch-score-unit").textContent = "";
-    el("lynch-verdict").textContent = view.blockedReason || "这份评估没有通过出处核对，已停止显示";
+    el("lynch-verdict").textContent = view.blockedReason || "数字出处核对未通过，未显示";
     for (const id of ["lynch-category-label", "lynch-category-check", "lynch-judgment-note", "lynch-valuation-note"]) {
       el(id).textContent = "";
     }
@@ -186,7 +186,7 @@ function renderLynch(view) {
   const fl = el("lynch-falsifiers");
   clear(fl);
   if (!view.hasThesis) {
-    const li = create("li", "hint-text", "还没有这只标的的持仓逻辑。写下买入理由和证伪条件后，评估会逐条帮你核对。");
+    const li = create("li", "hint-text", "还没有持仓逻辑。写下证伪条件后会逐条核对。");
     const btn = create("button", "link-btn", "去写持仓逻辑");
     btn.type = "button";
     btn.addEventListener("click", () => openNoteAt(view.symbol, 0, 0));
@@ -250,7 +250,7 @@ function renderTasks(result) {
   const rendered = renderedModeGuard();
   const list = el("task-list");
   clear(list);
-  if (result.tasks.length === 0) list.appendChild(create("li", "hint-text", "还没有定时任务。"));
+  if (result.tasks.length === 0) list.appendChild(create("li", "hint-text", "还没有定时任务"));
   for (const t of result.tasks) {
     const li = create("li", `task-item${t.enabled ? "" : " is-paused"}`);
     li.dataset.taskId = t.id;
@@ -260,7 +260,7 @@ function renderTasks(result) {
       create(
         "span",
         "hint-text",
-        `${t.scheduleLabel}${t.lastRunTime ? ` · 上次运行 ${t.lastRunTime}：${t.lastResult ?? ""}` : " · 尚未运行"}`,
+        `${t.scheduleLabel}${t.lastRunTime ? ` · 上次运行 ${t.lastRunTime}：${t.lastResult ?? ""}` : " · 未运行"}`,
       ),
     );
     if (t.recentRuns && t.recentRuns.length > 0) {
@@ -274,7 +274,7 @@ function renderTasks(result) {
     }
     li.appendChild(info);
     const actions = create("div", "form-actions");
-    const run = create("button", "secondary-btn small-btn task-run-btn", "立即试跑一次");
+    const run = create("button", "secondary-btn small-btn task-run-btn", "试跑");
     run.type = "button";
     run.addEventListener("click", async () => {
       const r = await runAction(run, () => api.advisor.runTask({ ...rendered, id: t.id }), "正在运行…");
@@ -307,13 +307,13 @@ async function loadReports() {
   if (!stillCurrent(epoch)) return;
   const list = el("report-list");
   clear(list);
-  if (result.reports.length === 0) list.appendChild(create("li", "hint-text", "还没有保存的报告。"));
+  if (result.reports.length === 0) list.appendChild(create("li", "hint-text", "还没有报告"));
   for (const r of result.reports) {
     const li = create("li");
     const btn = create("button", "report-item-btn");
     btn.type = "button";
     btn.dataset.reportId = r.id;
-    btn.textContent = `${r.title} · ${r.headline} · 保存于 ${r.savedTime}（数据截止 ${r.knownTime}）${r.fromTask ? " · 定时任务" : ""}`;
+    btn.textContent = `${r.title} · ${r.headline} · ${r.savedTime}${r.fromTask ? " · 定时" : ""}`;
     btn.addEventListener("click", async () => {
       const res = await runAction(btn, () => api.advisor.report({ id: r.id }));
       if (!res) return;
@@ -321,9 +321,7 @@ async function loadReports() {
       clear(view);
       if (res.report.kind === "lynch") {
         renderLynch(res.report.view);
-        view.appendChild(
-          create("p", "hint-text", `已在上方「彼得·林奇评估」里打开这份报告（数据截止 ${res.report.view.knownTime}）。`),
-        );
+        view.appendChild(create("p", "hint-text", `已在上方打开（数据截止 ${res.report.view.knownTime}）`));
         el("lynch-result").scrollIntoView({ block: "start" });
       } else {
         renderAnswer(view, res.report.answer);
@@ -410,7 +408,7 @@ function bindAdvisorEvents() {
     await loadCandidates().catch(() => {});
     const option = Array.from(el("lynch-instrument").options).find((o) => o.dataset.symbol === target.dataset.lynchSymbol);
     if (!option) {
-      showErrorBanner("这个标的暂时不支持彼得·林奇评估。");
+      showErrorBanner("林奇评估只支持股票");
       return;
     }
     el("lynch-instrument").value = option.value;

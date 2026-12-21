@@ -40,7 +40,7 @@ async function loadShotAccounts() {
   placeholder.value = "";
   select.appendChild(placeholder);
   for (const acc of result.accounts) {
-    const opt = create("option", "", acc.manual ? acc.label : `${acc.label}（自动同步，不能截图补录）`);
+    const opt = create("option", "", acc.manual ? acc.label : `${acc.label}（自动同步）`);
     opt.value = String(acc.accountId);
     opt.disabled = !acc.manual;
     select.appendChild(opt);
@@ -111,7 +111,7 @@ function previewNode(imageId) {
         show(r.dataUrl);
       })
       .catch(() => {
-        box.textContent = "预览暂时无法显示";
+        box.textContent = "无法预览";
       });
   }
   return box;
@@ -123,7 +123,7 @@ function renderPendingImages(view) {
   const select = el("shot-manual-image");
   const prev = select.value;
   clear(select);
-  const none = create("option", "", "不对应截图（单独补录）");
+  const none = create("option", "", "不对应截图");
   none.value = "";
   select.appendChild(none);
   for (const img of view.pendingImages) {
@@ -134,20 +134,20 @@ function renderPendingImages(view) {
     info.appendChild(create("strong", "", img.label));
     info.appendChild(create("p", "hint-text", img.fingerprintLabel));
     const rows = create("ul", "shot-pending-rows");
-    if (img.rows.length === 0) rows.appendChild(create("li", "hint-text", "还没有录入任何一行"));
+    if (img.rows.length === 0) rows.appendChild(create("li", "hint-text", "还没录入"));
     for (const r of img.rows) rows.appendChild(create("li", "", `${r.name} · ${r.detail}`));
     info.appendChild(rows);
     const actions = create("div", "form-actions");
-    const finish = create("button", "primary-btn small-btn", "完成这张截图的录入");
+    const finish = create("button", "primary-btn small-btn", "完成这张");
     finish.type = "button";
     finish.disabled = !img.canFinish;
-    finish.title = img.canFinish ? "" : "请先对照这张截图录入至少一行";
+    finish.title = img.canFinish ? "" : "先录入至少一行";
     finish.addEventListener("click", async () => {
       const ctx = shotContext();
       const next = await runAction(finish, () => api.screenshot.finishImage(shotParams({ imageId: img.imageId })));
       if (next && shotStillOwns(ctx)) renderShotView(next);
     });
-    const remove = create("button", "secondary-btn small-btn danger-text", "移除这张截图");
+    const remove = create("button", "secondary-btn small-btn danger-text", "移除");
     remove.type = "button";
     remove.addEventListener("click", async () => {
       const ctx = shotContext();
@@ -290,7 +290,7 @@ function renderShotView(view) {
     const item = create("div", `finding finding-${f.severity}${f.accepted ? " is-accepted" : ""}`);
     item.appendChild(create("span", "", f.message));
     if (f.waivable && !f.accepted) {
-      const btn = create("button", "secondary-btn small-btn", "我已核对，接受这条提醒");
+      const btn = create("button", "secondary-btn small-btn", "已核对");
       btn.type = "button";
       btn.addEventListener("click", async () => {
         const ctx = shotContext();
@@ -324,14 +324,10 @@ function renderShotView(view) {
     const actionTd = create("td");
     if (row.status !== "confirmed" && view.status === "editing") {
       const waivable = row.findings.filter((f) => f.waivable).map((f) => f.checkId);
-      const btn = create(
-        "button",
-        "secondary-btn small-btn shot-confirm-row",
-        waivable.length > 0 ? "核对无误，确认" : "确认这一行",
-      );
+      const btn = create("button", "secondary-btn small-btn shot-confirm-row", waivable.length > 0 ? "核对无误" : "确认");
       btn.type = "button";
       btn.disabled = row.hardErrors > 0 || !row.confirmedSymbol;
-      btn.title = !row.confirmedSymbol ? "请先确认代码" : row.hardErrors > 0 ? "请先修正标红的问题" : "";
+      btn.title = !row.confirmedSymbol ? "先确认代码" : row.hardErrors > 0 ? "先修正标红项" : "";
       btn.addEventListener("click", async () => {
         const ctx = shotContext();
         const next = await runAction(btn, () =>
@@ -359,7 +355,7 @@ function renderShotView(view) {
   const blockers = el("shot-blockers");
   clear(blockers);
   if (view.commitBlockers.length === 0) {
-    blockers.appendChild(create("li", "is-ok", "全部检查通过，可以写入账本。"));
+    blockers.appendChild(create("li", "is-ok", "检查通过"));
   } else {
     for (const b of view.commitBlockers) blockers.appendChild(create("li", "", b));
   }
@@ -378,10 +374,10 @@ async function startShotDraft() {
   const newLabel = el("shot-new-account").value.trim();
   const params = newLabel ? { newAccountLabel: newLabel } : accountId ? { accountId: Number(accountId) } : null;
   if (!params) {
-    showErrorBanner("请选择已有的手动账户，或填写新账户名称。");
+    showErrorBanner("请选择手动账户或填写新账户名");
     return;
   }
-  const view = await runAction(el("shot-start-btn"), () => api.screenshot.create({ ...guard, ...params }), "正在准备…");
+  const view = await runAction(el("shot-start-btn"), () => api.screenshot.create({ ...guard, ...params }), "准备中…");
   if (view && formGuardCurrent(guard)) {
     el("shot-new-account").value = "";
     setHidden("shot-result", true);
@@ -410,7 +406,7 @@ async function dropShotFile(file, ctx) {
   if (!/\.(png|jpe?g)$/i.test(file.name) && !/^image\/(png|jpeg)$/.test(file.type)) {
     throw new Error("只能导入 PNG 或 JPG 格式的截图。");
   }
-  if (file.size === 0 || file.size > MAX_DROPPED_BYTES) throw new Error("截图太大了（单张不超过 20MB）。");
+  if (file.size === 0 || file.size > MAX_DROPPED_BYTES) throw new Error("截图不能超过 20MB");
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (!shotStillOwns(ctx)) return undefined;
   return api.screenshot.dropImage({ ...ctx.guard, name: file.name, bytes });
@@ -542,12 +538,12 @@ function bindShotEvents() {
     const result = await runAction(el("shot-discard-btn"), () => api.screenshot.discard(shotParams()));
     if (!result || !shotStillOwns(ctx)) return;
     resetShotWorkspace();
-    showToast("已放弃这次导入，账本没有任何变化");
+    showToast("已放弃，账本未变");
   });
   el("shot-commit-btn").addEventListener("click", async () => {
     const ctx = shotContext();
     if (!shotStillOwns(ctx)) return;
-    const result = await runAction(el("shot-commit-btn"), () => api.screenshot.commit(shotParams()), "正在写入…");
+    const result = await runAction(el("shot-commit-btn"), () => api.screenshot.commit(shotParams()), "写入中…");
     if (!result || !shotStillOwns(ctx)) return;
     resetShotWorkspace();
     const box = el("shot-result");

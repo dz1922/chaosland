@@ -706,7 +706,7 @@ export function recommendSnapshotSchedule(
   if (markets.length === 0) {
     return {
       recommendedTime: "21:00",
-      reason: "当前尚未检测到非现金持仓，默认建议每晚 21:00；接入账户后将按实际持仓市场的收盘时间自动推荐。",
+      reason: "暂无持仓，默认 21:00",
       detectedMarketsLabel: "暂无持仓市场",
       markets: [],
     };
@@ -719,7 +719,7 @@ export function recommendSnapshotSchedule(
   if (heldExchangeMarkets.length === 0) {
     return {
       recommendedTime: "21:00",
-      reason: `当前持仓仅包含${detectedMarketsLabel}（全天候运行），建议按日常习惯固定在 21:00 记录每日快照。`,
+      reason: `${detectedMarketsLabel}全天交易，默认 21:00`,
       detectedMarketsLabel,
       markets,
     };
@@ -729,7 +729,7 @@ export function recommendSnapshotSchedule(
   if (!firstMarket) {
     return {
       recommendedTime: "21:00",
-      reason: "暂未识别到具体交易所市场，默认建议在 21:00 记录每日快照。",
+      reason: "默认 21:00",
       detectedMarketsLabel,
       markets,
     };
@@ -774,7 +774,7 @@ export function recommendSnapshotSchedule(
     if (earliestNextOpenMs === null || earliestNextOpenMs > morningSevenMs) {
       return {
         recommendedTime: "07:00",
-        reason: `当前持仓覆盖${detectedMarketsLabel}，其中最晚收盘的${latestLabel}在当地 ${closeInMarketTz}（您当前时区凌晨 ${localClose}）收盘，属于夜间睡眠时段且下一市场开盘晚于 07:00；建议在清晨 07:00 记录每日快照。`,
+        reason: `${latestLabel}凌晨 ${localClose} 收盘（当地 ${closeInMarketTz}），改为早上 07:00`,
         detectedMarketsLabel,
         markets,
       };
@@ -784,7 +784,7 @@ export function recommendSnapshotSchedule(
   const recommendedTime = instantToLocalHHMM(closeAt, timeZone, 30);
   return {
     recommendedTime,
-    reason: `当前持仓覆盖${detectedMarketsLabel}，其中最晚收盘的${latestLabel}在当地 ${closeInMarketTz}（您当前时区 ${localClose}）收盘；建议在收盘后 30 分钟（${recommendedTime}）记录每日快照。`,
+    reason: `${latestLabel} ${localClose} 收盘（当地 ${closeInMarketTz}），收盘后 30 分钟记录`,
     detectedMarketsLabel,
     markets,
   };
@@ -813,93 +813,90 @@ function translateGap(
         id: `gap-missing-price-${gap.accountId}-${gap.instrumentId}-${gap.lineNo}`,
         severity: "error",
         tag: "缺少行情",
-        title: `${instName(gap.instrumentId)} 暂无最新价格`,
-        reason: `${accName(gap.accountId)} 中的 ${instName(gap.instrumentId)} 未找到有效报价，该笔持仓未计入总资产，也不会被误算为 0。`,
-        suggestion: "建议稍后刷新行情，或补充当日收盘价后重新查看。",
+        title: `${instName(gap.instrumentId)} 无报价`,
+        reason: `${accName(gap.accountId)} · 未计入总额`,
+        suggestion: "稍后刷新",
       };
     case "stale-price":
       return {
         id: `gap-stale-price-${gap.instrumentId}`,
         severity: "warning",
         tag: "行情偏旧",
-        title: `${instName(gap.instrumentId)} 正在沿用较早报价`,
-        reason: `${instName(gap.instrumentId)} 的最新报价时间为 ${formatLocalDateTime(gap.lastAsOf, timeZone)}，已超过常规更新窗口。`,
-        suggestion: "请确认市场是否开盘，或点击右上角同步按钮尝试更新。",
+        title: `${instName(gap.instrumentId)} 报价偏旧`,
+        reason: `最新报价 ${formatLocalDateTime(gap.lastAsOf, timeZone)}`,
+        suggestion: "同步一次",
       };
     case "missing-fx":
       return {
         id: `gap-missing-fx-${gap.currency}-${gap.reason}`,
         severity: "error",
         tag: "缺少汇率",
-        title: `缺少 ${gap.currency} 换算汇率`,
-        reason: `当日没有可用的 ${gap.currency} 汇率记录，无法按该币种完成折算。`,
-        suggestion: "可先切换为美元查看基准估值，或补充当日汇率后再切换。",
+        title: `缺少 ${gap.currency} 汇率`,
+        reason: "当日无法折算",
+        suggestion: "先用美元查看",
       };
     case "source-failed":
       return {
         id: `gap-source-failed-${gap.accountId}-${gap.captureId}`,
         severity: "error",
         tag: "同步失败",
-        title: `${accName(gap.accountId)} 本次同步失败`,
-        reason:
-          gap.carriedForwardCaptureId !== null
-            ? `${accName(gap.accountId)} 当日拉取失败，系统已沿用上一份有效记录展示，未将其误算为 0。`
-            : `${accName(gap.accountId)} 当日拉取失败且暂无历史记录，总资产标记为不完整。`,
-        suggestion: "请前往「同步状态」查看失败原因，确认授权或网络正常后重试。",
+        title: `${accName(gap.accountId)} 同步失败`,
+        reason: gap.carriedForwardCaptureId !== null ? "沿用上次记录" : "无历史记录，总额不完整",
+        suggestion: "到同步页查看",
       };
     case "source-partial":
       return {
         id: `gap-source-partial-${gap.accountId}-${gap.captureId}-${gap.bucket}`,
         severity: "warning",
         tag: "部分同步",
-        title: `${accName(gap.accountId)} 本次仅同步到部分持仓`,
-        reason: `${accName(gap.accountId)} 部分仓位未能返回，系统已自动沿用上一份有效记录，避免误判为清仓。`,
-        suggestion: "建议稍后再次同步该账户，确认全部仓位均已更新。",
+        title: `${accName(gap.accountId)} 部分同步`,
+        reason: "缺失部分沿用上次记录",
+        suggestion: "稍后再同步",
       };
     case "never-captured":
       return {
         id: `gap-never-captured-${gap.accountId}`,
         severity: "info",
         tag: "尚未同步",
-        title: `${accName(gap.accountId)} 尚无持仓记录`,
-        reason: `${accName(gap.accountId)} 已添加但尚未完成首次持仓同步。`,
-        suggestion: "请在完成数据源配置后执行同步，或手动补录当前持仓。",
+        title: `${accName(gap.accountId)} 尚未同步`,
+        reason: "还没有持仓记录",
+        suggestion: "同步或补录",
       };
     case "capture-old":
       return {
         id: `gap-capture-old-${gap.accountId}-${gap.captureId}`,
         severity: "warning",
         tag: "持仓偏旧",
-        title: `${accName(gap.accountId)} 持仓记录已较久未更新`,
-        reason: `${accName(gap.accountId)} 最近一次持仓时间为 ${formatLocalDateTime(gap.lastAsOf, timeZone)}，可能与当前持仓有差异。`,
-        suggestion: "请及时更新该账户持仓或补录最新余额。",
+        title: `${accName(gap.accountId)} 持仓偏旧`,
+        reason: `最近记录 ${formatLocalDateTime(gap.lastAsOf, timeZone)}`,
+        suggestion: "更新或补录",
       };
     case "source-old":
       return {
         id: `gap-source-old-${gap.accountId}-${gap.captureId}-${gap.lineNo}`,
         severity: "warning",
         tag: "数据源偏旧",
-        title: `${accName(gap.accountId)} · ${instName(gap.instrumentId)} 估值时间偏早`,
-        reason: `券商返回的上报估值时间停留在 ${formatLocalDateTime(gap.sourceAsOf ?? gap.captureAsOf, timeZone)}，可能落后于最新收盘。`,
-        suggestion: "建议稍后重新同步该账户以刷新最新估值。",
+        title: `${accName(gap.accountId)} · ${instName(gap.instrumentId)} 估值偏旧`,
+        reason: `估值时间 ${formatLocalDateTime(gap.sourceAsOf ?? gap.captureAsOf, timeZone)}`,
+        suggestion: "稍后再同步",
       };
     case "missed-slot":
       return {
         id: `gap-missed-slot-${gap.accountId}-${gap.slot}`,
         severity: "warning",
         tag: "当日漏跑",
-        title: `${accName(gap.accountId)} 在 ${gap.slot} 缺少当日同步记录`,
-        reason: `当日未能按计划完成该账户同步，目前展示已自动沿用最近一次有效记录。`,
-        suggestion: "可点击右上角同步按钮手动补录或重新同步。",
+        title: `${accName(gap.accountId)} ${gap.slot} 未同步`,
+        reason: "沿用上次记录",
+        suggestion: "手动同步",
       };
     case "unbound-alias":
       return {
         id: `gap-unbound-alias-${gap.accountId}-${gap.aliasId}`,
         severity: "warning",
         tag: "待识别标的",
-        title: `${accName(gap.accountId)} 有未归类的持仓条目`,
-        reason: "该账户中有一条新标的尚未完成归类匹配，暂未计入总资产。",
-        suggestion: "请在账户核对完成后补充标的名称与归类。",
+        title: `${accName(gap.accountId)} 有未识别标的`,
+        reason: "未计入总额",
+        suggestion: "补充名称与归类",
       };
     case "price-fetch-failed":
       return {
@@ -907,17 +904,17 @@ function translateGap(
         severity: "warning",
         tag: "行情拉取失败",
         title: `${instName(gap.instrumentId)} 行情更新失败`,
-        reason: `${formatLocalDateTime(gap.at, timeZone)} 拉取该标的行情失败，目前暂保留已有报价。`,
-        suggestion: "请稍后重试刷新行情。",
+        reason: `${formatLocalDateTime(gap.at, timeZone)} · 保留旧报价`,
+        suggestion: "稍后重试",
       };
     case "suspected-corporate-action":
       return {
         id: `gap-suspected-ca-${gap.instrumentId}`,
         severity: "warning",
         tag: "疑似拆合股",
-        title: `${instName(gap.instrumentId)} 价格出现 ${gap.suspectedRatio[0]}:${gap.suspectedRatio[1]} 跳变`,
-        reason: "相邻两日价格出现近似整数倍变动，可能是发生了拆股或合股。",
-        suggestion: "请核对公司公告并在必要时确认拆股比例。",
+        title: `${instName(gap.instrumentId)} 价格 ${gap.suspectedRatio[0]}:${gap.suspectedRatio[1]} 跳变`,
+        reason: "可能拆股或合股",
+        suggestion: "核对公告",
       };
   }
 }
@@ -1502,19 +1499,19 @@ function buildHoldingLineageDetail(
   if (unpricedEntries.length > 0) {
     breakdown.push({
       label: "缺价提醒",
-      value: `${unpricedEntries.length} 个账户暂无有效估值，已标为「暂无估值（未计入总额）」`,
+      value: `${unpricedEntries.length} 个账户无估值，未计入`,
     });
   }
 
   const noteParts: string[] = [];
   if (mergedBucketAccounts.length > 0) {
-    noteParts.push("同一账户内的多个持仓分桶已合并归属到对应账户条目下，并在账户明细中分别列示。");
+    noteParts.push("同账户多笔已合并");
   }
   if (hasAnySplit) {
-    noteParts.push("拆股调整用于对齐跨日持仓数量；下方逐账户明细已分别标明券商原始单价与拆股折算单价。");
+    noteParts.push("已按拆股调整数量");
   }
   if (unpricedEntries.length > 0) {
-    noteParts.push("缺少报价的账户不会被当成 0 元，已估值账户的金额仍完整保留在总资产中。");
+    noteParts.push("无报价的账户不计为 0");
   }
 
   const accountSummaryLabel =
@@ -1532,11 +1529,11 @@ function buildHoldingLineageDetail(
         ? `当前展示数量 ${formatQty(totalAdjQty)}（涉及 ${accountEntries.length} 个账户）`
         : `当前已估值金额 ${rowValueDisplay}（涉及 ${accountEntries.length} 个账户${unpricedEntries.length > 0 ? `，其中 ${unpricedEntries.length} 个账户暂无估值` : ""}）`,
     refLabel: refSummary,
-    sourceLabel: accountEntries.length === 1 ? (firstEntry?.sourceLabel ?? "账户记录") : "多账户汇总（详见下方逐账户明细）",
+    sourceLabel: accountEntries.length === 1 ? (firstEntry?.sourceLabel ?? "账户记录") : "多账户汇总",
     accountName: accountSummaryLabel,
     recordedTime: firstEntry?.recordedTime ?? "暂无记录",
     dataTime: firstEntry?.dataTime ?? "暂无记录",
-    pricingLabel: accountEntries.length === 1 ? (firstEntry?.pricingLabel ?? "暂无估值") : "各账户估值口径详见下方明细",
+    pricingLabel: accountEntries.length === 1 ? (firstEntry?.pricingLabel ?? "暂无估值") : "见各账户明细",
     fxLabel: firstEntry?.fxLabel ?? null,
     breakdown,
     accounts: accountEntries,
@@ -1674,8 +1671,8 @@ function buildEmptyOverview(
       usdSumMatchesTotal: false,
       sumUsdDecimal: null,
       totalDeltaUsdDecimal: null,
-      verificationBadge: "不适用（暂无更早历史记录）",
-      roundingNote: "接入账户并记录至少两个日期后，此处将展示逐项每日变化与精确核对结果。",
+      verificationBadge: "不适用",
+      roundingNote: "至少两天记录后显示",
     },
     accounts: [],
   };
@@ -1981,7 +1978,7 @@ function buildDraftRows(
         groupSubtitle = "资产类别";
       } else {
         groupKey = "all-instruments";
-        groupTitle = "全部持仓（同名标的跨账户合并）";
+        groupTitle = "全部持仓";
         groupSubtitle = "按标的合并展示";
       }
 
@@ -2051,9 +2048,9 @@ function resolveDisplayFxNote(
   if (requestedCurrency === "USD") return null;
   if (currDisplayAvailable && currView.total.displayFx && currView.total.displayFx !== "base") {
     const perUsd = mustDiv(ONE, currView.total.displayFx.price.amount, 4);
-    return `当前汇率：1 USD = ${String(perUsd)} ${requestedCurrency}（${formatLocalDateTime(currView.total.displayFx.asOf, timeZone)}）`;
+    return `1 USD = ${String(perUsd)} ${requestedCurrency}（${formatLocalDateTime(currView.total.displayFx.asOf, timeZone)}）`;
   }
-  return `当日缺少 ${requestedCurrency} 汇率，当前总资产暂按基准美元（USD）展示。`;
+  return `缺 ${requestedCurrency} 汇率，按美元显示`;
 }
 
 function buildOverviewInternal(
@@ -2188,11 +2185,7 @@ function buildOverviewInternal(
     const qtyLineageKey = `qty:${groupBy}:${d.rowId}`;
     const valueLineageKey = `val:${groupBy}:${d.rowId}`;
 
-    const unpricedNote = d.unpriced
-      ? "暂无估值（未计入总额）"
-      : d.unpricedCount > 0
-        ? `其中 ${d.unpricedCount} 个账户暂无估值（未计入总额）`
-        : null;
+    const unpricedNote = d.unpriced ? "暂无估值（未计入总额）" : d.unpricedCount > 0 ? `${d.unpricedCount} 个账户无估值` : null;
 
     const mkt = d.holding.market ?? "OTHER";
     const cls = d.holding.instrumentClass ?? "other";
@@ -2276,7 +2269,7 @@ function buildOverviewInternal(
         weightPct,
         hasUnpricedPositions: bucket.unpricedCount > 0,
         unpricedCount: bucket.unpricedCount,
-        unpricedNote: bucket.unpricedCount > 0 ? `含 ${bucket.unpricedCount} 笔暂无估值持仓（未计入小计）` : null,
+        unpricedNote: bucket.unpricedCount > 0 ? `${bucket.unpricedCount} 笔无估值` : null,
         rows: bucket.rows.map((r) => r.view),
       } satisfies HoldingGroupView,
     };
@@ -2305,8 +2298,8 @@ function buildOverviewInternal(
   let totalDeltaUsdDecimal: string | null = null;
   let sumMatchesTotal = false;
   let usdSumMatchesTotal = false;
-  let verificationBadge = "不适用（暂无更早历史记录）";
-  let roundingNote = "当前日期之前暂无有效历史持仓快照，无法计算每日变化。";
+  let verificationBadge = "不适用";
+  let roundingNote = "之前没有记录";
   const dailyChangeRows: DailyChangeRowView[] = [];
 
   let summaryChangeDisplay: string | null = null;
@@ -2325,8 +2318,8 @@ function buildOverviewInternal(
     } else {
       comparisonStatus = "fx_unavailable";
       comparisonCurrency = "USD";
-      comparisonWarning = `因缺少对比日 ${effectivePrevDate} 或 ${selectedDate} 的 ${requestedCurrency} 汇率，本次每日变化按基准美元（USD）展示，未按 ${requestedCurrency} 折算。`;
-      summaryChangeCurrencyNote = `因缺少对比日汇率，按基准美元展示`;
+      comparisonWarning = `缺 ${requestedCurrency} 汇率，每日变化按美元显示`;
+      summaryChangeCurrencyNote = `缺汇率，按美元显示`;
     }
     summaryChangeCurrency = comparisonCurrency;
 
@@ -2436,14 +2429,14 @@ function buildOverviewInternal(
     sumMatchesTotal = comparisonStatus === "ok" && compClosed;
 
     if (comparisonStatus === "fx_unavailable") {
-      verificationBadge = compClosed ? `按基准美元核对通过（缺少对比日 ${requestedCurrency} 汇率）` : "基准美元核对待复核";
-      roundingNote = `因缺少对比日 ${requestedCurrency} 汇率，已改按基准美元独立核对前日总额、当日总额与逐项变化之和。`;
+      verificationBadge = compClosed ? `按美元核对通过（缺 ${requestedCurrency} 汇率）` : "按美元待复核";
+      roundingNote = `缺 ${requestedCurrency} 汇率，改按美元核对`;
     } else if (sumMatchesTotal) {
-      verificationBadge = "核对通过：前日总额 + 逐项变化 = 当日总额";
-      roundingNote = "已采用最大余数法对齐显示位数，页面展示的前日总额、当日总额、净变化与逐项合计零尾差闭合。";
+      verificationBadge = "核对通过";
+      roundingNote = "前日 + 逐项变化 = 当日";
     } else {
-      verificationBadge = "核对存在差异，请检查数据缺口";
-      roundingNote = "请结合上方数据缺口提示核对两日记录。";
+      verificationBadge = "有差异，看数据缺口";
+      roundingNote = "对照数据缺口核对";
     }
 
     summaryChangeDisplay = totalDeltaDisplay;
@@ -2511,11 +2504,7 @@ function buildOverviewInternal(
 
   const gaps = currView.gaps.map((g) => translateGap(g, meta.accountLabels, meta.instrumentNames, timeZone));
   const incomplete = currView.incomplete || gaps.some((g) => g.severity === "error");
-  const completenessLabel = incomplete
-    ? "数据不完整（含缺价或待同步项）"
-    : gaps.length > 0
-      ? "已就绪（含偏旧数据提醒）"
-      : "当日数据完整";
+  const completenessLabel = incomplete ? "不完整" : gaps.length > 0 ? "完整 · 有偏旧数据" : "完整";
 
   const result: PortfolioOverviewResult = {
     ledgerMode,
@@ -2742,7 +2731,7 @@ function buildTargetedLineageInternal(
           { label: "显示净变化", value: deltaDispFormatted },
         ],
         accounts: [],
-        note: "因展示位数限制产生的尾差已单独列示，确保页面四组数字严格闭合。",
+        note: "舍入尾差单独列出",
       };
     }
 
@@ -2792,7 +2781,7 @@ function buildTargetedLineageInternal(
         { label: "变动说明", value: desc.detail },
       ],
       accounts: [],
-      note: "逐项变化之和经最大余数法对齐后，与页面展示的前日总额、当日总额之差完全一致。",
+      note: "逐项合计等于两日差额",
     };
   }
 
@@ -2806,7 +2795,7 @@ function buildTargetedLineageInternal(
  */
 function translateSyncError(errorJson: string | null, scope: "run" | "source", hasPriorValidCapture = true): string | null {
   if (!errorJson) return null;
-  const retentionPhrase = hasPriorValidCapture ? "已保留上次有效记录" : "当前暂无历史有效记录";
+  const retentionPhrase = hasPriorValidCapture ? "已保留上次记录" : "无历史记录";
   let code = "";
   let rawMessage = "";
   try {
@@ -2814,7 +2803,7 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     if (typeof parsed.code === "string") code = parsed.code.trim().toLowerCase();
     if (typeof parsed.message === "string") rawMessage = parsed.message.trim();
   } catch {
-    return scope === "source" ? `该账户本次同步遇到异常，${retentionPhrase}，请稍后重试。` : "本次同步未能顺利完成，请稍后重试。";
+    return scope === "source" ? `同步出错，${retentionPhrase}，稍后重试。` : "同步未完成，稍后重试。";
   }
 
   // Known internal interruption marker written by reconcileStaleRunningRuns().
@@ -2831,9 +2820,7 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     case "connector-http-504":
     case "etimedout":
     case "abort_err":
-      return scope === "source"
-        ? `连接数据源超时，${retentionPhrase}，请稍后重试。`
-        : "本次同步等待超时，未能完成全部更新，请稍后重试。";
+      return scope === "source" ? `连接超时，${retentionPhrase}，稍后重试。` : "同步超时，稍后重试。";
     case "auth-error":
     case "auth-expired":
     case "auth-failed":
@@ -2847,16 +2834,14 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     case "forbidden":
     case "401":
     case "403":
-      return scope === "source"
-        ? `该账户的访问授权已过期或无效，${retentionPhrase}，请重新验证授权后再试。`
-        : "部分数据源授权已过期或无效，请检查连接设置后重试。";
+      return scope === "source" ? `授权失效，${retentionPhrase}，请重新授权。` : "部分来源授权失效，检查后重试。";
     case "rate-limited":
     case "connector-rate-limited":
     case "http-429":
     case "connector-http-429":
     case "rate-limit":
     case "429":
-      return scope === "source" ? `请求过于频繁，${retentionPhrase}，请稍后再试。` : "请求过于频繁，请稍后再试。";
+      return scope === "source" ? `请求太频繁，${retentionPhrase}，稍后再试。` : "请求太频繁，稍后再试。";
     case "network-error":
     case "http-502":
     case "http-503":
@@ -2866,26 +2851,20 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     case "econnreset":
     case "econnrefused":
     case "enotfound":
-      return scope === "source"
-        ? `网络连接不稳定，暂时无法访问该数据源，${retentionPhrase}，请检查网络后重试。`
-        : "网络连接不稳定，未能完成本次同步，请检查网络后重试。";
+      return scope === "source" ? `网络不稳定，${retentionPhrase}，检查网络后重试。` : "网络不稳定，检查网络后重试。";
     case "partial":
       return scope === "source"
         ? hasPriorValidCapture
-          ? "该账户仅获取到部分持仓，缺失部分已保留上次有效记录。"
-          : "该账户仅获取到部分持仓，当前暂无历史有效记录。"
+          ? "仅部分持仓，缺失部分沿用上次记录。"
+          : "仅部分持仓，无历史记录。"
         : hasPriorValidCapture
-          ? "本次仅完成部分账户同步，其余账户已保留上次有效记录。"
-          : "本次仅完成部分账户同步，部分账户当前暂无历史有效记录。";
+          ? "部分账户已同步，其余沿用上次记录。"
+          : "部分账户已同步，部分无历史记录。";
     case "invalid-response":
     case "parse-error":
-      return scope === "source"
-        ? `数据源返回的内容无法识别，${retentionPhrase}，请稍后重试。`
-        : "数据源返回异常，未能完成同步，请稍后重试。";
+      return scope === "source" ? `返回内容无法识别，${retentionPhrase}，稍后重试。` : "来源返回异常，稍后重试。";
     default:
-      return scope === "source"
-        ? `该账户本次同步遇到异常，${retentionPhrase}，请稍后重试。`
-        : "本次同步未能顺利完成，请稍后重试。";
+      return scope === "source" ? `同步出错，${retentionPhrase}，稍后重试。` : "同步未完成，稍后重试。";
   }
 }
 
@@ -2964,16 +2943,16 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
         kindLabel: connectorLabel(acc?.connectorId ?? null),
         status,
         statusLabel,
-        itemSummary: status === "failed" ? "本次未获取到新仓位" : `已记录 ${cap.line_count} 笔持仓`,
+        itemSummary: status === "failed" ? "未获取到持仓" : `已记录 ${cap.line_count} 笔持仓`,
         recordedTime: formatLocalDateTime(cap.recorded_at, timeZone),
         reason,
         suggestion:
           status === "failed"
-            ? "请检查该账户的连接状态或授权是否过期，然后重试。"
+            ? "检查连接或授权后重试"
             : status === "partial"
               ? hasPriorValidCapture
-                ? "缺失的仓位已自动沿用上次有效记录，建议稍后再次同步。"
-                : "当前暂无历史有效记录，建议稍后再次同步。"
+                ? "缺失部分沿用上次记录，稍后再同步"
+                : "无历史记录，稍后再同步"
               : null,
       };
     });
@@ -3007,8 +2986,8 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
         ? runErrorMsg
         : status === "running"
           ? isDemo
-            ? "正在执行演示同步..."
-            : "正在同步各账户最新持仓与行情..."
+            ? "演示同步中…"
+            : "同步中…"
           : `成功 ${succeededCount} 项${partialCount > 0 ? `，部分成功 ${partialCount} 项` : ""}${failedCount > 0 ? `，失败 ${failedCount} 项` : ""}`;
 
     return {
@@ -3033,8 +3012,8 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
   const lastCompletedSummary = lastCompleted
     ? `${lastCompleted.startedTime} · ${lastCompleted.statusLabel}（${lastCompleted.summary}）`
     : ledgerMode === "live"
-      ? "尚未连接真实数据源，暂无同步记录。"
-      : "暂无演示同步记录。";
+      ? "还没有同步记录"
+      : "还没有演示同步记录";
 
   return {
     ledgerMode,
@@ -3060,13 +3039,10 @@ function buildSettingsInternal(db: DatabaseSync, ledgerMode: LedgerMode, timeZon
     recommendedSnapshotTime: rec.recommendedTime,
     recommendationReason: rec.reason,
     detectedMarketsLabel: rec.detectedMarketsLabel,
-    scheduleNotice: snapshotTimeSaved
-      ? "您设置的每日快照时间已保存；后台定时自动同步与桌面提醒将在后续接入真实数据源版本一并开启。"
-      : "当前使用默认推荐（尚未单独保存）；您可按习惯调整后点击「保存设置」，后台定时自动同步与桌面提醒将在后续接入真实数据源版本一并开启。",
-    backupTitle: "本地账本安全保护",
-    backupNotice:
-      "所有资产数据仅保存在您的这台电脑上，账本升级前会自动创建本地安全副本；按月自动备份与保留清理功能将在后续版本开放。",
-    purgeNotice: "未来移除任意账户时，可彻底清除该账户相关的全部本地记录，不留残留。",
+    scheduleNotice: snapshotTimeSaved ? "已保存 · 错过时唤醒后补同步" : "使用推荐时间",
+    backupTitle: "本地备份",
+    backupNotice: "数据只在这台 Mac 上，升级前自动备份",
+    purgeNotice: "移除账户时可彻底清除相关记录",
     supportedCurrencies: SUPPORTED_CURRENCIES,
   };
 }
@@ -3486,7 +3462,7 @@ async function executeDefaultDemoSync(
     failedCount: 0,
     startedAt: now,
     endedAt,
-    summary: `已完成演示同步（模拟数据），共更新 ${succeededCount} 个演示账户。`,
+    summary: `演示同步完成，更新 ${succeededCount} 个账户。`,
   };
 }
 
@@ -3521,6 +3497,14 @@ export function createPortfolioReaderService(
       return buildSettingsInternal(readerDb, ledgerMode, timeZone ?? defaultTz, getNow());
     },
   };
+}
+
+/**
+ * The effective daily snapshot time (HH:MM, local) used after the Mac wakes from sleep: the saved setting, or the
+ * recommended time for the markets held. Read-only.
+ */
+export function readEffectiveSnapshotTime(db: DatabaseSync, timeZone: string, now: Instant = nowInstant()): string {
+  return resolveEffectiveSnapshotTime(db, timeZone, now);
 }
 
 /** Sole writer service (runs inside `chaosland-host` utilityProcess). */
@@ -3574,8 +3558,8 @@ export function createPortfolioWriterService(
           reused: false,
           runId: null,
           status: "unconfigured",
-          statusLabel: "尚未接入数据源",
-          summary: "正式账本尚未连接真实券商或行情数据源，未写入模拟同步记录。您可先体验演示账本，或在接入真实账户后再同步。",
+          statusLabel: "未连接来源",
+          summary: "未连接来源，未同步。",
           succeededCount: 0,
           failedCount: 0,
           startedTime: ts,

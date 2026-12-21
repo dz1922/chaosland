@@ -105,7 +105,7 @@ function extractFriendlyError(err) {
   if (stripped && /[\u4e00-\u9fff]/.test(stripped)) {
     return stripped;
   }
-  return "操作暂时未能完成，请稍后重试。";
+  return "操作未完成，请重试。";
 }
 
 function showErrorBanner(message) {
@@ -141,7 +141,7 @@ function updateModeChrome(ledgerMode) {
 
   const modeToggleBtn = el("ledger-mode-toggle-btn");
   if (modeToggleBtn) {
-    modeToggleBtn.textContent = isDemo ? "返回我的账本" : "体验演示账本";
+    modeToggleBtn.textContent = isDemo ? "退出演示" : "试试演示";
   }
 
   const topSyncBtn = el("top-sync-btn");
@@ -150,13 +150,11 @@ function updateModeChrome(ledgerMode) {
   }
   const syncTriggerBtn = el("sync-trigger-btn");
   if (syncTriggerBtn && !syncTriggerBtn.disabled) {
-    syncTriggerBtn.textContent = isDemo ? "触发演示同步" : "立即同步";
+    syncTriggerBtn.textContent = isDemo ? "演示同步" : "立即同步";
   }
   const syncHint = el("sync-mode-hint");
   if (syncHint) {
-    syncHint.textContent = isDemo
-      ? "当前为独立演示账本，手动触发将执行模拟同步，不会影响您的正式账本。"
-      : "正式账本在接入真实券商或行情数据源后可执行同步；单个来源失败不影响其他账户，也绝不会被误算为 0。";
+    syncHint.textContent = isDemo ? "模拟同步，不影响正式账本" : "单个来源失败不影响其他账户";
   }
   document.dispatchEvent(
     new CustomEvent("chaosland:mode", { detail: { mode: ledgerMode, epoch: state.modeEpoch, switching: state.modeSwitching } }),
@@ -178,7 +176,7 @@ function beginModeSwitch() {
   state.selectedHolding = null;
   state.requestedPortfolio = null;
   state.syncHistory = null;
-  el("sidebar-sync").textContent = "正在读取上次同步…";
+  el("sidebar-sync").textContent = "读取中…";
   closeLineageDrawer({ wipe: true });
   const settingsFeedback = el("settings-feedback");
   if (settingsFeedback) settingsFeedback.textContent = "";
@@ -260,14 +258,14 @@ function renderSummary(overview) {
   totalEl.textContent = s.totalDisplay;
   totalEl.dataset.decimal = s.totalDisplayDecimal;
 
-  el("summary-fx-note").textContent = s.displayFxNote ?? "当前按基准美元直接汇总";
+  el("summary-fx-note").textContent = s.displayFxNote ?? "美元汇总";
 
   const usdEl = el("summary-total-usd");
   usdEl.textContent = s.totalUsd;
   usdEl.dataset.decimal = s.totalUsdDecimal;
 
-  const unpricedSuffix = s.unpricedPositionCount > 0 ? ` · ${s.unpricedPositionCount} 笔暂无估值` : "";
-  el("summary-meta").textContent = `${s.accountCount} 个账户 · ${s.holdingCount} 项合并标的${unpricedSuffix}`;
+  const unpricedSuffix = s.unpricedPositionCount > 0 ? ` · ${s.unpricedPositionCount} 笔无估值` : "";
+  el("summary-meta").textContent = `${s.accountCount} 个账户 · ${s.holdingCount} 个标的${unpricedSuffix}`;
 
   const changeEl = el("summary-daily-change");
   changeEl.textContent = s.dailyChangeDisplay ?? "—";
@@ -275,20 +273,20 @@ function renderSummary(overview) {
   changeEl.dataset.currency = s.dailyChangeCurrency;
 
   const pctParts = [];
-  if (s.dailyChangePct) pctParts.push(`涨跌幅 ${s.dailyChangePct}`);
+  if (s.dailyChangePct) pctParts.push(s.dailyChangePct);
   if (s.dailyChangeCurrencyNote) {
     pctParts.push(s.dailyChangeCurrencyNote);
   } else if (overview.prevDate) {
     pctParts.push(`对比 ${overview.prevDate}`);
   } else {
-    pctParts.push("暂无更早历史记录");
+    pctParts.push("无更早记录");
   }
   el("summary-daily-pct").textContent = pctParts.join(" · ");
 
   const compEl = el("summary-completeness");
   compEl.textContent = s.completenessLabel;
   compEl.dataset.incomplete = s.incomplete ? "true" : "false";
-  el("summary-date-caption").textContent = `记录日期：${overview.selectedDate}`;
+  el("summary-date-caption").textContent = overview.selectedDate;
 }
 
 function renderGaps(overview) {
@@ -300,7 +298,7 @@ function renderGaps(overview) {
     return;
   }
   section.hidden = false;
-  el("gaps-count").textContent = `共 ${overview.gaps.length} 项提醒`;
+  el("gaps-count").textContent = `${overview.gaps.length} 项`;
 
   for (const gap of overview.gaps) {
     const item = create("div", "gap-item");
@@ -309,8 +307,8 @@ function renderGaps(overview) {
     head.appendChild(create("span", "gap-tag", gap.tag));
     head.appendChild(create("strong", "gap-item-title", gap.title));
     item.appendChild(head);
-    item.appendChild(create("p", "gap-reason", gap.reason));
-    item.appendChild(create("p", "gap-suggestion", `建议：${gap.suggestion}`));
+    // One short line: the fact, then what to do.
+    item.appendChild(create("p", "gap-reason", `${gap.reason} · ${gap.suggestion}`));
     list.appendChild(item);
   }
 }
@@ -371,7 +369,7 @@ function createHoldingRowNode() {
   staleEl.className = "stale-pill";
   staleEl.textContent = "行情偏旧";
   staleEl.hidden = true;
-  const aiTag = create("span", "holding-ai-tag", "AI 正在查看");
+  const aiTag = create("span", "holding-ai-tag", "AI 在看");
   nameWrap.append(selectBtn, splitEl, staleEl, aiTag);
   const symbolEl = document.createElement("div");
   symbolEl.className = "holding-symbol";
@@ -508,7 +506,7 @@ function updateHoldingRowNode(node, row, ctx) {
   }
   applySnapshotAttrs(node.qtyBtn, node.qtyPrev, ctx);
 
-  const unitPrice = row.unitPrice ?? "暂无报价";
+  const unitPrice = row.unitPrice ?? "无报价";
   if (p.unitPrice !== unitPrice) {
     node.priceEl.textContent = unitPrice;
     p.unitPrice = unitPrice;
@@ -575,7 +573,7 @@ function renderHoldingGroups(overview) {
   const container = el("holdings-groups");
   if (!overview.groups || overview.groups.length === 0) {
     renderedGroupPool.length = 0;
-    container.innerHTML = '<div class="card empty-state">该日期暂无可展示的持仓记录</div>';
+    container.innerHTML = '<div class="card empty-state">这天没有持仓记录</div>';
     return;
   }
 
@@ -720,8 +718,8 @@ function renderDailyChanges(overview) {
   const dc = overview.dailyChanges;
   const rowContext = buildRowSnapshotContext(overview);
   el("changes-range").textContent = dc.prevDate
-    ? `${dc.prevDate} → ${dc.currDate}（核对币种：${dc.comparisonCurrency}）`
-    : `${dc.currDate}（暂无更早历史记录）`;
+    ? `${dc.prevDate} → ${dc.currDate} · ${dc.comparisonCurrency}`
+    : `${dc.currDate} · 无更早记录`;
   el("changes-rounding-note").textContent = dc.roundingNote;
 
   const fxWarn = el("changes-fx-warning");
@@ -736,10 +734,10 @@ function renderDailyChanges(overview) {
 
   if (dc.comparisonStatus === "not_applicable") {
     renderedChangePool.length = 0;
-    list.innerHTML = '<div class="empty-state">当前日期之前尚无有效历史持仓快照，无法计算逐项每日变化。</div>';
+    list.innerHTML = '<div class="empty-state">之前没有记录，无法对比</div>';
   } else if (dc.rows.length === 0) {
     renderedChangePool.length = 0;
-    list.innerHTML = '<div class="empty-state">对比上一记录日，各项持仓与汇率均无变化。</div>';
+    list.innerHTML = '<div class="empty-state">没有变化</div>';
   } else {
     if (renderedChangePool.length === 0) {
       list.textContent = "";
@@ -903,10 +901,10 @@ function openLineageDrawer(detail) {
       addRow("快照编号", acc.snapshotRef);
       addRow("数据来源", acc.sourceLabel);
       addRow("记录时间", acc.recordedTime);
-      addRow("实际报价/估值时间", acc.dataTime);
-      addRow("券商原始数量", acc.rawQty);
+      addRow("报价时间", acc.dataTime);
+      addRow("原始数量", acc.rawQty);
       if (acc.splitNote) {
-        addRow("拆股调整后数量", acc.adjustedQty);
+        addRow("拆股后数量", acc.adjustedQty);
         addRow("拆股说明", acc.splitNote);
       }
       if (acc.rawUnitPriceLabel && acc.rawUnitPrice) {
@@ -919,7 +917,7 @@ function openLineageDrawer(detail) {
       if (acc.fxLabel) addRow("所用汇率", acc.fxLabel);
       if (acc.buckets && acc.buckets.length > 1) {
         const bucketText = acc.buckets.map((b) => `${b.bucket}（数量 ${b.adjustedQty}，${b.valuedDisplay}）`).join("；");
-        addRow("账户内分桶明细", bucketText);
+        addRow("分笔明细", bucketText);
       }
       accList.appendChild(card);
     }
@@ -1003,20 +1001,12 @@ function renderSyncHistory(history) {
   el("sync-last-summary").textContent = history.lastCompletedSummary;
   el("sidebar-sync").textContent = history.runs.some((r) => r.endedTime)
     ? `上次同步：${history.lastCompletedSummary}`
-    : "还没有同步记录";
+    : "未同步过";
 
   const list = el("sync-runs-list");
   clear(list);
   if (!history.runs || history.runs.length === 0) {
-    list.appendChild(
-      create(
-        "div",
-        "card empty-state",
-        history.ledgerMode === "live"
-          ? "正式账本尚未接入数据源，暂无同步任务记录。"
-          : "暂无演示同步记录，可点击上方按钮触发一次演示同步。",
-      ),
-    );
+    list.appendChild(create("div", "card empty-state", history.ledgerMode === "live" ? "还没有同步记录" : "还没有演示同步记录"));
     return;
   }
 
@@ -1048,8 +1038,8 @@ function renderSyncHistory(history) {
         sHead.appendChild(sp);
         row.appendChild(sHead);
         row.appendChild(create("div", "sync-source-meta tabular", `${src.itemSummary} · ${src.recordedTime}`));
-        if (src.reason) row.appendChild(create("div", "sync-source-reason", `原因：${src.reason}`));
-        if (src.suggestion) row.appendChild(create("div", "sync-source-suggestion", `建议：${src.suggestion}`));
+        if (src.reason) row.appendChild(create("div", "sync-source-reason", src.reason));
+        if (src.suggestion) row.appendChild(create("div", "sync-source-suggestion", src.suggestion));
         sourcesList.appendChild(row);
       }
       card.appendChild(sourcesList);
@@ -1177,11 +1167,11 @@ async function handleEnterDemo() {
   const toggleBtn = el("ledger-mode-toggle-btn");
   if (onboardingBtn) {
     onboardingBtn.disabled = true;
-    onboardingBtn.textContent = "正在准备演示账本…";
+    onboardingBtn.textContent = "准备中…";
   }
   if (toggleBtn) {
     toggleBtn.disabled = true;
-    toggleBtn.textContent = "正在准备演示账本…";
+    toggleBtn.textContent = "准备中…";
   }
   beginModeSwitch();
   let switched = false;
@@ -1199,12 +1189,12 @@ async function handleEnterDemo() {
   endModeSwitch();
   if (onboardingBtn) {
     onboardingBtn.disabled = false;
-    onboardingBtn.textContent = "体验演示账本";
+    onboardingBtn.textContent = "试试演示账本";
   }
   if (toggleBtn) toggleBtn.disabled = false;
   if (switched) {
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
-    showToast("已切换至独立的演示账本（模拟数据）");
+    showToast("已进入演示");
   }
 }
 
@@ -1230,7 +1220,7 @@ async function handleExitDemo() {
   if (toggleBtn) toggleBtn.disabled = false;
   if (switched) {
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
-    showToast("已返回您的正式账本");
+    showToast("已退出演示");
   }
 }
 
@@ -1368,7 +1358,7 @@ function bindEvents() {
       feedback.textContent = "账本模式刚刚切换，请刷新后再操作";
       return;
     }
-    feedback.textContent = "正在保存…";
+    feedback.textContent = "保存中…";
     const startedEpoch = state.modeEpoch;
     try {
       hideErrorBanner();
@@ -1377,8 +1367,8 @@ function bindEvents() {
       renderSettings(updated);
       state.displayCurrency = updated.displayCurrency;
       await refreshPortfolio({ displayCurrency: updated.displayCurrency });
-      feedback.textContent = "已保存并生效";
-      showToast("显示币种与每日快照时间已保存");
+      feedback.textContent = "已保存";
+      showToast("已保存");
     } catch (err) {
       const msg = extractFriendlyError(err);
       feedback.textContent = msg;
@@ -1402,7 +1392,7 @@ async function boot() {
     healthEl.dataset.status = "ok";
     healthEl.dataset.pid = String(info.pid);
   } catch (err) {
-    healthEl.textContent = "只读浏览模式";
+    healthEl.textContent = "只读";
     healthEl.dataset.status = "degraded";
     showErrorBanner(extractFriendlyError(err));
   }

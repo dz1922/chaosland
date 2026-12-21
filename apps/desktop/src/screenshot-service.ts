@@ -242,7 +242,7 @@ export function readScreenshotFile(filePath: string): Uint8Array {
     return readImageFileNoFollow(filePath);
   } catch (error) {
     if (error instanceof ImageFileError) throw new HostCommandError("notice", error.message);
-    throw new HostCommandError("notice", "这张截图暂时无法读取，请重新选择");
+    throw new HostCommandError("notice", "截图无法读取，请重新选择");
   }
 }
 
@@ -404,7 +404,7 @@ export class ScreenshotHostService {
 
   #requireDraft(draftId: string): DraftState {
     const state = this.#workspace.getState(draftId);
-    if (!state) throw new HostCommandError("notice", "找不到这份草稿，可能应用已重新启动，请重新开始导入");
+    if (!state) throw new HostCommandError("notice", "找不到这份草稿，请重新开始导入");
     return state;
   }
 
@@ -412,7 +412,7 @@ export class ScreenshotHostService {
     let accountId = input.accountId;
     if (accountId === undefined) {
       const label = input.newAccountLabel?.trim();
-      if (!label) throw new HostCommandError("notice", "请选择已有手动账户，或填写新账户名称");
+      if (!label) throw new HostCommandError("notice", "请选择手动账户或填写新账户名");
       const created = this.#repo.insertAccount({
         source: { kind: "manual" },
         label,
@@ -425,8 +425,7 @@ export class ScreenshotHostService {
         | { source_kind: string }
         | undefined;
       if (!row) throw new HostCommandError("notice", "找不到这个账户");
-      if (row.source_kind !== "manual")
-        throw new HostCommandError("notice", "自动同步的账户不能用截图补录，请选择手动账户或新建一个");
+      if (row.source_kind !== "manual") throw new HostCommandError("notice", "自动同步的账户不能用截图补录");
     }
     const id = accountId;
     const draft = guard(() => this.#workspace.createDraft({ accountId: id }));
@@ -496,9 +495,7 @@ export class ScreenshotHostService {
       }));
     const pending = state.status === "editing" ? (this.#pendingImages.get(state.draftId) ?? []) : [];
     const pendingBlockers = pending.map((img, i) =>
-      img.rows.length === 0
-        ? `第 ${i + 1} 张待录入的截图还没有录入任何持仓行，请对照截图逐行录入，或移除这张截图`
-        : `第 ${i + 1} 张待录入的截图还没有点「完成这张截图的录入」`,
+      img.rows.length === 0 ? `第 ${i + 1} 张截图还没录入，请录入或移除` : `第 ${i + 1} 张截图还没点「完成这张」`,
     );
     const commitBlockers = [...v.commitBlockers, ...pendingBlockers];
     return {
@@ -513,14 +510,14 @@ export class ScreenshotHostService {
         label:
           p.source.kind === "text"
             ? `第 ${p.pageNo} 页（手动补录）`
-            : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，需要重新上传）" : ""}${p.source.model === MANUAL_FROM_IMAGE_MODEL ? "（对照截图录入）" : ""}`,
+            : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，请重传）" : ""}${p.source.model === MANUAL_FROM_IMAGE_MODEL ? "（对照截图录入）" : ""}`,
         unreadable: p.unreadable,
         imageId: p.blobPath ? imageIdOf(p.source.fileSha256) : null,
       })),
       pendingImages: pending.map((img, i) => ({
         imageId: img.imageId,
-        label: `待录入的第 ${i + 1} 张截图：${img.name}`,
-        fingerprintLabel: `已保存原图，校验码 ${img.sha256.slice(0, 12)}`,
+        label: `待录入第 ${i + 1} 张：${img.name}`,
+        fingerprintLabel: `原图已保存 · ${img.sha256.slice(0, 12)}`,
         rows: img.rows.map((r) => ({
           name: r.name,
           detail: `数量 ${r.qty}${r.price ? ` · 现价 ${r.price}` : ""} · 市值 ${r.marketValue} ${r.currency}`,
@@ -541,14 +538,14 @@ export class ScreenshotHostService {
   #addPage(draftId: string, transcription: B2PageTranscription, bytes: Uint8Array | undefined, message: string): DraftViewResult {
     this.#requireDraft(draftId);
     const result = guard(() => this.#workspace.addPage(draftId, transcription, bytes));
-    const merged = result.merged.length > 0 ? `，并自动合并了 ${result.merged.length} 行跨页重复的持仓` : "";
+    const merged = result.merged.length > 0 ? `，合并了 ${result.merged.length} 行重复持仓` : "";
     this.#notices.set(draftId, `${message}${merged}。`);
     return this.view(draftId);
   }
 
   /** Demo only: the built-in fictional sample pages go through the real blob store + validation chain. */
   addSamplePage(draftId: string, page: 1 | 2): DraftViewResult {
-    if (this.mode !== "demo") throw new HostCommandError("notice", "示例截图只能在演示账本中使用");
+    if (this.mode !== "demo") throw new HostCommandError("notice", "示例截图仅限演示账本");
     const sample = buildDemoSamplePage(page, this.#nowInstant());
     return this.#addPage(draftId, sample.transcription, sample.bytes, `已载入示例截图第 ${page} 页`);
   }
@@ -571,7 +568,7 @@ export class ScreenshotHostService {
    */
   async addImage(draftId: string, rawBytes: Uint8Array, name: string, reader?: PictureReader): Promise<DraftViewResult> {
     const state = this.#requireDraft(draftId);
-    if (state.status !== "editing") throw new HostCommandError("notice", "这份草稿已经入账或丢弃，不能再添加截图");
+    if (state.status !== "editing") throw new HostCommandError("notice", "草稿已入账或已放弃");
     const bytes = checkScreenshotBytes(rawBytes);
     const sha = sha256Hex(bytes);
     if (state.pages.some((p) => p.source.fileSha256 === sha) || this.#pending(draftId).some((p) => p.sha256 === sha)) {
@@ -589,21 +586,18 @@ export class ScreenshotHostService {
       } catch (error) {
         // A plain refusal from the reader (e.g. it cannot read pictures, or ran out of time) is shown as it is.
         const userMessage = (error as { userMessage?: unknown } | null)?.userMessage;
-        fallbackNotice =
-          typeof userMessage === "string" && userMessage.length > 0
-            ? userMessage
-            : `${effective.label}这次没能识别这张截图（可能暂时没有响应或没有登录）。`;
+        fallbackNotice = typeof userMessage === "string" && userMessage.length > 0 ? userMessage : `${effective.label}未能识别。`;
       }
       if (transcription) {
         if (transcription?.source?.fileSha256 !== sha) {
-          fallbackNotice = `${effective.label}给出的识别结果和这张截图对不上，已丢弃识别结果。`;
+          fallbackNotice = `${effective.label}识别结果对不上，已丢弃。`;
         } else {
           try {
-            return this.#addPage(draftId, transcription, bytes, `已由${effective.label}识别这张截图，请逐行核对确认`);
+            return this.#addPage(draftId, transcription, bytes, `已由${effective.label}识别，请逐行核对`);
           } catch (error) {
             if (error instanceof HostCommandError && error.code === "notice" && /已经入账|找不到这份草稿/.test(error.message))
               throw error;
-            fallbackNotice = `${effective.label}给出的识别结果没有通过格式检查，已丢弃识别结果。`;
+            fallbackNotice = `${effective.label}识别结果格式不对，已丢弃。`;
           }
         }
       }
@@ -611,14 +605,11 @@ export class ScreenshotHostService {
       fallbackNotice = effective.reason;
     }
     const pending = this.#pending(draftId);
-    if (pending.length >= MAX_PENDING_IMAGES) throw new HostCommandError("notice", "待录入的截图太多了，请先完成已有截图的录入");
+    if (pending.length >= MAX_PENDING_IMAGES) throw new HostCommandError("notice", "待录入截图太多，请先完成已有的");
     guard(() => storeScreenshotBlob(this.#blobDir, bytes, sha));
     const cleanName = name.replace(/[^\p{L}\p{N} ._()（）-]/gu, "").slice(0, 60) || "截图";
     pending.push({ imageId: imageIdOf(sha), sha256: sha, name: cleanName, rows: [] });
-    this.#notices.set(
-      draftId,
-      `${fallbackNotice ?? "当前没有接入自动识别。"}已保存这张截图原图（校验码 ${sha.slice(0, 12)}）。请对照截图缩略图，用下方「对照截图逐行录入」把每一行持仓填进来，填完后点「完成这张截图的录入」，再逐行确认。`,
-    );
+    this.#notices.set(draftId, `${fallbackNotice ?? ""}原图已保存。请对照截图逐行录入，录完点「完成这张」。`);
     return this.view(draftId);
   }
 
@@ -639,7 +630,7 @@ export class ScreenshotHostService {
     const idx = pending.findIndex((p) => p.imageId === imageId);
     if (idx < 0) throw new HostCommandError("notice", "找不到这张待录入的截图");
     pending.splice(idx, 1);
-    this.#notices.set(draftId, "已移除这张待录入的截图，草稿里的其他内容没有变化。");
+    this.#notices.set(draftId, "已移除这张截图");
     return this.view(draftId);
   }
 
@@ -649,7 +640,7 @@ export class ScreenshotHostService {
     const pending = this.#pending(draftId);
     const img = pending.find((p) => p.imageId === imageId);
     if (!img) throw new HostCommandError("notice", "找不到这张待录入的截图");
-    if (img.rows.length === 0) throw new HostCommandError("notice", "请先对照截图录入至少一行持仓");
+    if (img.rows.length === 0) throw new HostCommandError("notice", "请先录入至少一行");
     const bytes = guard(() => readScreenshotBlob(this.#blobDir, img.sha256));
     const at = this.#nowInstant();
     const currencies = new Set(img.rows.map((r) => r.currency));
@@ -677,7 +668,7 @@ export class ScreenshotHostService {
       })),
     };
     const before = new Set(this.#requireDraft(draftId).rows.map((r) => r.lineNo));
-    let view = this.#addPage(draftId, transcription, bytes, `已把「${img.name}」的 ${img.rows.length} 行录入挂到这张截图上`);
+    let view = this.#addPage(draftId, transcription, bytes, `「${img.name}」已录入 ${img.rows.length} 行`);
     pending.splice(pending.indexOf(img), 1);
     for (const r of img.rows) {
       if (!r.code) continue;
@@ -699,10 +690,7 @@ export class ScreenshotHostService {
       if (!img) throw new HostCommandError("notice", "找不到这张待录入的截图");
       if (img.rows.length >= 200) throw new HostCommandError("notice", "一张截图最多录入 200 行");
       img.rows.push(input);
-      this.#notices.set(
-        draftId,
-        `已为「${img.name}」录入「${input.name}」，可以继续录入下一行，录完后点「完成这张截图的录入」。`,
-      );
+      this.#notices.set(draftId, `已录入「${input.name}」，录完点「完成这张」。`);
       return this.view(draftId);
     }
     const at = this.#nowInstant();

@@ -56,7 +56,7 @@ const MAX_RESOLVED_ACTION_IDS = 1000;
 const MAX_THREAD_BYTES = 950 * 1024;
 const MAX_STORE_BYTES = 16 * 1024 * 1024;
 const EMPTY: Store = { version: 1, threads: [], resolvedActionIds: [] };
-const STORAGE_ERROR = "对话记录无法安全读取或保存，已停止操作。";
+const STORAGE_ERROR = "对话记录无法安全读写，已停止。";
 const ACTION_LABELS = {
   "sync.trigger": "立即同步一次",
   "advisor.tasks.add": "新增每日林奇评估",
@@ -198,7 +198,7 @@ function mergeResolvedIds(store: Store, addId?: string): readonly string[] {
 function write(root: string, mode: LedgerMode, threads: readonly Thread[], resolvedActionIds: readonly string[]): void {
   const store: Store = { version: 1, threads, resolvedActionIds };
   if (threads.length > MAX_THREADS || Buffer.byteLength(JSON.stringify(store, null, 2)) + 1 > MAX_STORE_BYTES) {
-    throw new HostCommandError("notice", "对话记录已满，请先删除不再需要的对话。");
+    throw new HostCommandError("notice", "对话已满，请先删除旧对话。");
   }
   try {
     writeStructuredFileInside(root, ledgerLayout(root, mode).chatFile, store);
@@ -209,7 +209,7 @@ function write(root: string, mode: LedgerMode, threads: readonly Thread[], resol
 
 function find(store: Store, id: string): Thread {
   const thread = store.threads.find((t) => t.id === id);
-  if (!thread) throw new HostCommandError("notice", "找不到这段对话，可能已被删除。");
+  if (!thread) throw new HostCommandError("notice", "找不到这段对话。");
   return thread;
 }
 
@@ -290,7 +290,7 @@ function actionOutcome(command: ActionCommand, raw: unknown): Pick<ActionResult,
         }
         break;
       case "advisor.tasks.add":
-        if (Array.isArray(raw.tasks)) return { status: "confirmed", message: "已新增定时评估，可到投资顾问查看。" };
+        if (Array.isArray(raw.tasks)) return { status: "confirmed", message: "已新增，在投资顾问查看。" };
         break;
       case "advisor.saveLynch":
         if (object(raw.report) && typeof raw.message === "string") return { status: "confirmed", message: raw.message };
@@ -299,13 +299,13 @@ function actionOutcome(command: ActionCommand, raw: unknown): Pick<ActionResult,
         if (Array.isArray(raw.proposals)) {
           return {
             status: "confirmed",
-            message: raw.proposals.length ? "已起草建议，可到持仓逻辑查看。原文没有改变。" : "没有需要修改的建议，原文没有改变。",
+            message: raw.proposals.length ? "已起草，在持仓逻辑查看。" : "没有修改建议。",
           };
         }
         break;
     }
   }
-  return { status: "failed", message: "未能确认完成状态，请先到对应页面核对。" };
+  return { status: "failed", message: "结果未确认，请到对应页面查看。" };
 }
 
 export function createChatHostHandlers(
@@ -332,7 +332,7 @@ export function createChatHostHandlers(
       const p = paramsObject(params, ["threadId"]);
       const mode = modeOf(p);
       const id = opaqueId(p, "threadId", "对话编号");
-      if (running.has(`${mode}:${id}`)) throw new HostCommandError("notice", "这段对话还有操作正在执行，请稍候。");
+      if (running.has(`${mode}:${id}`)) throw new HostCommandError("notice", "有操作在执行，请稍候。");
       const store = read(root, mode);
       find(store, id);
       write(
@@ -357,7 +357,7 @@ export function createChatHostHandlers(
         (store.resolvedActionIds ?? []).includes(actionId) ||
         store.threads.some((t) => t.turns.some((v) => v.reply.kind === "action" && v.reply.action.id === actionId))
       ) {
-        throw new HostCommandError("notice", "这项操作已处理，请勿重复提交。");
+        throw new HostCommandError("notice", "已处理，勿重复提交。");
       }
       const base = id === null ? newThread() : find(store, id);
       const action: ActionResult = {
@@ -365,7 +365,7 @@ export function createChatHostHandlers(
         title: ACTION_LABELS[command],
         detail: str(p, "detail", { max: 300, label: "操作说明" }),
         status: decision === "cancel" ? "cancelled" : "failed",
-        message: decision === "cancel" ? "已取消，账本没有改变。" : "完成状态未能确认，请先在对应页面查看。",
+        message: decision === "cancel" ? "已取消，账本未变。" : "结果未确认，请到对应页面查看。",
       };
       // Persist a non-retryable record before invoking a write so an interrupted response cannot replay the action.
       const initial = put(root, mode, store, addTurn(base, { question, reply: { kind: "action", action } }), actionId);
@@ -385,7 +385,7 @@ export function createChatHostHandlers(
               (error.code === "notice" || error.code === "bad-request") &&
               findP7ForbiddenTerms(error.message).length === 0
                 ? error.message.slice(0, 1000)
-                : "操作未能完成，请到对应页面查看。",
+                : "未完成，请到对应页面查看。",
           };
         }
         const latest = read(root, mode);

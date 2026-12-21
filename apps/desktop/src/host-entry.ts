@@ -16,8 +16,15 @@ import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
-import { createPortfolioWriterService, ensureDemoLedgerSeeded, type PortfolioWriterService } from "./portfolio-view.js";
+import { createLiveSyncGate, runWakeCheck } from "./live-sync-gate.js";
+import {
+  createPortfolioWriterService,
+  ensureDemoLedgerSeeded,
+  type PortfolioWriterService,
+  readEffectiveSnapshotTime,
+} from "./portfolio-view.js";
 import { ScreenshotHostService } from "./screenshot-service.js";
+import type { WakeResult } from "./system-service.js";
 import { validateEmptyParams, validateModeOnlyParams, validateSettingsUpdateParams } from "./validation.js";
 
 // Electron utilityProcess entry: `host-entry <dataDir>`.
@@ -122,11 +129,29 @@ function makeLiveWriter(): PortfolioWriterService {
 
 let liveWriter = makeLiveWriter();
 let liveWriterStale = false;
-let liveSyncsInFlight = 0;
+
+/**
+ * Every formal sync goes through this gate: a wake during a manual sync is remembered and caught up right after
+ * it; a manual sync during a wake catch-up is refused at once (never queued, so no sync starts after the caller left).
+ */
+const liveGate = createLiveSyncGate({
+  beforeManual: () => {
+    if (liveWriterStale) refreshLiveWriter();
+  },
+  manualSync: () => liveWriter.triggerSync(),
+  catchUp: () =>
+    liveServices.connectors.reconcileMissedSnapshot({
+      db: liveDb,
+      repo: liveHandle.repo,
+      snapshotTime: readEffectiveSnapshotTime(liveDb, timeZone),
+      timeZone,
+    }),
+  activeRunId: () => liveWriter.getActiveRunId(),
+});
 
 /** Rebuilds the live writer after the source list changed, but never while a sync is running. */
 function refreshLiveWriter(): void {
-  if (liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) {
+  if (liveGate.inFlight > 0 || liveWriter.getActiveRunId() !== null) {
     liveWriterStale = true;
     return;
   }
@@ -251,16 +276,13 @@ function health(): Health {
   };
 }
 
-function triggerSync(mode: LedgerMode) {
+async function triggerSync(mode: LedgerMode) {
   if (mode === "demo") {
     if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
     return demoWriter.triggerSync();
   }
-  if (liveWriterStale) refreshLiveWriter();
-  liveSyncsInFlight += 1;
-  return liveWriter.triggerSync().finally(() => {
-    liveSyncsInFlight -= 1;
-  });
+  // Never two syncs of the formal ledger at once: refused with `busy` while a wake catch-up runs.
+  return liveGate.manual();
 }
 
 const featureHandlers = createHostFeatureHandlers({
@@ -282,6 +304,28 @@ const chatHandlers = createChatHostHandlers(dataDir, async (command, params, con
   return handler(params, context);
 });
 
+/**
+ * Internal command sent by main (with the launch password) after the Mac wakes or is unlocked: runs any scheduled
+ * analysis that is due (each planned run at most once, keeping its planned time), and catches up the formal daily
+ * snapshot only when it was really missed. "Missed" is decided by the ledger's durable per-day slot records (so a
+ * restart never re-runs a finished day and a partly successful day retries only its failed sources), never by
+ * memory. Skipped when no source is set up or a catch-up already runs; during a manual sync it is deferred and runs
+ * once right after it. The gate decision is taken before any analysis task is awaited (see `runWakeCheck`), so a
+ * slow analysis never makes the wake miss the end of a manual sync. Never runs during automated smoke runs.
+ */
+function handleWake(): Promise<WakeResult> {
+  if (isSmoke) return Promise.resolve({ advisorRuns: 0, catchUp: "skipped", reason: "smoke", statusLabel: null, summary: null });
+  return runWakeCheck({
+    gate: liveGate,
+    hasSources: () => liveServices.connectors.syncableSources().length > 0,
+    runAdvisors: async () => {
+      let runs = await liveServices.advisor.runDueTasks().catch(() => 0);
+      if (demoServices) runs += await demoServices.advisor.runDueTasks().catch(() => 0);
+      return runs;
+    },
+  });
+}
+
 const socketPath = join(runtimeDir, "host.sock");
 await startHostServer(
   socketPath,
@@ -293,7 +337,7 @@ await startHostServer(
       return {
         mode: "demo",
         ready: true,
-        message: "已进入演示模式（独立模拟账本，不影响您的正式数据）",
+        message: "已进入演示模式",
       };
     },
     "settings.update": (params) => {
@@ -307,6 +351,10 @@ await startHostServer(
     ...featureHandlers,
     ...chatHandlers,
     "sync.trigger": (params) => triggerSync(validateModeOnlyParams(params).mode),
+    "system.wake": (params) => {
+      validateEmptyParams(params);
+      return handleWake();
+    },
   },
   {
     authToken: ipcAuthToken,

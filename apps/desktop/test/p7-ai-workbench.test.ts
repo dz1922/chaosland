@@ -88,8 +88,8 @@ describe("AI workbench conversation storage", () => {
     else if (kind === "hard link") linkSync(formal, demo);
     else execFileSync("mkfifo", [demo]);
     expect(() => assertSafeDataLayout(root)).toThrow();
-    expect(() => reader["chat.list"]({ mode: "demo" })).toThrow("无法安全读取或保存");
-    expect(() => host["chat.create"]({ mode: "demo" })).toThrow("无法安全读取或保存");
+    expect(() => reader["chat.list"]({ mode: "demo" })).toThrow("无法安全读写");
+    expect(() => host["chat.create"]({ mode: "demo" })).toThrow("无法安全读写");
     expect(readFileSync(formal, "utf8")).toBe(original);
   });
 
@@ -105,7 +105,7 @@ describe("AI workbench conversation storage", () => {
     const file = ledgerLayout(root, "live").chatFile;
     writeFileSync(file, "{破损", { mode: 0o600 });
     const host = createChatHostHandlers(root, vi.fn());
-    expect(() => host["chat.create"]({ mode: "live" })).toThrow("无法安全读取或保存");
+    expect(() => host["chat.create"]({ mode: "live" })).toThrow("无法安全读写");
     expect(readFileSync(file, "utf8")).toBe("{破损");
   });
 
@@ -234,7 +234,7 @@ describe("AI workbench routing and appearance", () => {
       "帮我挂一个苹果的止损",
       "把苹果的仓位降到5%",
     ]) {
-      expect(route(prompt)).toMatchObject({ type: "refuse", message: expect.stringContaining("只做研究和记账") });
+      expect(route(prompt)).toMatchObject({ type: "refuse", message: expect.stringContaining("仅用于研究和记账") });
     }
     expect(route("买入苹果的理由是什么")).toEqual({ type: "ask" });
     expect(route("苹果的持仓市值是多少？")).toEqual({ type: "ask" });

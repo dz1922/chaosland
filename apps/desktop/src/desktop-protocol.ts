@@ -6,6 +6,7 @@ import {
   MAX_RESPONSE_FRAME_BYTES,
   requestSocket,
 } from "@chaosland/host/protocol";
+import type { WakeResult } from "./system-service.js";
 import { findP7ForbiddenTerms } from "./ui-terms.js";
 
 export type LedgerMode = "live" | "demo";
@@ -345,6 +346,7 @@ export type WriterCommands = {
   readonly "settings.update": SettingsResult;
   readonly "sync.trigger": SyncTriggerResult;
   readonly "demo.activate": DemoActivateResult;
+  readonly "system.wake": WakeResult;
 };
 
 export type DesktopErrorCode =
@@ -367,29 +369,31 @@ export type DesktopErrorCode =
   | "host-unavailable"
   | "reader-unavailable"
   | "notice"
+  | "busy"
   | "failed";
 
 const ERROR_CODE_MESSAGES: Readonly<Record<DesktopErrorCode, string>> = {
   "bad-request": "请求内容格式不正确，请重新操作。",
-  "unknown-field": "包含不支持的设置项或筛选条件，请刷新页面后重试。",
-  "invalid-mode": "账本模式选择无效，请重新切换正式账本或演示账本。",
-  "invalid-date": "所选日期不是有效日历日期，请重新选择。",
-  "invalid-currency": "不支持所选显示币种，请选择美元、人民币、港币、欧元或日元。",
-  "invalid-group": "不支持所选分组方式，请选择按标的、按账户、按市场或按资产类别。",
-  "invalid-time": "每日快照时间请使用 24 小时制格式（00:00 至 23:59）。",
-  "invalid-timezone": "时区设置无效，将使用当前设备时区。",
-  "invalid-lineage-key": "数据出处标识无效，请重新点击对应数字查看。",
-  "lineage-not-found": "未找到该数字对应的明细记录，请刷新当前日期后再查看。",
-  "demo-not-ready": "演示账本尚未准备好，请稍后重试。",
-  "demo-corrupted": "演示账本文件已损坏或无法读取，不影响您的正式账本。可返回正式账本继续使用。",
-  unauthorized: "未经授权的访问，请通过应用界面进行操作。",
-  "frame-too-large": "本次请求的数据量超出单次传输上限，请切换更细的分组或刷新后重试。",
-  timeout: "加载数据耗时过长，请稍后重试。",
-  "unknown-command": "当前版本不支持该操作，请重启应用后再试。",
-  "host-unavailable": "账本写入服务暂时不可用，当前仍可查看历史资产记录，请稍后再尝试同步或保存设置。",
-  "reader-unavailable": "账本读取服务暂时不可用，请稍后重试或重新打开应用。",
-  notice: "操作未能完成，请检查填写内容后重试。",
-  failed: "操作未能完成，请稍后重试。",
+  "unknown-field": "有不支持的选项，请刷新后重试。",
+  "invalid-mode": "账本选择无效，请重新切换。",
+  "invalid-date": "日期无效，请重选。",
+  "invalid-currency": "不支持这个币种。",
+  "invalid-group": "不支持这种分组。",
+  "invalid-time": "时间格式为 00:00–23:59。",
+  "invalid-timezone": "时区无效，改用本机时区。",
+  "invalid-lineage-key": "出处无效，请重新点击数字。",
+  "lineage-not-found": "找不到明细，请刷新后重试。",
+  "demo-not-ready": "演示账本未就绪，请稍后重试。",
+  "demo-corrupted": "演示账本文件已损坏，不影响正式账本。",
+  unauthorized: "未授权的访问。",
+  "frame-too-large": "数据太多，请换个分组后重试。",
+  timeout: "加载超时，请重试。",
+  "unknown-command": "不支持此操作，请重启后再试。",
+  "host-unavailable": "暂时无法保存，仍可查看记录。",
+  "reader-unavailable": "暂时无法读取，请稍后重试。",
+  notice: "未完成，请检查后重试。",
+  busy: "正在补跑每日快照，请稍后再试。",
+  failed: "未完成，请重试。",
 };
 
 export function toFriendlyErrorMessage(error: unknown, fallbackCode: DesktopErrorCode = "failed"): string {
@@ -510,6 +514,16 @@ function validateWriterResult<C extends keyof WriterCommands>(cmd: C, result: un
   if (cmd === "demo.activate") {
     if (!isPlainObject(result) || result.mode !== "demo" || typeof result.ready !== "boolean") {
       throw new HostCommandError("failed", "malformed demo.activate");
+    }
+    return result as WriterCommands[C];
+  }
+  if (cmd === "system.wake") {
+    if (
+      !isPlainObject(result) ||
+      typeof result.advisorRuns !== "number" ||
+      (result.catchUp !== "ran" && result.catchUp !== "skipped")
+    ) {
+      throw new HostCommandError("failed", "malformed system.wake");
     }
     return result as WriterCommands[C];
   }

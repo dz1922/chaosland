@@ -1,0 +1,176 @@
+// This Mac: first-run guide on an empty formal ledger, and the "本机设置" card in Settings.
+// Device settings only (never ledger data): every call sends a plain true / false, and every text is set as text.
+(() => {
+  const system = window.chaosland?.system;
+  const sys = { status: null, loading: null, busy: false };
+
+  const BADGE = {
+    ready: "ok",
+    installed: "offline",
+    missing: "offline",
+  };
+
+  function setBadge(node, text, status) {
+    node.textContent = text;
+    node.dataset.status = status;
+  }
+
+  function diskBadgeStatus(state) {
+    return state === "on" ? "ok" : state === "off" ? "degraded" : "offline";
+  }
+
+  function feedback(text) {
+    const node = el("system-feedback");
+    if (node) node.textContent = text;
+  }
+
+  async function loadStatus(refresh = false) {
+    if (!system) return null;
+    if (sys.loading && !refresh) return sys.loading;
+    const run = system
+      .getStatus(refresh)
+      .then((status) => {
+        sys.status = status;
+        render();
+        return status;
+      })
+      .catch((err) => {
+        feedback(extractFriendlyError(err));
+        return null;
+      })
+      .finally(() => {
+        if (sys.loading === run) sys.loading = null;
+      });
+    sys.loading = run;
+    return run;
+  }
+
+  function renderSettingsCard(status) {
+    const login = el("system-login-item");
+    const note = el("system-login-note");
+    login.checked = status.loginItem.enabled;
+    login.setAttribute("aria-checked", String(login.checked));
+    login.disabled = sys.busy || !status.loginItem.supported;
+    note.textContent = status.loginItem.note ?? "";
+    note.hidden = !status.loginItem.note;
+    const dock = el("system-hide-dock");
+    dock.checked = status.hideDockOnClose;
+    dock.setAttribute("aria-checked", String(dock.checked));
+    dock.disabled = sys.busy || !status.isMac;
+    setBadge(el("system-disk"), status.diskEncryptionLabel, diskBadgeStatus(status.diskEncryption));
+    const ai = el("system-ai");
+    clear(ai);
+    for (const item of status.assistants) {
+      const badge = create("span", "health-badge", `${item.name} · ${item.label}`);
+      badge.dataset.status = BADGE[item.presence] ?? "offline";
+      ai.appendChild(badge);
+    }
+  }
+
+  function guideWanted() {
+    // Shown until the user turns it off (also while the status is still being read, so it never flickers in).
+    const status = sys.status;
+    return Boolean(
+      !status?.onboardingDismissed && state.ledgerMode === "live" && !state.modeSwitching && state.overview?.isEmpty,
+    );
+  }
+
+  function renderGuide() {
+    const status = sys.status;
+    const show = guideWanted();
+    el("first-run-steps").hidden = !show;
+    el("first-run-dismiss").hidden = !show;
+    el("first-run-plain").hidden = show;
+    if (!show || !status) return;
+    const claude = status.assistants.find((a) => a.id === "claude");
+    setBadge(el("first-run-claude"), claude?.label ?? "未检测到", claude?.presence === "ready" ? "ok" : "offline");
+    setBadge(
+      el("first-run-disk"),
+      status.diskEncryption === "on" ? "已开启" : status.diskEncryption === "off" ? "未开启" : "未知",
+      diskBadgeStatus(status.diskEncryption),
+    );
+    el("first-run-disk-hint").hidden = status.diskEncryption !== "off";
+  }
+
+  function render() {
+    if (sys.status) renderSettingsCard(sys.status);
+    renderGuide();
+  }
+
+  /** Shown after a switch change: "已保存" only when the new value really took effect. */
+  function toggleFeedback(id, wanted, result) {
+    if (id !== "system-login-item") return "已保存";
+    if (result && result.enabled === wanted && !result.note) return "已保存";
+    return result?.note || "系统未允许";
+  }
+
+  async function toggle(id, call, apply) {
+    if (!system || sys.busy) return;
+    const input = el(id);
+    const wanted = input.checked;
+    sys.busy = true;
+    feedback("");
+    render();
+    try {
+      const result = await call(wanted);
+      // The switch always shows what the system reports (a refused change snaps back on the next render).
+      apply(result);
+      feedback(toggleFeedback(id, wanted, result));
+    } catch (err) {
+      feedback(extractFriendlyError(err));
+    } finally {
+      sys.busy = false;
+      render();
+    }
+  }
+
+  async function setDismissed(dismissed) {
+    if (!system) return;
+    try {
+      const prefs = await system.setOnboardingDismissed(dismissed);
+      if (sys.status) sys.status = { ...sys.status, onboardingDismissed: prefs.onboardingDismissed };
+      render();
+    } catch (err) {
+      showErrorBanner(extractFriendlyError(err));
+    }
+  }
+
+  el("system-login-item").addEventListener(
+    "change",
+    () =>
+      void toggle("system-login-item", system.setLoginItem, (loginItem) => {
+        if (sys.status) sys.status = { ...sys.status, loginItem };
+      }),
+  );
+  el("system-hide-dock").addEventListener(
+    "change",
+    () =>
+      void toggle("system-hide-dock", system.setHideDockOnClose, (prefs) => {
+        if (sys.status) sys.status = { ...sys.status, hideDockOnClose: prefs.hideDockOnClose };
+      }),
+  );
+  el("system-refresh").addEventListener("click", () => {
+    feedback("");
+    void loadStatus(true);
+  });
+  el("system-show-guide").addEventListener("click", async () => {
+    await setDismissed(false);
+    switchTab("portfolio");
+  });
+  el("first-run-dismiss").addEventListener("click", () => void setDismissed(true));
+  for (const id of ["first-run-sources", "first-run-sources-plain"]) {
+    el(id).addEventListener("click", () => {
+      switchTab("sync");
+      const form = el("sources-form");
+      if (form?.hidden) el("sources-add-toggle")?.click();
+    });
+  }
+  el("first-run-screenshot").addEventListener("click", () => switchTab("screenshot"));
+  el("enter-demo-btn-plain").addEventListener("click", () => el("enter-demo-btn").click());
+
+  document.addEventListener("chaosland:view", renderGuide);
+  document.addEventListener("chaosland:tab", (event) => {
+    if (event.detail?.tab === "settings") void loadStatus();
+  });
+  void loadStatus();
+})();

@@ -99,13 +99,7 @@ function renderSources(result) {
   const list = el("sources-list");
   clear(list);
   if (result.sources.length === 0) {
-    list.appendChild(
-      create(
-        "div",
-        "card empty-state",
-        result.isDemo ? "演示账本里还没有数据来源。" : "还没有添加数据来源。点击「添加数据来源」开始。",
-      ),
-    );
+    list.appendChild(create("div", "card empty-state", result.isDemo ? "演示账本没有来源" : "还没有来源"));
   }
   for (const s of result.sources) {
     const card = create("article", `card source-card tone-${s.statusTone}`);
@@ -128,9 +122,9 @@ function renderSources(result) {
     const test = create("button", "secondary-btn small-btn", "检查连接");
     test.type = "button";
     test.addEventListener("click", async () => {
-      const r = await runAction(test, () => api.sources.test({ id: s.id, ...rendered }), "正在检查…");
+      const r = await runAction(test, () => api.sources.test({ id: s.id, ...rendered }), "检查中…");
       if (!r) return;
-      renderProbe(r.probe, r.message || (r.probe.ok ? "连接正常" : "连接没有成功"), false);
+      renderProbe(r.probe, r.message || (r.probe.ok ? "连接正常" : "连接失败"), false);
       renderSources(r.sources);
     });
     const remove = create("button", "secondary-btn small-btn danger-text", "删除");
@@ -138,7 +132,7 @@ function renderSources(result) {
     remove.addEventListener("click", async () => {
       const r = await runAction(remove, () => api.sources.remove({ id: s.id, ...rendered }));
       if (!r) return;
-      showToast("已删除这个数据来源，保存的凭证也已一并删除");
+      showToast("已删除来源和密钥");
       renderSources(r);
     });
     actions.append(test, remove);
@@ -194,7 +188,7 @@ function bindSourceEvents() {
       ...(hostInput ? { host: hostInput.value.trim() } : {}),
       ...(portInput ? { port: Number(portInput.value) } : {}),
     };
-    const r = await runAction(el("sources-save-btn"), () => api.sources.add(params), "正在检查连接与权限…");
+    const r = await runAction(el("sources-save-btn"), () => api.sources.add(params), "检查中…");
     // Never keep typed credentials around in the page.
     for (const input of document.querySelectorAll("#sources-fields input[data-credential]")) input.value = "";
     if (!r) return;

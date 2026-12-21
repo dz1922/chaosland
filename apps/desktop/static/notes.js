@@ -66,7 +66,7 @@ function addFalsifierInput(value) {
   const input = create("input", "form-control grow");
   input.maxLength = 200;
   input.value = value ?? "";
-  input.placeholder = "例如：营收增速 < 5%";
+  input.placeholder = "如：营收增速 < 5%";
   const remove = create("button", "icon-btn", "删除");
   remove.type = "button";
   remove.addEventListener("click", () => li.remove());
@@ -92,7 +92,7 @@ function fillNoteForm(detail) {
   el("note-revision-label").textContent = detail?.found
     ? `当前第 ${detail.latestRevision} 版 · ${detail.recordedTime} · ${detail.sourceLabel}${detail.archived ? " · 已归档" : ""}`
     : "还没有保存过";
-  el("note-feedback").textContent = detail?.formatProblem ? `这份内容的格式需要修正：${detail.formatProblem}` : "";
+  el("note-feedback").textContent = detail?.formatProblem ? `格式需修正：${detail.formatProblem}` : "";
   const editable = !detail?.archived;
   for (const id of ["note-save-btn", "note-suggest-btn", "note-archive-btn"]) el(id).disabled = !editable;
   el("note-suggest-btn").disabled = !editable || !detail?.found;
@@ -124,7 +124,7 @@ async function loadNotesList() {
   const due = el("notes-due");
   clear(due);
   if (result.dueReviews.length > 0) {
-    due.appendChild(create("strong", "", "待复看提醒："));
+    due.appendChild(create("strong", "", "待复看："));
     for (const r of result.dueReviews) {
       const btn = create("button", "link-btn", r.message);
       btn.type = "button";
@@ -138,7 +138,7 @@ async function loadNotesList() {
   const list = el("notes-list");
   clear(list);
   if (result.notes.length === 0) {
-    list.appendChild(create("li", "hint-text", result.query ? "没有找到匹配的持仓逻辑。" : "还没有任何持仓逻辑。"));
+    list.appendChild(create("li", "hint-text", result.query ? "没有匹配" : "还没有持仓逻辑"));
   }
   for (const n of result.notes) {
     const li = create("li", "notes-list-item");
@@ -224,14 +224,12 @@ function renderNoteProposals(result) {
   if (result.message) box.appendChild(create("p", "hint-text", result.message));
   for (const p of result.proposals) {
     const card = create("div", "proposal-card");
-    card.appendChild(
-      create("p", "proposal-desc", `${p.description}（基于第 ${p.baseRevision} 版，新增 ${p.added} 行、删除 ${p.removed} 行）`),
-    );
+    card.appendChild(create("p", "proposal-desc", `${p.description}（第 ${p.baseRevision} 版 · +${p.added} −${p.removed}）`));
     const diff = create("div", "diff-view");
     renderDiffLines(diff, p.lines);
     card.appendChild(diff);
     const actions = create("div", "form-actions");
-    const accept = create("button", "primary-btn small-btn", "接受并保存");
+    const accept = create("button", "primary-btn small-btn", "接受");
     accept.type = "button";
     accept.addEventListener("click", async () => {
       const guard = noteGuardOrRefuse();
@@ -341,7 +339,7 @@ function bindNoteEvents() {
     if (!guard) return;
     const values = noteFormValues();
     if (!values.instrument) {
-      showErrorBanner("请填写标的代码。");
+      showErrorBanner("请填写标的代码");
       return;
     }
     const result = await runAction(el("note-save-btn"), () =>

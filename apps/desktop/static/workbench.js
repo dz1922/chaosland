@@ -47,7 +47,7 @@
     const holding = state.selectedHolding;
     const page = WORKBENCH_PAGES[state.activeTab];
     const date = !state.modeSwitching && state.overview?.isEmpty === false ? state.selectedDate : null;
-    el("chat-context").textContent = `当前视野：${page}${holding ? ` · ${holding.name}` : date ? ` · ${date}` : ""}`;
+    el("chat-context").textContent = `当前：${page}${holding ? ` · ${holding.name}` : date ? ` · ${date}` : ""}`;
     const referenced = (chat.preview?.reply ?? chat.thread?.turns.at(-1)?.reply)?.symbols ?? [];
     const rows = el("holdings-groups");
     for (const row of rows.querySelectorAll(".is-current-holding, .is-ai-referenced")) {
@@ -74,7 +74,7 @@
   function renderList() {
     clear(list);
     if (chat.threads.length === 0) {
-      list.append(create("p", "ai-empty", "还没有对话记录"));
+      list.append(create("p", "ai-empty", "还没有对话"));
       return;
     }
     const today = localDay(Date.now());
@@ -128,10 +128,10 @@
   function renderAction(action, turn) {
     const card = create("div", "ai-action");
     card.dataset.status = action.status;
-    card.append(create("strong", "", action.title), create("p", "", `目标：${ledgerName()} · ${action.detail}`));
+    card.append(create("strong", "", action.title), create("p", "", `${ledgerName()} · ${action.detail}`));
     if (action.status === "pending") {
       card.append(
-        button("primary-btn", chat.busy ? "正在处理…" : "确认执行", () => void decide(turn, "confirm"), chat.busy),
+        button("primary-btn", chat.busy ? "处理中…" : "执行", () => void decide(turn, "confirm"), chat.busy),
         document.createTextNode(" "),
         button("secondary-btn", "取消", () => void decide(turn, "cancel"), chat.busy),
       );
@@ -147,7 +147,7 @@
     wrapper.append(create("p", "ai-question", turn.question));
     const reply = turn.reply;
     if (!reply) {
-      wrapper.append(create("p", "ai-reply", "正在处理…"));
+      wrapper.append(create("p", "ai-reply", "处理中…"));
     } else if (reply.kind === "action") {
       wrapper.append(renderAction(reply.action, turn));
     } else if (reply.kind === "view") {
@@ -177,7 +177,7 @@
     clear(messages);
     const turns = chat.thread?.turns ?? [];
     if (turns.length === 0 && !chat.pending && !chat.preview) {
-      messages.append(create("p", "ai-empty", "可以问「我一共有多少资产？」，也可以说「按市场分组」。"));
+      messages.append(create("p", "ai-empty", "试试：「我一共有多少钱？」「按市场分组」"));
     }
     for (const [index, turn] of turns.entries()) messages.append(renderTurn(turn, index));
     if (chat.pending) messages.append(renderTurn(chat.pending, turns.length));
@@ -215,7 +215,7 @@
     clearComposer();
     const ready = el("chat-ready");
     ready.dataset.status = "pending";
-    ready.textContent = "正在检查本机 AI…";
+    ready.textContent = "检查中…";
     render();
   }
 
@@ -223,7 +223,7 @@
     const ready = el("chat-ready");
     if (guard.expectedMode === "demo") {
       ready.dataset.status = "offline";
-      ready.textContent = "演示账本 · 本地问答";
+      ready.textContent = "演示 · 本地问答";
       return;
     }
     try {
@@ -231,11 +231,11 @@
       if (!live(guard) || value.ledgerMode !== guard.expectedMode) return;
       const ok = value.assistantReady === true;
       ready.dataset.status = ok ? "ok" : "offline";
-      ready.textContent = ok ? "本机 AI 就绪" : "可使用本地问答";
+      ready.textContent = ok ? "本机 AI 已就绪" : "本地问答";
     } catch {
       if (!live(guard)) return;
       ready.dataset.status = "offline";
-      ready.textContent = "暂时无法确认 AI 状态";
+      ready.textContent = "AI 状态未知";
     }
   }
 
@@ -356,11 +356,11 @@
 
   async function evaluate(route, guard) {
     const picked = await targetFor(route.target, guard);
-    if (!picked) return text("没有找到唯一可评估的股票。请先点选一只股票，或写出它的完整名称。");
+    if (!picked) return text("没找到这只股票，先点选或写全名。");
     const view = await api.advisor.lynch({ instrumentId: picked.instrumentId });
     if (!live(guard) || view.ledgerMode !== guard.expectedMode) return null;
     if (view.blocked || !view.verified || !view.scoreFactId || !Object.hasOwn(view.factDetails, view.scoreFactId)) {
-      return text(view.blockedReason ?? "这份评估没有通过出处核对，暂不能显示。");
+      return text(view.blockedReason ?? "数字出处核对未通过，未显示。");
     }
     return {
       kind: "answer",
@@ -389,7 +389,7 @@
     };
     const answer = await api.advisor.ask({ question, view, ...guard });
     if (!live(guard) || answer.ledgerMode !== guard.expectedMode) return null;
-    if (!answer.verified) return text("这次回答没能核对出处，已停止显示。请稍后再试。");
+    if (!answer.verified) return text("数字出处核对未通过，未显示。");
     const symbols = [
       ...new Set(
         Object.values(answer.factDetails)
@@ -412,39 +412,36 @@
     let detail;
     switch (route.command) {
       case "sync.trigger":
-        title = "立即同步一次";
-        detail =
-          guard.expectedMode === "demo"
-            ? "刷新演示持仓和同步记录，不访问真实账户。"
-            : "从已连接的数据来源读取持仓和行情，更新本机账本。不进行交易。";
+        title = "立即同步";
+        detail = guard.expectedMode === "demo" ? "刷新演示账本" : "同步已连接来源";
         break;
       case "advisor.tasks.add": {
-        if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(route.time)) return text("请给出有效的每日时间，例如 09:00。");
+        if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(route.time)) return text("时间格式如 09:00。");
         const picked = await targetFor(route.target, guard);
-        if (!picked) return text("没有找到唯一可评估的股票。请先点选一只股票，或写出它的完整名称。");
+        if (!picked) return text("没找到这只股票，先点选或写全名。");
         title = "新增每日林奇评估";
-        detail = `每天 ${route.time} 评估${picked.displayName}，报告会保存在这个账本。`;
+        detail = `每天 ${route.time} 评估${picked.displayName}`;
         args = { instrumentId: picked.instrumentId, time: route.time };
         break;
       }
       case "advisor.saveLynch": {
         const previous = chat.thread?.turns.findLast((t) => t.reply.evaluation)?.reply.evaluation;
-        if (!previous) return text("这段对话还没有通过出处核对的林奇评估。请先评估，再保存报告。");
+        if (!previous) return text("先做一次林奇评估。");
         title = "保存林奇报告";
-        detail = `将${previous.name}的这次评估保存到本账本的历史报告，不改变持仓。`;
+        detail = `保存当前林奇报告：${previous.name}`;
         args = { instrumentId: previous.instrumentId, category: previous.category, knownAt: previous.knownAt };
         break;
       }
       case "notes.suggest": {
         const picked = await targetFor(route.target, guard, true);
-        if (!picked) return text("没有找到对应标的。请先点选一个标的，或写出它的完整名称。");
+        if (!picked) return text("没找到这个标的，先点选或写全名。");
         title = "生成持仓逻辑修改建议";
-        detail = `为${picked.displayName}已有的持仓逻辑起草建议。原文不变，采纳还需要另行确认。`;
+        detail = `起草${picked.displayName}的修改建议，原文不变`;
         args = { instrument: picked.symbol };
         break;
       }
       default:
-        return text("这项操作不能在对话中执行。");
+        return text("对话里不能执行这项操作。");
     }
     if (!live(guard)) return null;
     chat.preview = null;
@@ -502,7 +499,7 @@
     } catch (err) {
       if (live(guard)) {
         chat.pending = null;
-        chat.preview = { question: turn.question, reply: text("未能确认结果。请在相应页面核对，不要重复执行。") };
+        chat.preview = { question: turn.question, reply: text("结果未确认，请到对应页面查看，勿重复执行。") };
         failure(err);
       }
     } finally {
@@ -516,7 +513,7 @@
 
   async function applyView(route, guard) {
     if (route.key === "date" && !state.overview?.availableDates.includes(route.value)) {
-      return { reply: text("这个日期没有可查看的持仓记录，当前视图没有改变。") };
+      return { reply: text("这天没有记录，视图未变。") };
     }
     const result = await applyWorkbenchView(route, {
       read: (key) => currentView()[key],
@@ -529,9 +526,8 @@
         return refreshPortfolio({ [key]: value });
       },
     });
-    if (result.status === "applied")
-      return { reply: { kind: "view", text: `已替你切换视图：${route.label}` }, undo: result.undo };
-    return { reply: text(result.status === "unchanged" ? `当前已经是这个视图：${route.label}。` : "没能切换视图，请稍后再试。") };
+    if (result.status === "applied") return { reply: { kind: "view", text: `已切到${route.label}` }, undo: result.undo };
+    return { reply: text(result.status === "unchanged" ? `已经是${route.label}。` : "切换失败，请重试。") };
   }
 
   async function performUndo(index = Array.from(chat.undos.keys()).at(-1)) {
@@ -542,7 +538,7 @@
   }
 
   function undoReply(restored) {
-    return restored ? { kind: "view", text: "已恢复之前的视图" } : text("目前没有可撤销的视图切换，或视图后来已改变。");
+    return restored ? { kind: "view", text: "已恢复之前的视图" } : text("没有可撤销的操作。");
   }
 
   function undoFromButton(index) {
@@ -589,7 +585,7 @@
       await saveTurn(question, reply, guard);
     } catch (err) {
       if (live(guard)) {
-        if (!chat.preview?.reply) chat.preview = { question, reply: text("这次没有完成，请稍后再试。") };
+        if (!chat.preview?.reply) chat.preview = { question, reply: text("没有完成，请重试。") };
         failure(err);
       }
     } finally {
