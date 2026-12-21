@@ -384,11 +384,29 @@ async function readOnlyMacChecks() {
   } catch {
     identities = 0;
   }
-  const packaged = ["dist/chaosland.app", "out/chaosland-darwin-arm64/chaosland.app"].some((p) => existsSync(join(APP_DIR, p)));
+  // The release build of `pnpm release:mac` / `pnpm package:mac` (read-only check of its signature).
+  const packagedApp = join(APP_DIR, "..", "..", "release", "mac-arm64", "chaosland.app");
+  let packaged = "not built yet";
+  if (existsSync(packagedApp)) {
+    try {
+      await execFileAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", packagedApp], {
+        timeout: 120_000,
+        env: { PATH: "/usr/bin:/bin" },
+      });
+      const { stderr } = await execFileAsync("/usr/bin/codesign", ["-dv", "--verbose=2", packagedApp], {
+        timeout: 10_000,
+        env: { PATH: "/usr/bin:/bin" },
+      });
+      const kind = /^Authority=Developer ID Application:/m.test(stderr) ? "Developer ID" : "ad-hoc";
+      packaged = `built, signature verified (${kind})`;
+    } catch {
+      packaged = "built, signature check FAILED";
+    }
+  }
   record(
     "V16-MAC-1",
     "PENDING",
-    `Gatekeeper=${gatekeeper} · Developer ID signing identities=${identities} · packaged app=${packaged ? "found" : "not built yet"} (signing / notarization needs the release build)`,
+    `Gatekeeper=${gatekeeper} · Developer ID signing identities=${identities} · packaged app=${packaged} (Developer ID signing + notarization still needed)`,
   );
 }
 

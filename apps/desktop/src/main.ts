@@ -1,5 +1,6 @@
+import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HostToMain, MainToHost } from "@chaosland/host/mcp-link";
 import type { McpSession } from "@chaosland/host/protocol";
@@ -49,6 +50,15 @@ import {
   systemSaveErrorMessage,
   wakeErrorLine,
 } from "./system-service.js";
+import {
+  APPLY_UPDATE_SWITCH,
+  type ProcessRunner,
+  parseUpdateIpcArgs,
+  resolveUpdateDir,
+  UpdateService,
+  updateErrorLine,
+  updateErrorMessage,
+} from "./update-service.js";
 
 // Main owns the tray, the window and the child processes. It never opens the ledger.
 
@@ -432,6 +442,32 @@ function wrapIpcError(error: unknown, fallbackCode: "host-unavailable" | "reader
   throw new Error(toFriendlyErrorMessage(error, fallbackCode));
 }
 
+/** Runs one fixed system tool with a minimal environment (no user value is ever passed on). */
+const runSystemTool: ProcessRunner = (file, args) =>
+  new Promise((resolve, reject) => {
+    execFile(
+      file,
+      [...args],
+      { env: { PATH: "/usr/bin:/bin" }, timeout: 300_000, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" },
+      (error, stdout, stderr) => {
+        if (error) reject(new Error("system tool failed"));
+        else resolve({ stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
+  });
+
+/** Starts the new version's own program in helper mode, detached, so it outlives this app. */
+function launchUpdateHelper(program: string, planPath: string): void {
+  const env: Record<string, string> = { PATH: "/usr/bin:/bin" };
+  for (const key of ["HOME", "TMPDIR", "USER", "LANG"] as const) {
+    const value = process.env[key];
+    if (typeof value === "string") env[key] = value;
+  }
+  const child = spawn(program, [`${APPLY_UPDATE_SWITCH}${planPath}`], { detached: true, stdio: "ignore", env });
+  child.on("error", () => console.error("update: helper-failed"));
+  child.unref();
+}
+
 async function boot(): Promise<void> {
   const dataDir = app.getPath("userData");
   // Per-launch ephemeral IPC auth token: lives only in main + host/reader child env, never persisted or exposed to renderer/MCP.
@@ -492,6 +528,63 @@ async function boot(): Promise<void> {
     } catch (error) {
       throw new Error(systemSaveErrorMessage(error));
     }
+  });
+
+  // Version and update: new versions come only from this Mac (a release folder or a package the user picks).
+  const updates = new UpdateService({
+    currentVersion: app.getVersion(),
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    dataDir,
+    updateDir: resolveUpdateDir(dataDir, process.env),
+    pid: process.pid,
+    run: runSystemTool,
+    launchHelper: launchUpdateHelper,
+    quit: () => {
+      setTimeout(() => app.quit(), 300);
+    },
+    relaunchEnv: {
+      CHAOSLAND_DATA_DIR: process.env.CHAOSLAND_DATA_DIR,
+      CHAOSLAND_UPDATE_DIR: process.env.CHAOSLAND_UPDATE_DIR,
+    },
+  });
+  if (updates.startup().leftovers > 0) console.error("update: cleanup-failed");
+  const updateCall = async <T>(run: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await run();
+    } catch (error) {
+      console.error(updateErrorLine(error));
+      throw new Error(updateErrorMessage(error));
+    }
+  };
+  ipcMain.handle("update:get-state", (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    parseUpdateIpcArgs("update:get-state", args);
+    return updates.getState();
+  });
+  ipcMain.handle("update:check", (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    parseUpdateIpcArgs("update:check", args);
+    return updateCall(() => updates.check());
+  });
+  ipcMain.handle("update:install-feed", (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    parseUpdateIpcArgs("update:install-feed", args);
+    return updateCall(() => updates.installFromFeed());
+  });
+  ipcMain.handle("update:pick-and-install", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    parseUpdateIpcArgs("update:pick-and-install", args);
+    const options = {
+      title: "选择安装包",
+      properties: ["openFile"] as "openFile"[],
+      filters: [{ name: "安装包", extensions: ["zip"] }],
+    };
+    const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+    const chosen = picked.filePaths[0];
+    if (picked.canceled || chosen === undefined) return updates.getState();
+    return updateCall(() => updates.installFromFile(chosen));
   });
 
   // Health remains on host.sock for host readiness/PID check.
@@ -705,9 +798,11 @@ async function boot(): Promise<void> {
   }
 }
 
-if (!app.requestSingleInstanceLock()) {
-  app.quit();
-} else {
+function startApp(): void {
+  if (!app.requestSingleInstanceLock()) {
+    app.quit();
+    return;
+  }
   app.on("second-instance", requestShowWindow);
   // Clicking the dock icon (when it is shown) opens the window again.
   app.on("activate", requestShowWindow);
@@ -728,3 +823,37 @@ if (!app.requestSingleInstanceLock()) {
       app.exit(1);
     });
 }
+
+/**
+ * Helper mode of an installed new version (started by the old version right before it quits): replaces the app
+ * folder, then opens it again. No window, no ledger, no data folder of the user is opened in this mode.
+ */
+function runApplyMode(planPath: string): void {
+  if (!app.isPackaged || !isMac || !isAbsolute(planPath) || basename(planPath) !== "plan.json") {
+    app.exit(2);
+    return;
+  }
+  try {
+    app.dock?.hide();
+  } catch {
+    // No dock in this mode is only cosmetic.
+  }
+  // Nothing is drawn in this mode.
+  app.disableHardwareAcceleration();
+  // Keep the helper's own runtime files inside the update's work folder (removed when it is done).
+  app.setPath("userData", join(dirname(planPath), "helper"));
+  const helper = pathToFileURL(join(import.meta.dirname, "..", "scripts", "apply-mac-update.mjs")).href;
+  void (import(helper) as Promise<{ runApplyFromPlan(plan: string): Promise<number> }>)
+    .then((mod) => mod.runApplyFromPlan(planPath))
+    .then(
+      (code) => app.exit(code),
+      () => {
+        console.error("apply: failed");
+        app.exit(1);
+      },
+    );
+}
+
+const applySwitch = process.argv.find((arg) => arg.startsWith(APPLY_UPDATE_SWITCH));
+if (applySwitch !== undefined) runApplyMode(applySwitch.slice(APPLY_UPDATE_SWITCH.length));
+else startApp();

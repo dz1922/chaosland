@@ -623,6 +623,27 @@
                 <span id="system-feedback" class="save-feedback" role="status" aria-live="polite"></span>
               </div>
             </section>
+
+            <section id="update-card" class="card settings-card system-card" aria-labelledby="update-title">
+              <div class="provider-head">
+                <h2 id="update-title" class="section-title">版本与更新</h2>
+                <button type="button" id="update-check" class="secondary-btn">检查更新</button>
+              </div>
+              <div class="switch-row">
+                <span>当前版本</span>
+                <span id="update-version" class="update-version">—</span>
+              </div>
+              <div class="switch-row">
+                <span>状态</span>
+                <span id="update-status" class="health-badge" data-status="pending">检测中</span>
+              </div>
+              <p id="update-note" class="form-help" hidden></p>
+              <div class="form-actions">
+                <button type="button" id="update-install" class="primary-btn" hidden>立即升级并重启</button>
+                <button type="button" id="update-pick" class="secondary-btn">选择安装包</button>
+                <span id="update-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+              </div>
+            </section>
           </div>
         </section>
       </main>

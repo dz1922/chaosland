@@ -174,3 +174,75 @@
   });
   void loadStatus();
 })();
+
+// "版本与更新" card in Settings. New versions come only from this Mac; every call sends no argument at all.
+(() => {
+  const update = window.chaosland?.update;
+  const ui = { state: null, busy: false };
+
+  const BADGE = {
+    latest: "ok",
+    done: "ok",
+    available: "degraded",
+    unsupported: "offline",
+    error: "degraded",
+    busy: "pending",
+    restarting: "pending",
+    idle: "pending",
+  };
+
+  function feedback(text) {
+    el("update-feedback").textContent = text;
+  }
+
+  function render() {
+    const s = ui.state;
+    if (!s) return;
+    el("update-version").textContent = `v${s.currentVersion}`;
+    const status = el("update-status");
+    status.textContent = s.label || "—";
+    status.dataset.status = BADGE[s.status] ?? "offline";
+    const note = el("update-note");
+    note.textContent = s.note || "";
+    note.hidden = !s.note;
+    const waiting = ui.busy || s.status === "busy" || s.status === "restarting";
+    const install = el("update-install");
+    install.hidden = !(s.status === "available" && s.canInstall);
+    install.disabled = waiting;
+    el("update-pick").disabled = waiting || !s.canInstall;
+    el("update-check").disabled = waiting;
+  }
+
+  async function call(fn, busyText) {
+    if (!update || ui.busy) return;
+    ui.busy = true;
+    feedback(busyText);
+    render();
+    try {
+      ui.state = await fn();
+      feedback("");
+    } catch (err) {
+      feedback(extractFriendlyError(err));
+    } finally {
+      ui.busy = false;
+      render();
+    }
+  }
+
+  el("update-check").addEventListener("click", () => void call(() => update.check(), "正在检查"));
+  el("update-install").addEventListener("click", () => void call(() => update.installFeed(), "正在准备升级"));
+  el("update-pick").addEventListener("click", () => void call(() => update.pickAndInstall(), ""));
+
+  document.addEventListener("chaosland:tab", (event) => {
+    if (event.detail?.tab === "settings" && !ui.busy) void call(() => update.check(), "");
+  });
+  if (update) {
+    update
+      .getState()
+      .then((state) => {
+        ui.state = state;
+        render();
+      })
+      .catch((err) => feedback(extractFriendlyError(err)));
+  }
+})();

@@ -171,6 +171,23 @@ process.once("exit", () => {
   }
 });
 
+// Normal quit (including the quit right before an in-app update) ends this process with SIGTERM: fold the
+// write-ahead log back into each ledger file and close it, so the next start (possibly a new version) opens complete
+// files. A failure is reported as one fixed line; the log itself stays valid and is replayed on the next open.
+process.once("SIGTERM", () => {
+  for (const db of [demoHandle?.db, liveDb]) {
+    if (!db) continue;
+    try {
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      db.close();
+    } catch {
+      console.error("host: ledger-close-failed");
+    }
+  }
+  demoHandle = null;
+  process.exit(0);
+});
+
 async function ensureDemoWriter(): Promise<PortfolioWriterService> {
   if (demoWriter) return demoWriter;
   const demoDbPath = demoLayout.dbPath;
