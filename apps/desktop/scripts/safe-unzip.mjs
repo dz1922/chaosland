@@ -78,6 +78,7 @@ const SIG_ZIP64_LOCATOR = 0x07064b50;
 const SIG_ZIP64_EOCD = 0x06064b50;
 const SIG_CENTRAL = 0x02014b50;
 const SIG_LOCAL = 0x04034b50;
+const SIG_DATA_DESC = 0x08074b50;
 const S_IFMT = 0o170000;
 const S_IFDIR = 0o040000;
 const S_IFREG = 0o100000;
@@ -176,7 +177,13 @@ function findEnd(fd, size) {
       cdOffset: tail.readUInt32LE(i + 16),
       limit: tailStart + i,
     };
-    const zip64 = end.entries === 0xffff || end.cdSize === 0xffffffff || end.cdOffset === 0xffffffff;
+    const zip64 =
+      end.disk === 0xffff ||
+      end.cdDisk === 0xffff ||
+      end.entriesOnDisk === 0xffff ||
+      end.entries === 0xffff ||
+      end.cdSize === 0xffffffff ||
+      end.cdOffset === 0xffffffff;
     if (!zip64) return end;
     if (end.pos < 20) throw bad();
     const loc = readAt(fd, end.pos - 20, 20);
@@ -185,7 +192,9 @@ function findEnd(fd, size) {
     if (recOff + 56 > end.pos - 20) throw bad();
     const rec = readAt(fd, recOff, 56);
     if (rec.readUInt32LE(0) !== SIG_ZIP64_EOCD) throw bad();
-    return {
+    const recSize = u64(rec, 4);
+    if (recSize < 44 || recOff + 12 + recSize > end.pos - 20) throw bad();
+    const z64 = {
       pos: end.pos,
       disk: rec.readUInt32LE(16),
       cdDisk: rec.readUInt32LE(20),
@@ -195,6 +204,13 @@ function findEnd(fd, size) {
       cdOffset: u64(rec, 48),
       limit: recOff,
     };
+    if (end.disk !== 0xffff && end.disk !== z64.disk) throw bad();
+    if (end.cdDisk !== 0xffff && end.cdDisk !== z64.cdDisk) throw bad();
+    if (end.entriesOnDisk !== 0xffff && end.entriesOnDisk !== z64.entriesOnDisk) throw bad();
+    if (end.entries !== 0xffff && end.entries !== z64.entries) throw bad();
+    if (end.cdSize !== 0xffffffff && end.cdSize !== z64.cdSize) throw bad();
+    if (end.cdOffset !== 0xffffffff && end.cdOffset !== z64.cdOffset) throw bad();
+    return z64;
   }
   throw bad();
 }
@@ -236,11 +252,14 @@ export function readCentralDirectory(fd, size, options = {}) {
     // Encrypted (bit 0) or strongly encrypted (bit 6) data, or a method other than stored / deflated.
     if ((flags & 0x0041) !== 0 || (method !== 0 && method !== 8)) throw bad();
     // ZIP64 extra field: only the values whose 32-bit field is saturated, in this order.
+    let hasZip64 = false;
     for (let e = extraStart; e + 4 <= extraStart + extraLen; ) {
       const id = cd.readUInt16LE(e);
       const len = cd.readUInt16LE(e + 2);
       if (e + 4 + len > extraStart + extraLen) throw bad();
       if (id === 0x0001) {
+        if (hasZip64) throw bad();
+        hasZip64 = true;
         let at = e + 4;
         const take = () => {
           if (at + 8 > e + 4 + len) throw bad();
@@ -284,6 +303,7 @@ export function readCentralDirectory(fd, size, options = {}) {
     if (mode === 0) mode = type === "dir" ? 0o755 : 0o644;
     if (type === "dir" && (method !== 0 || uncompressedSize !== 0 || compressedSize !== 0)) throw bad();
     if (method === 0 && compressedSize !== uncompressedSize) throw bad();
+    if (method === 8 && compressedSize === 0) throw bad();
     if (type === "link" && (uncompressedSize <= 0 || uncompressedSize > limits.maxLinkBytes)) throw bad();
     if (type === "file" && uncompressedSize > limits.maxFileBytes) throw bad();
     declaredTotal += uncompressedSize;
@@ -304,6 +324,7 @@ export function readCentralDirectory(fd, size, options = {}) {
       compressedSize,
       size: uncompressedSize,
       localOffset,
+      zip64: hasZip64,
       nameBytes: Buffer.from(nameBytes),
     });
     pos = next;
@@ -342,19 +363,19 @@ export function dataStartOf(fd, entry, dataLimit) {
   if (entry.localOffset + 30 + nameLen + extraLen > dataLimit) throw bad();
   const rest = readAt(fd, entry.localOffset + 30, nameLen + extraLen);
   if (!rest.subarray(0, nameLen).equals(entry.nameBytes)) throw bad();
-  if (size === 0xffffffff || compressedSize === 0xffffffff) {
-    const extra = rest.subarray(nameLen);
-    let zip64 = null;
-    for (let e = 0; e + 4 <= extra.length; ) {
-      const id = extra.readUInt16LE(e);
-      const len = extra.readUInt16LE(e + 2);
-      if (e + 4 + len > extra.length) throw bad();
-      if (id === 0x0001) {
-        if (zip64) throw bad();
-        zip64 = extra.subarray(e + 4, e + 4 + len);
-      }
-      e += 4 + len;
+  const extra = rest.subarray(nameLen);
+  let zip64 = null;
+  for (let e = 0; e + 4 <= extra.length; ) {
+    const id = extra.readUInt16LE(e);
+    const len = extra.readUInt16LE(e + 2);
+    if (e + 4 + len > extra.length) throw bad();
+    if (id === 0x0001) {
+      if (zip64) throw bad();
+      zip64 = extra.subarray(e + 4, e + 4 + len);
     }
+    e += 4 + len;
+  }
+  if (size === 0xffffffff || compressedSize === 0xffffffff) {
     // In a local header the ZIP64 field holds both sizes (unpacked first).
     if (!zip64 || zip64.length < 16) throw bad();
     if (size === 0xffffffff) size = u64(zip64, 0);
@@ -373,6 +394,27 @@ export function dataStartOf(fd, entry, dataLimit) {
   }
   const start = entry.localOffset + 30 + nameLen + extraLen;
   if (start + entry.compressedSize > dataLimit) throw bad();
+  if (descriptor) {
+    const descOff = start + entry.compressedSize;
+    const isZip64 = Boolean(zip64 || entry.zip64 || entry.compressedSize >= 0xffffffff || entry.size >= 0xffffffff);
+    const bodyLen = isZip64 ? 20 : 12;
+    const checkDesc = (buf, at) => {
+      const dCrc = buf.readUInt32LE(at);
+      const dComp = isZip64 ? u64(buf, at + 4) : buf.readUInt32LE(at + 4);
+      const dSize = isZip64 ? u64(buf, at + 12) : buf.readUInt32LE(at + 8);
+      return dCrc === entry.crc && dComp === entry.compressedSize && dSize === entry.size;
+    };
+    let ok = false;
+    if (descOff + 4 + bodyLen <= dataLimit) {
+      const signed = readAt(fd, descOff, 4 + bodyLen);
+      if (signed.readUInt32LE(0) === SIG_DATA_DESC && checkDesc(signed, 4)) ok = true;
+    }
+    if (!ok && descOff + bodyLen <= dataLimit) {
+      const unsigned = readAt(fd, descOff, bodyLen);
+      if (checkDesc(unsigned, 0)) ok = true;
+    }
+    if (!ok) throw bad();
+  }
   return start;
 }
 
@@ -523,7 +565,7 @@ function streamEntry(fd, start, entry, outFd, cap, totals, limits, onBytes, read
     let crc = 0;
     let settled = false;
     if (entry.compressedSize === 0) {
-      if (entry.size !== 0 || entry.crc !== 0) reject(bad());
+      if (entry.method !== 0 || entry.size !== 0 || entry.crc !== 0) reject(bad());
       else resolve();
       return;
     }

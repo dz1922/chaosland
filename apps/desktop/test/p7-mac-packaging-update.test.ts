@@ -3512,6 +3512,61 @@ describe("controlled unpacking: names, types, link targets and sizes are enforce
     const { code, dest } = await unpack(items, {}, { zip64End: true });
     expect(code).toBeNull();
     expect(readFileSync(join(dest, "chaosland.app", "Contents", "MacOS", "chaosland"), "utf8")).toBe("program 1.0.1");
+
+    // An unsaturated field in the regular EOCD must agree with the ZIP64 EOCD record.
+    const zipBytes = buildZip(items, { zip64End: true });
+    const matchingUnsaturated = Buffer.from(zipBytes);
+    matchingUnsaturated.writeUInt16LE(items.length, matchingUnsaturated.length - 12);
+    const okDest = join(root, "stage-z64-ok");
+    mkdirSync(okDest, { mode: 0o700 });
+    const okZip = join(okDest, "package.zip");
+    writeFileSync(okZip, matchingUnsaturated);
+    await expect(safeUnzip(okZip, okDest)).resolves.toMatchObject({ links: 2 });
+
+    const disagreeingUnsaturated = Buffer.from(zipBytes);
+    disagreeingUnsaturated.writeUInt16LE(items.length - 1, disagreeingUnsaturated.length - 12);
+    const badDest = join(root, "stage-z64-bad");
+    mkdirSync(badDest, { mode: 0o700 });
+    const badZip = join(badDest, "package.zip");
+    writeFileSync(badZip, disagreeingUnsaturated);
+    await expect(safeUnzip(badZip, badDest)).rejects.toMatchObject({ code: "bad-package" });
+  });
+
+  it("verifies trailing data descriptors for bit-3 entries and rejects 0-byte deflate streams", async () => {
+    const file = "chaosland.app/Contents/f.txt";
+    const data = "data descriptor payload";
+    const withBit3 = (descriptor: boolean): ZipItem[] => [
+      ...appItems("1.0.1"),
+      { name: file, data, flags: 0x808, descriptor, local: { crc: 0, compressedSize: 0, size: 0 } },
+    ];
+
+    // Bit 3 set without a trailing data descriptor → rejected.
+    const missingDesc = await unpack(withBit3(false));
+    expect(missingDesc.code).toBe("bad-package");
+    expect(left(missingDesc.dest)).toEqual([]);
+
+    // Bit 3 set with a corrupted trailing data descriptor CRC → rejected.
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    const dest = join(root, "stage");
+    mkdirSync(dest, { mode: 0o700 });
+    const raw = buildZip(withBit3(true));
+    const sig = Buffer.from([0x50, 0x4b, 0x07, 0x08]);
+    const sigIdx = raw.lastIndexOf(sig);
+    expect(sigIdx).toBeGreaterThan(0);
+    raw.writeUInt32LE((raw.readUInt32LE(sigIdx + 4) ^ 0x12345678) >>> 0, sigIdx + 4);
+    const corruptZip = join(dest, "package.zip");
+    writeFileSync(corruptZip, raw);
+    await expect(safeUnzip(corruptZip, dest)).rejects.toMatchObject({ code: "bad-package" });
+    expect(left(dest)).toEqual([]);
+
+    // Zero-byte compressed stream with method=8 (deflate) → rejected.
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    const zeroDeflate = await unpack([
+      ...appItems("1.0.1"),
+      { name: "chaosland.app/Contents/empty-deflate", data: "", method: 8, truncate: 2 },
+    ]);
+    expect(zeroDeflate.code).toBe("bad-package");
+    expect(left(zeroDeflate.dest)).toEqual([]);
   });
 
   it("stops a zip bomb while writing, whatever its headers claim, and removes what was written", async () => {
