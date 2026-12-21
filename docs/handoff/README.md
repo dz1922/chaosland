@@ -1,61 +1,50 @@
-# 交接：当前进度和下一步（2026-12-16）
+# 交接：v1 开发已完成（2026-12-21）
 
-开发从 Linux 服务器（ly-koru）搬到用户的 Mac mini。这份文档让 Mac mini 上的新会话能直接接上。
+`chaosland` v1（P0–P7）的全部工程开发已完成并合并至 `main`（最新提交 `29321ee`，PR #16）。
 
-## 已完成
+## 已完成（PR #1 – PR #16）
 
-- 产品设计全部完成，已合并到 main（PR #1）：规格、领域模型、认知存储、检查框架设计、开发计划，以及正式架构图 v1.0。
-- 用户已批准架构 v1.0，要求“按顺序逐步都做完”P0–P7。
-- 富途 OpenD 装在 Mac mini 上。
+| 阶段 | PR | 核心交付与检查项 |
+|---|---|---|
+| 设计与骨架 | #1, #2, #3 | 规格、领域模型、架构图 v1.0、P0 骨架、SQLite ADR（`node:sqlite`）、CI 与 `verify-chaosland` |
+| P1 账本核心 | #4, #5, #6, #7 | 只追加 SQLite WAL 账本（V1）、双时态估值与交易日历（V3/V4）、每日变化守恒（V2）、在线备份/清除（V14）与热读性能基准（V15） |
+| P4 AI 运行时 | #8 | 隔离 ACP 进程锁定（V7）、14 只读 MCP 工具与数字出处校验（V8） |
+| P3 桌面主界面 | #9 | 四维分组、多币种显示、缺口提示、出处抽屉与零术语扫描（V17） |
+| P2 连接器与同步 | #10 | 5 个只读数据源回放对账（V5）、持久化时段调度器（V10）、Keychain 密钥隔离（V11）与出站白名单（V12） |
+| P5 截图补录 | #11 | 截图文件库（SHA-256）、确定性转写与跨页合并入账（V6） |
+| P6 认知与 Lynch | #12, #13 | 持仓逻辑笔记与崩溃安全历史（V13）、彼得·林奇规则打分与离线回归集（V9） |
+| P7 桌面整合与打磨 | #14, #15, #16 | 全功能接入与跨模型加固（P7-a）、AI 优先三栏深浅双主题工作台（P7-b1）、macOS 原生生命周期/睡眠持久化补跑/全量文案去 AI 味与 `pnpm verify:mac`（P7-b2） |
 
-## 进行中：P0 骨架和检查框架
+## 当前实测基线（`main` @ `29321ee`）
 
-- 分支：`t3/v1-p0-skeleton-verification`，提交 `ef46194`，标记为 WIP。原任务做到一半被中断，还没开 PR。
-- 已有：
-  - pnpm 单仓：`apps/desktop`（Electron 主进程、菜单栏、preload、占位窗口）、`packages/host`（utilityProcess，socket 服务，`db.ts`）、`packages/mcp`（本机 http，带会话令牌）、`packages/kernel`（Decimal、Instant、Currency、Result 及单元测试）、`packages/testkit`。
-  - 冒烟测试 `apps/desktop/test/smoke.test.ts`：中断前在 Linux 的 Xvfb 下报告 4 项全过。还没做反向验证（故意弄坏，看它会不会失败）。
-- 还缺（对照 `docs/product/06-plan-v1.md` 的 P0 那一行）：
-  1. 反向验证冒烟测试。
-  2. SQLite 库选型文档 `docs/decisions/0001-sqlite-library.md`，要带实测证据。候选是 `node:sqlite` 和 `better-sqlite3`，要求：
-     - 支持 WAL 模式；
-     - 第二个进程能只读打开（`mode=ro` 加 `query_only`）；
-     - 支持 `recursive_triggers`、`secure_delete`；
-     - 支持 FTS5 的 trigram 分词；
-     - 能在线备份，或用 `VACUUM INTO`；
-     - 在 Electron 45 的 utilityProcess 里能用；
-     - 能在 macOS arm64 上构建。
-     Mac mini 上可以直接验证最后一项。
-  3. 检查框架：`pnpm verify` 输出一张表，每行是检查编号、状态和运行地点；先放 V1、V2 的空壳；另写 `docs/verification/mac-checklist.md`。
-  4. CI：`.github/workflows/ci.yml`，依次跑 lint、typecheck、单元测试，以及在 Xvfb 下的 Electron 冒烟测试。
-  5. 中文 README。
-  6. 开 PR，让 Sonnet 审一遍，再合并。
+- `pnpm format` / `pnpm build` / `pnpm lint` / `pnpm typecheck`：全部通过
+- `pnpm test`：34 个测试文件，**401/401 通过**
+- `pnpm verify`：**PASS 22 | FAIL 0 | STUB 0**
+- `pnpm smoke`：**8/8 通过**
+- `pnpm verify:mac`：**PASS 4 | FAIL 0 | PENDING 1**（冷启动 p95 = **786 ms** < 2000 ms，V7-MAC-1 / V12-MAC / V16-FDE 通过）
 
-## 接下来的顺序
+## 发版前剩余人工验证项（见 `docs/verification/mac-checklist.md`）
 
-P0 → P1 账本核心（用户检查点 1）→ P2 连接器和同步、P3 主界面、P4 AI 运行时并行推进 → P5 截图补录 → P6 持仓逻辑 + Lynch → P7 Mac 打磨。详情见 `docs/product/06-plan-v1.md`。
+1. **V16-MAC-1（正式打包、Developer ID 签名与公证）**：本机尚未配置 Developer ID 签名身份，也未打出正式 `.app`/`.dmg` 包。
+2. **V16-MAC-3（开机自动启动重启复核）**：开发版已验证程序坞隐藏/恢复；开机自启需在正式安装版中重启 macOS 复核。
+3. **V10-MAC / V16-MAC-4（真实合盖睡眠补跑与通知）**：持久化时段补跑与并发门闩已由单测与真实 SQLite 覆验，需在本机真实合盖跨过快照时间实测一次。
+4. **V12-MAC（真实同步与 AI 对话期间网络审计）**：空闲状态 `lsof` 已通过；接入真实数据源与 AI 会话后需在抓包/网络监视下复核一次。
+5. **真实外部联调**：
+   - 在本机用真实富途 OpenD 验证 A 股财报与历史深度；
+   - 登录 Codex / Copilot 后补测真实 ACP 端到端；
+   - 接入 Claude Vision 实图转写后补跑 V6 真图评测。
+6. **对外公开前合规门禁**（CLAUDE.md 既定红线）：v1 目前不对外公开；对外公开前必须取得 Anthropic 销售书面确认，并核对 Codex / Copilot 条款。
 
-## 在 Mac mini 上接手
+## 下一步（v2 硬性关卡）
 
-1. 用 SSH 克隆：`git clone git@github.com:dz1922/chaosland.git`，在 T3 里把它加成项目。
-2. 新会话会先读 `CLAUDE.md`，再读这份文档。
-3. 检出 `t3/v1-p0-skeleton-verification`，执行 `pnpm install`，补完上面 P0 还缺的项。在 Mac 上可以顺带验证：菜单栏图标、utilityProcess、better-sqlite3 或 node:sqlite 的 arm64 构建。
-4. 用户的个人偏好（用中文沟通、只有 Claude 模型可用）都已写进 `CLAUDE.md`。服务器上的 Claude 记忆不会自动同步到 Mac mini。
-5. 截图样本在服务器的 `.private/` 里，没有上传。P1 检查点需要用户在 Mac 上自己放一份。
+- 每次开启下一个大版本（v2）开发前，必须先产出完整架构图交用户批准，未批准前不动代码。
+- 此前遗留的安全提醒：如尚未完成，请轮换曾泄露过的旧凭据（`GH_TOKEN`、`GH_TOKEN_TRLAB`、`CLOUDFLARE_API_TOKEN`、`CURSOR_ADMIN_KEY`、`SPENDING_API_TOKEN`）。
 
-## 未决事项
+## 常用启动命令
 
-- 用户需要轮换一次之前泄露过的密钥：`GH_TOKEN`、`GH_TOKEN_TRLAB`、`CLOUDFLARE_API_TOKEN`、`CURSOR_ADMIN_KEY`、`SPENDING_API_TOKEN`，以及相关密码。
-- 在 Mac mini 上确认富途 OpenD 能拿到 A 股财报，以及历史数据有多深（P2、P6）。
-- 在 Mac mini 上用 Codex、Copilot 登录后，补测 ACP（spike 2a 只测了 Claude）。
-- 收尾阶段 D：审计决策记录，做一次跨模型的审查回顾。
-
-## 研究资料
-
-- `docs/research/audit/`：arena 打分、对抗审查的逐条复现结果（19 个根因，全部已修进 04 第 8 节）、bootstrap 进度。
-- `research/spikes/`：试验代码。已经删掉依赖、构建产物、对话记录、截图和抽取结果，真实证券名称替换成了“示例股票”。
-  - `arena-domain/`：三份候选领域模型，以及可执行的验证模型（`verify/test_domain.py`，64 个测试）。
-  - `interrogate/`：Sonnet、Opus、Fable 三轮对抗审查的复现脚本。
-  - `acp/`：ACP 客户端和桩 MCP。
-  - `shell-electron/`：Electron 外壳试验。
-  - `screenshot/`：截图抽取（B2）的代码。
-  - `lynch/`：Lynch 方法提炼。
+```bash
+pnpm start          # 本地交互启动桌面端
+pnpm verify         # 22 项离线核心验收（PASS 22 | FAIL 0 | STUB 0）
+pnpm smoke          # 8 项 Electron 冒烟测试
+pnpm verify:mac     # Mac 真机发版前自检（自动创建并清理临时数据目录）
+```
