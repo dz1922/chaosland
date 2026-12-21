@@ -712,6 +712,24 @@ describe("wake from sleep", () => {
         "[chaosland] wake catch-up failed (Error:ENOENT)",
       );
       expect(catchUpErrorLine(`${SECRET} ${PATH}`)).toBe("[chaosland] wake catch-up failed (Error)");
+      // A hostile getter on `name` or `code` is read at most once (no TOCTOU bypass) and throwing getters degrade safely.
+      let nameReads = 0;
+      const toctouName = new Error("x");
+      Object.defineProperty(toctouName, "name", {
+        get() {
+          nameReads += 1;
+          return nameReads <= 2 ? "Error" : ALPHA_SECRET;
+        },
+      });
+      expect(wakeErrorLine(toctouName)).toBe("[chaosland] wake check failed (Error)");
+      expect(nameReads).toBe(1);
+      const throwingGetter = new Error("x");
+      Object.defineProperty(throwingGetter, "name", {
+        get() {
+          throw new Error(ALPHA_SECRET);
+        },
+      });
+      expect(catchUpErrorLine(throwingGetter)).toBe("[chaosland] wake catch-up failed (Error)");
     } finally {
       spy.mockRestore();
     }

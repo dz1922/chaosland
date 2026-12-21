@@ -438,9 +438,16 @@ const ALLOWED_ERROR_CODES = new Set([
  */
 export function safeErrorKind(error: unknown): string {
   if (!(error instanceof Error)) return "Error";
-  const name = typeof error.name === "string" && ALLOWED_ERROR_NAMES.has(error.name) ? error.name : "Error";
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" && ALLOWED_ERROR_CODES.has(code) ? `${name}:${code}` : name;
+  let rawName: unknown;
+  let rawCode: unknown;
+  try {
+    rawName = error.name;
+    rawCode = (error as { code?: unknown }).code;
+  } catch {
+    return "Error";
+  }
+  const name = typeof rawName === "string" && ALLOWED_ERROR_NAMES.has(rawName) ? rawName : "Error";
+  return typeof rawCode === "string" && ALLOWED_ERROR_CODES.has(rawCode) ? `${name}:${rawCode}` : name;
 }
 
 /** One fixed-format line: only the structured error kind, never the message, stack, paths or environment. */
