@@ -177,23 +177,24 @@ function findEnd(fd, size) {
       cdOffset: tail.readUInt32LE(i + 16),
       limit: tailStart + i,
     };
-    const zip64 =
+    const saturated =
       end.disk === 0xffff ||
       end.cdDisk === 0xffff ||
       end.entriesOnDisk === 0xffff ||
       end.entries === 0xffff ||
       end.cdSize === 0xffffffff ||
       end.cdOffset === 0xffffffff;
-    if (!zip64) return end;
-    if (end.pos < 20) throw bad();
-    const loc = readAt(fd, end.pos - 20, 20);
-    if (loc.readUInt32LE(0) !== SIG_ZIP64_LOCATOR || loc.readUInt32LE(4) !== 0 || loc.readUInt32LE(16) !== 1) throw bad();
+    const loc = end.pos >= 20 ? readAt(fd, end.pos - 20, 20) : null;
+    const hasLocator =
+      loc !== null && loc.readUInt32LE(0) === SIG_ZIP64_LOCATOR && (saturated || end.cdOffset + end.cdSize <= end.pos - 20);
+    if (!saturated && !hasLocator) return end;
+    if (!hasLocator || loc.readUInt32LE(4) !== 0 || loc.readUInt32LE(16) !== 1) throw bad();
     const recOff = u64(loc, 8);
     if (recOff + 56 > end.pos - 20) throw bad();
     const rec = readAt(fd, recOff, 56);
     if (rec.readUInt32LE(0) !== SIG_ZIP64_EOCD) throw bad();
     const recSize = u64(rec, 4);
-    if (recSize < 44 || recOff + 12 + recSize > end.pos - 20) throw bad();
+    if (recSize < 44 || recOff + 12 + recSize !== end.pos - 20) throw bad();
     const z64 = {
       pos: end.pos,
       disk: rec.readUInt32LE(16),
@@ -400,9 +401,13 @@ export function dataStartOf(fd, entry, dataLimit) {
     const bodyLen = isZip64 ? 20 : 12;
     const checkDesc = (buf, at) => {
       const dCrc = buf.readUInt32LE(at);
-      const dComp = isZip64 ? u64(buf, at + 4) : buf.readUInt32LE(at + 4);
-      const dSize = isZip64 ? u64(buf, at + 12) : buf.readUInt32LE(at + 8);
-      return dCrc === entry.crc && dComp === entry.compressedSize && dSize === entry.size;
+      if (dCrc !== entry.crc) return false;
+      if (isZip64) {
+        return (
+          buf.readBigUInt64LE(at + 4) === BigInt(entry.compressedSize) && buf.readBigUInt64LE(at + 12) === BigInt(entry.size)
+        );
+      }
+      return buf.readUInt32LE(at + 4) === entry.compressedSize && buf.readUInt32LE(at + 8) === entry.size;
     };
     let ok = false;
     if (descOff + 4 + bodyLen <= dataLimit) {

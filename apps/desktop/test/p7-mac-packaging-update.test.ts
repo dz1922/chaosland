@@ -92,6 +92,7 @@ import {
   checkEntryName,
   checkLinkTarget,
   crc32,
+  dataStartOf,
   isStrictlyInside,
   resolveRealTarget,
   safeUnzip,
@@ -3530,6 +3531,33 @@ describe("controlled unpacking: names, types, link targets and sizes are enforce
     const badZip = join(badDest, "package.zip");
     writeFileSync(badZip, disagreeingUnsaturated);
     await expect(safeUnzip(badZip, badDest)).rejects.toMatchObject({ code: "bad-package" });
+
+    // Even when NO regular EOCD field is saturated, a present ZIP64 locator must still be validated.
+    const allUnsaturated = Buffer.from(zipBytes);
+    const eocdAt = allUnsaturated.length - 22;
+    const locAt = eocdAt - 20;
+    const z64At = Number(allUnsaturated.readBigUInt64LE(locAt + 8));
+    const cdSize = Number(allUnsaturated.readBigUInt64LE(z64At + 40));
+    const cdOff = Number(allUnsaturated.readBigUInt64LE(z64At + 48));
+    allUnsaturated.writeUInt16LE(items.length, eocdAt + 8);
+    allUnsaturated.writeUInt16LE(items.length, eocdAt + 10);
+    allUnsaturated.writeUInt32LE(cdSize, eocdAt + 12);
+    allUnsaturated.writeUInt32LE(cdOff, eocdAt + 16);
+    // Corrupt ZIP64 EOCD entries count while regular EOCD has no saturated fields → must still be rejected.
+    allUnsaturated.writeBigUInt64LE(BigInt(items.length + 1), z64At + 32);
+    const unsatDest = join(root, "stage-z64-unsat");
+    mkdirSync(unsatDest, { mode: 0o700 });
+    const unsatZip = join(unsatDest, "package.zip");
+    writeFileSync(unsatZip, allUnsaturated);
+    await expect(safeUnzip(unsatZip, unsatDest)).rejects.toMatchObject({ code: "bad-package" });
+
+    // Unaccounted gap between ZIP64 EOCD record end and ZIP64 locator → rejected.
+    const gapped = Buffer.concat([zipBytes.subarray(0, locAt), Buffer.alloc(8, 0xaa), zipBytes.subarray(locAt)]);
+    const gapDest = join(root, "stage-z64-gap");
+    mkdirSync(gapDest, { mode: 0o700 });
+    const gapZip = join(gapDest, "package.zip");
+    writeFileSync(gapZip, gapped);
+    await expect(safeUnzip(gapZip, gapDest)).rejects.toMatchObject({ code: "bad-package" });
   });
 
   it("verifies trailing data descriptors for bit-3 entries and rejects 0-byte deflate streams", async () => {
@@ -3558,6 +3586,45 @@ describe("controlled unpacking: names, types, link targets and sizes are enforce
     writeFileSync(corruptZip, raw);
     await expect(safeUnzip(corruptZip, dest)).rejects.toMatchObject({ code: "bad-package" });
     expect(left(dest)).toEqual([]);
+
+    // Unsigned ZIP64 data descriptor whose CRC equals 0x08074b50, followed by high-bit bytes of the next entry → falls back cleanly.
+    const nameBytes = Buffer.from("chaosland.app/Contents/u.bin", "utf8");
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(45, 4);
+    lfh.writeUInt16LE(0x808, 6);
+    lfh.writeUInt16LE(0, 8);
+    lfh.writeUInt16LE(nameBytes.length, 26);
+    const payload = Buffer.from("abcd");
+    const unsignedDesc = Buffer.alloc(20);
+    unsignedDesc.writeUInt32LE(0x08074b50, 0);
+    unsignedDesc.writeBigUInt64LE(BigInt(payload.length), 4);
+    unsignedDesc.writeBigUInt64LE(BigInt(payload.length), 12);
+    const nextEntryBytes = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0xff, 0xff, 0xff, 0xff]);
+    const blob = Buffer.concat([lfh, nameBytes, payload, unsignedDesc, nextEntryBytes]);
+    const blobPath = join(root, "unsigned-z64-desc.bin");
+    writeFileSync(blobPath, blob);
+    const fd = openSync(blobPath, "r");
+    try {
+      expect(
+        dataStartOf(
+          fd,
+          {
+            flags: 0x808,
+            method: 0,
+            crc: 0x08074b50,
+            compressedSize: payload.length,
+            size: payload.length,
+            localOffset: 0,
+            zip64: true,
+            nameBytes,
+          },
+          blob.length,
+        ),
+      ).toBe(30 + nameBytes.length);
+    } finally {
+      closeSync(fd);
+    }
 
     // Zero-byte compressed stream with method=8 (deflate) → rejected.
     rmSync(join(root, "stage"), { recursive: true, force: true });

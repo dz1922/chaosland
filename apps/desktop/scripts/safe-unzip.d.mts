@@ -27,6 +27,7 @@ export type ZipEntryInfo = {
   readonly compressedSize: number;
   readonly size: number;
   readonly localOffset: number;
+  readonly zip64?: boolean;
 };
 
 export function crc32(data: Uint8Array, value?: number): number;
@@ -43,7 +44,7 @@ export function readCentralDirectory(
 ): { readonly entries: readonly ZipEntryInfo[]; readonly declaredTotal: number; readonly dataLimit: number };
 export function dataStartOf(
   fd: number,
-  entry: Pick<ZipEntryInfo, "flags" | "method" | "crc" | "compressedSize" | "size" | "localOffset"> & {
+  entry: Pick<ZipEntryInfo, "flags" | "method" | "crc" | "compressedSize" | "size" | "localOffset" | "zip64"> & {
     readonly nameBytes: Uint8Array;
   },
   dataLimit: number,
