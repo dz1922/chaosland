@@ -2467,7 +2467,13 @@ body.is-mode-switching .app-shell {
   border-bottom: none;
 }
 
+.switch-row-title {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .env-badges {
+  min-width: 0;
   display: inline-flex;
   flex-wrap: wrap;
   justify-content: flex-end;

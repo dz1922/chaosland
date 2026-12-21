@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   auditKeyPermissions,
+  type Clock,
   type ConnectorCapability,
   type ConnectorKind,
   type ConnectorProbeResult,
@@ -16,6 +17,8 @@ import {
   type ReadOnlyConnector,
   type SecretStore,
   SyncEngine,
+  type SyncRunResult,
+  type SyncSourceRegistration,
 } from "@chaosland/connectors";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { type Instant, instantFromDate } from "@chaosland/kernel";
@@ -890,47 +893,147 @@ export class ConnectorHostService {
     return all.filter((s) => s.enabled !== false && !isLockedDangerous(s) && !this.#revoked.has(s.id));
   }
 
+  /** Engine registrations for every syncable source, each wrapped by `guardConnector`. */
+  #syncSources(): SyncSourceRegistration[] {
+    return this.syncableSources().map((s) => ({
+      connector: this.guardConnector(
+        buildConnector({
+          kind: s.kind,
+          id: s.id,
+          name: s.name,
+          host: s.host,
+          port: s.port,
+          store: this.#o.secretStore,
+          refs: s.secretRefs,
+        }),
+      ),
+      fetchFundamentals: s.capabilities.includes("fundamentals"),
+      fetchCorporateActions: s.capabilities.includes("corporate-actions"),
+    }));
+  }
+
   /** Live sync over the configured read-only sources (null when none are configured). */
   syncExecutor(repo: LedgerRepository): SyncExecutor | null {
     if (this.syncableSources().length === 0) return null;
     return async (db: DatabaseSync, started: Instant): Promise<SyncExecutionOutcome> => {
-      const sources = this.syncableSources().map((s) => ({
-        connector: this.guardConnector(
-          buildConnector({
-            kind: s.kind,
-            id: s.id,
-            name: s.name,
-            host: s.host,
-            port: s.port,
-            store: this.#o.secretStore,
-            refs: s.secretRefs,
-          }),
-        ),
-        fetchFundamentals: s.capabilities.includes("fundamentals"),
-        fetchCorporateActions: s.capabilities.includes("corporate-actions"),
-      }));
+      const sources = this.#syncSources();
       const engine = new SyncEngine({ db, repo, sources });
       const handle = engine.runManualSync();
       const result = await handle.completion;
-      const n = result.notification;
-      const succeeded = n?.succeeded ?? result.captures.length;
-      const failed = n?.failed ?? (result.state === "failed" ? sources.length : 0);
-      const state: SyncExecutionOutcome["state"] =
-        result.state === "succeeded" ? "ok" : result.state === "partial" ? "partial" : "failed";
-      return {
-        runId: Number(result.runId),
-        state,
-        succeededCount: succeeded,
-        failedCount: failed,
-        startedAt: started,
-        endedAt: instantFromDate(this.#now()),
-        summary:
-          state === "ok"
-            ? `同步完成：${succeeded} 个来源已更新。`
-            : state === "partial"
-              ? `部分完成：${succeeded} 个成功，${failed} 个失败。`
-              : "同步失败，请检查来源连接。",
-      };
+      return syncOutcomeFromRun(result, sources.length, started, instantFromDate(this.#now()));
     };
+  }
+
+  /**
+   * After the Mac wakes: catches up the missed daily snapshot through the ledger's own per-day records (see
+   * `reconcileMissedSnapshotSlot`). Never runs without a configured read-only source.
+   */
+  reconcileMissedSnapshot(input: {
+    readonly db: DatabaseSync;
+    readonly repo: LedgerRepository;
+    readonly snapshotTime: string;
+    readonly timeZone?: string;
+  }): Promise<MissedSnapshotResult> {
+    const sources = this.syncableSources().length === 0 ? [] : this.#syncSources();
+    return reconcileMissedSnapshotSlot({
+      db: input.db,
+      repo: input.repo,
+      sources,
+      snapshotTime: input.snapshotTime,
+      timeZone: input.timeZone ?? this.#o.timeZone,
+      now: this.#now,
+    });
+  }
+}
+
+/** Maps one finished engine run onto the outcome shown in the sync screen and the system notification. */
+export function syncOutcomeFromRun(
+  result: SyncRunResult,
+  sourceCount: number,
+  startedAt: Instant,
+  endedAt: Instant,
+): SyncExecutionOutcome {
+  const n = result.notification;
+  const succeeded = n?.succeeded ?? result.captures.length;
+  const failed = n?.failed ?? (result.state === "failed" ? sourceCount : 0);
+  const state: SyncExecutionOutcome["state"] =
+    result.state === "succeeded" ? "ok" : result.state === "partial" ? "partial" : "failed";
+  return {
+    runId: Number(result.runId),
+    state,
+    succeededCount: succeeded,
+    failedCount: failed,
+    startedAt,
+    endedAt,
+    summary:
+      state === "ok"
+        ? `同步完成：${succeeded} 个来源已更新。`
+        : state === "partial"
+          ? `部分完成：${succeeded} 个成功，${failed} 个失败。`
+          : "同步失败，请检查来源连接。",
+  };
+}
+
+/** Schedule id of the daily formal snapshot; one durable slot per local calendar day in the ledger's `run` table. */
+export const DAILY_SNAPSHOT_SCHEDULE_ID = "daily-snapshot";
+const SNAPSHOT_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+export type MissedSnapshotSkipReason = "no-sources" | "bad-time" | "nothing-due" | "already-done" | "in-flight";
+
+export type MissedSnapshotResult =
+  | { readonly ran: false; readonly reason: MissedSnapshotSkipReason }
+  | { readonly ran: true; readonly slot: string; readonly outcome: SyncExecutionOutcome };
+
+export type ReconcileMissedSnapshotInput = {
+  readonly db: DatabaseSync;
+  readonly repo: LedgerRepository;
+  readonly sources: readonly SyncSourceRegistration[];
+  /** Daily snapshot time (HH:MM, local to `timeZone`). */
+  readonly snapshotTime: string;
+  readonly timeZone: string;
+  readonly now?: () => Date;
+  /** Test seams: the engine clock and owner tag (a new boot id stands for a restarted app). */
+  readonly clock?: Clock;
+  readonly bootId?: string;
+};
+
+/**
+ * Catches up the daily snapshot after a wake, using only the ledger's durable per-day slot records
+ * (`SyncEngine.reconcileMissedSlots` → `runScheduledSlot`), never an in-memory list and never a manual sync:
+ * - a day whose slot already succeeded is never run again (also after the app restarts);
+ * - a partly successful slot is retried for the failed sources only (sources that already succeeded are skipped);
+ * - each slot is its own calendar day, so a late success for yesterday never counts as today's snapshot;
+ * - older unfinished days inside the catch-up window are recorded as missed and only the latest due day runs.
+ */
+export async function reconcileMissedSnapshotSlot(input: ReconcileMissedSnapshotInput): Promise<MissedSnapshotResult> {
+  if (input.sources.length === 0) return { ran: false, reason: "no-sources" };
+  if (!SNAPSHOT_TIME_RE.test(input.snapshotTime)) return { ran: false, reason: "bad-time" };
+  const now = input.now ?? (() => new Date());
+  const startedAt = input.clock ? input.clock.now() : instantFromDate(now());
+  const engine = new SyncEngine({
+    db: input.db,
+    repo: input.repo,
+    sources: input.sources,
+    ...(input.clock ? { clock: input.clock } : {}),
+    ...(input.bootId ? { bootId: input.bootId } : {}),
+  });
+  try {
+    const reconciled = await engine.reconcileMissedSlots({
+      scheduleId: DAILY_SNAPSHOT_SCHEDULE_ID,
+      time: input.snapshotTime,
+      timeZone: input.timeZone,
+    });
+    const run = reconciled.executedRuns.at(-1);
+    if (!run) return { ran: false, reason: "nothing-due" };
+    if (run.skipped) return { ran: false, reason: "already-done" };
+    if (run.reused || run.state === "running") return { ran: false, reason: "in-flight" };
+    const endedAt = input.clock ? input.clock.now() : instantFromDate(now());
+    return {
+      ran: true,
+      slot: run.slot ?? "",
+      outcome: syncOutcomeFromRun(run, input.sources.length, startedAt, endedAt),
+    };
+  } finally {
+    engine.dispose();
   }
 }

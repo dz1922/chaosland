@@ -3500,18 +3500,11 @@ export function createPortfolioReaderService(
 }
 
 /**
- * Facts used after the Mac wakes from sleep to decide whether today's snapshot was missed (read-only): the effective
- * daily snapshot time and the start times of every successful sync.
+ * The effective daily snapshot time (HH:MM, local) used after the Mac wakes from sleep: the saved setting, or the
+ * recommended time for the markets held. Read-only.
  */
-export function readSnapshotCatchUpFacts(
-  db: DatabaseSync,
-  timeZone: string,
-  now: Instant = nowInstant(),
-): { readonly snapshotTime: string; readonly succeededStartsMs: readonly number[] } {
-  const snapshotTime = resolveEffectiveSnapshotTime(db, timeZone, now);
-  const rows = db.prepare("SELECT started_at FROM run WHERE state = 'succeeded'").all() as Array<{ started_at: string }>;
-  const succeededStartsMs = rows.map((r) => Date.parse(r.started_at)).filter((ms) => Number.isFinite(ms));
-  return { snapshotTime, succeededStartsMs };
+export function readEffectiveSnapshotTime(db: DatabaseSync, timeZone: string, now: Instant = nowInstant()): string {
+  return resolveEffectiveSnapshotTime(db, timeZone, now);
 }
 
 /** Sole writer service (runs inside `chaosland-host` utilityProcess). */

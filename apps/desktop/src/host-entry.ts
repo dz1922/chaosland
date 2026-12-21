@@ -10,7 +10,13 @@ import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
-import { ConnectorHostService, createSecretStoreForMode, demoProbeFactory, realProbeFactory } from "./connector-service.js";
+import {
+  ConnectorHostService,
+  createSecretStoreForMode,
+  demoProbeFactory,
+  type MissedSnapshotResult,
+  realProbeFactory,
+} from "./connector-service.js";
 import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
@@ -20,10 +26,10 @@ import {
   createPortfolioWriterService,
   ensureDemoLedgerSeeded,
   type PortfolioWriterService,
-  readSnapshotCatchUpFacts,
+  readEffectiveSnapshotTime,
 } from "./portfolio-view.js";
 import { ScreenshotHostService } from "./screenshot-service.js";
-import { decideWakeCatchUp, type WakeResult } from "./system-service.js";
+import type { WakeResult } from "./system-service.js";
 import { validateEmptyParams, validateModeOnlyParams, validateSettingsUpdateParams } from "./validation.js";
 
 // Electron utilityProcess entry: `host-entry <dataDir>`.
@@ -257,11 +263,16 @@ function health(): Health {
   };
 }
 
-function triggerSync(mode: LedgerMode) {
+/** The wake catch-up of the daily snapshot that is running right now (at most one). */
+let wakeCatchUp: Promise<MissedSnapshotResult> | null = null;
+
+async function triggerSync(mode: LedgerMode) {
   if (mode === "demo") {
     if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
     return demoWriter.triggerSync();
   }
+  // Never two syncs of the formal ledger at once: a manual sync waits for a running wake catch-up to finish.
+  while (wakeCatchUp !== null) await wakeCatchUp.catch(() => undefined);
   if (liveWriterStale) refreshLiveWriter();
   liveSyncsInFlight += 1;
   return liveWriter.triggerSync().finally(() => {
@@ -288,32 +299,45 @@ const chatHandlers = createChatHostHandlers(dataDir, async (command, params, con
   return handler(params, context);
 });
 
-/** Snapshot slots this process already tried to catch up after a wake (each slot at most once). */
-const wakeAttempted = new Set<string>();
+const CATCH_UP_LABELS = { ok: "同步完成", partial: "部分完成", failed: "同步失败" } as const;
 
 /**
  * Internal command sent by main (with the launch password) after the Mac wakes or is unlocked: runs any scheduled
- * analysis that is due (each planned run at most once, keeping its planned time), and catches up today's formal
- * snapshot only when it was really missed. Never runs during automated smoke runs.
+ * analysis that is due (each planned run at most once, keeping its planned time), and catches up the formal daily
+ * snapshot only when it was really missed. "Missed" is decided by the ledger's durable per-day slot records (so a
+ * restart never re-runs a finished day and a partly successful day retries only its failed sources), never by
+ * memory. Skipped while another formal sync runs and when no source is set up; never runs during automated smoke runs.
  */
 async function handleWake(): Promise<WakeResult> {
   if (isSmoke) return { advisorRuns: 0, catchUp: "skipped", reason: "smoke", statusLabel: null, summary: null };
   let advisorRuns = await liveServices.advisor.runDueTasks().catch(() => 0);
   if (demoServices) advisorRuns += await demoServices.advisor.runDueTasks().catch(() => 0);
-  const facts = readSnapshotCatchUpFacts(liveDb, timeZone);
-  const decision = decideWakeCatchUp({
-    nowMs: Date.now(),
+  const skipped = (reason: string): WakeResult => ({ advisorRuns, catchUp: "skipped", reason, statusLabel: null, summary: null });
+  if (wakeCatchUp !== null || liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) return skipped("in-flight");
+  if (liveServices.connectors.syncableSources().length === 0) return skipped("no-sources");
+  const run = liveServices.connectors.reconcileMissedSnapshot({
+    db: liveDb,
+    repo: liveHandle.repo,
+    snapshotTime: readEffectiveSnapshotTime(liveDb, timeZone),
     timeZone,
-    snapshotTime: facts.snapshotTime,
-    hasSources: liveServices.connectors.syncableSources().length > 0,
-    syncInFlight: liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null,
-    succeededStartsMs: facts.succeededStartsMs,
-    attempted: wakeAttempted,
   });
-  if (!decision.run) return { advisorRuns, catchUp: "skipped", reason: decision.reason, statusLabel: null, summary: null };
-  wakeAttempted.add(decision.slotKey);
-  const result = await triggerSync("live");
-  return { advisorRuns, catchUp: "ran", reason: null, statusLabel: result.statusLabel, summary: result.summary };
+  wakeCatchUp = run;
+  liveSyncsInFlight += 1;
+  let result: MissedSnapshotResult;
+  try {
+    result = await run;
+  } finally {
+    liveSyncsInFlight -= 1;
+    wakeCatchUp = null;
+  }
+  if (!result.ran) return skipped(result.reason);
+  return {
+    advisorRuns,
+    catchUp: "ran",
+    reason: null,
+    statusLabel: CATCH_UP_LABELS[result.outcome.state],
+    summary: result.outcome.summary,
+  };
 }
 
 const socketPath = join(runtimeDir, "host.sock");

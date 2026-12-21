@@ -43,9 +43,10 @@ import {
   type AssistantStatus,
   createWakeDebouncer,
   detectAssistants,
-  requireBoolean,
+  parseSystemIpcArgs,
   SystemService,
   standardProgramDirs,
+  systemSaveErrorMessage,
 } from "./system-service.js";
 
 // Main owns the tray, the window and the child processes. It never opens the ledger.
@@ -357,13 +358,19 @@ function maybeNotifySyncResult(result: SyncTriggerResult): void {
   notifySync(result.isDemo ? `chaosland · ${result.statusLabel}（演示）` : `chaosland · ${result.statusLabel}`, result.summary);
 }
 
-/** Read-only: the locked Claude adapter can start (loaded on demand so the window opens quickly). */
+/**
+ * Read-only: the locked Claude adapter is installed (loaded on demand so the window opens quickly). Only install files
+ * are read; no program is started here (the runtime version is checked right before a real conversation).
+ */
 async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
-  const [{ sanitizePathEnv }, { locatePinnedAdapter }] = await Promise.all([import("@chaosland/ai"), import("./ai-bridge.js")]);
+  const [{ sanitizePathEnv }, { isPinnedAdapterInstalled }] = await Promise.all([
+    import("@chaosland/ai"),
+    import("./ai-bridge.js"),
+  ]);
   return detectAssistants({
     searchPath: sanitizePathEnv(Object.hasOwn(process.env, "PATH") ? process.env.PATH : undefined),
     extraDirs: standardProgramDirs(),
-    claudeAdapterReady: () => locatePinnedAdapter("claude") !== null,
+    claudeAdapterReady: () => isPinnedAdapterInstalled("claude"),
   });
 }
 
@@ -458,28 +465,31 @@ async function boot(): Promise<void> {
   });
   systemService = system;
 
-  ipcMain.handle("system:get-status", async (event, refresh?: unknown) => {
+  // Each channel accepts exactly its documented arguments (count and type); anything else is refused, never coerced.
+  ipcMain.handle("system:get-status", async (event, ...args: unknown[]) => {
     assertTrustedSender(event);
-    return system.getStatus(refresh === true);
+    return system.getStatus(parseSystemIpcArgs("system:get-status", args));
   });
-  ipcMain.handle("system:set-login-item", (event, enabled: unknown) => {
+  ipcMain.handle("system:set-login-item", (event, ...args: unknown[]) => {
     assertTrustedSender(event);
-    return system.setLoginItem(requireBoolean(enabled));
+    return system.setLoginItem(parseSystemIpcArgs("system:set-login-item", args));
   });
-  ipcMain.handle("system:set-hide-dock", (event, enabled: unknown) => {
+  ipcMain.handle("system:set-hide-dock", (event, ...args: unknown[]) => {
     assertTrustedSender(event);
+    const enabled = parseSystemIpcArgs("system:set-hide-dock", args);
     try {
-      return system.setHideDockOnClose(requireBoolean(enabled));
-    } catch {
-      throw new Error("设置未保存，请重试。");
+      return system.setHideDockOnClose(enabled);
+    } catch (error) {
+      throw new Error(systemSaveErrorMessage(error));
     }
   });
-  ipcMain.handle("system:set-onboarding-dismissed", (event, dismissed: unknown) => {
+  ipcMain.handle("system:set-onboarding-dismissed", (event, ...args: unknown[]) => {
     assertTrustedSender(event);
+    const dismissed = parseSystemIpcArgs("system:set-onboarding-dismissed", args);
     try {
-      return system.setOnboardingDismissed(requireBoolean(dismissed));
-    } catch {
-      throw new Error("设置未保存，请重试。");
+      return system.setOnboardingDismissed(dismissed);
+    } catch (error) {
+      throw new Error(systemSaveErrorMessage(error));
     }
   });
 

@@ -1,20 +1,25 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseInstant } from "@chaosland/kernel";
-import { createLedgerRepository, openLedgerWriter } from "@chaosland/ledger";
+import type { DatabaseSync } from "node:sqlite";
+import { runInNewContext } from "node:vm";
+import { LOCKED_ADAPTER_VERSIONS, sanitizePathEnv } from "@chaosland/ai";
+import { type ReadOnlyConnector, SyncEngine } from "@chaosland/connectors";
+import { type Currency, type Decimal, type Instant, parseInstant } from "@chaosland/kernel";
+import { openLedgerWriter } from "@chaosland/ledger";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { hasSystemNodeFile, isPinnedAdapterInstalled, locateSystemNode } from "../src/ai-bridge.js";
+import { DAILY_SNAPSHOT_SCHEDULE_ID, reconcileMissedSnapshotSlot } from "../src/connector-service.js";
 import { assertSafeDataLayout, systemPrefsPath } from "../src/data-layout.js";
 import { FEATURE_CHANNELS } from "../src/feature-protocol.js";
-import { readSnapshotCatchUpFacts } from "../src/portfolio-view.js";
+import { readEffectiveSnapshotTime } from "../src/portfolio-view.js";
 import {
   ASSISTANT_LABELS,
   type AssistantStatus,
   createWakeDebouncer,
   DEFAULT_SYSTEM_PREFS,
   DISK_ENCRYPTION_LABELS,
-  decideWakeCatchUp,
   detectAssistants,
   detectDiskEncryption,
   type ExecFileText,
@@ -24,15 +29,40 @@ import {
   type LoginItemApi,
   loginItemState,
   parseFdesetupStatus,
+  parseSystemIpcArgs,
   readSystemPrefs,
   requireBoolean,
+  SYSTEM_PREFS_DAMAGED_MESSAGE,
+  SystemPrefsDamagedError,
   SystemService,
   setLoginItem,
-  type WakeCatchUpInput,
+  standardProgramDirs,
+  systemSaveErrorMessage,
   writeSystemPrefs,
-  zonedSlotMs,
 } from "../src/system-service.js";
 import { findP7ForbiddenTerms } from "../src/ui-terms.js";
+
+// Counts every attempt to start a program (all kinds of child process), passing the real call through.
+const childProcessCalls = vi.hoisted(() => ({ count: 0, names: [] as string[] }));
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const counted = <K extends "exec" | "execFile" | "execFileSync" | "execSync" | "fork" | "spawn" | "spawnSync">(name: K) =>
+    ((...args: unknown[]) => {
+      childProcessCalls.count += 1;
+      childProcessCalls.names.push(name);
+      return (actual[name] as (...a: unknown[]) => unknown)(...args);
+    }) as (typeof actual)[K];
+  const wrapped = {
+    exec: counted("exec"),
+    execFile: counted("execFile"),
+    execFileSync: counted("execFileSync"),
+    execSync: counted("execSync"),
+    fork: counted("fork"),
+    spawn: counted("spawn"),
+    spawnSync: counted("spawnSync"),
+  };
+  return { ...actual, ...wrapped, default: { ...actual, ...wrapped } };
+});
 
 const APP_DIR = join(import.meta.dirname, "..");
 const src = (...parts: string[]) => readFileSync(join(APP_DIR, ...parts), "utf8");
@@ -60,6 +90,97 @@ function fakeLoginItems(initial = false, opts: { refuse?: boolean; throwOnSet?: 
     },
   };
   return { api, calls };
+}
+
+type FakeNode = {
+  id: string;
+  checked: boolean;
+  disabled: boolean;
+  hidden: boolean;
+  textContent: string;
+  dataset: Record<string, string>;
+  attrs: Record<string, string>;
+  listeners: Record<string, (() => unknown)[]>;
+  setAttribute(k: string, v: string): void;
+  addEventListener(type: string, fn: () => unknown): void;
+  appendChild(child: unknown): void;
+  click(): void;
+};
+
+/** Runs `static/system.js` in a tiny stand-in page and flips the start-at-login switch. */
+async function runSystemScriptToggle(
+  answer: { supported: boolean; enabled: boolean; note: string | null },
+  wanted: boolean,
+): Promise<{ feedback: string; checked: boolean }> {
+  const nodes = new Map<string, FakeNode>();
+  const node = (id: string): FakeNode => {
+    let n = nodes.get(id);
+    if (!n) {
+      n = {
+        id,
+        checked: false,
+        disabled: false,
+        hidden: false,
+        textContent: "",
+        dataset: {},
+        attrs: {},
+        listeners: {},
+        setAttribute(k, v) {
+          this.attrs[k] = v;
+        },
+        addEventListener(type, fn) {
+          const list = this.listeners[type] ?? [];
+          list.push(fn);
+          this.listeners[type] = list;
+        },
+        appendChild() {},
+        click() {},
+      };
+      nodes.set(id, n);
+    }
+    return n;
+  };
+  const status = {
+    isMac: true,
+    loginItem: { supported: true, enabled: !wanted, note: null },
+    hideDockOnClose: true,
+    onboardingDismissed: true,
+    diskEncryption: "on",
+    diskEncryptionLabel: "已开启",
+    assistants: [],
+  };
+  let settle!: () => void;
+  const settled = new Promise<void>((r) => {
+    settle = r;
+  });
+  const system = {
+    getStatus: async () => status,
+    setLoginItem: async (value: unknown) => {
+      if (value !== wanted) throw new Error("unexpected value");
+      setTimeout(settle, 0);
+      return answer;
+    },
+    setHideDockOnClose: async () => ({ hideDockOnClose: true }),
+    setOnboardingDismissed: async () => ({ onboardingDismissed: true }),
+  };
+  runInNewContext(src("static", "system.js"), {
+    window: { chaosland: { system } },
+    document: { addEventListener() {} },
+    state: { ledgerMode: "live", modeSwitching: false, overview: { isEmpty: false } },
+    el: node,
+    create: (_tag: string, _cls: string, text: string) => ({ textContent: text, dataset: {} }),
+    clear: () => {},
+    extractFriendlyError: (e: unknown) => String(e),
+    showErrorBanner: () => {},
+    switchTab: () => {},
+  });
+  await new Promise((r) => setTimeout(r, 0));
+  const login = node("system-login-item");
+  login.checked = wanted;
+  for (const fn of login.listeners.change ?? []) fn();
+  await settled;
+  await new Promise((r) => setTimeout(r, 0));
+  return { feedback: node("system-feedback").textContent, checked: login.checked };
 }
 
 /** Source text that contains a template placeholder (written as `#{` so it is not interpolated here). */
@@ -130,6 +251,53 @@ describe("device preferences file (system-prefs.json)", () => {
   it("a plain prefs file passes the data-folder check", () => {
     writeSystemPrefs(root, DEFAULT_SYSTEM_PREFS);
     expect(() => assertSafeDataLayout(root)).not.toThrow();
+  });
+
+  it("never overwrites a damaged prefs file: the bytes stay as they were and saving says so (display uses defaults)", () => {
+    const damaged = [
+      "{破损",
+      JSON.stringify({ version: 1, hideDockOnClose: false, onboardingDismissed: true, extra: 1 }),
+      JSON.stringify({ version: 2, hideDockOnClose: false, onboardingDismissed: true }),
+      JSON.stringify({ version: 1, hideDockOnClose: "no", onboardingDismissed: true }),
+      "[]",
+      "",
+    ];
+    const { api } = fakeLoginItems();
+    for (const text of damaged) {
+      writeFileSync(systemPrefsPath(root), text);
+      const before = readFileSync(systemPrefsPath(root));
+      // Reading for display falls back to the defaults and leaves the file alone.
+      expect(readSystemPrefs(root)).toEqual(DEFAULT_SYSTEM_PREFS);
+      expect(() => writeSystemPrefs(root, { version: 1, hideDockOnClose: true, onboardingDismissed: false })).toThrow(
+        SystemPrefsDamagedError,
+      );
+      const svc = new SystemService({
+        dataDir: root,
+        platform: "darwin",
+        isPackaged: true,
+        loginItems: api,
+        assistants: async () => [],
+      });
+      let caught: unknown = null;
+      try {
+        svc.setHideDockOnClose(false);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(SystemPrefsDamagedError);
+      expect(systemSaveErrorMessage(caught)).toBe(SYSTEM_PREFS_DAMAGED_MESSAGE);
+      expect(() => svc.setOnboardingDismissed(true)).toThrow(SYSTEM_PREFS_DAMAGED_MESSAGE);
+      // Nothing changed on disk and nothing changed in memory.
+      expect(readFileSync(systemPrefsPath(root)).equals(before)).toBe(true);
+      expect(svc.prefs).toEqual(DEFAULT_SYSTEM_PREFS);
+    }
+    expect(SYSTEM_PREFS_DAMAGED_MESSAGE.length).toBeLessThanOrEqual(15);
+    expect(findP7ForbiddenTerms(SYSTEM_PREFS_DAMAGED_MESSAGE)).toEqual([]);
+    expect(systemSaveErrorMessage(new Error("disk full"))).toBe("设置未保存，请重试。");
+    // A good file is still updated normally.
+    writeFileSync(systemPrefsPath(root), JSON.stringify(DEFAULT_SYSTEM_PREFS));
+    writeSystemPrefs(root, { version: 1, hideDockOnClose: false, onboardingDismissed: false });
+    expect(readSystemPrefs(root)).toEqual({ version: 1, hideDockOnClose: false, onboardingDismissed: false });
   });
 });
 
@@ -218,6 +386,31 @@ describe("start at login and dock icon", () => {
     for (const bad of ["true", 1, null, undefined, {}, []]) expect(() => requireBoolean(bad)).toThrow();
   });
 
+  it("each system channel refuses wrong types, objects and extra arguments (nothing is coerced)", () => {
+    const bad: unknown[] = ["true", "false", 1, 0, null, {}, { refresh: true }, [], [true], () => true, Number.NaN];
+    // Status: no argument, or one undefined / true / false.
+    expect(parseSystemIpcArgs("system:get-status", [])).toBe(false);
+    expect(parseSystemIpcArgs("system:get-status", [undefined])).toBe(false);
+    expect(parseSystemIpcArgs("system:get-status", [true])).toBe(true);
+    expect(parseSystemIpcArgs("system:get-status", [false])).toBe(false);
+    for (const value of bad) expect(() => parseSystemIpcArgs("system:get-status", [value])).toThrow();
+    expect(() => parseSystemIpcArgs("system:get-status", [true, true])).toThrow();
+    expect(() => parseSystemIpcArgs("system:get-status", [undefined, undefined])).toThrow();
+    expect(() => parseSystemIpcArgs("system:get-status", [false, "x"])).toThrow();
+    // Setters: exactly one plain true / false.
+    for (const channel of ["system:set-login-item", "system:set-hide-dock", "system:set-onboarding-dismissed"] as const) {
+      expect(parseSystemIpcArgs(channel, [true])).toBe(true);
+      expect(parseSystemIpcArgs(channel, [false])).toBe(false);
+      expect(() => parseSystemIpcArgs(channel, [])).toThrow();
+      expect(() => parseSystemIpcArgs(channel, [undefined])).toThrow();
+      for (const value of bad) expect(() => parseSystemIpcArgs(channel, [value])).toThrow();
+      expect(() => parseSystemIpcArgs(channel, [true, true])).toThrow();
+      expect(() => parseSystemIpcArgs(channel, [false, {}])).toThrow();
+      expect(() => parseSystemIpcArgs(channel, [true, undefined])).toThrow();
+    }
+    expect(() => parseSystemIpcArgs("system:unknown" as never, [true])).toThrow();
+  });
+
   it("main hides the dock on close, shows it before reopening, and every system channel checks the sender", () => {
     const main = src("src", "main.ts");
     expect(main).toMatch(
@@ -240,10 +433,55 @@ describe("start at login and dock icon", () => {
         new RegExp(`ipcMain\\.handle\\("${channel}", (?:async )?\\(event[^)]*\\) => \\{\\s*assertTrustedSender\\(event\\);`),
       );
     }
+    // Main reads every argument after the sender event and validates count and type before doing anything.
+    for (const channel of [
+      "system:get-status",
+      "system:set-login-item",
+      "system:set-hide-dock",
+      "system:set-onboarding-dismissed",
+    ]) {
+      const start = main.indexOf(`ipcMain.handle("${channel}", `);
+      expect(start).toBeGreaterThan(0);
+      const handler = main.slice(start, main.indexOf("\n  });", start));
+      expect(handler).toMatch(
+        /^ipcMain\.handle\("[^"]+", (?:async )?\(event, \.\.\.args: unknown\[\]\) => \{\s*assertTrustedSender\(event\);/,
+      );
+      expect(handler).toContain(`parseSystemIpcArgs("${channel}", args)`);
+    }
+    expect(main).not.toContain("refresh === true");
+    // The window bridge passes arguments through unchanged: an invalid call fails loudly instead of becoming false.
     const preload = src("src", "preload.cts");
-    expect(preload).toContain('invoke("system:set-login-item", enabled === true)');
-    expect(preload).toContain('invoke("system:set-hide-dock", enabled === true)');
-    expect(preload).toContain('invoke("system:set-onboarding-dismissed", dismissed === true)');
+    const bridge = preload.slice(preload.indexOf("  system: {"), preload.indexOf("  sources: {"));
+    for (const channel of [
+      "system:get-status",
+      "system:set-login-item",
+      "system:set-hide-dock",
+      "system:set-onboarding-dismissed",
+    ]) {
+      expect(bridge).toContain(`invoke("${channel}", ...args)`);
+    }
+    expect(bridge).not.toMatch(/=== true|Boolean\(|!!/);
+  });
+
+  it("start at login: a refused change snaps the switch back and never says 已保存", async () => {
+    const shown = await runSystemScriptToggle({ supported: true, enabled: false, note: LOGIN_ITEM_TEXT.refused }, true);
+    expect(shown.feedback).toBe(LOGIN_ITEM_TEXT.refused);
+    expect(shown.feedback).not.toContain("已保存");
+    expect(shown.checked).toBe(false);
+    const noNote = await runSystemScriptToggle({ supported: true, enabled: false, note: null }, true);
+    expect(noNote.feedback).toBe("系统未允许");
+    expect(noNote.checked).toBe(false);
+    const notInstalled = await runSystemScriptToggle(
+      { supported: false, enabled: false, note: LOGIN_ITEM_TEXT.notInstalled },
+      true,
+    );
+    expect(notInstalled.feedback).toBe(LOGIN_ITEM_TEXT.notInstalled);
+    expect(notInstalled.checked).toBe(false);
+    const ok = await runSystemScriptToggle({ supported: true, enabled: true, note: null }, true);
+    expect(ok.feedback).toBe("已保存");
+    expect(ok.checked).toBe(true);
+    const off = await runSystemScriptToggle({ supported: true, enabled: false, note: null }, false);
+    expect(off.feedback).toBe("已保存");
   });
 });
 
@@ -320,71 +558,251 @@ describe("wake from sleep", () => {
     expect(timers.pending.size).toBe(0);
   });
 
-  const tz = "Asia/Shanghai";
-  const slot = zonedSlotMs("2026-12-21", "16:30", tz);
-  const base: WakeCatchUpInput = {
-    nowMs: slot + 3 * 60 * 60 * 1000,
-    timeZone: tz,
-    snapshotTime: "16:30",
-    hasSources: true,
-    syncInFlight: false,
-    succeededStartsMs: [],
-    attempted: new Set(),
-  };
-
-  it("computes the local snapshot time in the user's time zone", () => {
-    expect(new Date(slot).toISOString()).toBe("2026-12-21T08:30:00.000Z");
-    expect(new Date(zonedSlotMs("2026-07-01", "07:00", "America/New_York")).toISOString()).toBe("2026-07-01T11:00:00.000Z");
-    expect(new Date(zonedSlotMs("2026-12-01", "07:00", "America/New_York")).toISOString()).toBe("2026-12-01T12:00:00.000Z");
-  });
-
-  it("catches up only when today's snapshot was really missed, and only once per slot", () => {
-    expect(decideWakeCatchUp(base)).toEqual({ run: true, slotKey: "2026-12-21@16:30" });
-    expect(decideWakeCatchUp({ ...base, hasSources: false })).toEqual({ run: false, reason: "no-sources" });
-    expect(decideWakeCatchUp({ ...base, syncInFlight: true })).toEqual({ run: false, reason: "in-flight" });
-    expect(decideWakeCatchUp({ ...base, nowMs: slot - 60_000 })).toEqual({ run: false, reason: "before-time" });
-    expect(decideWakeCatchUp({ ...base, succeededStartsMs: [slot + 1000] })).toEqual({ run: false, reason: "already-done" });
-    // A sync earlier today (before the snapshot time) does not count as today's snapshot.
-    expect(decideWakeCatchUp({ ...base, succeededStartsMs: [slot - 60 * 60 * 1000] })).toEqual({
-      run: true,
-      slotKey: "2026-12-21@16:30",
-    });
-    expect(decideWakeCatchUp({ ...base, attempted: new Set(["2026-12-21@16:30"]) })).toEqual({
-      run: false,
-      reason: "already-tried",
-    });
-    expect(decideWakeCatchUp({ ...base, snapshotTime: "25:00" })).toEqual({ run: false, reason: "bad-time" });
-  });
-
-  it("reads the snapshot time and successful sync starts from a real ledger (read-only)", async () => {
-    const dbPath = join(root, "chaosland.db");
-    const { db } = await openLedgerWriter(dbPath);
+  it("a timer that came due during a run plus a new event during the run give exactly one follow-up (fake timers)", async () => {
+    vi.useFakeTimers();
     try {
-      const repo = createLedgerRepository(db);
-      const inst = (v: string) => {
-        const r = parseInstant(v);
-        if (!r.ok) throw new Error(v);
-        return r.value;
+      const realLike = {
+        set: (fn: () => void, ms: number) => setTimeout(fn, ms),
+        clear: (h: unknown) => clearTimeout(h as ReturnType<typeof setTimeout>),
       };
+      let release!: () => void;
+      const run = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+      );
+      const d = createWakeDebouncer(run, 10_000, realLike);
+      d.notify();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).toHaveBeenCalledTimes(1);
+      // During the run: one event whose timer comes due (marks "again") ...
+      d.notify();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(run).toHaveBeenCalledTimes(1);
+      // ... and one more event whose timer is still waiting when the run ends.
+      d.notify();
+      expect(vi.getTimerCount()).toBe(1);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      // Still exactly one timer waiting: the follow-up is shared, never doubled.
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(run).toHaveBeenCalledTimes(2);
+      release();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(run).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+      d.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // ------------------------------------------------------------------------------------------------------------
+  // Missed daily snapshot after a wake: decided only by the ledger's durable per-day slot records (in-memory SQLite).
+  // ------------------------------------------------------------------------------------------------------------
+  const tz = "Asia/Shanghai";
+  const inst = (v: string): Instant => {
+    const r = parseInstant(v);
+    if (!r.ok) throw new Error(v);
+    return r.value;
+  };
+  function fixedClock(iso: string) {
+    let ms = Date.parse(iso);
+    return {
+      now: () => {
+        const v = new Date(ms).toISOString() as Instant;
+        ms += 10;
+        return v;
+      },
+      set: (next: string) => {
+        ms = Date.parse(next);
+      },
+    };
+  }
+  function fakeSource(
+    id: number,
+    kind: "okx" | "snaptrade",
+    clock: { now: () => Instant },
+    state: { fail: boolean; calls: number },
+  ) {
+    const account = (externalKey: string) => ({
+      externalKey,
+      label: `账户${id}`,
+      asOf: clock.now(),
+      sourceAsOf: clock.now(),
+      status: "ok" as const,
+      lines: [
+        {
+          rawKey: `k:${externalKey}:USD`,
+          symbol: "USD",
+          instrumentClass: "cash" as const,
+          market: "US" as const,
+          currency: "USD" as Currency,
+          bucket: "cash",
+          qty: "100" as Decimal,
+        },
+      ],
+    });
+    const connector: ReadOnlyConnector = {
+      id,
+      kind,
+      name: `来源${id}`,
+      readOnly: true,
+      transportMode: "replay",
+      allowedOrigins: ["https://example.invalid"],
+      capabilities: ["holdings"],
+      probe: async () => {
+        throw new Error("not used");
+      },
+      fetchHoldings: async () => {
+        state.calls += 1;
+        if (state.fail) throw new Error("temporary outage");
+        return { accounts: [account(`acc-${id}`)] };
+      },
+    };
+    return { connector };
+  }
+  const slotRows = (db: DatabaseSync) =>
+    db
+      .prepare("SELECT slot, attempt, state, trigger_kind FROM run WHERE schedule_id = ? ORDER BY id")
+      .all(DAILY_SNAPSHOT_SCHEDULE_ID) as { slot: string; attempt: number; state: string; trigger_kind: string }[];
+
+  it("skips without sources, with a bad time, or before today's snapshot time (no run is written)", async () => {
+    const { db, repo } = await openLedgerWriter(":memory:");
+    try {
+      const clock = fixedClock("2026-12-21T08:00:00.000Z"); // 16:00 Shanghai, before 16:30
+      const a = { fail: false, calls: 0 };
+      const common = { db, repo, timeZone: tz, clock };
+      expect(await reconcileMissedSnapshotSlot({ ...common, sources: [], snapshotTime: "16:30" })).toEqual({
+        ran: false,
+        reason: "no-sources",
+      });
+      const sources = [fakeSource(1, "okx", clock, a)];
+      expect(await reconcileMissedSnapshotSlot({ ...common, sources, snapshotTime: "25:00" })).toEqual({
+        ran: false,
+        reason: "bad-time",
+      });
+      expect(await reconcileMissedSnapshotSlot({ ...common, sources, snapshotTime: "16:30" })).toEqual({
+        ran: false,
+        reason: "nothing-due",
+      });
+      expect(a.calls).toBe(0);
+      expect(slotRows(db)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("after a partial success and an app restart, waking again retries only the failed source", async () => {
+    const { db, repo } = await openLedgerWriter(":memory:");
+    try {
+      const clock = fixedClock("2026-12-21T10:00:00.000Z"); // 18:00 Shanghai, after 16:30
+      const a = { fail: false, calls: 0 };
+      const b = { fail: true, calls: 0 };
+      const wake = (bootId: string) =>
+        reconcileMissedSnapshotSlot({
+          db,
+          repo,
+          sources: [fakeSource(1, "okx", clock, a), fakeSource(2, "snaptrade", clock, b)],
+          snapshotTime: "16:30",
+          timeZone: tz,
+          clock,
+          bootId,
+        });
+      const first = await wake("launch-1");
+      expect(first).toMatchObject({ ran: true, slot: "2026-12-21", outcome: { state: "partial" } });
+      expect([a.calls, b.calls]).toEqual([1, 1]);
+
+      // "Restart": a brand-new engine (new launch id, nothing kept in memory). Source 2 is healthy again.
+      b.fail = false;
+      clock.set("2026-12-21T11:00:00.000Z");
+      const second = await wake("launch-2");
+      expect(second).toMatchObject({ ran: true, slot: "2026-12-21", outcome: { state: "ok" } });
+      // Source 1 already succeeded for this day: it is not fetched again.
+      expect([a.calls, b.calls]).toEqual([1, 2]);
+      expect(slotRows(db).map((r) => [r.slot, r.attempt, r.state])).toEqual([
+        ["2026-12-21", 1, "failed"],
+        ["2026-12-21", 2, "succeeded"],
+      ]);
+
+      // Same day, third wake (another restart): already done, nothing is fetched or written.
+      clock.set("2026-12-21T12:00:00.000Z");
+      const third = await wake("launch-3");
+      expect(third.ran).toBe(false);
+      expect([a.calls, b.calls]).toEqual([1, 2]);
+      expect(slotRows(db)).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("yesterday's slot finishing after today's snapshot time never counts as today's snapshot", async () => {
+    const { db, repo } = await openLedgerWriter(":memory:");
+    try {
+      const a = { fail: false, calls: 0 };
+      // Yesterday (2026-12-20) is caught up late: it succeeds today at 17:00 Shanghai, after today's 16:30.
+      const clock = fixedClock("2026-12-21T09:00:00.000Z");
+      const late = new SyncEngine({ db, repo, sources: [fakeSource(1, "okx", clock, a)], clock, bootId: "late" });
+      const lateRun = await late.runScheduledSlot(DAILY_SNAPSHOT_SCHEDULE_ID, "2026-12-20", {
+        backfill: true,
+        timeZone: tz,
+      }).completion;
+      late.dispose();
+      expect(lateRun.state).toBe("succeeded");
+      expect(Date.parse(lateRun.notification?.finishedAt ?? "")).toBeGreaterThan(Date.parse("2026-12-21T08:30:00.000Z"));
+      expect(a.calls).toBe(1);
+
+      // Wake at 18:00 Shanghai: today's own slot has not run yet, so it runs now.
+      clock.set("2026-12-21T10:00:00.000Z");
+      const wake = (bootId: string) =>
+        reconcileMissedSnapshotSlot({
+          db,
+          repo,
+          sources: [fakeSource(1, "okx", clock, a)],
+          snapshotTime: "16:30",
+          timeZone: tz,
+          clock,
+          bootId,
+        });
+      expect(await wake("launch-2")).toMatchObject({ ran: true, slot: "2026-12-21", outcome: { state: "ok" } });
+      expect(a.calls).toBe(2);
+      expect(slotRows(db).map((r) => [r.slot, r.state])).toEqual([
+        ["2026-12-20", "succeeded"],
+        ["2026-12-21", "succeeded"],
+      ]);
+
+      // A second wake the same day (today's slot already done) does not run again.
+      clock.set("2026-12-21T13:00:00.000Z");
+      expect((await wake("launch-3")).ran).toBe(false);
+      expect(a.calls).toBe(2);
+      expect(slotRows(db)).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a manual sync after the snapshot time does not occupy the day's slot; the time comes from settings", async () => {
+    const { db, repo } = await openLedgerWriter(":memory:");
+    try {
       db.prepare("INSERT INTO setting (key, value) VALUES ('ui.daily_snapshot_time', '16:30')").run();
+      expect(readEffectiveSnapshotTime(db, tz, inst("2026-12-21T12:00:00.000Z"))).toBe("16:30");
       const ok = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-12-21T09:00:00.000Z") });
       repo.finishRun({ id: ok.id, state: "succeeded", endedAt: inst("2026-12-21T09:01:00.000Z") });
-      const failed = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-12-21T10:00:00.000Z") });
-      repo.finishRun({
-        id: failed.id,
-        state: "failed",
-        endedAt: inst("2026-12-21T10:01:00.000Z"),
-        error: { code: "x", message: "x" },
+      const a = { fail: false, calls: 0 };
+      const clock = fixedClock("2026-12-21T10:00:00.000Z");
+      const wake = await reconcileMissedSnapshotSlot({
+        db,
+        repo,
+        sources: [fakeSource(1, "okx", clock, a)],
+        snapshotTime: readEffectiveSnapshotTime(db, tz, inst("2026-12-21T10:00:00.000Z")),
+        timeZone: tz,
+        clock,
+        bootId: "launch-1",
       });
-      const before = db.prepare("SELECT COUNT(*) AS n FROM run").get() as { n: number };
-      const facts = readSnapshotCatchUpFacts(db, tz, inst("2026-12-21T12:00:00.000Z"));
-      expect(facts.snapshotTime).toBe("16:30");
-      expect(facts.succeededStartsMs).toEqual([Date.parse("2026-12-21T09:00:00.000Z")]);
-      expect((db.prepare("SELECT COUNT(*) AS n FROM run").get() as { n: number }).n).toBe(before.n);
-      // 09:00Z = 17:00 Shanghai, after 16:30: today's snapshot is already done.
-      expect(
-        decideWakeCatchUp({ ...base, nowMs: Date.parse("2026-12-21T12:00:00.000Z"), succeededStartsMs: facts.succeededStartsMs }),
-      ).toEqual({ run: false, reason: "already-done" });
+      expect(wake).toMatchObject({ ran: true, slot: "2026-12-21" });
+      expect(a.calls).toBe(1);
     } finally {
       db.close();
     }
@@ -397,7 +815,17 @@ describe("wake from sleep", () => {
     const host = src("src", "host-entry.ts");
     expect(host).toMatch(/"system\.wake": \(params\) => \{\s*validateEmptyParams\(params\);\s*return handleWake\(\);/);
     expect(host).toMatch(/async function handleWake\(\): Promise<WakeResult> \{\s*if \(isSmoke\) return/);
-    expect(host).toContain("wakeAttempted.add(decision.slotKey);");
+    // The catch-up goes through the durable per-day slot records, never an in-memory list or a manual sync.
+    expect(host).not.toMatch(/wakeAttempted|new Set<string>\(\)/);
+    expect(host).toMatch(/liveServices\.connectors\.reconcileMissedSnapshot\(\{/);
+    const wakeBody = host.slice(host.indexOf("async function handleWake()"), host.indexOf("const socketPath"));
+    expect(wakeBody).not.toContain("triggerSync(");
+    expect(wakeBody).toContain(
+      'if (wakeCatchUp !== null || liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) return skipped("in-flight");',
+    );
+    expect(wakeBody).toContain('if (liveServices.connectors.syncableSources().length === 0) return skipped("no-sources");');
+    // A manual sync waits for a running catch-up (never two formal syncs at once).
+    expect(host).toContain("while (wakeCatchUp !== null) await wakeCatchUp.catch(() => undefined);");
     expect(host).toContain('publicCommands: new Set(["health"])');
     const main = src("src", "main.ts");
     expect(main).toMatch(/requestDesktopWriter\(hostSocket, "system\.wake", undefined, 120_000, ipcAuthToken\)/);
@@ -487,7 +915,51 @@ describe("read-only checks of this Mac", () => {
     expect(system).toContain('exec("/usr/bin/fdesetup", ["status"]');
     const main = src("src", "main.ts");
     expect(main).not.toContain("hide-claude-auth");
-    expect(main).toContain('claudeAdapterReady: () => locatePinnedAdapter("claude") !== null');
+    expect(main).toContain('claudeAdapterReady: () => isPinnedAdapterInstalled("claude")');
+    expect(main).not.toMatch(/locatePinnedAdapter|locateSystemNode/);
+  });
+
+  it("checks the local assistant without starting any program (0 child processes)", async () => {
+    const fakePkgDir = mkdtempSync(join(tmpdir(), "chaosland-adapter-pkg-"));
+    try {
+      mkdirSync(join(fakePkgDir, "dist"));
+      writeFileSync(join(fakePkgDir, "dist", "index.js"), "");
+      const pinned = LOCKED_ADAPTER_VERSIONS.claude;
+      const good = { name: pinned.packageOrBinary, version: pinned.exactVersion, bin: { "claude-agent-acp": "dist/index.js" } };
+      const lookup = { resolve: () => join(fakePkgDir, "package.json") };
+
+      childProcessCalls.count = 0;
+      childProcessCalls.names.length = 0;
+      // The real check used by Settings (installed package + system runtime file on this computer).
+      const statuses = await detectAssistants({
+        searchPath: sanitizePathEnv(process.env.PATH),
+        extraDirs: standardProgramDirs(),
+        claudeAdapterReady: () => isPinnedAdapterInstalled("claude"),
+      });
+      expect(statuses.map((x) => x.id)).toEqual(["claude", "codex", "copilot"]);
+      isPinnedAdapterInstalled("claude");
+      const nodeFile = hasSystemNodeFile();
+      // Install data only: the pinned version, the entry file, and whether a runtime file exists.
+      writeFileSync(join(fakePkgDir, "package.json"), JSON.stringify(good));
+      expect(isPinnedAdapterInstalled("claude", { ...lookup, hasNodeFile: () => true })).toBe(true);
+      expect(isPinnedAdapterInstalled("claude", { ...lookup, hasNodeFile: () => false })).toBe(false);
+      expect(isPinnedAdapterInstalled("claude", { ...lookup, hasNodeFile: () => hasSystemNodeFile() })).toBe(nodeFile);
+      writeFileSync(join(fakePkgDir, "package.json"), JSON.stringify({ ...good, version: "0.0.1" }));
+      expect(isPinnedAdapterInstalled("claude", { ...lookup, hasNodeFile: () => true })).toBe(false);
+      writeFileSync(join(fakePkgDir, "package.json"), JSON.stringify({ ...good, bin: { "claude-agent-acp": "../x.js" } }));
+      expect(isPinnedAdapterInstalled("claude", { ...lookup, hasNodeFile: () => true })).toBe(false);
+      expect(isPinnedAdapterInstalled("codex", { ...lookup, hasNodeFile: () => true })).toBe(false);
+      expect(childProcessCalls.names).toEqual([]);
+      expect(childProcessCalls.count).toBe(0);
+
+      // Control: the counter does see programs being started (the runtime check kept for real conversations does).
+      if (nodeFile) {
+        locateSystemNode();
+        expect(childProcessCalls.count).toBeGreaterThan(0);
+      }
+    } finally {
+      rmSync(fakePkgDir, { recursive: true, force: true });
+    }
   });
 
   it("caches environment checks and refreshes on request", async () => {

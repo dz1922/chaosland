@@ -44,13 +44,40 @@ export function readSystemPrefs(dataDir: string): SystemPrefs {
   });
 }
 
-/** Writes the device preferences atomically inside the data folder (refuses links, second names and pipes). */
+export const SYSTEM_PREFS_DAMAGED_MESSAGE = "设置文件已损坏，未保存。";
+const SYSTEM_SAVE_FAILED_MESSAGE = "设置未保存，请重试。";
+
+/** The preferences file on disk is damaged (or is not a plain file): it is left exactly as it is. */
+export class SystemPrefsDamagedError extends Error {
+  constructor() {
+    super(SYSTEM_PREFS_DAMAGED_MESSAGE);
+    this.name = "SystemPrefsDamagedError";
+  }
+}
+
+/** Short message shown when saving a device setting failed. */
+export function systemSaveErrorMessage(error: unknown): string {
+  return error instanceof SystemPrefsDamagedError ? SYSTEM_PREFS_DAMAGED_MESSAGE : SYSTEM_SAVE_FAILED_MESSAGE;
+}
+
+/**
+ * Writes the device preferences atomically inside the data folder (refuses links, second names and pipes). The file
+ * already on disk is first read strictly: a damaged one (bad JSON, unknown keys, wrong types) is never overwritten.
+ */
 export function writeSystemPrefs(dataDir: string, prefs: SystemPrefs): SystemPrefs {
   const clean: SystemPrefs = {
     version: 1,
     hideDockOnClose: prefs.hideDockOnClose === true,
     onboardingDismissed: prefs.onboardingDismissed === true,
   };
+  try {
+    readStructuredFileInside(dataDir, systemPrefsPath(dataDir), DEFAULT_SYSTEM_PREFS, isSystemPrefs, {
+      strict: true,
+      maxBytes: MAX_PREFS_BYTES,
+    });
+  } catch {
+    throw new SystemPrefsDamagedError();
+  }
   writeStructuredFileInside(dataDir, systemPrefsPath(dataDir), clean);
   return clean;
 }
@@ -321,14 +348,45 @@ export class SystemService {
   }
 }
 
+const BAD_REQUEST_MESSAGE = "请求内容格式不正确，请重新操作。";
+
 /** The window may only pass a plain `true` / `false`. */
 export function requireBoolean(value: unknown): boolean {
-  if (typeof value !== "boolean") throw new Error("请求内容格式不正确，请重新操作。");
+  if (typeof value !== "boolean") throw new Error(BAD_REQUEST_MESSAGE);
   return value;
 }
 
+export type SystemIpcChannel =
+  "system:get-status" | "system:set-login-item" | "system:set-hide-dock" | "system:set-onboarding-dismissed";
+
+/**
+ * Strict argument check for the four device-setting channels (all arguments after the sender event):
+ * - `system:get-status`: no argument, or exactly one that is `undefined` / `true` / `false` (refresh);
+ * - the three setters: exactly one plain `true` / `false`.
+ * Any other type, count, or extra argument is refused; nothing is ever coerced.
+ */
+export function parseSystemIpcArgs(channel: SystemIpcChannel, args: readonly unknown[]): boolean {
+  if (!Array.isArray(args)) throw new Error(BAD_REQUEST_MESSAGE);
+  if (channel === "system:get-status") {
+    if (args.length === 0) return false;
+    if (args.length === 1 && args[0] === undefined) return false;
+    if (args.length === 1 && typeof args[0] === "boolean") return args[0];
+    throw new Error(BAD_REQUEST_MESSAGE);
+  }
+  if (
+    channel !== "system:set-login-item" &&
+    channel !== "system:set-hide-dock" &&
+    channel !== "system:set-onboarding-dismissed"
+  ) {
+    throw new Error(BAD_REQUEST_MESSAGE);
+  }
+  if (args.length !== 1) throw new Error(BAD_REQUEST_MESSAGE);
+  return requireBoolean(args[0]);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
-// Wake from sleep: merge bursts of wake events, then decide whether the daily snapshot was missed
+// Wake from sleep: merge bursts of wake events (the missed daily snapshot itself is decided by the ledger's own
+// per-day records, see `ConnectorHostService.reconcileMissedSnapshot`)
 // ---------------------------------------------------------------------------------------------------------------
 
 export type TimerApi = {
@@ -347,7 +405,8 @@ const realTimers: TimerApi = {
 
 /**
  * Trailing debounce: every wake / unlock event restarts the wait; once things have been quiet for `delayMs` the job
- * runs exactly once. While a job runs, further events are merged into at most one follow-up run.
+ * runs exactly once. While a job runs, further events are merged into at most one follow-up run: a timer that came
+ * due during the run and a new event during the run share the same single follow-up (never two).
  */
 export function createWakeDebouncer(run: () => Promise<void>, delayMs = 10_000, timers: TimerApi = realTimers) {
   let handle: unknown = null;
@@ -366,10 +425,10 @@ export function createWakeDebouncer(run: () => Promise<void>, delayMs = 10_000, 
       .catch(() => undefined)
       .finally(() => {
         running = false;
-        if (again && !disposed) {
-          again = false;
-          handle = timers.set(fire, delayMs);
-        }
+        const wanted = again;
+        again = false;
+        // A pending timer (an event that arrived during the run) already is the one follow-up: never add a second.
+        if (wanted && !disposed && handle === null) handle = timers.set(fire, delayMs);
       });
   };
   return {
@@ -387,76 +446,6 @@ export function createWakeDebouncer(run: () => Promise<void>, delayMs = 10_000, 
       return handle !== null;
     },
   };
-}
-
-/** Milliseconds of `date` (YYYY-MM-DD) at `hhmm` local time in `timeZone`. */
-export function zonedSlotMs(date: string, hhmm: string, timeZone: string): number {
-  const [y, mo, d] = date.split("-").map(Number) as [number, number, number];
-  const [h, mi] = hhmm.split(":").map(Number) as [number, number];
-  const target = Date.UTC(y, mo - 1, d, h, mi);
-  let guess = target;
-  for (let i = 0; i < 3; i += 1) {
-    const local = zonedParts(guess, timeZone);
-    const asUtc = Date.UTC(local.y, local.mo - 1, local.d, local.h, local.mi);
-    guess += target - asUtc;
-  }
-  return guess;
-}
-
-function zonedParts(ms: number, timeZone: string): { y: number; mo: number; d: number; h: number; mi: number } {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-  }).formatToParts(new Date(ms));
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? "0");
-  return { y: get("year"), mo: get("month"), d: get("day"), h: get("hour"), mi: get("minute") };
-}
-
-export function zonedDate(ms: number, timeZone: string): string {
-  const p = zonedParts(ms, timeZone);
-  return `${String(p.y).padStart(4, "0")}-${String(p.mo).padStart(2, "0")}-${String(p.d).padStart(2, "0")}`;
-}
-
-export type WakeCatchUpInput = {
-  readonly nowMs: number;
-  readonly timeZone: string;
-  /** Daily snapshot time (HH:MM, local). */
-  readonly snapshotTime: string;
-  readonly hasSources: boolean;
-  readonly syncInFlight: boolean;
-  /** Start times of every successful sync of the formal ledger. */
-  readonly succeededStartsMs: readonly number[];
-  /** Slot keys (`YYYY-MM-DD@HH:MM`) this process already tried to catch up (at most once each). */
-  readonly attempted: ReadonlySet<string>;
-};
-
-export type WakeCatchUpDecision =
-  | { readonly run: true; readonly slotKey: string }
-  | {
-      readonly run: false;
-      readonly reason: "no-sources" | "in-flight" | "before-time" | "already-done" | "already-tried" | "bad-time";
-    };
-
-/**
- * Catch up today's snapshot only when it was really missed: sources are set up, today's snapshot time has passed, no
- * sync is running, no successful sync started at or after today's snapshot time, and this slot was not already tried.
- */
-export function decideWakeCatchUp(input: WakeCatchUpInput): WakeCatchUpDecision {
-  if (!input.hasSources) return { run: false, reason: "no-sources" };
-  if (input.syncInFlight) return { run: false, reason: "in-flight" };
-  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(input.snapshotTime)) return { run: false, reason: "bad-time" };
-  const today = zonedDate(input.nowMs, input.timeZone);
-  const slotMs = zonedSlotMs(today, input.snapshotTime, input.timeZone);
-  if (input.nowMs < slotMs) return { run: false, reason: "before-time" };
-  if (input.succeededStartsMs.some((t) => t >= slotMs)) return { run: false, reason: "already-done" };
-  const slotKey = `${today}@${input.snapshotTime}`;
-  if (input.attempted.has(slotKey)) return { run: false, reason: "already-tried" };
-  return { run: true, slotKey };
 }
 
 export type WakeResult = {

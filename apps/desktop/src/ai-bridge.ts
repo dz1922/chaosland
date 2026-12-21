@@ -130,15 +130,16 @@ function isAppBinary(realPath: string): boolean {
   return realPath === self;
 }
 
-/**
- * A clean system `node` (version 22 or newer) found on the sanitized search path. The app's own binary is never
- * used (it would need `ELECTRON_RUN_AS_NODE`, which the lock forbids), and the version probe runs with a minimal
- * environment.
- */
-export function locateSystemNode(sourceEnv: Readonly<Record<string, string | undefined>> = process.env): string | null {
+/** Folders searched for a system `node`: the sanitized search path first, then the standard install folders. */
+function nodeSearchDirs(sourceEnv: Readonly<Record<string, string | undefined>>): string[] {
   const searchPath = sanitizePathEnv(Object.hasOwn(sourceEnv, "PATH") ? sourceEnv.PATH : undefined);
-  const dirs = [...searchPath.split(":"), ...EXTRA_NODE_DIRS].filter((d, i, all) => isAbsolute(d) && all.indexOf(d) === i);
-  for (const dir of dirs) {
+  return [...searchPath.split(":"), ...EXTRA_NODE_DIRS].filter((d, i, all) => isAbsolute(d) && all.indexOf(d) === i);
+}
+
+/** Candidate system `node` files (resolved, never the app's own binary). Only checks files; never starts anything. */
+function systemNodeCandidates(sourceEnv: Readonly<Record<string, string | undefined>>): string[] {
+  const out: string[] = [];
+  for (const dir of nodeSearchDirs(sourceEnv)) {
     const candidate = join(dir, "node");
     if (!isExecutableFile(candidate)) continue;
     let real: string;
@@ -147,7 +148,20 @@ export function locateSystemNode(sourceEnv: Readonly<Record<string, string | und
     } catch {
       continue;
     }
-    if (isAppBinary(real)) continue;
+    if (isAppBinary(real) || out.includes(real)) continue;
+    out.push(real);
+  }
+  return out;
+}
+
+/**
+ * A clean system `node` (version 22 or newer) found on the sanitized search path. The app's own binary is never
+ * used (it would need `ELECTRON_RUN_AS_NODE`, which the lock forbids), and the version probe runs with a minimal
+ * environment. This starts the runtime once to read its version: it is only called right before the assistant is
+ * really started, never from a status check (see `isPinnedAdapterInstalled`).
+ */
+export function locateSystemNode(sourceEnv: Readonly<Record<string, string | undefined>> = process.env): string | null {
+  for (const real of systemNodeCandidates(sourceEnv)) {
     try {
       const out = execFileSync(real, ["--version"], {
         env: { PATH: "/usr/bin:/bin" },
@@ -164,6 +178,11 @@ export function locateSystemNode(sourceEnv: Readonly<Record<string, string | und
   return null;
 }
 
+/** Status-check variant of `locateSystemNode`: true when a system `node` file exists. Starts no program at all. */
+export function hasSystemNodeFile(sourceEnv: Readonly<Record<string, string | undefined>> = process.env): boolean {
+  return systemNodeCandidates(sourceEnv).length > 0;
+}
+
 export type PinnedAdapterLookup = {
   /** Resolves a package path the same way the app does (test seam). */
   readonly resolve?: (request: string) => string;
@@ -172,15 +191,16 @@ export type PinnedAdapterLookup = {
 };
 
 /**
- * Default adapter lookup: the pinned adapter package installed with the app. Its `package.json` must name the locked
- * package at exactly the locked version, its start script must be the package's own `dist/index.js`, and a clean
- * system runtime must be available. Anything else means the assistant is not available (never a different version).
+ * Reads only the installed pinned adapter package: its `package.json` must name the locked package at exactly the
+ * locked version, and its start script must be the package's own `dist/index.js` (a plain file inside the package).
+ * Pure file reads: no program is started.
  */
-export function locatePinnedAdapter(provider: AiProviderId, lookup: PinnedAdapterLookup = {}): AssistantAdapterLocation | null {
-  if (provider !== "claude") return null;
+function readPinnedAdapterPackage(
+  resolveOverride: ((request: string) => string) | undefined,
+): { readonly entry: string; readonly version: string } | null {
   const spec = LOCKED_ADAPTER_VERSIONS.claude;
   try {
-    const resolve = lookup.resolve ?? createRequire(import.meta.url).resolve;
+    const resolve = resolveOverride ?? createRequire(import.meta.url).resolve;
     const pkgPath = resolve(`${spec.packageOrBinary}/package.json`);
     const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { name?: unknown; version?: unknown; bin?: unknown };
     if (pkg.name !== spec.packageOrBinary || typeof pkg.version !== "string") return null;
@@ -192,11 +212,49 @@ export function locatePinnedAdapter(provider: AiProviderId, lookup: PinnedAdapte
     if (!statSync(entry).isFile()) return null;
     const realEntry = realpathSync(entry);
     if (!realEntry.startsWith(`${realpathSync(root)}${sep}`)) return null;
-    const node = (lookup.findNode ?? (() => locateSystemNode()))();
-    if (!node) return null;
-    return { adapterEntryPath: realEntry, bundledNodePath: node, adapterVersion: pkg.version };
+    return { entry: realEntry, version: pkg.version };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Default adapter lookup: the pinned adapter package installed with the app (see `readPinnedAdapterPackage`), plus a
+ * clean system runtime whose version is checked by starting it once. Used only right before the assistant is really
+ * started; anything else means the assistant is not available (never a different version).
+ */
+export function locatePinnedAdapter(provider: AiProviderId, lookup: PinnedAdapterLookup = {}): AssistantAdapterLocation | null {
+  if (provider !== "claude") return null;
+  const pkg = readPinnedAdapterPackage(lookup.resolve);
+  if (!pkg) return null;
+  try {
+    const node = (lookup.findNode ?? (() => locateSystemNode()))();
+    if (!node) return null;
+    return { adapterEntryPath: pkg.entry, bundledNodePath: node, adapterVersion: pkg.version };
+  } catch {
+    return null;
+  }
+}
+
+export type PinnedAdapterInstallLookup = {
+  /** Resolves a package path the same way the app does (test seam). */
+  readonly resolve?: (request: string) => string;
+  /** True when a system runtime file exists (test seam); must never start a program. */
+  readonly hasNodeFile?: () => boolean;
+};
+
+/**
+ * Status check for Settings and the first-run guide: reads only install data (the pinned package's `package.json`,
+ * its entry file, and whether a runtime file exists on the cleaned search path / standard folders). It never starts
+ * any program; the runtime version is still checked by `locatePinnedAdapter` right before a real conversation.
+ */
+export function isPinnedAdapterInstalled(provider: AiProviderId, lookup: PinnedAdapterInstallLookup = {}): boolean {
+  if (provider !== "claude") return false;
+  if (readPinnedAdapterPackage(lookup.resolve) === null) return false;
+  try {
+    return (lookup.hasNodeFile ?? (() => hasSystemNodeFile()))() === true;
+  } catch {
+    return false;
   }
 }
 

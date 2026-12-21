@@ -97,6 +97,13 @@
     renderGuide();
   }
 
+  /** Shown after a switch change: "已保存" only when the new value really took effect. */
+  function toggleFeedback(id, wanted, result) {
+    if (id !== "system-login-item") return "已保存";
+    if (result && result.enabled === wanted && !result.note) return "已保存";
+    return result?.note || "系统未允许";
+  }
+
   async function toggle(id, call, apply) {
     if (!system || sys.busy) return;
     const input = el(id);
@@ -105,8 +112,10 @@
     feedback("");
     render();
     try {
-      apply(await call(wanted));
-      feedback("已保存");
+      const result = await call(wanted);
+      // The switch always shows what the system reports (a refused change snaps back on the next render).
+      apply(result);
+      feedback(toggleFeedback(id, wanted, result));
     } catch (err) {
       feedback(extractFriendlyError(err));
     } finally {

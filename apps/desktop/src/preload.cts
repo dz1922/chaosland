@@ -148,13 +148,13 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     deleteTask: host("advisor.tasks.delete"),
     runTask: host("advisor.tasks.run"),
   },
-  // Device settings of this Mac (not ledger data): only plain true / false values are ever sent.
+  // Device settings of this Mac (not ledger data). Arguments are passed through exactly as given (never coerced):
+  // main accepts only the documented plain true / false values and refuses anything else, including extra arguments.
   system: {
-    getStatus: (refresh?: boolean) => electron.ipcRenderer.invoke("system:get-status", refresh === true),
-    setLoginItem: (enabled: boolean) => electron.ipcRenderer.invoke("system:set-login-item", enabled === true),
-    setHideDockOnClose: (enabled: boolean) => electron.ipcRenderer.invoke("system:set-hide-dock", enabled === true),
-    setOnboardingDismissed: (dismissed: boolean) =>
-      electron.ipcRenderer.invoke("system:set-onboarding-dismissed", dismissed === true),
+    getStatus: (...args: unknown[]) => electron.ipcRenderer.invoke("system:get-status", ...args),
+    setLoginItem: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-login-item", ...args),
+    setHideDockOnClose: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-hide-dock", ...args),
+    setOnboardingDismissed: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-onboarding-dismissed", ...args),
   },
   sources: {
     list: reader("sources.list"),

@@ -7,8 +7,14 @@
 //
 // Everything runs against a throw-away data folder that is removed on exit. No environment value is ever printed:
 // only key counts and PASS / FAIL lines.
+//
+// Process hygiene: every app launch in progress and every child process this script started (the app and all of its
+// helpers, the probe child) is tracked. On normal exit and on SIGINT / SIGTERM the script waits for a launch in
+// progress, closes the app, force-stops whatever is left, and confirms by polling that every one of those processes
+// has really exited before it removes the throw-away folder. A folder that cannot be removed is reported and makes the
+// run fail (never silently ignored).
 
-import { execFile, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -29,28 +35,137 @@ const OS_INJECTED_KEYS = new Set(["__CF_USER_TEXT_ENCODING"]);
 const results = [];
 const tempDirs = [];
 let activeApp = null;
+/** Launch that has started but not resolved yet (its process id is unknown until it resolves). */
+let pendingLaunch = null;
+/** Process ids of every child this script started (and their helpers), until they are confirmed gone. */
+const trackedPids = new Set();
+let shuttingDown = null;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function record(id, status, detail) {
   results.push({ id, status, detail });
   console.log(`${status.padEnd(7)} ${id}  ${detail}`);
 }
 
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/** All live descendants of `rootPid` (read from `ps`; the `ps` call itself is left out). */
+function descendantsOf(rootPid) {
+  let text = "";
+  try {
+    text = execFileSync("/bin/ps", ["-A", "-o", "pid=,ppid=,comm="], {
+      encoding: "utf8",
+      timeout: 5_000,
+      env: { PATH: "/usr/bin:/bin" },
+    });
+  } catch {
+    return [];
+  }
+  const children = new Map();
+  for (const line of text.split("\n")) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+    if (!m) continue;
+    const [pid, ppid, comm] = [Number(m[1]), Number(m[2]), m[3].trim()];
+    if (comm === "/bin/ps" || comm === "ps") continue;
+    if (!children.has(ppid)) children.set(ppid, []);
+    children.get(ppid).push(pid);
+  }
+  const out = [];
+  const queue = [rootPid];
+  while (queue.length > 0) {
+    const next = queue.shift();
+    for (const child of children.get(next) ?? []) {
+      if (out.includes(child)) continue;
+      out.push(child);
+      queue.push(child);
+    }
+  }
+  return out;
+}
+
+function trackTree(rootPid) {
+  if (!rootPid) return;
+  trackedPids.add(rootPid);
+  for (const pid of descendantsOf(rootPid)) trackedPids.add(pid);
+}
+
+/** Polls until every pid has exited; returns those still running after `timeoutMs`. */
+async function waitGone(pids, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let left = pids.filter(isAlive);
+  while (left.length > 0 && Date.now() < deadline) {
+    await sleep(50);
+    left = left.filter(isAlive);
+  }
+  return left;
+}
+
+function signalAll(pids, signal) {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/**
+ * Stops every tracked process (and any other child of this script) and confirms they are gone: polite stop first,
+ * then force-stop. Throws when anything is still running afterwards.
+ */
+async function reapChildren() {
+  for (const pid of descendantsOf(process.pid)) trackedPids.add(pid);
+  let pids = [...trackedPids];
+  for (const pid of pids) for (const d of descendantsOf(pid)) if (!pids.includes(d)) pids.push(d);
+  pids = pids.filter((pid) => pid !== process.pid);
+  let left = await waitGone(pids, 0);
+  if (left.length > 0) {
+    signalAll(left, "SIGTERM");
+    left = await waitGone(left, 3_000);
+  }
+  if (left.length > 0) {
+    signalAll(left, "SIGKILL");
+    left = await waitGone(left, 5_000);
+  }
+  for (const pid of pids) if (!left.includes(pid)) trackedPids.delete(pid);
+  if (left.length > 0) throw new Error(`${left.length} child process(es) still running after force-stop`);
+}
+
+/** Removes the throw-away folders; returns how many could not be removed (each one is reported). */
 function cleanup() {
+  let failures = 0;
   for (const dir of tempDirs.splice(0)) {
     try {
       rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // best effort
+      if (existsSync(dir)) throw new Error("folder still exists");
+    } catch (error) {
+      failures += 1;
+      console.error(
+        `FAIL    cleanup  could not remove a throw-away data folder: ${error instanceof Error ? error.message : "unknown error"}`,
+      );
     }
   }
+  return failures;
 }
 
 async function closeApp() {
   const app = activeApp;
   activeApp = null;
   if (!app) return;
+  const mainPid = app.process()?.pid;
+  // Helpers (host / reader / data service / renderer) are children of the app: remember them before it closes.
+  trackTree(mainPid);
   try {
-    await Promise.race([app.close(), new Promise((r) => setTimeout(r, 10_000))]);
+    await Promise.race([app.close(), sleep(10_000)]);
   } catch {
     // already gone
   }
@@ -59,14 +174,56 @@ async function closeApp() {
   } catch {
     // already gone
   }
+  const tree = [...trackedPids];
+  const left = await waitGone(tree, 5_000);
+  if (left.length > 0) {
+    signalAll(left, "SIGKILL");
+    const still = await waitGone(left, 5_000);
+    if (still.length > 0) throw new Error(`${still.length} app process(es) still running after close`);
+  }
+  for (const pid of tree) trackedPids.delete(pid);
 }
 
-for (const signal of ["SIGINT", "SIGTERM"]) {
+/** Full shutdown: wait for a launch in progress, close the app, confirm every child exited, then remove folders. */
+async function shutdown() {
+  if (shuttingDown) return shuttingDown;
+  shuttingDown = (async () => {
+    let ok = true;
+    if (pendingLaunch) {
+      await Promise.race([pendingLaunch.catch(() => undefined), sleep(30_000)]);
+    }
+    try {
+      await closeApp();
+    } catch (error) {
+      ok = false;
+      console.error(`FAIL    shutdown  ${error instanceof Error ? error.message : "app did not stop"}`);
+    }
+    try {
+      await reapChildren();
+    } catch (error) {
+      ok = false;
+      console.error(`FAIL    shutdown  ${error instanceof Error ? error.message : "child processes did not stop"}`);
+    }
+    // Folders are removed only once nothing can write into them any more.
+    if (ok) {
+      if (cleanup() > 0) ok = false;
+    } else if (tempDirs.length > 0) {
+      console.error("FAIL    cleanup  throw-away data folder kept because a child process may still be running");
+    }
+    return ok;
+  })();
+  return shuttingDown;
+}
+
+for (const [signal, exitCode] of [
+  ["SIGINT", 130],
+  ["SIGTERM", 143],
+]) {
   process.on(signal, () => {
-    void closeApp().finally(() => {
-      cleanup();
-      process.exit(130);
-    });
+    void shutdown().then(
+      (ok) => process.exit(ok ? exitCode : 1),
+      () => process.exit(1),
+    );
   });
 }
 
@@ -86,9 +243,18 @@ function percentile(values, p) {
 }
 
 async function launchOnce(dataDir) {
+  if (shuttingDown) throw new Error("stopping");
   const started = performance.now();
-  const app = await _electron.launch({ executablePath: electronPath, args: [APP_DIR], env: appEnv(dataDir) });
+  const launching = _electron.launch({ executablePath: electronPath, args: [APP_DIR], env: appEnv(dataDir) });
+  pendingLaunch = launching;
+  let app;
+  try {
+    app = await launching;
+  } finally {
+    if (pendingLaunch === launching) pendingLaunch = null;
+  }
   activeApp = app;
+  trackTree(app.process()?.pid);
   const page = await app.firstWindow();
   await page.waitForFunction(
     () => {
@@ -193,12 +359,14 @@ async function envAllowList() {
     const probe = "process.stdout.write(JSON.stringify(Object.keys(process.env)))";
     const keys = await new Promise((resolve, reject) => {
       const child = spawn(config.executable, ["-e", probe], { env: config.env, stdio: ["ignore", "pipe", "ignore"] });
+      if (child.pid) trackedPids.add(child.pid);
       let out = "";
       child.stdout.on("data", (c) => {
         out += c;
       });
       child.on("error", reject);
       child.on("close", () => {
+        if (child.pid) trackedPids.delete(child.pid);
         try {
           resolve(JSON.parse(out));
         } catch (e) {
@@ -285,8 +453,9 @@ try {
 } catch (error) {
   console.error(`FAIL    ${error instanceof Error ? error.message : "unexpected error"}`);
   code = 1;
-} finally {
-  await closeApp();
-  cleanup();
 }
+// A signal may already be shutting down: share that one shutdown, never run a second.
+const cleanExit = await shutdown();
+if (!cleanExit) code = 1;
+else console.log("cleanup  all child processes exited · throw-away data folder removed");
 process.exit(code);
