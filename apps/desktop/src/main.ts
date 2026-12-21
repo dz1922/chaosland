@@ -21,8 +21,8 @@ import {
   utilityProcess,
 } from "electron";
 import { ApplyError, type AuthorizedPlan, authorizePlan, runAuthorizedApply } from "../scripts/apply-mac-update.mjs";
-import { requireDeveloperIdFromEnv } from "../scripts/mac-update-core.mjs";
-import { type StoppableChild, stopChildrenInOrder } from "./child-shutdown.js";
+import { probeProcess, requireDeveloperIdFromEnv } from "../scripts/mac-update-core.mjs";
+import { stopChildrenForQuit } from "./child-shutdown.js";
 import {
   type AppModeResult,
   type LedgerMode,
@@ -55,6 +55,7 @@ import {
 } from "./system-service.js";
 import {
   APPLY_UPDATE_SWITCH,
+  helperEnvironment,
   type ProcessRunner,
   parseUpdateIpcArgs,
   resolveUpdateDir,
@@ -75,6 +76,8 @@ const CHILD_START_TIMEOUT_MS = 15_000;
 const SESSION_CONTROL_TIMEOUT_MS = 5000;
 /** On quit: how long each background process gets to stop on its own before it is force-stopped. */
 const CHILD_STOP_TIMEOUT_MS = 3000;
+/** On quit: how long a force-stopped background process is waited for before it is reported as stuck. */
+const CHILD_KILL_GRACE_MS = 2000;
 
 /** Set by the update helper on the relaunched new version only; read once, never passed on to any child. */
 const updateTxn = Object.hasOwn(process.env, UPDATE_TXN_ENV) ? process.env[UPDATE_TXN_ENV] : undefined;
@@ -464,19 +467,25 @@ function cleanupRuntime(): void {
 /**
  * Normal quit: the read-only processes (assistant data service, reader) are stopped and waited for first, so no read
  * keeps the write-ahead log open; then the ledger writer is asked to stop (it checkpoints and closes the ledger) and
- * waited for. Each one gets CHILD_STOP_TIMEOUT_MS (3 s) before it is force-stopped.
+ * waited for. Each one gets CHILD_STOP_TIMEOUT_MS (3 s) before it is force-stopped, then CHILD_KILL_GRACE_MS to be
+ * confirmed gone; a read-only process that is still not gone is reported (`readersStopped: false`) and the writer is
+ * stopped anyway (its retried checkpoint and its `finally` close still run).
  */
 async function stopChildrenGracefully(): Promise<void> {
   const readers = [roles.mcp, roles.reader].filter((p): p is UtilityProcess => p !== undefined);
   const writers = [roles.host].filter((p): p is UtilityProcess => p !== undefined);
   const others = children.filter((p) => !readers.includes(p) && !writers.includes(p));
   children.length = 0;
-  const groups: StoppableChild[][] = [readers, writers, others];
-  const results = await stopChildrenInOrder(groups, {
-    timeoutMs: CHILD_STOP_TIMEOUT_MS,
-    forceKill: (pid) => process.kill(pid, "SIGKILL"),
-  });
-  if (results.flat().some((r) => r !== "exited")) console.error("quit: background-process-forced");
+  // The report (readersStopped / writersStopped / forced) is logged by stopChildrenForQuit as fixed lines only.
+  await stopChildrenForQuit(
+    { readers, writers, others },
+    {
+      timeoutMs: CHILD_STOP_TIMEOUT_MS,
+      graceMs: CHILD_KILL_GRACE_MS,
+      forceKill: (pid) => process.kill(pid, "SIGKILL"),
+      isGone: (pid) => probeProcess(pid) === "no-such-process",
+    },
+  );
 }
 
 function wrapIpcError(error: unknown, fallbackCode: "host-unavailable" | "reader-unavailable"): never {
@@ -495,22 +504,27 @@ const runSystemTool: ProcessRunner = (file, args) =>
           resolve({ stdout: String(stdout), stderr: String(stderr) });
           return;
         }
-        // Only the exit status and the standard output travel on (never the tool's error text).
-        const failure = new Error("system tool failed") as Error & { exitCode: number | null; stdout: string };
+        // Only the exit status, the standard output and whether there was any error text travel on (never the text).
+        const failure = new Error("system tool failed") as Error & {
+          exitCode: number | null;
+          stdout: string;
+          stderrEmpty: boolean;
+        };
         failure.exitCode = typeof error.code === "number" && !error.killed ? error.code : null;
         failure.stdout = String(stdout ?? "");
+        failure.stderrEmpty = String(stderr ?? "").trim() === "";
         reject(failure);
       },
     );
   });
 
-/** Starts the new version's own program in helper mode, detached, so it outlives this app. */
+/**
+ * Starts the new version's own program in helper mode, detached, so it outlives this app. Its environment is the
+ * fixed minimal set plus CHAOSLAND_REQUIRE_DEVELOPER_ID when this app has it (the helper's final check of the copy
+ * applies the same signing policy).
+ */
 function launchUpdateHelper(program: string, planPath: string): UpdateHelperHandle {
-  const env: Record<string, string> = { PATH: "/usr/bin:/bin" };
-  for (const key of ["HOME", "TMPDIR", "USER", "LANG"] as const) {
-    const value = process.env[key];
-    if (typeof value === "string") env[key] = value;
-  }
+  const env = helperEnvironment(process.env);
   let exited = false;
   const child = spawn(program, [`${APPLY_UPDATE_SWITCH}${planPath}`], { detached: true, stdio: "ignore", env });
   child.on("error", () => {
@@ -521,7 +535,7 @@ function launchUpdateHelper(program: string, planPath: string): UpdateHelperHand
     exited = true;
   });
   child.unref();
-  return { exited: () => exited };
+  return { pid: child.pid, exited: () => exited };
 }
 
 /** While an update is still finishing (its helper holds the lock), its leftovers are removed a little later. */

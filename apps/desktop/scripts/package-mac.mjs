@@ -15,15 +15,18 @@
 //   5. Signing: `APPLE_SIGNING_IDENTITY` (Developer ID + hardened runtime) when set, otherwise a local ad-hoc
 //      signature; nested code is signed inside-out (the separately signed assistant program shipped with the adapter
 //      package keeps its own signature untouched), then `codesign --verify --deep --strict` must pass.
-//   6. Outputs: the app, `chaosland-<v>-arm64-<sha8>.zip` (ditto, keeps links / modes / signature; the name carries
-//      the start of its own fingerprint, so a published package is never overwritten), `chaosland-<v>-arm64.dmg`
-//      (with an Applications shortcut, unless --skip-dmg) and `latest-mac.json` (with the signature kind actually read
-//      back: developer-id / ad-hoc / custom-identity). `--publish` puts the package (new name, created exclusively)
-//      and then the description (under a cross-process lock, through a temporary file and one rename) into the
-//      release folder read by the installed app, and removes only packages no description refers to any more;
-//      `--install` puts the app into /Applications: rename to backup, rename into place, automatic rollback (a failed
-//      rollback is reported and the backup kept), and the backup is removed only after the installed copy passed its
-//      checks.
+//   6. Outputs: the app, `chaosland-<v>-arm64-<sha8>.zip` (ditto `-c -k --norsrc --keepParent` without any
+//      side data: plain files / folders / links with their modes, exactly what the app's own controlled unpacker
+//      accepts; the name carries the start of its own fingerprint, so a published package is never overwritten),
+//      `chaosland-<v>-arm64.dmg` (with an Applications shortcut, unless --skip-dmg) and `latest-mac.json` (with the
+//      signature kind actually read back — `codesign` must succeed, and "developer-id" only when the system
+//      Developer ID requirement check passes too: developer-id / ad-hoc / custom-identity). `--publish` takes the
+//      release folder's cross-process lock first and, inside it, puts the package (new name, created exclusively),
+//      then the description (temporary file + one rename), then removes only packages neither the new nor the
+//      previous description refers to; the lock is released in `finally`. `--install` puts the app into
+//      /Applications: rename to backup, rename into place, automatic rollback (a failed rollback is reported and the
+//      backup kept), and the backup is removed only after the installed copy passed its checks again (signature,
+//      identity, version).
 //
 // No environment value is ever printed. Only `APPLE_SIGNING_IDENTITY` is read (and only used, never shown).
 
@@ -62,6 +65,8 @@ import { buildIcns } from "./mac-icon.mjs";
 import {
   acquireLock,
   classifySigning,
+  confirmDeveloperId,
+  developerIdRequirementArgs,
   identityFromPsResult,
   psIdentityArgs,
   readPrivateFile,
@@ -78,7 +83,9 @@ const ADAPTER = "@agentclientprotocol/claude-agent-acp";
 const ADAPTER_VERSION = "0.118.1";
 const SEMVER_RE = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const PLISTBUDDY = "/usr/libexec/PlistBuddy";
-export const SHIPPED_SCRIPTS = ["apply-mac-update.mjs", "mac-update-core.mjs"];
+export const SHIPPED_SCRIPTS = ["apply-mac-update.mjs", "mac-update-core.mjs", "safe-unzip.mjs"];
+/** The update package: no resource forks, extended attributes, quarantine or ACL side data (no `__MACOSX`). */
+export const ZIP_ARGS = ["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent"];
 const PUBLISHED_ZIP_RE = /^chaosland-\d+\.\d+\.\d+-arm64(-[0-9a-f]{8})?\.zip$/;
 
 function fail(message) {
@@ -495,19 +502,42 @@ function signApp(appPath, work) {
     fail("codesign --verify --deep --strict failed");
   }
   // The label comes from the signature actually made, never from the identity that was asked for.
-  const info = spawnSync("/usr/bin/codesign", ["-d", "--verbose=2", appPath], {
-    stdio: ["ignore", "pipe", "pipe"],
-    encoding: "utf8",
-  });
-  const kind = signingKindFromCodesign(`${info.stdout ?? ""}\n${info.stderr ?? ""}`);
+  let kind;
+  try {
+    kind = readSigningKindSync(appPath);
+  } catch (error) {
+    fail(error instanceof Error ? error.message : "could not read the app's signature");
+  }
   if (kind === "unknown") fail("could not tell which kind of signature the app has");
   if (formal && kind === "ad-hoc") fail("asked for a signing identity but the app is signed ad-hoc");
   return kind;
 }
 
-/** "developer-id" | "ad-hoc" | "custom-identity" | "unknown", read from `codesign -dv --verbose=2` output. */
+/** "developer-id" | "ad-hoc" | "custom-identity" | "unknown", read from `codesign -dv --verbose=2` output alone. */
 export function signingKindFromCodesign(text) {
   return signingLabel(classifySigning(text));
+}
+
+function spawnTool(file, args) {
+  const r = spawnSync(file, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", timeout: 300_000 });
+  return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+/**
+ * Kind of signature the built app really has. `codesign -d` must exit 0 (otherwise this throws); text that reads as
+ * Developer ID counts only when the system requirement check (`codesign --verify --deep --strict -R <Developer ID
+ * requirement for that team>`) exits 0 too — exit 3 makes it "custom-identity", anything else "unknown".
+ * `runSync(file, args)` → `{ status, stdout, stderr }` (tests replace it).
+ */
+export function readSigningKindSync(appPath, runSync = spawnTool) {
+  const info = runSync("/usr/bin/codesign", ["-d", "--verbose=2", "--", appPath]);
+  if (info.status !== 0) throw new Error("codesign -d failed: the app's signature could not be read");
+  let parsed = classifySigning(`${info.stdout ?? ""}\n${info.stderr ?? ""}`);
+  if (parsed.kind === "developer-id") {
+    const req = runSync("/usr/bin/codesign", developerIdRequirementArgs(parsed.team, appPath));
+    parsed = confirmDeveloperId(parsed, typeof req.status === "number" ? req.status : null);
+  }
+  return signingLabel(parsed);
 }
 
 /** The assistant program inside the adapter package keeps its maker's signature (checked, never changed). */
@@ -627,16 +657,21 @@ export function ensureReleaseDir(dir, uid = currentUid()) {
 
 function readIdentitySync(pid) {
   const r = spawnSync("/bin/ps", psIdentityArgs(pid), { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 5000 });
-  return identityFromPsResult({ status: r.status, stdout: r.stdout ?? "", error: r.error, signal: r.signal });
+  return identityFromPsResult(
+    { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "", error: r.error, signal: r.signal },
+    { pid },
+  );
 }
 
 /**
- * Publishes one package and its description into the local release folder:
+ * Publishes one package and its description into the local release folder, entirely inside the release folder's
+ * cross-process lock `.publish.lock` (same exclusive lock and stale-lock reclaim as the update lock):
  *   1. the package under its fingerprint name, created exclusively (temporary file + `link`, which never replaces an
  *      existing name); an existing file of that name is reused only when it is byte-for-byte the same package;
- *   2. under the cross-process lock `.publish.lock`: `latest-mac.json` through a temporary file and one rename;
- *   3. still under the lock: packages that neither the new nor the previous description names are removed (the one
- *      the previous description named stays, for an app that may be reading it right now).
+ *   2. `latest-mac.json` through a temporary file and one rename;
+ *   3. packages that neither the new nor the previous description names are removed (the one the previous
+ *      description named stays, for an app that may be reading it right now);
+ *   4. the lock is released in `finally`. Nothing is written before the lock is held.
  */
 export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
   const uid = deps.uid !== undefined ? deps.uid : currentUid();
@@ -647,40 +682,41 @@ export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
   ensureReleaseDir(releaseDir, uid);
   if (!PUBLISHED_ZIP_RE.test(manifest.archive)) throw new Error("package name is not a release package name");
 
-  // 1. The package.
-  const final = join(releaseDir, manifest.archive);
-  const existing = lstatSync(final, { throwIfNoEntry: false });
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1 || existing.size !== manifest.size) {
-      throw new Error("a different file already has this package name");
-    }
-    if (sha256FileSync(final) !== manifest.sha256) throw new Error("a different package already has this name");
-  } else {
-    const tmp = join(releaseDir, `.${manifest.archive}.${randomBytes(6).toString("hex")}.tmp`);
-    copyFileSync(zipPath, tmp, fsConstants.COPYFILE_EXCL);
-    try {
-      chmodSync(tmp, 0o600);
-      if (statSync(tmp).size !== manifest.size || sha256FileSync(tmp) !== manifest.sha256) {
-        throw new Error("package changed while it was copied");
-      }
-      linkSync(tmp, final);
-    } finally {
-      rmSync(tmp, { force: true });
-    }
-  }
-
-  // 2–3. The description and the clean-up, one publisher at a time.
   const me = await readIdentity(process.pid);
   if (me.state !== "alive") throw new Error("cannot read this process's identity");
-  const owner = { pid: process.pid, identity: me.identity };
+  const owner = { pid: deps.pid ?? process.pid, identity: me.identity };
   const lockPath = join(releaseDir, ".publish.lock");
   const deadline = now() + lockWaitMs;
-  while ((await acquireLock(lockPath, { owner, readIdentity, uid })) !== "acquired") {
+  while ((await acquireLock(lockPath, { owner, readIdentity, uid, now })) !== "acquired") {
     if (now() >= deadline) throw new Error("another publish is still running");
     await sleep(200);
   }
   const removed = [];
   try {
+    // 1. The package.
+    const final = join(releaseDir, manifest.archive);
+    const existing = lstatSync(final, { throwIfNoEntry: false });
+    if (existing) {
+      if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1 || existing.size !== manifest.size) {
+        throw new Error("a different file already has this package name");
+      }
+      if (sha256FileSync(final) !== manifest.sha256) throw new Error("a different package already has this name");
+    } else {
+      const tmp = join(releaseDir, `.${manifest.archive}.${randomBytes(6).toString("hex")}.tmp`);
+      copyFileSync(zipPath, tmp, fsConstants.COPYFILE_EXCL);
+      try {
+        chmodSync(tmp, 0o600);
+        if (statSync(tmp).size !== manifest.size || sha256FileSync(tmp) !== manifest.sha256) {
+          throw new Error("package changed while it was copied");
+        }
+        linkSync(tmp, final);
+      } finally {
+        rmSync(tmp, { force: true });
+      }
+    }
+    deps.onStep?.("archive");
+
+    // 2. The description.
     let previous = null;
     try {
       const read = readPrivateFile(join(releaseDir, "latest-mac.json"), 64 * 1024, { uid });
@@ -690,6 +726,9 @@ export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
       previous = null;
     }
     replacePrivateFile(join(releaseDir, "latest-mac.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    deps.onStep?.("manifest");
+
+    // 3. The clean-up.
     const keep = new Set([manifest.archive, previous].filter(Boolean));
     for (const name of readdirSync(releaseDir)) {
       if (!PUBLISHED_ZIP_RE.test(name) || keep.has(name)) continue;
@@ -698,8 +737,10 @@ export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
       unlinkSync(join(releaseDir, name));
       removed.push(name);
     }
+    deps.onStep?.("cleanup");
   } finally {
     releaseLock(lockPath, owner, { uid });
+    deps.onStep?.("unlocked");
   }
   return { archive: manifest.archive, removed };
 }
@@ -804,7 +845,7 @@ async function main() {
 
     step("building the update package (ditto)");
     const building = join(opts.out, `.${PRODUCT}-${version}-arm64.${randomBytes(6).toString("hex")}.zip`);
-    run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appPath, building]);
+    run("/usr/bin/ditto", [...ZIP_ARGS, appPath, building]);
     const sha256 = await sha256File(building);
     const size = statSync(building).size;
     const archive = immutableArchiveName(version, sha256);

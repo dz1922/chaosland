@@ -1,5 +1,6 @@
 // macOS packaging and in-app update (no network). Every case runs on any platform (Linux CI included): system tools
-// (`zipinfo`, `ditto`, `plutil`, `codesign`, `ps`, `open`) are replaced by fakes; real files, links and pipes are used.
+// (`ditto`, `plutil`, `codesign`, `ps`, `lsof`, `open`) are replaced by fakes; real files, links, pipes and real zip
+// packages (written here byte by byte, unpacked by the app's own controlled unpacker) are used.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -23,6 +24,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ApplyError,
@@ -46,16 +48,24 @@ import { encodePng, renderIcon } from "../scripts/mac-icon.mjs";
 import { assessPackagedApp } from "../scripts/mac-signing-readiness.mjs";
 import {
   acquireLock,
+  assertSecurePath,
   checkSigningUpgrade,
   classifySigning,
+  confirmDeveloperId,
+  developerIdRequirement,
+  developerIdRequirementArgs,
   ensurePrivateUpdatesDir,
+  expandSystemLinks,
   identityFromPsResult,
   inspectLock,
   LOCK_FILE,
   type ProcessIdentity,
+  RECLAIM_SUFFIX,
   readIdentityWith,
+  readSigningInfo,
   releaseLock,
   type SigningInfo,
+  splitIdentity,
   takeOverLock,
 } from "../scripts/mac-update-core.mjs";
 import {
@@ -64,20 +74,31 @@ import {
   immutableArchiveName,
   installApp,
   publishRelease,
+  readSigningKindSync,
   SHIPPED_SCRIPTS,
   signingKindFromCodesign,
+  ZIP_ARGS,
 } from "../scripts/package-mac.mjs";
-import { type StoppableChild, stopChild, stopChildrenInOrder } from "../src/child-shutdown.js";
+import {
+  checkEntryName,
+  checkLinkTarget,
+  crc32,
+  isStrictlyInside,
+  safeUnzip,
+  UNZIP_LIMITS,
+  UnzipError,
+} from "../scripts/safe-unzip.mjs";
+import { type StoppableChild, stopChild, stopChildrenForQuit, stopChildrenInOrder } from "../src/child-shutdown.js";
 import { type CheckpointDb, closeLedgersCleanly } from "../src/ledger-shutdown.js";
 import { findP7ForbiddenTerms } from "../src/ui-terms.js";
 import {
   APPLY_UPDATE_SWITCH,
   assertSafeAppTree,
-  assertSafeArchiveEntries,
   assertSafeStagingTree,
   checkUpdateTarget,
   compareSemver,
   copyArchiveNoFollow,
+  helperEnvironment,
   isNewerVersion,
   isSafeArchiveName,
   MAX_ARCHIVE_BYTES,
@@ -86,7 +107,6 @@ import {
   parseSemver,
   parseUpdateIpcArgs,
   parseUpdateManifest,
-  parseZipListing,
   pickRelaunchEnv,
   readRegularFileNoFollow,
   readUpdateManifest,
@@ -267,22 +287,26 @@ describe("package copy and fingerprint", () => {
     expect(existsSync(join(root, "o2"))).toBe(false);
   });
 
-  it("refuses entry names outside chaosland.app (absolute, .., backslash, other top folder)", () => {
-    expect(() => assertSafeArchiveEntries(["chaosland.app/", "chaosland.app/Contents/Info.plist"])).not.toThrow();
-    expect(() => assertSafeArchiveEntries(["chaosland.app/x", "__MACOSX/chaosland.app/._x"])).not.toThrow();
-    for (const bad of [
-      [],
-      ["/etc/passwd"],
-      ["chaosland.app/../../evil"],
-      ["../evil"],
-      ["chaosland.app/./x"],
-      ["chaosland.app\\..\\x"],
-      ["other.app/Contents/x"],
-      ["chaosland.app/x", "evil.txt"],
-      ["__MACOSX/evil"],
-      ["chaosland.app/a\nb"],
+  it("refuses entry names outside chaosland.app (absolute, .., backslash, other top folder, __MACOSX)", () => {
+    expect(checkEntryName("chaosland.app/")).toEqual(["chaosland.app"]);
+    expect(checkEntryName("chaosland.app/Contents/Info.plist")).toEqual(["chaosland.app", "Contents", "Info.plist"]);
+    for (const name of [
+      "",
+      "/etc/passwd",
+      "chaosland.app/../../evil",
+      "../evil",
+      "chaosland.app/./x",
+      "chaosland.app//x",
+      "chaosland.app\\..\\x",
+      "other.app/Contents/x",
+      "evil.txt",
+      "__MACOSX/chaosland.app/._x",
+      "chaosland.app/__MACOSX/x",
+      "chaosland.app/a\nb",
+      "chaosland.app/a\u0000b",
+      `chaosland.app/${"x".repeat(300)}`,
     ]) {
-      expect(refusal(() => assertSafeArchiveEntries(bad))).toBe("bad-package");
+      expect(() => checkEntryName(name)).toThrow(UnzipError);
     }
   });
 
@@ -463,33 +487,129 @@ describe("signing: kind of signature and no downgrade of the signer", () => {
 // Package listing before unpacking, and the unpacked files
 // ---------------------------------------------------------------------------------------------------------------
 
-type ZipLine = { readonly name: string; readonly type?: string; readonly size?: number; readonly os?: string };
+/** One entry of a test package (written byte by byte below). */
+type ZipItem = {
+  readonly name: string;
+  readonly type?: "file" | "dir" | "link";
+  readonly data?: string | Buffer;
+  readonly mode?: number;
+  /** Raw Unix mode (type + permission bits) instead of the one derived from `type` / `mode`. */
+  readonly rawMode?: number;
+  readonly method?: 0 | 8;
+  /** A lie in the headers: the declared unpacked size. */
+  readonly fakeSize?: number;
+  readonly madeBy?: number;
+  /** Sizes and offset through the ZIP64 extra field (0x0001). */
+  readonly zip64?: boolean;
+};
 
-function zipListing(entries: readonly ZipLine[], over: { declared?: number; total?: number; files?: number } = {}): string {
-  const lines = entries.map((e) => {
-    const type = e.type ?? (e.name.endsWith("/") ? "d" : "-");
-    const size = String(e.size ?? 0).padStart(8);
-    return `${type}rw-r--r--  2.1 ${e.os ?? "unx"} ${size} bx ${size} defN 26-Dec-21 10:00 ${e.name}`;
-  });
-  const total = entries.reduce((a, e) => a + (e.size ?? 0), 0);
-  return [
-    "Archive:  /private/updates/stage-x/package.zip",
-    `Zip file size: 1000 bytes, number of entries: ${over.declared ?? entries.length}`,
-    ...lines,
-    `${over.files ?? entries.length} files, ${over.total ?? total} bytes uncompressed, 500 bytes compressed:  50.0%`,
-    "",
-  ].join("\n");
+/** A real zip package (PKZip): local headers, central directory, end record (optionally the ZIP64 end records). */
+function buildZip(items: readonly ZipItem[], options: { readonly zip64End?: boolean } = {}): Buffer {
+  const parts: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const it of items) {
+    const type = it.type ?? (it.name.endsWith("/") ? "dir" : "file");
+    const data = Buffer.isBuffer(it.data) ? it.data : Buffer.from(it.data ?? (type === "dir" ? "" : "x"));
+    const method = it.method ?? (type === "dir" ? 0 : 8);
+    const comp = method === 8 ? deflateRawSync(data) : data;
+    const crc = crc32(data);
+    const size = it.fakeSize ?? data.length;
+    const name = Buffer.from(it.name, "utf8");
+    const fmt = type === "dir" ? 0o040000 : type === "link" ? 0o120000 : 0o100000;
+    const mode = it.rawMode ?? fmt + (it.mode ?? (type === "file" ? 0o644 : 0o755));
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x800, 6);
+    local.writeUInt16LE(method, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(comp.length, 18);
+    local.writeUInt32LE(Math.min(size, 0xfffffffe), 22);
+    local.writeUInt16LE(name.length, 26);
+    parts.push(local, name, comp);
+    let extra = Buffer.alloc(0);
+    if (it.zip64) {
+      extra = Buffer.alloc(28);
+      extra.writeUInt16LE(0x0001, 0);
+      extra.writeUInt16LE(24, 2);
+      extra.writeBigUInt64LE(BigInt(size), 4);
+      extra.writeBigUInt64LE(BigInt(comp.length), 12);
+      extra.writeBigUInt64LE(BigInt(offset), 20);
+    }
+    const c = Buffer.alloc(46);
+    c.writeUInt32LE(0x02014b50, 0);
+    c.writeUInt16LE(it.madeBy ?? 0x031e, 4);
+    c.writeUInt16LE(20, 6);
+    c.writeUInt16LE(0x800, 8);
+    c.writeUInt16LE(method, 10);
+    c.writeUInt32LE(crc, 16);
+    c.writeUInt32LE(it.zip64 ? 0xffffffff : comp.length, 20);
+    c.writeUInt32LE(it.zip64 ? 0xffffffff : size, 24);
+    c.writeUInt16LE(name.length, 28);
+    c.writeUInt16LE(extra.length, 30);
+    c.writeUInt32LE(mode * 0x10000, 38);
+    c.writeUInt32LE(it.zip64 ? 0xffffffff : offset, 42);
+    central.push(c, name, extra);
+    offset += 30 + name.length + comp.length;
+  }
+  const cd = Buffer.concat(central);
+  const tail: Buffer[] = [];
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  if (options.zip64End) {
+    const rec = Buffer.alloc(56);
+    rec.writeUInt32LE(0x06064b50, 0);
+    rec.writeBigUInt64LE(44n, 4);
+    rec.writeUInt16LE(45, 12);
+    rec.writeUInt16LE(45, 14);
+    rec.writeBigUInt64LE(BigInt(items.length), 24);
+    rec.writeBigUInt64LE(BigInt(items.length), 32);
+    rec.writeBigUInt64LE(BigInt(cd.length), 40);
+    rec.writeBigUInt64LE(BigInt(offset), 48);
+    const loc = Buffer.alloc(20);
+    loc.writeUInt32LE(0x07064b50, 0);
+    loc.writeBigUInt64LE(BigInt(offset + cd.length), 8);
+    loc.writeUInt32LE(1, 16);
+    tail.push(rec, loc);
+    end.writeUInt16LE(0xffff, 8);
+    end.writeUInt16LE(0xffff, 10);
+    end.writeUInt32LE(0xffffffff, 12);
+    end.writeUInt32LE(0xffffffff, 16);
+  } else {
+    end.writeUInt16LE(items.length, 8);
+    end.writeUInt16LE(items.length, 10);
+    end.writeUInt32LE(cd.length, 12);
+    end.writeUInt32LE(offset, 16);
+  }
+  return Buffer.concat([...parts, cd, ...tail, end]);
 }
 
-const APP_LISTING: readonly ZipLine[] = [
-  { name: "chaosland.app/" },
-  { name: "chaosland.app/Contents/" },
-  { name: "chaosland.app/Contents/Info.plist", size: 120 },
-  { name: "chaosland.app/Contents/MacOS/" },
-  { name: "chaosland.app/Contents/MacOS/chaosland", size: 2000 },
-  { name: "chaosland.app/Contents/Frameworks/X.framework/Versions/Current", type: "l", size: 1 },
-  { name: "__MACOSX/chaosland.app/._x", size: 10 },
-];
+/** The same small app as `makeFakeApp`, as package entries (with a program mode and a framework's internal link). */
+function appItems(version: string, marker = version): ZipItem[] {
+  const fw = "chaosland.app/Contents/Frameworks/X.framework";
+  return [
+    { name: "chaosland.app/" },
+    { name: "chaosland.app/Contents/" },
+    {
+      name: "chaosland.app/Contents/Info.plist",
+      data: JSON.stringify({
+        CFBundleIdentifier: UPDATE_BUNDLE_ID,
+        CFBundleShortVersionString: version,
+        CFBundleExecutable: "chaosland",
+      }),
+    },
+    { name: "chaosland.app/Contents/MacOS/" },
+    { name: "chaosland.app/Contents/MacOS/chaosland", data: `program ${marker}`, mode: 0o755 },
+    { name: "chaosland.app/Contents/Frameworks/" },
+    { name: `${fw}/` },
+    { name: `${fw}/Versions/` },
+    { name: `${fw}/Versions/A/` },
+    { name: `${fw}/Versions/A/X`, data: "framework code", mode: 0o755 },
+    { name: `${fw}/Versions/Current`, type: "link", data: "A" },
+    { name: `${fw}/X`, type: "link", data: "Versions/Current/X" },
+  ];
+}
 
 describe("package limits before and after unpacking", () => {
   it("limits: package ≤ 1.5 GiB, unpacked ≤ 3 GiB", () => {
@@ -500,48 +620,6 @@ describe("package limits before and after unpacking", () => {
     const pkg = join(root, "p.zip");
     writeFileSync(pkg, "0123456789");
     expect(refusal(() => copyArchiveNoFollow(pkg, join(root, "o"), 9))).toBe("bad-package");
-  });
-
-  it("reads the long listing: types, sizes, counts and names are checked before anything is unpacked", () => {
-    const ok = parseZipListing(zipListing(APP_LISTING));
-    expect(ok.entries).toHaveLength(APP_LISTING.length);
-    expect(ok.totalBytes).toBe(2131);
-    expect(ok.entries.find((e) => e.name.endsWith("Current"))?.type).toBe("link");
-    // a name with spaces is read whole
-    expect(
-      parseZipListing(zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/A b/c d.txt", size: 3 }])).entries[1]?.name,
-    ).toBe("chaosland.app/A b/c d.txt");
-    const refused: string[] = [
-      // zip bomb: more than 3 GiB once unpacked (in total, or one entry)
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/big", size: MAX_UNPACKED_BYTES + 1 }]),
-      zipListing([
-        { name: "chaosland.app/" },
-        { name: "chaosland.app/a", size: MAX_UNPACKED_BYTES / 2 },
-        { name: "chaosland.app/b", size: MAX_UNPACKED_BYTES / 2 + 1 },
-      ]),
-      // counts / totals that do not add up
-      zipListing(APP_LISTING, { declared: 3 }),
-      zipListing(APP_LISTING, { total: 5 }),
-      zipListing(APP_LISTING, { files: 2 }),
-      // device, pipe, socket entries
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/dev", type: "c" }]),
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/fifo", type: "p" }]),
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/sock", type: "s" }]),
-      // names: absolute, climbing out, other top folder
-      zipListing([{ name: "chaosland.app/" }, { name: "/etc/passwd" }]),
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/../../evil" }]),
-      zipListing([{ name: "chaosland.app/" }, { name: "evil.txt" }]),
-      // a folder that is not marked as one, a file named like a folder, a non-Unix entry
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/x", type: "d" }]),
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/y/", type: "-" }]),
-      zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/z", os: "fat" }]),
-      // not a listing at all
-      "",
-      "Empty zipfile.",
-      zipListing(APP_LISTING).replace("Zip file size", "Zip size"),
-    ];
-    for (const text of refused) expect(refusal(() => parseZipListing(text))).toBe("bad-package");
-    expect(refusal(() => parseZipListing(zipListing(APP_LISTING), { maxEntries: 3 }))).toBe("bad-package");
   });
 
   it("checks every unpacked entry with lstat; links must resolve strictly inside the private folder", () => {
@@ -612,26 +690,79 @@ describe("package limits before and after unpacking", () => {
 
 const OLD_ID = "Mon Dec 21 10:00:00 2026     /Applications/chaosland.app/Contents/MacOS/chaosland";
 
+const noSuchProcess = () => "no-such-process" as const;
+
 describe("process identity: a failed lookup is never 'gone'", () => {
-  it("only `ps` exiting 1 with no output means gone; errors, timeouts and odd output are unknown", async () => {
+  it("gone only when `ps` exits 1 with no output and no error text AND kill(pid, 0) says ESRCH; else unknown", async () => {
     expect(identityFromPsResult({ status: 0, stdout: `${OLD_ID}\n` })).toEqual({ state: "alive", identity: OLD_ID });
-    expect(identityFromPsResult({ status: 1, stdout: "" })).toEqual({ state: "gone" });
-    expect(identityFromPsResult({ status: null, stdout: "", signal: "SIGTERM" })).toEqual({ state: "unknown" });
-    expect(identityFromPsResult({ status: 1, stdout: "", error: new Error("spawn ENOENT") })).toEqual({ state: "unknown" });
-    expect(identityFromPsResult({ status: 2, stdout: "" })).toEqual({ state: "unknown" });
+    const clean = { status: 1, stdout: "", stderr: "" };
+    expect(identityFromPsResult(clean, { pid: 42, probe: noSuchProcess })).toEqual({ state: "gone" });
+    // the system still sees the process (ours or another user's), or cannot tell → never "gone"
+    expect(identityFromPsResult(clean, { pid: 42, probe: () => "exists" })).toEqual({ state: "unknown" });
+    expect(identityFromPsResult(clean, { pid: 42, probe: () => "error" })).toEqual({ state: "unknown" });
+    // no process id to confirm with → unknown
+    expect(identityFromPsResult(clean, { probe: noSuchProcess })).toEqual({ state: "unknown" });
+    // `ps` exits 1 but wrote an error text (e.g. it could not read the process table) → unknown
+    expect(
+      identityFromPsResult(
+        { status: 1, stdout: "", stderr: "ps: sysctl: Operation not permitted" },
+        { pid: 42, probe: noSuchProcess },
+      ),
+    ).toEqual({
+      state: "unknown",
+    });
+    // error text not known at all → unknown
+    expect(identityFromPsResult({ status: 1, stdout: "" }, { pid: 42, probe: noSuchProcess })).toEqual({ state: "unknown" });
+    expect(
+      identityFromPsResult({ status: null, stdout: "", stderr: "", signal: "SIGTERM" }, { pid: 42, probe: noSuchProcess }),
+    ).toEqual({
+      state: "unknown",
+    });
+    expect(
+      identityFromPsResult(
+        { status: 1, stdout: "", stderr: "", error: new Error("spawn ENOENT") },
+        { pid: 42, probe: noSuchProcess },
+      ),
+    ).toEqual({
+      state: "unknown",
+    });
+    expect(identityFromPsResult({ status: 2, stdout: "", stderr: "" }, { pid: 42, probe: noSuchProcess })).toEqual({
+      state: "unknown",
+    });
     expect(identityFromPsResult({ status: 0, stdout: "" })).toEqual({ state: "unknown" });
     expect(identityFromPsResult({ status: 0, stdout: "a\nb" })).toEqual({ state: "unknown" });
     const failing =
-      (exitCode: number | null): AsyncRunner =>
+      (exitCode: number | null, extra: Record<string, unknown> = { stderrEmpty: true }): AsyncRunner =>
       async () => {
-        throw Object.assign(new Error("system tool failed"), { exitCode, stdout: "" });
+        throw Object.assign(new Error("system tool failed"), { exitCode, stdout: "", ...extra });
       };
-    expect(await readIdentityWith(failing(1), 42)).toEqual({ state: "gone" });
-    expect(await readIdentityWith(failing(null), 42)).toEqual({ state: "unknown" });
+    expect(await readIdentityWith(failing(1), 42, { probe: noSuchProcess })).toEqual({ state: "gone" });
+    expect(await readIdentityWith(failing(1), 42, { probe: () => "exists" })).toEqual({ state: "unknown" });
+    expect(await readIdentityWith(failing(1, { stderrEmpty: false }), 42, { probe: noSuchProcess })).toEqual({
+      state: "unknown",
+    });
+    expect(await readIdentityWith(failing(1, { stderr: "ps: error" }), 42, { probe: noSuchProcess })).toEqual({
+      state: "unknown",
+    });
+    expect(await readIdentityWith(failing(1, {}), 42, { probe: noSuchProcess })).toEqual({ state: "unknown" });
+    expect(await readIdentityWith(failing(null), 42, { probe: noSuchProcess })).toEqual({ state: "unknown" });
     expect(await readIdentityWith(async () => ({ stdout: `${OLD_ID}\n`, stderr: "" }), 42)).toEqual({
       state: "alive",
       identity: OLD_ID,
     });
+    // the real system check: this test's own process exists → never "gone"
+    expect(identityFromPsResult(clean, { pid: process.pid })).toEqual({ state: "unknown" });
+    // `lstart` + command split (the acknowledgement carries both)
+    expect(splitIdentity(OLD_ID)).toEqual({
+      lstart: "Mon Dec 21 10:00:00 2026",
+      command: "/Applications/chaosland.app/Contents/MacOS/chaosland",
+    });
+    expect(splitIdentity("Tue Dec  1 09:05:00 2026 /x/y --a=b")).toEqual({
+      lstart: "Tue Dec  1 09:05:00 2026",
+      command: "/x/y --a=b",
+    });
+    expect(splitIdentity("helper")).toBeNull();
+    expect(splitIdentity(`${OLD_ID}\nmore`)).toBeNull();
   });
 });
 
@@ -687,26 +818,126 @@ describe("cross-process update lock", () => {
     expect(readdirSync(root).filter((n) => n.endsWith(".tmp"))).toEqual([]);
   });
 
-  it("the updates folder must be a real 0700 folder of this user (a link is refused, a loose mode is tightened)", () => {
+  it("a stale lock is reclaimed only under the reclaim lock: concurrent reclaimers never remove a fresh lock", async () => {
+    const lock = join(root, LOCK_FILE);
+    const staleText = JSON.stringify({ v: 1, pid: 100, identity: "gone", planId: null, createdAt: new Date().toISOString() });
+    const tick = () => new Promise((r) => setImmediate(r));
+    const ids: Record<number, ProcessIdentity> = {
+      100: { state: "gone" },
+      200: { state: "alive", identity: "A" },
+      300: { state: "alive", identity: "B" },
+    };
+    const readIdentity = async (pid: number): Promise<ProcessIdentity> => {
+      await tick();
+      return ids[pid] ?? { state: "gone" };
+    };
+    for (let round = 0; round < 20; round += 1) {
+      rmSync(lock, { force: true });
+      writeFileSync(lock, staleText, { mode: 0o600 });
+      const results = await Promise.all([
+        acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity }),
+        acquireLock(lock, { owner: { pid: 300, identity: "B" }, readIdentity }),
+      ]);
+      // exactly one wins; the winner's lock is in place and the reclaim lock is gone
+      expect(results.filter((r) => r === "acquired")).toHaveLength(1);
+      const holder = JSON.parse(readFileSync(lock, "utf8"));
+      expect(holder.pid).toBe(results[0] === "acquired" ? 200 : 300);
+      expect(existsSync(`${lock}${RECLAIM_SUFFIX}`)).toBe(false);
+    }
+
+    // the stale lock is replaced by a fresh one while it is being judged → the fresh one is never removed
+    rmSync(lock, { force: true });
+    writeFileSync(lock, staleText, { mode: 0o600 });
+    let calls = 0;
+    const swapping = async (pid: number): Promise<ProcessIdentity> => {
+      if (pid === 100) {
+        calls += 1;
+        if (calls === 2) {
+          // second look (under the reclaim lock): someone else's new lock appears with a new file
+          rmSync(lock);
+          writeFileSync(lock, JSON.stringify({ v: 1, pid: 300, identity: "B", planId: null, createdAt: "x" }), { mode: 0o600 });
+        }
+        return { state: "gone" };
+      }
+      return ids[pid] ?? { state: "gone" };
+    };
+    expect(await acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity: swapping })).toBe("busy");
+    expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({ pid: 300, identity: "B" });
+    expect(existsSync(`${lock}${RECLAIM_SUFFIX}`)).toBe(false);
+
+    // a live reclaimer holds the reclaim lock → busy (nothing removed); a reclaim lock left by a gone process is cleared
+    writeFileSync(`${lock}${RECLAIM_SUFFIX}`, JSON.stringify({ v: 1, pid: 300, identity: "B", planId: null, createdAt: "x" }), {
+      mode: 0o600,
+    });
+    rmSync(lock);
+    writeFileSync(lock, staleText, { mode: 0o600 });
+    expect(await acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity })).toBe("busy");
+    expect(readFileSync(lock, "utf8")).toBe(staleText);
+    rmSync(`${lock}${RECLAIM_SUFFIX}`);
+    writeFileSync(
+      `${lock}${RECLAIM_SUFFIX}`,
+      JSON.stringify({ v: 1, pid: 100, identity: "gone", planId: null, createdAt: "x" }),
+      {
+        mode: 0o600,
+      },
+    );
+    expect(await acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity })).toBe("acquired");
+    expect(existsSync(`${lock}${RECLAIM_SUFFIX}`)).toBe(false);
+  });
+
+  it("the updates folder must be a real 0700 folder of this user: a link, another owner or a loose mode is refused as is", () => {
     const data = join(root, "data");
     mkdirSync(data);
     const updates = ensurePrivateUpdatesDir(data);
     expect(updates).toBe(join(data, "updates"));
     expect(statSync(updates).mode & 0o777).toBe(0o700);
-    chmodSync(updates, 0o755);
-    ensurePrivateUpdatesDir(data);
-    expect(statSync(updates).mode & 0o777).toBe(0o700);
+    // an existing folder open to others is refused and NOT tightened behind the user's back
+    for (const loose of [0o755, 0o750, 0o701, 0o770]) {
+      chmodSync(updates, loose);
+      expect(() => ensurePrivateUpdatesDir(data)).toThrow();
+      expect(() => ensurePrivateUpdatesDir(data, { create: false })).toThrow();
+      expect(statSync(updates).mode & 0o777).toBe(loose);
+    }
+    chmodSync(updates, 0o700);
+    expect(ensurePrivateUpdatesDir(data)).toBe(updates);
     rmSync(updates, { recursive: true });
     mkdirSync(join(root, "elsewhere"));
     symlinkSync(join(root, "elsewhere"), updates);
     expect(() => ensurePrivateUpdatesDir(data)).toThrow();
     expect(readdirSync(join(root, "elsewhere"))).toEqual([]);
     rmSync(updates);
-    // the data folder itself may not be a link, nor another user's
+    // the data folder itself may not be a link, nor sit under one, nor be another user's
     symlinkSync(data, join(root, "data-link"));
     expect(() => ensurePrivateUpdatesDir(join(root, "data-link"))).toThrow();
+    mkdirSync(join(root, "real-parent", "data"), { recursive: true });
+    symlinkSync(join(root, "real-parent"), join(root, "parent-link"));
+    expect(() => ensurePrivateUpdatesDir(join(root, "parent-link", "data"))).toThrow();
+    expect(existsSync(join(root, "real-parent", "data", "updates"))).toBe(false);
     expect(() => ensurePrivateUpdatesDir(data, { uid: (process.getuid?.() ?? 0) + 1 })).toThrow();
     expect(() => ensurePrivateUpdatesDir(data, { create: false })).toThrow();
+    // a level of the path that others may write to (without the sticky bit) is refused
+    mkdirSync(join(root, "shared", "data"), { recursive: true });
+    chmodSync(join(root, "shared"), 0o777);
+    expect(() => ensurePrivateUpdatesDir(join(root, "shared", "data"))).toThrow();
+    chmodSync(join(root, "shared"), 0o1777);
+    expect(ensurePrivateUpdatesDir(join(root, "shared", "data"))).toBe(join(root, "shared", "data", "updates"));
+    chmodSync(join(root, "shared"), 0o755);
+  });
+
+  it("every level of a private path is checked; only the fixed system links at the very top are allowed", () => {
+    expect(assertSecurePath(root)).toBe(root);
+    expect(() => assertSecurePath("relative/path")).toThrow();
+    expect(() => assertSecurePath(`${root}/../x`)).toThrow();
+    // `/tmp`, `/var`, `/etc` are spelled out only when they really are the system's own links into /private
+    const tmpTop = lstatSync("/tmp");
+    if (tmpTop.isSymbolicLink()) expect(expandSystemLinks("/tmp/a")).toBe("/private/tmp/a");
+    else expect(expandSystemLinks("/tmp/a")).toBe("/tmp/a");
+    expect(expandSystemLinks("/tmpx/a")).toBe("/tmpx/a");
+    expect(expandSystemLinks("/Users/x")).toBe("/Users/x");
+    mkdirSync(join(root, "a", "b"), { recursive: true });
+    symlinkSync(join(root, "a"), join(root, "a-link"));
+    expect(() => assertSecurePath(join(root, "a-link", "b"))).toThrow();
+    expect(assertSecurePath(join(root, "a", "b"))).toBe(join(root, "a", "b"));
   });
 });
 
@@ -716,32 +947,37 @@ describe("cross-process update lock", () => {
 
 type Calls = { file: string; args: readonly string[] }[];
 
-const toolFailure = (exitCode: number | null) => Object.assign(new Error("system tool failed"), { exitCode, stdout: "" });
+const toolFailure = (exitCode: number | null, stderrEmpty = true) =>
+  Object.assign(new Error("system tool failed"), { exitCode, stdout: "", stderrEmpty });
 
+const HELPER_PID = 5555;
+const HELPER_LSTART = "Mon Dec 21 10:05:00 2026";
+
+/**
+ * Fake system tools. `signing`: kind of signature per path part; `forged`: path parts whose Developer ID text does
+ * NOT pass the system requirement check (`codesign -R` exits 3). `ps`: per process id — a line, null (no such
+ * process), "fail" (no exit status) or "stderr" (exit 1 with an error text).
+ */
 function fakeRunner(opts: {
   calls: Calls;
-  listing?: string;
-  unpackVersion?: string;
-  unpack?: (stageDir: string) => void;
   codesignFails?: boolean;
   signing?: Record<string, SignKind>;
-  ps?: (pid: number) => string | null | "fail";
+  forged?: readonly string[];
+  ps?: (pid: number) => string | null | "fail" | "stderr";
 }): ProcessRunner {
   return async (file, args) => {
     opts.calls.push({ file, args });
     const last = args[args.length - 1] ?? "";
-    if (file === "/usr/bin/zipinfo") return { stdout: opts.listing ?? zipListing(APP_LISTING), stderr: "" };
-    if (file === "/usr/bin/ditto") {
-      if (opts.unpack) opts.unpack(last);
-      else makeFakeApp(join(last, "chaosland.app"), opts.unpackVersion ?? "1.0.1");
-      return { stdout: "", stderr: "" };
-    }
     if (file === "/usr/bin/plutil") return { stdout: readFileSync(last, "utf8"), stderr: "" };
     if (file === "/usr/bin/codesign") {
       if (args[0] === "-d") {
         const kind = Object.entries(opts.signing ?? {}).find(([k]) => last.includes(k))?.[1] ?? "adhoc";
         if (kind === "fail") throw toolFailure(1);
         return { stdout: "", stderr: codesignText(kind) };
+      }
+      if (args.some((a) => a.startsWith("-R="))) {
+        if ((opts.forged ?? []).some((k) => last.includes(k))) throw toolFailure(3, false);
+        return { stdout: "", stderr: "" };
       }
       if (opts.codesignFails) throw toolFailure(1);
       return { stdout: "", stderr: "" };
@@ -750,6 +986,7 @@ function fakeRunner(opts: {
       const pid = Number(last);
       const out = opts.ps ? opts.ps(pid) : OLD_ID;
       if (out === "fail") throw toolFailure(null);
+      if (out === "stderr") throw toolFailure(1, false);
       if (out === null) throw toolFailure(1);
       return { stdout: `${out}\n`, stderr: "" };
     }
@@ -757,18 +994,37 @@ function fakeRunner(opts: {
   };
 }
 
-/** A fake helper: checks nothing, only writes the acknowledgement the real helper writes after its own checks. */
-function ackingHelper(planPath: string): void {
-  const id = /plan-([0-9a-f-]{36})\.json$/.exec(planPath)?.[1] ?? "";
-  writeFileSync(join(dirname(planPath), `ack-${id}.json`), JSON.stringify({ planId: id, pid: 5555 }), { mode: 0o600 });
+type HelperMode = "ack" | "silent" | "exits" | "bad-nonce" | "wrong-pid" | "loose-ack" | "not-accepted" | "other-command";
+
+/**
+ * A fake helper: checks nothing, only publishes the acknowledgement the real helper publishes after its own checks
+ * (with the plan's nonce, its process id and its `ps` start time / command). Returns the `ps` line of that process.
+ */
+function ackingHelper(program: string, planPath: string, mode: HelperMode = "ack"): string {
+  const plan = JSON.parse(readFileSync(planPath, "utf8")) as { planId: string; nonce: string };
+  const command = `${program} ${APPLY_UPDATE_SWITCH}${planPath}`;
+  const ack = {
+    status: mode === "not-accepted" ? "refused" : "accepted",
+    planId: plan.planId,
+    helperPid: mode === "wrong-pid" ? 7777 : HELPER_PID,
+    helperLstart: HELPER_LSTART,
+    helperCommand: mode === "other-command" ? "/bin/sh -c evil" : command,
+    nonce: mode === "bad-nonce" ? "0".repeat(64) : plan.nonce,
+  };
+  const ackPath = join(dirname(planPath), `ack-${plan.planId}.json`);
+  writeFileSync(ackPath, JSON.stringify(ack), { mode: 0o600 });
+  chmodSync(ackPath, mode === "loose-ack" ? 0o644 : 0o600);
+  return `${HELPER_LSTART}     ${command}`;
 }
 
 function setupService(
   opts: {
     manifest?: Record<string, unknown> | null;
-    zip?: string;
+    zip?: Buffer | string;
+    items?: ZipItem[];
+    unpackVersion?: string;
     run?: Partial<Parameters<typeof fakeRunner>[0]>;
-    helper?: "ack" | "silent" | "exits";
+    helper?: HelperMode;
     requireDeveloperId?: boolean;
   } = {},
 ) {
@@ -779,7 +1035,7 @@ function setupService(
   mkdirSync(data, { recursive: true });
   mkdirSync(feed, { recursive: true });
   writeFileSync(join(data, "chaosland.db"), "ledger bytes");
-  const zip = opts.zip ?? "zip bytes";
+  const zip = opts.zip ?? buildZip(opts.items ?? appItems(opts.unpackVersion ?? "1.0.1"));
   writeFileSync(join(feed, "chaosland-1.0.1-arm64.zip"), zip);
   if (opts.manifest !== null) {
     writeFileSync(
@@ -791,6 +1047,14 @@ function setupService(
   const launched: { program: string; plan: string }[] = [];
   let quits = 0;
   let clock = 0;
+  let helperLine: string | null = null;
+  const helperMode = opts.helper ?? "ack";
+  const ps =
+    opts.run?.ps ??
+    ((pid: number) => {
+      if (pid === HELPER_PID) return helperLine;
+      return OLD_ID;
+    });
   const service = new UpdateService({
     currentVersion: "1.0.0",
     platform: "darwin",
@@ -799,17 +1063,18 @@ function setupService(
     dataDir: data,
     updateDir: feed,
     pid: 4242,
-    run: fakeRunner({ calls, ...(opts.run ?? {}) }),
+    run: fakeRunner({ calls, ...(opts.run ?? {}), ps }),
     launchHelper: (program, plan) => {
       launched.push({ program, plan });
-      if ((opts.helper ?? "ack") === "ack") ackingHelper(plan);
-      return { exited: () => opts.helper === "exits" };
+      if (helperMode !== "silent" && helperMode !== "exits") helperLine = ackingHelper(program, plan, helperMode);
+      return { pid: HELPER_PID, exited: () => helperMode === "exits" };
     },
     quit: () => {
       quits += 1;
     },
     relaunchEnv: { CHAOSLAND_DATA_DIR: data, CHAOSLAND_UPDATE_DIR: feed, PATH: "/bin" },
     ackTimeoutMs: 2000,
+    probe: noSuchProcess,
     sleep: async () => {
       clock += 100;
     },
@@ -864,7 +1129,7 @@ describe("UpdateService", () => {
     expect(planPath).toMatch(/\/plan-[0-9a-f-]{36}\.json$/);
     const plan = validatePlan(JSON.parse(readFileSync(planPath, "utf8")), planPath);
     expect(plan).toMatchObject({
-      v: 2,
+      v: 3,
       oldPid: 4242,
       oldIdentity: OLD_ID,
       version: "1.0.1",
@@ -878,14 +1143,21 @@ describe("UpdateService", () => {
     expect(statSync(s.updates).mode & 0o777).toBe(0o700);
     expect(statSync(plan.stageDir).mode & 0o777).toBe(0o700);
     expect(statSync(planPath).mode & 0o777).toBe(0o600);
-    // the private copy of the package is gone once unpacked; only the app remains in the work folder
+    expect(plan.nonce).toMatch(/^[0-9a-f]{64}$/);
+    // the private copy of the package is gone once unpacked; only the app remains in the work folder, unpacked by the
+    // app's own unpacker (program mode kept, the framework's internal links in place)
     expect(readdirSync(plan.stageDir)).toEqual(["chaosland.app"]);
+    expect(statSync(program).mode & 0o777).toBe(0o755);
+    expect(readFileSync(program, "utf8")).toBe("program 1.0.1");
+    const fw = join(plan.stagedAppPath, "Contents", "Frameworks", "X.framework");
+    expect(lstatSync(join(fw, "Versions", "Current")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(fw, "X"), "utf8")).toBe("framework code");
     // the lock is held for this plan (the helper takes it over)
     expect(JSON.parse(readFileSync(join(s.updates, LOCK_FILE), "utf8"))).toMatchObject({ pid: 4242, planId: plan.planId });
-    const tools = s.calls.map((c) => `${c.file} ${c.args[0]}`);
-    expect(tools).toContain("/usr/bin/zipinfo -l");
-    expect(tools).toContain("/usr/bin/ditto -x");
-    expect(tools.indexOf("/usr/bin/zipinfo -l")).toBeLessThan(tools.indexOf("/usr/bin/ditto -x"));
+    // no system tool unpacks anything
+    expect(s.calls.some((c) => c.file === "/usr/bin/ditto" || c.file === "/usr/bin/zipinfo" || c.file === "/usr/bin/unzip")).toBe(
+      false,
+    );
     expect(s.calls.find((c) => c.file === "/usr/bin/codesign" && c.args[0] === "--verify")?.args).toEqual([
       "--verify",
       "--deep",
@@ -901,14 +1173,14 @@ describe("UpdateService", () => {
     expect(APPLY_UPDATE_SWITCH).toBe("--chaosland-apply-update=");
   });
 
-  it("the old version never quits without the helper's acknowledgement (silent helper, helper that exits)", async () => {
-    for (const helper of ["silent", "exits"] as const) {
+  it("the old version quits only on the acknowledgement of exactly its helper (nonce, process id, ps identity, 0600)", async () => {
+    for (const helper of ["silent", "exits", "bad-nonce", "wrong-pid", "loose-ack", "not-accepted", "other-command"] as const) {
       rmSync(root, { recursive: true, force: true });
       mkdirSync(root);
       const s = setupService({ helper });
       await expect(s.service.installFromFeed()).rejects.toMatchObject({ code: "failed", message: UPDATE_TEXT.failed });
-      expect(s.launched).toHaveLength(1);
-      expect(s.quits()).toBe(0);
+      expect([helper, s.launched.length]).toEqual([helper, 1]);
+      expect([helper, s.quits()]).toEqual([helper, 0]);
       // nothing left behind; the lock is free again and the card is usable
       expect(txnFilesIn(s.data)).toEqual([]);
       expect(s.service.getState().status).not.toBe("restarting");
@@ -933,10 +1205,10 @@ describe("UpdateService", () => {
     const dev = { devId: "ABCDE12345" };
     const cases: { opts: Parameters<typeof setupService>[0]; code: string }[] = [
       { opts: { manifest: { version: "1.0.0" } }, code: "not-newer" },
-      { opts: { run: { unpackVersion: "0.9.0" } }, code: "not-newer" },
-      { opts: { run: { unpackVersion: "1.0.2" } }, code: "bad-package" },
+      { opts: { unpackVersion: "0.9.0" }, code: "not-newer" },
+      { opts: { unpackVersion: "1.0.2" }, code: "bad-package" },
       { opts: { run: { codesignFails: true } }, code: "bad-package" },
-      { opts: { run: { listing: zipListing([{ name: "chaosland.app/" }, { name: "../evil" }]) } }, code: "bad-package" },
+      { opts: { items: [...appItems("1.0.1"), { name: "chaosland.app/../evil" }] }, code: "bad-package" },
       // the running app's own signature cannot be read → fail-closed (never "no team")
       { opts: { run: { signing: { "Applications/chaosland.app": "fail" } } }, code: "failed" },
       // Developer ID → ad-hoc, → another team, → other certificate
@@ -946,6 +1218,15 @@ describe("UpdateService", () => {
         code: "bad-package",
       },
       { opts: { run: { signing: { "Applications/chaosland.app": dev, "stage-": { custom: "Self" } } } }, code: "bad-package" },
+      // the candidate's text says Developer ID of the same team, but the system requirement check fails
+      {
+        opts: { run: { signing: { "Applications/chaosland.app": dev, "stage-": dev }, forged: ["stage-"] } },
+        code: "bad-package",
+      },
+      // ad-hoc → a forged "Developer ID" (only a custom certificate in truth)
+      { opts: { run: { signing: { "stage-": dev }, forged: ["stage-"] } }, code: "bad-package" },
+      // Developer ID required: a forged one is not enough
+      { opts: { requireDeveloperId: true, run: { signing: { "stage-": dev }, forged: ["stage-"] } }, code: "bad-package" },
       // the candidate's signature cannot be read
       { opts: { run: { signing: { "stage-": "fail" } } }, code: "bad-package" },
       // ad-hoc → another certificate; ad-hoc when Developer ID is required
@@ -973,26 +1254,31 @@ describe("UpdateService", () => {
     }
   });
 
-  it("a zip bomb or an escaping link is refused before or right after unpacking, leaving nothing behind", async () => {
-    const bomb = setupService({
-      run: { listing: zipListing([{ name: "chaosland.app/" }, { name: "chaosland.app/x", size: MAX_UNPACKED_BYTES + 1 }]) },
+  it("a zip bomb or an escaping link is refused by the controlled unpacker, leaving nothing behind", async () => {
+    // declared bigger than the limits: refused from the central directory, nothing written
+    const declared = setupService({
+      items: [...appItems("1.0.1"), { name: "chaosland.app/x", fakeSize: MAX_UNPACKED_BYTES + 1 }],
     });
-    await expect(bomb.service.installFromFeed()).rejects.toMatchObject({ code: "bad-package" });
-    expect(bomb.calls.some((c) => c.file === "/usr/bin/ditto")).toBe(false);
-    expect(txnFilesIn(bomb.data)).toEqual([]);
+    await expect(declared.service.installFromFeed()).rejects.toMatchObject({ code: "bad-package" });
+    expect(txnFilesIn(declared.data)).toEqual([]);
+    // the headers lie (declared 100 bytes, 4 MiB inside): stopped while unpacking
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root);
+    const lying = setupService({
+      items: [...appItems("1.0.1"), { name: "chaosland.app/bomb", data: Buffer.alloc(4 * 1024 * 1024), fakeSize: 100 }],
+    });
+    await expect(lying.service.installFromFeed()).rejects.toMatchObject({ code: "bad-package" });
+    expect(txnFilesIn(lying.data)).toEqual([]);
+    expect(lying.launched).toEqual([]);
     rmSync(root, { recursive: true, force: true });
     mkdirSync(root);
     mkdirSync(join(root, "outside"));
     const escaping = setupService({
-      run: {
-        unpack: (stageDir) => {
-          makeFakeApp(join(stageDir, "chaosland.app"), "1.0.1");
-          symlinkSync("../../../../outside", join(stageDir, "chaosland.app", "Contents", "out"));
-        },
-      },
+      items: [...appItems("1.0.1"), { name: "chaosland.app/Contents/out", type: "link", data: "../../../../outside" }],
     });
     await expect(escaping.service.installFromFeed()).rejects.toMatchObject({ code: "bad-package" });
     expect(txnFilesIn(escaping.data)).toEqual([]);
+    expect(readdirSync(join(root, "outside"))).toEqual([]);
     expect(escaping.launched).toEqual([]);
   });
 
@@ -1011,20 +1297,20 @@ describe("UpdateService", () => {
   it("a picked package: plain .zip file only; its version must still be newer", async () => {
     const s = setupService({ manifest: null });
     const picked = join(root, "picked.zip");
-    writeFileSync(picked, "zip bytes");
+    writeFileSync(picked, buildZip(appItems("1.0.1")));
     await expect(s.service.installFromFile(join(root, "picked.dmg"))).rejects.toMatchObject({ code: "bad-package" });
     await expect(s.service.installFromFile("relative.zip")).rejects.toMatchObject({ code: "bad-package" });
     expect((await s.service.installFromFile(picked)).status).toBe("restarting");
     rmSync(root, { recursive: true, force: true });
     mkdirSync(root);
-    const t = setupService({ manifest: null, run: { unpackVersion: "1.0.0" } });
-    writeFileSync(join(root, "same.zip"), "zip bytes");
+    const t = setupService({ manifest: null });
+    writeFileSync(join(root, "same.zip"), buildZip(appItems("1.0.0")));
     await expect(t.service.installFromFile(join(root, "same.zip"))).rejects.toMatchObject({ code: "not-newer" });
   });
 
   it("the package dialog runs inside the update lock: one dialog at a time, errors become one fixed line", async () => {
     const s = setupService({ manifest: null });
-    writeFileSync(join(root, "picked.zip"), "zip bytes");
+    writeFileSync(join(root, "picked.zip"), buildZip(appItems("1.0.1")));
     let release: (value: string | null) => void = () => {};
     let dialogs = 0;
     const pick = () =>
@@ -1141,9 +1427,9 @@ describe("UpdateService", () => {
     expect(await s.service.startup()).toEqual({ leftovers: 0, pending: true });
     expect(existsSync(stale)).toBe(true);
     expect(existsSync(join(updates, `plan-${id}.json`))).toBe(true);
-    // the outcome is still read (shown once)
-    expect(s.service.getState()).toMatchObject({ status: "done", label: "已升级到 v1.0.0" });
-    expect(existsSync(join(updates, "update-result.json"))).toBe(false);
+    // without the lock the outcome file is neither read nor removed (the helper may still be writing it)
+    expect(existsSync(join(updates, "update-result.json"))).toBe(true);
+    expect(s.service.getState().status).not.toBe("done");
 
     // the helper has finished (its process is gone): the retry takes the lock and cleans up
     rmSync(root, { recursive: true, force: true });
@@ -1152,6 +1438,7 @@ describe("UpdateService", () => {
     mkdirSync(t.updates, { mode: 0o700 });
     mkdirSync(join(t.updates, `stage-${id}`, "chaosland.app"), { recursive: true });
     writeFileSync(join(t.updates, `plan-${id}.json`), "{}");
+    writeFileSync(join(t.updates, "update-result.json"), JSON.stringify({ outcome: "updated", version: "1.0.0", at: "x" }));
     mkdirSync(join(t.updates, "keep-me"));
     mkdirSync(join(root, "victim"));
     writeFileSync(join(root, "victim", "precious"), "x");
@@ -1161,8 +1448,11 @@ describe("UpdateService", () => {
       JSON.stringify({ v: 1, pid: 7777, identity: "Tue helper", planId: id, createdAt: new Date().toISOString() }),
       { mode: 0o600 },
     );
+    chmodSync(t.updates, 0o700);
     expect(await t.service.cleanupLeftovers()).toEqual({ leftovers: 1, pending: false });
     expect(readdirSync(t.updates).sort()).toEqual(["keep-me", "stage-99999999-2222-3333-4444-555555555555"]);
+    // read (shown once) and removed only now, while holding the lock
+    expect(t.service.getState()).toMatchObject({ status: "done", label: "已升级到 v1.0.0" });
     expect(readFileSync(join(root, "victim", "precious"), "utf8")).toBe("x");
 
     // cannot tell whether the lock holder still runs (ps fails) → nothing is removed
@@ -1211,6 +1501,7 @@ describe("UpdateService", () => {
 // ---------------------------------------------------------------------------------------------------------------
 
 const PLAN_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const NONCE = "ab".repeat(32);
 
 type HelperWorld = {
   apps: string;
@@ -1238,7 +1529,7 @@ function helperWorld(
   chmodSync(stageDir, 0o700);
   makeFakeApp(join(stageDir, "chaosland.app"), "1.0.1");
   const plan: ApplyPlan = {
-    v: 2,
+    v: 3,
     planId: PLAN_ID,
     oldPid: 4242,
     oldIdentity: OLD_ID,
@@ -1250,6 +1541,7 @@ function helperWorld(
     relaunchEnv: { CHAOSLAND_DATA_DIR: data },
     timeoutMs: 5000,
     readyTimeoutMs: 5000,
+    nonce: NONCE,
   };
   const planPath = join(updates, `plan-${PLAN_ID}.json`);
   writeFileSync(planPath, JSON.stringify(plan), { mode: 0o600 });
@@ -1343,6 +1635,74 @@ describe("replacing helper: the plan is bound to this helper, the installed app 
         make: (w) => {
           chmodSync(w.planPath, 0o644);
           return undefined;
+        },
+      },
+      {
+        label: "plan mode is not exactly 0600 (0400)",
+        code: "bad-plan",
+        make: (w) => {
+          chmodSync(w.planPath, 0o400);
+          return undefined;
+        },
+      },
+      {
+        label: "plan mode is not exactly 0600 (0700)",
+        code: "bad-plan",
+        make: (w) => {
+          chmodSync(w.planPath, 0o700);
+          return undefined;
+        },
+      },
+      {
+        label: "plan without its nonce",
+        code: "bad-plan",
+        make: (w) => {
+          const { nonce: _n, ...rest } = w.plan;
+          rmSync(w.planPath);
+          writeFileSync(w.planPath, JSON.stringify(rest), { mode: 0o600 });
+          return undefined;
+        },
+      },
+      {
+        label: "this helper is another program inside the staged app's MacOS folder (not its CFBundleExecutable)",
+        code: "not-staged-helper",
+        make: (w) => {
+          const other = join(w.plan.stagedAppPath, "Contents", "MacOS", "chaosland Helper");
+          writeFileSync(other, "other program");
+          return { execPath: other };
+        },
+      },
+      {
+        label: "the staged app names another program as its CFBundleExecutable",
+        code: "not-staged-helper",
+        make: (w) => {
+          const plist = join(w.plan.stagedAppPath, "Contents", "Info.plist");
+          writeFileSync(join(w.plan.stagedAppPath, "Contents", "MacOS", "other"), "other program");
+          writeFileSync(
+            plist,
+            readFileSync(plist, "utf8").replace('"CFBundleExecutable":"chaosland"', '"CFBundleExecutable":"other"'),
+          );
+          return undefined;
+        },
+      },
+      {
+        label: "CFBundleExecutable with a parent step",
+        code: "not-chaosland",
+        make: (w) => {
+          const plist = join(w.plan.stagedAppPath, "Contents", "Info.plist");
+          writeFileSync(
+            plist,
+            readFileSync(plist, "utf8").replace('"CFBundleExecutable":"chaosland"', '"CFBundleExecutable":"a..b"'),
+          );
+          return undefined;
+        },
+      },
+      {
+        label: "updates folder under a linked folder",
+        code: "unsafe-folder",
+        make: (w) => {
+          symlinkSync(w.data, join(root, "data-link"));
+          return { planPath: join(root, "data-link", "updates", `plan-${PLAN_ID}.json`) };
         },
       },
       {
@@ -1478,6 +1838,10 @@ describe("replacing helper: the plan is bound to this helper, the installed app 
     const other = () => join(root, "Other.app", "Contents", "MacOS", "chaosland");
     const worlds: [string, Parameters<typeof helperWorld>[0]][] = [
       ["program outside the installed app", { lsof: other }],
+      [
+        "another program inside the installed app's MacOS folder (not its CFBundleExecutable)",
+        { lsof: () => join(root, "Applications", "chaosland.app", "Contents", "MacOS", "chaosland Helper") },
+      ],
       ["program unknown", { lsof: () => "" }],
       ["identity differs (id reused)", { ps: () => ({ status: 0, stdout: "Tue Dec 22 09:00:00 2026 /bin/sleep 100\n" }) }],
       ["already gone", { ps: () => ({ status: 1, stdout: "" }) }],
@@ -1488,6 +1852,7 @@ describe("replacing helper: the plan is bound to this helper, the installed app 
       mkdirSync(root);
       const w = helperWorld(opts);
       makeFakeApp(join(root, "Other.app"), "9.9.9");
+      writeFileSync(join(w.apps, "chaosland.app", "Contents", "MacOS", "chaosland Helper"), "helper program");
       const before = snapshot(root);
       let code: string | null = null;
       try {
@@ -1517,6 +1882,8 @@ describe("replacing helper: the plan is bound to this helper, the installed app 
       { version: "1.0" },
       { relaunchEnv: { PATH: "/bin" } },
       { relaunchEnv: { CHAOSLAND_DATA_DIR: "relative" } },
+      { nonce: "short" },
+      { nonce: "AB".repeat(32) },
       { timeoutMs: 10 },
       { readyTimeoutMs: 10 },
       { targetAppPath: "relative.app" },
@@ -1532,22 +1899,42 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     old?: () => ProcessIdentity;
     renameFailsOn?: number[];
     signing?: Record<string, SignKind>;
+    /** Path parts whose Developer ID text fails the system requirement check. */
+    forged?: readonly string[];
     codesignFails?: boolean;
     /** The relaunched new app writes its ready receipt. */
     newAppReady?: boolean;
+    /**
+     * How the relaunched new app (when it does not become ready) reacts: stops on the polite request, only on the
+     * force-stop, never, or the process list cannot be read at all.
+     */
+    newApp?: "exits-on-term" | "exits-on-kill" | "never" | "unlisted";
     mutateCopy?: (prepared: string) => void;
+    /** "env": not given, so taken from CHAOSLAND_REQUIRE_DEVELOPER_ID of this process. */
+    requireDeveloperId?: boolean | "env";
   };
+
+  const HELPER_ID = `${HELPER_LSTART}     /stage/chaosland.app/Contents/MacOS/chaosland --chaosland-apply-update=/x`;
+  const NEW_PID = 6666;
+  const NEW_ID = "Mon Dec 21 10:06:00 2026     /Applications/chaosland.app/Contents/MacOS/chaosland";
 
   function fakeApplyDeps(w: HelperWorld, opts: FakeOpts = {}) {
     const runs: { file: string; args: readonly string[] }[] = [];
+    const signals: string[] = [];
     let renameCount = 0;
     let clock = 0;
+    let newAlive = false;
+    const newExe = join(w.apps, "chaosland.app", "Contents", "MacOS", "chaosland");
     return {
       runs,
+      signals,
       deps: {
-        pid: 5555,
-        readIdentity: async (pid: number): Promise<ProcessIdentity> =>
-          pid === 5555 ? { state: "alive", identity: "helper" } : opts.old ? opts.old() : { state: "gone" },
+        pid: HELPER_PID,
+        readIdentity: async (pid: number): Promise<ProcessIdentity> => {
+          if (pid === HELPER_PID) return { state: "alive", identity: HELPER_ID };
+          if (pid === NEW_PID) return newAlive ? { state: "alive", identity: NEW_ID } : { state: "gone" };
+          return opts.old ? opts.old() : { state: "gone" };
+        },
         run: async (file: string, args: readonly string[]) => {
           runs.push({ file, args });
           const last = args[args.length - 1] ?? "";
@@ -1561,13 +1948,39 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
               if (kind === "fail") throw toolFailure(1);
               return { stdout: "", stderr: codesignText(kind) };
             }
+            if (args.some((a) => a.startsWith("-R="))) {
+              if ((opts.forged ?? []).some((k) => last.includes(k))) throw toolFailure(3, false);
+              return { stdout: "", stderr: "" };
+            }
             if (opts.codesignFails) throw toolFailure(1);
           }
           if (file === "/usr/bin/plutil") return { stdout: readFileSync(last, "utf8"), stderr: "" };
-          if (file === "/usr/bin/open" && opts.newAppReady !== false && args.includes(`${TXN_ENV}=${PLAN_ID}`)) {
-            writeFileSync(readyPathOf(w.plan), JSON.stringify({ planId: PLAN_ID, version: "1.0.1", pid: 6666 }), { mode: 0o600 });
+          if (file === "/usr/bin/open" && args.includes(`${TXN_ENV}=${PLAN_ID}`)) {
+            if (opts.newAppReady !== false) {
+              writeFileSync(readyPathOf(w.plan), JSON.stringify({ planId: PLAN_ID, version: "1.0.1", pid: NEW_PID }), {
+                mode: 0o600,
+              });
+            } else {
+              newAlive = true;
+            }
+          }
+          if (file === "/bin/ps") {
+            if (opts.newApp === "unlisted") throw toolFailure(1, false);
+            const lines = [`    1 /sbin/launchd`, `${HELPER_PID} ${w.execPath} --chaosland-apply-update=${w.planPath}`];
+            // a look-alike whose command line claims the app's path, but whose program file is something else
+            lines.push(`  9999 ${newExe} --pretend`);
+            if (newAlive) lines.push(`${NEW_PID} ${newExe}`);
+            return { stdout: `${lines.join("\n")}\n`, stderr: "" };
           }
           return { stdout: "", stderr: "" };
+        },
+        programOf: (pid: number) => (pid === NEW_PID && newAlive ? newExe : pid === 9999 ? "/bin/sleep" : null),
+        signal: (pid: number, sig: "SIGTERM" | "SIGKILL") => {
+          signals.push(`${sig} ${pid}`);
+          if (pid !== NEW_PID) return;
+          const mode = opts.newApp ?? "exits-on-term";
+          if (sig === "SIGTERM" && mode === "exits-on-term") newAlive = false;
+          if (sig === "SIGKILL" && (mode === "exits-on-term" || mode === "exits-on-kill")) newAlive = false;
         },
         rename: (from: string, to: string) => {
           renameCount += 1;
@@ -1580,8 +1993,9 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
         },
         now: () => clock,
         uid: process.getuid?.() ?? null,
-        requireDeveloperId: false,
+        ...(opts.requireDeveloperId === "env" ? {} : { requireDeveloperId: opts.requireDeveloperId ?? false }),
       },
+      newAppAlive: () => newAlive,
     };
   }
 
@@ -1589,7 +2003,7 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
   const resultOf = (w: HelperWorld) => JSON.parse(readFileSync(join(w.updates, "update-result.json"), "utf8"));
   const authorized = (w: HelperWorld): AuthorizedPlan => authorizePlan(w.planPath, { execPath: w.execPath, runSync: w.runSync });
 
-  it("waits by (process id, start time, command); a failed lookup is not an exit; it never signals", async () => {
+  it("waits by (process id, start time, command); a failed lookup is not an exit; the old app is never signalled", async () => {
     let n = 0;
     const gone = await waitForProcessExit({
       pid: 77,
@@ -1630,7 +2044,19 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
       }),
     ).toBe(false);
     expect(polls).toBeGreaterThan(1);
-    expect(src("scripts", "apply-mac-update.mjs")).not.toMatch(/process\.kill|\bkill\(|SIGKILL|SIGTERM/);
+    // the only signal ever sent goes through the identity-checked sender, to the new app's own processes
+    const helper = src("scripts", "apply-mac-update.mjs");
+    expect(helper.match(/process\.kill\(/g)).toHaveLength(1);
+    expect(helper).toContain("signal: (pid, sig) => process.kill(pid, sig),");
+    expect(helper.match(/d\.signal\(/g)).toHaveLength(1);
+    const sender = helper.slice(
+      helper.indexOf("async function signalVerified"),
+      helper.indexOf("export async function stopNewApp"),
+    );
+    expect(sender).toContain('if (who.state !== "alive" || who.identity !== p.identity) return;');
+    expect(helper.slice(helper.indexOf("export async function waitForProcessExit"), helper.indexOf("// 3–4."))).not.toMatch(
+      /signal|kill/,
+    );
   });
 
   it("acknowledges only after taking over the lock from the old app", async () => {
@@ -1638,8 +2064,20 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     const a = authorized(w);
     const { deps } = fakeApplyDeps(w);
     const owner = await acknowledgePlan(a, deps);
-    expect(owner).toEqual({ pid: 5555, identity: "helper" });
-    expect(JSON.parse(readFileSync(join(w.updates, `ack-${PLAN_ID}.json`), "utf8"))).toEqual({ planId: PLAN_ID, pid: 5555 });
+    expect(owner).toEqual({ pid: HELPER_PID, identity: HELPER_ID });
+    const ackFile = join(w.updates, `ack-${PLAN_ID}.json`);
+    expect(JSON.parse(readFileSync(ackFile, "utf8"))).toEqual({
+      status: "accepted",
+      planId: PLAN_ID,
+      helperPid: HELPER_PID,
+      helperLstart: HELPER_LSTART,
+      helperCommand: "/stage/chaosland.app/Contents/MacOS/chaosland --chaosland-apply-update=/x",
+      nonce: NONCE,
+    });
+    // published in one step from a private temporary file: exactly 0600, one name, no temporary file left
+    expect(statSync(ackFile).mode & 0o777).toBe(0o600);
+    expect(statSync(ackFile).nlink).toBe(1);
+    expect(readdirSync(w.updates).filter((n) => n.includes(".tmp"))).toEqual([]);
     expect(JSON.parse(readFileSync(join(w.updates, LOCK_FILE), "utf8"))).toMatchObject({ pid: 5555, planId: PLAN_ID });
     // the lock is not held by the old app for this plan → no acknowledgement
     rmSync(root, { recursive: true, force: true });
@@ -1691,16 +2129,50 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     ]);
   });
 
-  it("the new app does not become ready: the backup is put back and the old app opened again", async () => {
-    const w = helperWorld();
-    const { deps, runs } = fakeApplyDeps(w, { newAppReady: false });
-    expect(await runAuthorizedApply(authorized(w), deps)).toBe(1);
-    expect(program(join(w.apps, "chaosland.app"))).toBe("program 1.0.0");
-    expect(readdirSync(w.apps)).toEqual(["chaosland.app"]);
-    expect(resultOf(w)).toMatchObject({ outcome: "rolled-back" });
-    const opens = runs.filter((r) => r.file === "/usr/bin/open").map((r) => r.args.includes(`${TXN_ENV}=${PLAN_ID}`));
-    expect(opens).toEqual([true, false]);
-    expect(existsSync(join(w.updates, LOCK_FILE))).toBe(false);
+  it("the new app does not become ready: it is stopped and confirmed gone first, then the backup is put back", async () => {
+    for (const [newApp, expected] of [
+      ["exits-on-term", ["SIGTERM 6666"]],
+      ["exits-on-kill", ["SIGTERM 6666", "SIGKILL 6666"]],
+    ] as const) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const w = helperWorld();
+      const f = fakeApplyDeps(w, { newAppReady: false, newApp });
+      expect(await runAuthorizedApply(authorized(w), f.deps)).toBe(1);
+      expect([newApp, f.signals]).toEqual([newApp, expected]);
+      expect(f.newAppAlive()).toBe(false);
+      expect(program(join(w.apps, "chaosland.app"))).toBe("program 1.0.0");
+      expect(readdirSync(w.apps)).toEqual(["chaosland.app"]);
+      expect(resultOf(w)).toMatchObject({ outcome: "rolled-back" });
+      // the old app is opened only after the new one is gone
+      const order = f.runs.map((r) => (r.file === "/usr/bin/open" ? `open:${r.args.includes(`${TXN_ENV}=${PLAN_ID}`)}` : r.file));
+      expect(order.indexOf("open:false")).toBeGreaterThan(order.lastIndexOf("/bin/ps"));
+      expect(order.filter((o) => o.startsWith("open:"))).toEqual(["open:true", "open:false"]);
+      expect(existsSync(join(w.updates, LOCK_FILE))).toBe(false);
+    }
+  });
+
+  it("the new app cannot be confirmed gone: nothing is put back or opened, rollback-blocked, backup kept", async () => {
+    for (const newApp of ["never", "unlisted"] as const) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const w = helperWorld();
+      const f = fakeApplyDeps(w, { newAppReady: false, newApp });
+      expect(await runAuthorizedApply(authorized(w), f.deps)).toBe(1);
+      expect([newApp, resultOf(w).outcome]).toEqual([newApp, "rollback-blocked"]);
+      // the new version stays in place (it may still be running); the old one is kept, complete, as the backup
+      expect(program(join(w.apps, "chaosland.app"))).toBe("program 1.0.1");
+      const kept = readdirSync(w.apps).filter((n) => n.startsWith(".chaosland-old-"));
+      expect(kept).toHaveLength(1);
+      expect(program(join(w.apps, kept[0] as string))).toBe("program 1.0.0");
+      // the old app is not opened (it would fight the new one for the single-instance lock)
+      expect(f.runs.filter((r) => r.file === "/usr/bin/open").map((r) => r.args.includes(`${TXN_ENV}=${PLAN_ID}`))).toEqual([
+        true,
+      ]);
+      // only the verified new-app process was ever signalled (never the look-alike, never the helper)
+      expect(f.signals.every((x) => x.endsWith(" 6666"))).toBe(true);
+      expect(newApp === "never" ? f.signals : []).toEqual(newApp === "never" ? ["SIGTERM 6666", "SIGKILL 6666"] : []);
+    }
   });
 
   it("a failed rollback is reported as rollback-failed and the backup is kept (never 'rolled-back')", async () => {
@@ -1812,6 +2284,67 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     }
   });
 
+  it("the final copy follows CHAOSLAND_REQUIRE_DEVELOPER_ID handed on by the app, with the system requirement check", async () => {
+    const previous = process.env.CHAOSLAND_REQUIRE_DEVELOPER_ID;
+    try {
+      // the app hands the policy on to the helper's environment
+      expect(helperEnvironment({ CHAOSLAND_REQUIRE_DEVELOPER_ID: "1", HOME: "/Users/x", SECRET_TOKEN: "s" })).toEqual({
+        PATH: "/usr/bin:/bin",
+        HOME: "/Users/x",
+        CHAOSLAND_REQUIRE_DEVELOPER_ID: "1",
+      });
+      expect(helperEnvironment({ HOME: "/Users/x" })).toEqual({ PATH: "/usr/bin:/bin", HOME: "/Users/x" });
+      const main = src("src", "main.ts");
+      const launch = main.slice(main.indexOf("function launchUpdateHelper"), main.indexOf("function scheduleUpdateCleanup"));
+      expect(launch).toContain("const env = helperEnvironment(process.env);");
+      expect(launch).toContain("return { pid: child.pid, exited: () => exited };");
+      // in the helper (no explicit setting): the environment value decides; an ad-hoc copy is refused
+      process.env.CHAOSLAND_REQUIRE_DEVELOPER_ID = "1";
+      const w = helperWorld();
+      const f = fakeApplyDeps(w, { requireDeveloperId: "env" });
+      expect(await runAuthorizedApply(authorized(w), f.deps)).toBe(1);
+      expect(resultOf(w).outcome).toBe("rolled-back");
+      expect(program(join(w.apps, "chaosland.app"))).toBe("program 1.0.0");
+      // a Developer ID copy whose text is right but whose system requirement check fails is refused too
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const v = helperWorld();
+      const dev = { devId: "ABCDE12345" };
+      const forged = fakeApplyDeps(v, {
+        requireDeveloperId: "env",
+        signing: { "Applications/chaosland.app": "adhoc", ".chaosland-new-": dev },
+        forged: [".chaosland-new-"],
+      });
+      expect(await runAuthorizedApply(authorized(v), forged.deps)).toBe(1);
+      expect(resultOf(v).outcome).toBe("rolled-back");
+      expect(forged.runs.some((r) => r.file === "/usr/bin/codesign" && r.args.some((a) => a.startsWith("-R=")))).toBe(true);
+      // a real Developer ID copy (requirement check passes) is accepted under the same policy
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const u = helperWorld();
+      const real = fakeApplyDeps(u, { requireDeveloperId: "env", signing: { ".chaosland-new-": dev } });
+      expect(await runAuthorizedApply(authorized(u), real.deps)).toBe(0);
+      expect(program(join(u.apps, "chaosland.app"))).toBe("program 1.0.1");
+    } finally {
+      if (previous === undefined) delete process.env.CHAOSLAND_REQUIRE_DEVELOPER_ID;
+      else process.env.CHAOSLAND_REQUIRE_DEVELOPER_ID = previous;
+    }
+  });
+
+  it("the updates folder swapped after the checks (same path, other folder): no acknowledgement, nothing written", async () => {
+    const w = helperWorld();
+    const a = authorized(w);
+    expect(a.folder).toEqual({ dev: statSync(w.updates).dev, ino: statSync(w.updates).ino });
+    expect(a.newExecutable).toBe("chaosland");
+    // the folder is moved away and an identical-looking one put in its place
+    execFileSync("mv", [w.updates, join(w.data, "moved")]);
+    cpSync(join(w.data, "moved"), w.updates, { recursive: true });
+    chmodSync(w.updates, 0o700);
+    const before = snapshot(root);
+    await expect(acknowledgePlan(a, fakeApplyDeps(w).deps)).rejects.toMatchObject({ code: "unsafe-folder" });
+    expect(snapshot(root)).toBe(before);
+  });
+
   it("swap and restore primitives: two renames each, same folder only, links refused", () => {
     const apps = join(root, "Applications");
     makeFakeApp(join(apps, "chaosland.app"), "1.0.0");
@@ -1898,17 +2431,20 @@ describe("packaging (package-mac.mjs)", () => {
       "[FuseV1Options.OnlyLoadAppFromAsar]: false",
       '"--verify", "--deep", "--strict"',
       '"deploy", "--prod", "--legacy"',
-      '"-c", "-k", "--sequesterRsrc", "--keepParent"',
+      "[...ZIP_ARGS, appPath, building]",
       "CFBundleIdentifier",
       "LSMinimumSystemVersion",
     ]) {
       expect(pack).toContain(needle);
     }
-    // the helper and the rules it shares with the app ship inside the app
-    expect([...SHIPPED_SCRIPTS].sort()).toEqual(["apply-mac-update.mjs", "mac-update-core.mjs"]);
-    // the signature label comes from the signature actually made
+    // the package carries no side data (no __MACOSX), exactly what the app's own unpacker accepts
+    expect(ZIP_ARGS).toEqual(["-c", "-k", "--norsrc", "--noextattr", "--noqtn", "--noacl", "--keepParent"]);
+    expect(pack).not.toContain("--sequesterRsrc");
+    // the helper, the rules it shares with the app and the unpacker ship inside the app
+    expect([...SHIPPED_SCRIPTS].sort()).toEqual(["apply-mac-update.mjs", "mac-update-core.mjs", "safe-unzip.mjs"]);
+    // the signature label comes from the signature actually made (codesign must succeed; -R for Developer ID)
     expect(pack).not.toContain('return formal ? "developer-id" : "adhoc"');
-    expect(pack).toContain("signingKindFromCodesign(");
+    expect(pack).toContain("kind = readSigningKindSync(appPath);");
     // only one environment value is read, and none is printed
     expect(pack.match(/process\.env\.[A-Z_]+/g)?.filter((k) => k !== "process.env.npm_execpath")).toEqual([
       "process.env.APPLE_SIGNING_IDENTITY",
@@ -1975,6 +2511,71 @@ describe("packaging (package-mac.mjs)", () => {
       }),
     ).rejects.toThrow(/another publish/);
     expect(JSON.parse(readFileSync(join(releases, "latest-mac.json"), "utf8")).archive).toBe(v3.manifest.archive);
+    // nothing was written before the lock was held: not even the package
+    expect(existsSync(join(releases, v4.manifest.archive))).toBe(false);
+    expect(readdirSync(releases).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("--publish: package, description and clean-up all happen inside one lock; concurrent publishers take turns", async () => {
+    const releases = join(root, "releases");
+    const me = { state: "alive", identity: "publisher" } as const;
+    const build = (version: string, bytes: string) => {
+      const zip = join(root, `build-${version}.zip`);
+      writeFileSync(zip, bytes);
+      const sha256 = sha(bytes);
+      return {
+        zip,
+        manifest: validManifest({
+          version,
+          archive: immutableArchiveName(version, sha256),
+          sha256,
+          size: Buffer.byteLength(bytes),
+        }),
+      };
+    };
+    const steps: string[] = [];
+    const lockState = () => (existsSync(join(releases, ".publish.lock")) ? "locked" : "free");
+    const v1 = build("1.0.1", "one");
+    const v2 = build("1.0.2", "two");
+    const v3 = build("1.0.3", "three");
+    await publishRelease(releases, v1.zip, v1.manifest, {
+      readIdentity: async () => me,
+      onStep: (step) => steps.push(`${step}:${lockState()}`),
+    });
+    expect(steps).toEqual(["archive:locked", "manifest:locked", "cleanup:locked", "unlocked:free"]);
+    // two publishers at once (different processes): never interleaved, every step of one inside its own lock
+    const trace: string[] = [];
+    const ids: Record<number, ProcessIdentity> = {
+      801: { state: "alive", identity: "p801" },
+      802: { state: "alive", identity: "p802" },
+    };
+    let clock = 0;
+    const publisher = (pid: number, b: ReturnType<typeof build>) =>
+      publishRelease(releases, b.zip, b.manifest, {
+        pid,
+        readIdentity: async (p: number) => (p === process.pid ? (ids[pid] ?? me) : (ids[p] ?? { state: "gone" })),
+        sleep: async (ms: number) => {
+          clock += ms;
+          await new Promise((r) => setImmediate(r));
+        },
+        now: () => clock,
+        onStep: (step) => {
+          const holder = existsSync(join(releases, ".publish.lock"))
+            ? JSON.parse(readFileSync(join(releases, ".publish.lock"), "utf8")).pid
+            : null;
+          trace.push(`${pid}:${step}:${holder}`);
+        },
+      });
+    await Promise.all([publisher(801, v2), publisher(802, v3)]);
+    for (const line of trace.filter((t) => !t.includes(":unlocked:"))) {
+      const [pid, , holder] = line.split(":");
+      expect(holder).toBe(pid);
+    }
+    const first = trace[0]?.split(":")[0];
+    expect(trace.slice(0, 4).every((t) => t.startsWith(`${first}:`))).toBe(true);
+    const final = JSON.parse(readFileSync(join(releases, "latest-mac.json"), "utf8")).archive;
+    expect([v2.manifest.archive, v3.manifest.archive]).toContain(final);
+    expect(readdirSync(releases).filter((n) => n.startsWith("."))).toEqual([]);
   });
 
   it("--publish refuses a release folder that is a link, sits under a link, or is not a plain folder", async () => {
@@ -2076,8 +2677,12 @@ describe("packaging (package-mac.mjs)", () => {
 
 describe("V16-MAC-1: the packaged app's signature is judged, never hidden", () => {
   const runner =
-    (opts: { verify?: boolean; kind?: SignKind; spctl?: boolean }): AsyncRunner =>
+    (opts: { verify?: boolean; kind?: SignKind; spctl?: boolean; forged?: boolean }): AsyncRunner =>
     async (file, args) => {
+      if (file === "/usr/bin/codesign" && args[0] === "--verify" && args.some((a) => a.startsWith("-R="))) {
+        if (opts.forged) throw toolFailure(3, false);
+        return { stdout: "", stderr: "" };
+      }
       if (file === "/usr/bin/codesign" && args[0] === "--verify") {
         if (opts.verify === false) throw toolFailure(1);
         return { stdout: "", stderr: "" };
@@ -2118,6 +2723,11 @@ describe("V16-MAC-1: the packaged app's signature is judged, never hidden", () =
     const notNotarized = await assessPackagedApp(app, { run: runner({ kind: { devId: "ABCDE12345" }, spctl: false }), exists });
     expect(notNotarized).toMatchObject({ status: "PENDING", kind: "developer-id" });
     expect(notNotarized.detail).toMatch(/notarization still needed/);
+    // Developer ID text whose system requirement check fails is never judged as Developer ID
+    expect(await assessPackagedApp(app, { run: runner({ kind: { devId: "ABCDE12345" }, forged: true }), exists })).toMatchObject({
+      status: "PENDING",
+      kind: "custom-identity",
+    });
   });
 
   it("the script records that verdict, exits non-zero on FAIL, and its signature-only mode does too", () => {
@@ -2319,12 +2929,15 @@ describe("clean quit and the write-ahead log", () => {
     expect(quit).not.toContain("cleanupRuntime()");
     const stop = main.slice(
       main.indexOf("async function stopChildrenGracefully"),
-      main.indexOf("async function stopChildrenGracefully") + 900,
+      main.indexOf("async function stopChildrenGracefully") + 1400,
     );
     expect(stop).toContain("const readers = [roles.mcp, roles.reader]");
     expect(stop).toContain("const writers = [roles.host]");
-    expect(stop).toContain("[readers, writers, others]");
+    expect(stop).toContain("stopChildrenForQuit(");
+    expect(stop).toContain("{ readers, writers, others }");
     expect(stop).toContain("timeoutMs: CHILD_STOP_TIMEOUT_MS");
+    expect(stop).toContain("graceMs: CHILD_KILL_GRACE_MS");
+    expect(stop).toContain('isGone: (pid) => probeProcess(pid) === "no-such-process"');
     expect(main).toContain("const CHILD_STOP_TIMEOUT_MS = 3000;");
   });
 });
@@ -2409,5 +3022,432 @@ describe("main: helper mode, the package dialog and the ready receipt", () => {
     expect(boot).toContain("updates.confirmReady(updateTxn)");
     // leftovers of an update still finishing are retried later
     expect(main).toContain("if (firstCleanup.pending) scheduleUpdateCleanup(updates);");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The controlled unpacker (scripts/safe-unzip.mjs): real packages, real files and links
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("controlled unpacking: names, types, link targets and sizes are enforced by the app itself", () => {
+  const unpack = async (items: readonly ZipItem[], options: Parameters<typeof safeUnzip>[2] = {}, zipOptions = {}) => {
+    const dest = join(root, "stage");
+    mkdirSync(dest, { mode: 0o700 });
+    const zip = join(dest, "package.zip");
+    writeFileSync(zip, buildZip(items, zipOptions));
+    try {
+      return { result: await safeUnzip(zip, dest, options), code: null as string | null, dest };
+    } catch (error) {
+      return { result: null, code: error instanceof UnzipError ? error.code : `other:${String(error)}`, dest };
+    }
+  };
+  const left = (dest: string) => readdirSync(dest).filter((n) => n !== "package.zip");
+
+  it("restores a real package: files with their modes, folders, and the framework's internal relative links", async () => {
+    const items: ZipItem[] = [
+      ...appItems("1.0.1"),
+      { name: "chaosland.app/Contents/Resources/" },
+      { name: "chaosland.app/Contents/Resources/stored.txt", data: "stored as is", method: 0 },
+      { name: "chaosland.app/Contents/Resources/empty", data: "" },
+      { name: "chaosland.app/Contents/Resources/中文.txt", data: "名字" },
+      { name: "chaosland.app/Contents/Resources/ro/", mode: 0o555 },
+      { name: "chaosland.app/Contents/Resources/ro/file", data: "inside a read-only folder", mode: 0o444 },
+      { name: "chaosland.app/Contents/Resources/big.bin", data: Buffer.alloc(3 * 1024 * 1024, 7) },
+    ];
+    const { result, code, dest } = await unpack(items);
+    expect(code).toBeNull();
+    expect(result).toMatchObject({ links: 2 });
+    const app = join(dest, "chaosland.app");
+    expect(readFileSync(join(app, "Contents", "MacOS", "chaosland"), "utf8")).toBe("program 1.0.1");
+    expect(statSync(join(app, "Contents", "MacOS", "chaosland")).mode & 0o777).toBe(0o755);
+    expect(statSync(join(app, "Contents", "Info.plist")).mode & 0o777).toBe(0o644);
+    const fw = join(app, "Contents", "Frameworks", "X.framework");
+    expect(lstatSync(join(fw, "Versions", "Current")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(fw, "X"), "utf8")).toBe("framework code");
+    expect(realpathSync(join(fw, "X"))).toBe(join(fw, "Versions", "A", "X"));
+    expect(readFileSync(join(app, "Contents", "Resources", "stored.txt"), "utf8")).toBe("stored as is");
+    expect(readFileSync(join(app, "Contents", "Resources", "empty"), "utf8")).toBe("");
+    expect(readFileSync(join(app, "Contents", "Resources", "中文.txt"), "utf8")).toBe("名字");
+    expect(statSync(join(app, "Contents", "Resources", "ro")).mode & 0o777).toBe(0o555);
+    expect(statSync(join(app, "Contents", "Resources", "big.bin")).size).toBe(3 * 1024 * 1024);
+    expect(() => assertSafeStagingTree(dest)).not.toThrow();
+    chmodSync(join(app, "Contents", "Resources", "ro"), 0o755);
+  });
+
+  it("reads ZIP64 sizes and offsets (extra field 0x0001 and the ZIP64 end records)", async () => {
+    const items = appItems("1.0.1").map((it) => ({ ...it, zip64: true }));
+    const { code, dest } = await unpack(items, {}, { zip64End: true });
+    expect(code).toBeNull();
+    expect(readFileSync(join(dest, "chaosland.app", "Contents", "MacOS", "chaosland"), "utf8")).toBe("program 1.0.1");
+  });
+
+  it("stops a zip bomb while writing, whatever its headers claim, and removes what was written", async () => {
+    // declared 100 bytes; 8 MiB inside → stopped at the declared size, nothing beyond it reaches the disk
+    let most = 0;
+    const lying = await unpack(
+      [...appItems("1.0.1"), { name: "chaosland.app/bomb", data: Buffer.alloc(8 * 1024 * 1024), fakeSize: 100 }],
+      { onBytes: (n) => (most = Math.max(most, n)) },
+    );
+    expect(lying.code).toBe("too-large");
+    expect(left(lying.dest)).toEqual([]);
+    expect(most).toBeLessThan(1024);
+    // headers within a (test-sized) hard limit, real content above it: stopped at the hard limit
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    most = 0;
+    const limit = 1024 * 1024;
+    const over = await unpack(
+      [
+        ...appItems("1.0.1"),
+        { name: "chaosland.app/a", data: Buffer.alloc(600 * 1024) },
+        { name: "chaosland.app/b", data: Buffer.alloc(600 * 1024) },
+      ],
+      { limits: { maxTotalBytes: limit, maxFileBytes: limit }, onBytes: (n) => (most = Math.max(most, n)) },
+    );
+    // the declared total is already over: refused before anything is written
+    expect(over.code).toBe("bad-package");
+    expect(most).toBe(0);
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    most = 0;
+    const lyingTotal = await unpack(
+      [
+        ...appItems("1.0.1"),
+        { name: "chaosland.app/a", data: Buffer.alloc(600 * 1024), fakeSize: 600 * 1024 },
+        { name: "chaosland.app/b", data: Buffer.alloc(600 * 1024), fakeSize: 1000 },
+      ],
+      { limits: { maxTotalBytes: limit, maxFileBytes: limit }, onBytes: (n) => (most = Math.max(most, n)) },
+    );
+    expect(lyingTotal.code).toBe("too-large");
+    expect(most).toBeLessThanOrEqual(limit);
+    expect(left(lyingTotal.dest)).toEqual([]);
+    // the real hard limits
+    expect(UNZIP_LIMITS.maxTotalBytes).toBe(3 * 1024 ** 3);
+    expect(UNZIP_LIMITS.maxFileBytes).toBe(1024 ** 3);
+    expect(UNZIP_LIMITS.maxTotalBytes).toBe(MAX_UNPACKED_BYTES);
+  });
+
+  it("refuses unsafe names, entry types and packages before anything is written", async () => {
+    mkdirSync(join(root, "outside"));
+    const cases: [string, ZipItem[]][] = [
+      ["absolute name", [...appItems("1.0.1"), { name: "/etc/evil" }]],
+      ["climbing name", [...appItems("1.0.1"), { name: "chaosland.app/../../evil" }]],
+      ["other top folder", [...appItems("1.0.1"), { name: "evil.txt" }]],
+      ["__MACOSX side data", [...appItems("1.0.1"), { name: "__MACOSX/chaosland.app/._x" }]],
+      ["backslash", [...appItems("1.0.1"), { name: "chaosland.app\\evil" }]],
+      ["NUL", [...appItems("1.0.1"), { name: "chaosland.app/a\u0000b" }]],
+      ["empty part", [...appItems("1.0.1"), { name: "chaosland.app//x" }]],
+      ["duplicate", [...appItems("1.0.1"), { name: "chaosland.app/Contents/Info.plist", data: "again" }]],
+      ["duplicate by letter case", [...appItems("1.0.1"), { name: "chaosland.app/Contents/info.plist", data: "again" }]],
+      ["pipe entry", [...appItems("1.0.1"), { name: "chaosland.app/fifo", rawMode: 0o010644 }]],
+      ["device entry", [...appItems("1.0.1"), { name: "chaosland.app/dev", rawMode: 0o020644 }]],
+      ["socket entry", [...appItems("1.0.1"), { name: "chaosland.app/sock", rawMode: 0o140644 }]],
+      ["set-id file", [...appItems("1.0.1"), { name: "chaosland.app/suid", mode: 0o4755 }]],
+      ["not a Unix entry", [...appItems("1.0.1"), { name: "chaosland.app/dos", madeBy: 0x0014 }]],
+      ["folder not marked as one", [...appItems("1.0.1"), { name: "chaosland.app/x", type: "dir" }]],
+      ["absolute link", [...appItems("1.0.1"), { name: "chaosland.app/abs", type: "link", data: "/etc" }]],
+      ["climbing link", [...appItems("1.0.1"), { name: "chaosland.app/Contents/up", type: "link", data: "../../outside" }]],
+      ["link to the top folder", [...appItems("1.0.1"), { name: "chaosland.app/Contents/top", type: "link", data: ".." }]],
+      [
+        "link to a sibling with a common prefix",
+        [...appItems("1.0.1"), { name: "chaosland.app/p", type: "link", data: "../chaosland.app-evil/x" }],
+      ],
+      [
+        "entry written through a link",
+        [...appItems("1.0.1"), { name: "chaosland.app/Contents/Frameworks/X.framework/Versions/Current/evil" }],
+      ],
+      ["oversize link target", [...appItems("1.0.1"), { name: "chaosland.app/long", type: "link", data: "a/".repeat(3000) }]],
+    ];
+    for (const [label, items] of cases) {
+      rmSync(join(root, "stage"), { recursive: true, force: true });
+      let wrote = 0;
+      const { code, dest } = await unpack(items, { onBytes: (n) => (wrote = n) });
+      expect([label, code]).toEqual([label, "bad-package"]);
+      expect([label, wrote]).toEqual([label, 0]);
+      expect([label, left(dest)]).toEqual([label, []]);
+    }
+    expect(readdirSync(join(root, "outside"))).toEqual([]);
+    // not a package at all, a truncated one, a damaged one (CRC), too many entries
+    for (const [label, bytes] of [
+      ["empty", Buffer.alloc(0)],
+      ["text", Buffer.from("not a zip")],
+      ["truncated", buildZip(appItems("1.0.1")).subarray(0, 200)],
+    ] as const) {
+      rmSync(join(root, "stage"), { recursive: true, force: true });
+      mkdirSync(join(root, "stage"));
+      writeFileSync(join(root, "stage", "package.zip"), bytes);
+      await expect(safeUnzip(join(root, "stage", "package.zip"), join(root, "stage"))).rejects.toMatchObject({
+        code: "bad-package",
+      });
+      expect([label, left(join(root, "stage"))]).toEqual([label, []]);
+    }
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    const damaged = buildZip(appItems("1.0.1"));
+    const at = damaged.indexOf(Buffer.from("program 1.0.1"));
+    expect(at).toBe(-1); // deflated: flip a byte of the stored copy instead
+    const stored = buildZip(appItems("1.0.1").map((it) => ({ ...it, method: 0 as const })));
+    const pos = stored.indexOf(Buffer.from("program 1.0.1"));
+    stored[pos] = "P".charCodeAt(0);
+    mkdirSync(join(root, "stage"));
+    writeFileSync(join(root, "stage", "package.zip"), stored);
+    await expect(safeUnzip(join(root, "stage", "package.zip"), join(root, "stage"))).rejects.toMatchObject({
+      code: "bad-package",
+    });
+    expect(left(join(root, "stage"))).toEqual([]);
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    expect((await unpack(appItems("1.0.1"), { limits: { maxEntries: 3 } })).code).toBe("bad-package");
+  });
+
+  it("links are checked again on disk by their real location: dangling, looping or escaping links are refused", async () => {
+    // lexically inside, but through another link the real location leaves the top folder
+    const via: ZipItem[] = [
+      ...appItems("1.0.1"),
+      { name: "chaosland.app/Contents/deep/" },
+      { name: "chaosland.app/Contents/deep/er/" },
+      { name: "chaosland.app/Contents/via", type: "link", data: "deep/er" },
+      { name: "chaosland.app/Contents/chain", type: "link", data: "via/../../../.." },
+    ];
+    const cases: [string, ZipItem[]][] = [
+      ["dangling", [...appItems("1.0.1"), { name: "chaosland.app/Contents/dangling", type: "link", data: "missing" }]],
+      [
+        "loop",
+        [
+          ...appItems("1.0.1"),
+          { name: "chaosland.app/Contents/l1", type: "link", data: "l2" },
+          { name: "chaosland.app/Contents/l2", type: "link", data: "l1" },
+        ],
+      ],
+      ["escape through another link", via],
+    ];
+    for (const [label, items] of cases) {
+      rmSync(join(root, "stage"), { recursive: true, force: true });
+      const { code, dest } = await unpack(items);
+      expect([label, code]).toEqual([label, "bad-package"]);
+      expect([label, left(dest)]).toEqual([label, []]);
+    }
+    // the inside test is a real path test, never a string prefix
+    expect(isStrictlyInside("/tmp/stage-1", "/tmp/stage-10/x")).toBe(false);
+    expect(isStrictlyInside("/tmp/stage-1", "/tmp/stage-1")).toBe(false);
+    expect(isStrictlyInside("/tmp/stage-1", "/tmp/stage-1/x")).toBe(true);
+    expect(() => checkLinkTarget(["chaosland.app", "a"], "../chaosland.app-2/x")).toThrow(UnzipError);
+    expect(checkLinkTarget(["chaosland.app", "F", "Current"], "A")).toBe("chaosland.app/F/A");
+  });
+
+  it("never writes through a link placed in the destination and never into a destination that is a link", async () => {
+    mkdirSync(join(root, "outside"));
+    // destination is a link
+    mkdirSync(join(root, "real-stage"));
+    symlinkSync(join(root, "real-stage"), join(root, "stage"));
+    writeFileSync(join(root, "real-stage", "package.zip"), buildZip(appItems("1.0.1")));
+    await expect(safeUnzip(join(root, "stage", "package.zip"), join(root, "stage"))).rejects.toMatchObject({
+      code: "bad-destination",
+    });
+    expect(readdirSync(join(root, "real-stage"))).toEqual(["package.zip"]);
+    rmSync(join(root, "stage"));
+    // the top folder is already there as a link to elsewhere
+    mkdirSync(join(root, "stage"));
+    writeFileSync(join(root, "stage", "package.zip"), buildZip(appItems("1.0.1")));
+    symlinkSync(join(root, "outside"), join(root, "stage", "chaosland.app"));
+    await expect(safeUnzip(join(root, "stage", "package.zip"), join(root, "stage"))).rejects.toMatchObject({
+      code: "bad-destination",
+    });
+    expect(readdirSync(join(root, "outside"))).toEqual([]);
+    // the package itself is a link
+    rmSync(join(root, "stage"), { recursive: true, force: true });
+    mkdirSync(join(root, "stage"));
+    writeFileSync(join(root, "pkg.zip"), buildZip(appItems("1.0.1")));
+    symlinkSync(join(root, "pkg.zip"), join(root, "stage", "package.zip"));
+    await expect(safeUnzip(join(root, "stage", "package.zip"), join(root, "stage"))).rejects.toMatchObject({
+      code: "bad-package",
+    });
+    // source: files are created exclusively without following links, folders checked level by level
+    const unzipSrc = src("scripts", "safe-unzip.mjs");
+    expect(unzipSrc).toContain("fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW");
+    expect(unzipSrc).toContain("if (!st || st.isSymbolicLink() || !st.isDirectory()) throw bad();");
+    expect(unzipSrc).not.toMatch(/child_process|ditto|unzip -|zipinfo/);
+    // the app no longer hands unpacking to a system tool
+    const service = src("src", "update-service.ts");
+    expect(service).toContain("await safeUnzip(archive, stageDir, { top: UPDATE_APP_DIR_NAME });");
+    expect(service).not.toMatch(/"\/usr\/bin\/ditto"|"\/usr\/bin\/zipinfo"/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Developer ID only with the system requirement check
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("Developer ID is never taken from codesign's text alone", () => {
+  it("builds the exact Developer ID requirement for a valid team only (nothing can be injected)", () => {
+    expect(developerIdRequirement("ABCDE12345")).toBe(
+      'anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "ABCDE12345"',
+    );
+    expect(developerIdRequirementArgs("ABCDE12345", "/A/chaosland.app")).toEqual([
+      "--verify",
+      "--deep",
+      "--strict",
+      `-R=${developerIdRequirement("ABCDE12345")}`,
+      "--",
+      "/A/chaosland.app",
+    ]);
+    for (const bad of ["", "abcde12345", 'ABCDE1234"', 'X" or anchor apple', "ABCDE123456", null]) {
+      expect(() => developerIdRequirement(bad as string)).toThrow();
+    }
+  });
+
+  it("text that reads as Developer ID becomes developer-id only when the requirement check exits 0", async () => {
+    const dev = classifySigning(codesignText({ devId: "ABCDE12345" }));
+    expect(dev.kind).toBe("developer-id");
+    expect(confirmDeveloperId(dev, 0)).toEqual(dev);
+    expect(confirmDeveloperId(dev, 3)).toMatchObject({ kind: "custom-identity", team: "ABCDE12345" });
+    expect(confirmDeveloperId(dev, 1)).toMatchObject({ kind: "unknown" });
+    expect(confirmDeveloperId(dev, null)).toMatchObject({ kind: "unknown" });
+    const adhoc = classifySigning(codesignText("adhoc"));
+    expect(confirmDeveloperId(adhoc, 3)).toEqual(adhoc);
+
+    const calls: string[][] = [];
+    const runner =
+      (requirementExit: number | null): AsyncRunner =>
+      async (file, args) => {
+        calls.push([file, ...args]);
+        if (args[0] === "-d") return { stdout: "", stderr: codesignText({ devId: "ABCDE12345" }) };
+        if (args.some((a) => a.startsWith("-R="))) {
+          if (requirementExit === 0) return { stdout: "", stderr: "" };
+          throw Object.assign(new Error("failed"), { exitCode: requirementExit, stdout: "" });
+        }
+        throw new Error("unexpected");
+      };
+    expect((await readSigningInfo(runner(0), "/A/x.app")).kind).toBe("developer-id");
+    expect(calls.at(-1)).toEqual(["/usr/bin/codesign", ...developerIdRequirementArgs("ABCDE12345", "/A/x.app")]);
+    expect((await readSigningInfo(runner(3), "/A/x.app")).kind).toBe("custom-identity");
+    expect((await readSigningInfo(runner(1), "/A/x.app")).kind).toBe("unknown");
+    expect((await readSigningInfo(runner(null), "/A/x.app")).kind).toBe("unknown");
+    // ad-hoc never runs the requirement check
+    calls.length = 0;
+    await readSigningInfo(async () => ({ stdout: "", stderr: codesignText("adhoc") }), "/A/x.app");
+    expect(calls).toEqual([]);
+    // a forged Developer ID can never replace a real Developer ID app, nor pass the Developer-ID-only policy
+    const forged = confirmDeveloperId(dev, 3);
+    expect(checkSigningUpgrade(dev, forged).ok).toBe(false);
+    expect(checkSigningUpgrade(adhoc, forged).ok).toBe(false);
+    expect(checkSigningUpgrade(adhoc, forged, { requireDeveloperId: true })).toEqual({
+      ok: false,
+      reason: "developer-id-required",
+    });
+  });
+
+  it("packaging reads the kind with codesign's exit status checked, and -R for Developer ID", () => {
+    type R = { status: number | null; stdout: string; stderr: string };
+    const seen: string[][] = [];
+    const fake =
+      (d: R, req: R = { status: 0, stdout: "", stderr: "" }) =>
+      (file: string, args: readonly string[]): R => {
+        seen.push([file, ...args]);
+        return args[0] === "-d" ? d : req;
+      };
+    const ok = (text: string): R => ({ status: 0, stdout: "", stderr: text });
+    expect(readSigningKindSync("/o/chaosland.app", fake(ok(codesignText("adhoc"))))).toBe("ad-hoc");
+    expect(readSigningKindSync("/o/chaosland.app", fake(ok(codesignText({ devId: "ABCDE12345" }))))).toBe("developer-id");
+    expect(seen.at(-1)).toEqual(["/usr/bin/codesign", ...developerIdRequirementArgs("ABCDE12345", "/o/chaosland.app")]);
+    expect(
+      readSigningKindSync(
+        "/o/chaosland.app",
+        fake(ok(codesignText({ devId: "ABCDE12345" })), { status: 3, stdout: "", stderr: "" }),
+      ),
+    ).toBe("custom-identity");
+    expect(
+      readSigningKindSync(
+        "/o/chaosland.app",
+        fake(ok(codesignText({ devId: "ABCDE12345" })), { status: 1, stdout: "", stderr: "" }),
+      ),
+    ).toBe("unknown");
+    // codesign itself failed: an error, never a guess from whatever text it printed
+    expect(() =>
+      readSigningKindSync("/o/chaosland.app", fake({ status: 1, stdout: "", stderr: codesignText({ devId: "ABCDE12345" }) })),
+    ).toThrow(/codesign -d failed/);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Quit: a stuck read-only process is reported, and the ledger writer still stops (checkpoint + close)
+// ---------------------------------------------------------------------------------------------------------------
+
+describe("quit: read-only processes confirmed gone after a force-stop, or reported", () => {
+  class Child extends EventEmitter implements StoppableChild {
+    pid: number | undefined;
+    constructor(
+      pid: number,
+      readonly log: string[],
+      readonly behaviour: "polite" | "kill-only" | "never",
+    ) {
+      super();
+      this.pid = pid;
+    }
+    kill(): boolean {
+      this.log.push(`term ${this.pid}`);
+      if (this.behaviour === "polite") this.exitSoon();
+      return true;
+    }
+    exitSoon(): void {
+      setTimeout(() => {
+        this.log.push(`exit ${this.pid}`);
+        this.pid = undefined;
+        this.emit("exit", 0);
+      }, 2);
+    }
+  }
+
+  it("a reader that survives the force-stop → readersStopped: false, one fixed line; the writer is still stopped", async () => {
+    const log: string[] = [];
+    const lines: string[] = [];
+    const children: Record<number, Child> = {};
+    const mk = (pid: number, b: "polite" | "kill-only" | "never") => {
+      children[pid] = new Child(pid, log, b);
+      return children[pid] as Child;
+    };
+    const report = await stopChildrenForQuit(
+      { readers: [mk(11, "polite"), mk(12, "never")], writers: [mk(13, "polite")], others: [] },
+      {
+        timeoutMs: 20,
+        graceMs: 20,
+        forceKill: (pid) => {
+          log.push(`kill ${pid}`);
+          if (children[pid]?.behaviour === "kill-only") children[pid]?.exitSoon();
+        },
+        isGone: () => false,
+        log: (l) => lines.push(l),
+      },
+    );
+    expect(report.readersStopped).toBe(false);
+    expect(report.writersStopped).toBe(true);
+    expect(report.results).toEqual([["exited", "stuck"], ["exited"], []]);
+    // the writer (which checkpoints with retries and closes in its own finally) is asked to stop after the readers
+    expect(log.indexOf("term 13")).toBeGreaterThan(log.indexOf("kill 12"));
+    expect(log).toContain("exit 13");
+    expect(lines).toEqual(["quit: reader-process-stuck", "quit: background-process-forced"]);
+    for (const l of lines) expect(l).not.toMatch(/\d{2,}|\//);
+
+    // force-stopped and its exit seen → forced, readers stopped
+    log.length = 0;
+    lines.length = 0;
+    const ok = await stopChildrenForQuit(
+      { readers: [mk(21, "kill-only")], writers: [mk(22, "polite")], others: [] },
+      {
+        timeoutMs: 10,
+        graceMs: 200,
+        forceKill: (pid) => children[pid]?.exitSoon(),
+        log: (l) => lines.push(l),
+      },
+    );
+    expect(ok).toMatchObject({ readersStopped: true, forced: true, results: [["forced"], ["exited"], []] });
+    // no exit event, but the system confirms the process is gone → forced, not stuck
+    const confirmed = await stopChildrenForQuit(
+      { readers: [mk(31, "never")], writers: [], others: [] },
+      { timeoutMs: 5, graceMs: 5, forceKill: () => {}, isGone: (pid) => pid === 31, log: () => {} },
+    );
+    expect(confirmed).toMatchObject({ readersStopped: true, results: [["forced"], [], []] });
+    // the ledger writer's own shutdown keeps its retried checkpoint and independent close
+    const host = src("src", "host-entry.ts");
+    expect(host).toContain("closeLedgersCleanly([demoHandle?.db, liveDb], { maxWaitMs: 500 })");
+    const ledger = src("src", "ledger-shutdown.ts");
+    expect(ledger).toContain("PRAGMA wal_checkpoint(TRUNCATE)");
+    expect(ledger).toMatch(/finally \{\s*try \{\s*db\.close\(\);/);
   });
 });

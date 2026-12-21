@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   accessSync,
   chmodSync,
@@ -19,17 +19,24 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   acquireLock,
+  assertSameDir,
   checkSigningUpgrade,
+  type DirIdentity,
+  dirIdentity,
   ensurePrivateUpdatesDir,
   LOCK_FILE,
   type LockOwner,
   type ProcessIdentity,
+  type ProcessProbe,
+  REQUIRE_DEVELOPER_ID_ENV,
   readIdentityWith,
   readPrivateFile,
   readSigningInfo,
   releaseLock,
+  splitIdentity,
   writeNewPrivateFile,
 } from "../scripts/mac-update-core.mjs";
+import { safeUnzip, UNZIP_LIMITS } from "../scripts/safe-unzip.mjs";
 
 // In-app update for the installed Mac app (no network, ever).
 //
@@ -38,14 +45,18 @@ import {
 //   dialog. Nothing is ever downloaded.
 // - Everything is checked while the old version is still running: the description file (strict fields, no folder
 //   names), the package itself (read through one opened handle that refuses links / pipes, copied into a private
-//   folder while its fingerprint is computed, at most 1.5 GiB), its listing before anything is unpacked (names, entry
-//   types, at most 3 GiB / 200 000 entries once unpacked), the unpacked files (every entry seen with `lstat`, links
-//   resolved and kept strictly inside the private folder, total size checked again), the unpacked app (identity,
-//   version newer than the running one, intact signature, a signer never weaker than the running app's — anything
-//   unclear is refused) and the place it will replace (a real, writable app folder).
-// - One update at a time across processes: `<data>/updates/.update.lock` (owner checked by process identity).
+//   folder while its fingerprint is computed, at most 1.5 GiB), its unpacking by this app's own controlled unpacker
+//   (`scripts/safe-unzip.mjs`: every name, entry type and link target checked before anything is written, the real
+//   unpacked bytes counted while they are written and stopped at 3 GiB / 1 GiB per file whatever the package
+//   claims, files created exclusively without following links, links created last and checked by their real
+//   location), the unpacked files once more (every entry seen with `lstat`), the unpacked app (identity, version
+//   newer than the running one, intact signature, a signer never weaker than the running app's — Developer ID only
+//   when the system requirement check confirms it — anything unclear is refused) and the place it will replace.
+// - One update at a time across processes: `<data>/updates/.update.lock` (owner checked by process identity). The
+//   updates folder's (device, inode) is recorded once it is checked, and checked again before each important step.
 // - The replacing helper (`scripts/apply-mac-update.mjs`, the new app in helper mode) checks the plan again on its own
-//   and acknowledges it; only after that acknowledgement does this app quit. Without it, this app keeps running.
+//   and acknowledges it with the plan's one-time random value (`nonce`) and its own process identity; this app quits
+//   only after that acknowledgement came from exactly the helper it started. Without it, this app keeps running.
 // - User data (ledger, notes, screenshots, settings, keychain items) lives outside the app folder and is never touched.
 //
 // No Electron import: the shell passes its own pieces in, so every rule here is unit-tested on any platform.
@@ -54,7 +65,7 @@ export const UPDATE_BUNDLE_ID = "com.chaosland.desktop";
 export const UPDATE_ARCH = "arm64";
 export const UPDATE_MANIFEST_NAME = "latest-mac.json";
 export const UPDATE_APP_DIR_NAME = "chaosland.app";
-export const UPDATE_PLAN_VERSION = 2;
+export const UPDATE_PLAN_VERSION = 3;
 /** Command-line switch of the replacing helper (the new app started in helper mode). */
 export const APPLY_UPDATE_SWITCH = "--chaosland-apply-update=";
 export const UPDATE_RESULT_FILE = "update-result.json";
@@ -63,11 +74,12 @@ export const UPDATE_TXN_ENV = "CHAOSLAND_UPDATE_TXN";
 
 export const MAX_ARCHIVE_BYTES = 1.5 * 1024 * 1024 * 1024;
 export const MAX_UNPACKED_BYTES = 3 * 1024 * 1024 * 1024;
-export const MAX_ARCHIVE_ENTRIES = 200_000;
+export const MAX_ARCHIVE_ENTRIES = UNZIP_LIMITS.maxEntries;
 const MAX_MANIFEST_BYTES = 16 * 1024;
 const MAX_TREE_ENTRIES = 200_000;
 const SEMVER_RE = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const ARCHIVE_RE = /^[A-Za-z0-9._-]+\.zip$/;
+const NONCE_RE = /^[0-9a-f]{64}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const UUID_RE = new RegExp(`^${UUID}$`);
@@ -79,6 +91,7 @@ const LEFTOVER_PATTERNS: readonly RegExp[] = [
   STAGE_RE,
   new RegExp(`^plan-${UUID}\\.json$`),
   new RegExp(`^ack-${UUID}\\.json$`),
+  new RegExp(`^ack-${UUID}\\.json\\.tmp\\.\\d{1,10}$`),
   new RegExp(`^ready-${UUID}\\.json$`),
   /^backup-[A-Za-z0-9._-]{1,128}$/,
   /^update-result\.json\.[0-9a-f]{12}\.tmp$/,
@@ -334,79 +347,6 @@ export function copyArchiveNoFollow(
   }
 }
 
-/**
- * Every entry name inside the package must belong to `chaosland.app/` (or its sequestered side data), with no
- * absolute name, no `..`, no backslash and no control character.
- */
-export function assertSafeArchiveEntries(names: readonly string[]): void {
-  if (names.length === 0 || names.length > MAX_ARCHIVE_ENTRIES) throw new UpdateRefusedError("bad-package");
-  let sawApp = false;
-  for (const name of names) {
-    if (name.length === 0 || name.length > 1024) throw new UpdateRefusedError("bad-package");
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are exactly what is refused here.
-    if (name.startsWith("/") || name.includes("\\") || /[\x00-\x1f\x7f]/.test(name)) {
-      throw new UpdateRefusedError("bad-package");
-    }
-    const parts = name.split("/");
-    if (parts.some((p) => p === ".." || p === ".")) throw new UpdateRefusedError("bad-package");
-    const top = parts[0] === "__MACOSX" ? parts[1] : parts[0];
-    if (top !== UPDATE_APP_DIR_NAME) throw new UpdateRefusedError("bad-package");
-    if (parts[0] === UPDATE_APP_DIR_NAME) sawApp = true;
-  }
-  if (!sawApp) throw new UpdateRefusedError("bad-package");
-}
-
-export type ZipEntry = { readonly name: string; readonly type: "file" | "dir" | "link"; readonly size: number };
-
-// `-rw-r--r--  2.1 unx      123 bX       80 defN 26-Dec-21 10:00 chaosland.app/Contents/Info.plist`
-const ZIP_LINE_RE = /^([-dlbcps?])[rwxsStT-]{9}\s+\S+\s+(\S+)\s+(\d{1,15})\s+\S+\s+\d{1,15}\s+\S+\s+\S+\s+\S+ (.+)$/;
-const ZIP_HEAD_RE = /^Zip file size: \d+ bytes, number of entries: (\d+)$/;
-const ZIP_TAIL_RE = /^(\d+) files?, (\d+) bytes uncompressed, \d+ bytes compressed:/;
-
-/**
- * Checks the long listing (`zipinfo -l`) before anything is unpacked: every line understood, Unix entries only,
- * plain files / folders / links only (no device, pipe or socket), safe names, entry count and unpacked total within
- * the limits and equal to the listing's own totals. Anything unexpected is refused.
- */
-export function parseZipListing(
-  text: string,
-  limits: { readonly maxEntries?: number; readonly maxBytes?: number } = {},
-): { readonly entries: readonly ZipEntry[]; readonly totalBytes: number } {
-  const maxEntries = limits.maxEntries ?? MAX_ARCHIVE_ENTRIES;
-  const maxBytes = limits.maxBytes ?? MAX_UNPACKED_BYTES;
-  const bad = () => new UpdateRefusedError("bad-package");
-  if (typeof text !== "string" || text.length === 0) throw bad();
-  const lines = text.split("\n").filter((l) => l.length > 0);
-  if (lines.length < 4 || !(lines[0] ?? "").startsWith("Archive:")) throw bad();
-  const head = ZIP_HEAD_RE.exec(lines[1] ?? "");
-  const tail = ZIP_TAIL_RE.exec(lines.at(-1) ?? "");
-  if (!head || !tail) throw bad();
-  const declared = Number(head[1]);
-  if (!Number.isSafeInteger(declared) || declared <= 0 || declared > maxEntries) throw bad();
-  const body = lines.slice(2, -1);
-  if (body.length !== declared || Number(tail[1]) !== declared) throw bad();
-  const entries: ZipEntry[] = [];
-  let total = 0;
-  for (const line of body) {
-    const m = ZIP_LINE_RE.exec(line);
-    if (!m) throw bad();
-    const kind = m[1];
-    if (m[2] !== "unx") throw bad();
-    const size = Number(m[3]);
-    const name = m[4] ?? "";
-    if (!Number.isSafeInteger(size)) throw bad();
-    const type = kind === "-" ? "file" : kind === "d" ? "dir" : kind === "l" ? "link" : null;
-    if (type === null) throw bad();
-    if ((type === "dir") !== name.endsWith("/")) throw bad();
-    total += size;
-    if (total > maxBytes) throw bad();
-    entries.push({ name, type, size });
-  }
-  if (Number(tail[2]) !== total) throw bad();
-  assertSafeArchiveEntries(entries.map((e) => e.name));
-  return { entries, totalBytes: total };
-}
-
 function isStrictlyInside(root: string, target: string): boolean {
   const rel = relative(root, target);
   return rel !== "" && !isAbsolute(rel) && rel.split(sep)[0] !== "..";
@@ -610,10 +550,18 @@ export type UpdatePlan = {
   readonly relaunchEnv: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
   readonly readyTimeoutMs: number;
+  /** One-time random value (32 bytes, hex); the helper's acknowledgement must carry it back. */
+  readonly nonce: string;
 };
 
-/** What main knows about the started helper: whether it has already exited (then no acknowledgement can come). */
-export type UpdateHelperHandle = { readonly exited: () => boolean };
+/**
+ * What main knows about the started helper: its process id (the acknowledgement must come from exactly that
+ * process) and whether it has already exited (then no acknowledgement can come).
+ */
+export type UpdateHelperHandle = { readonly pid: number | undefined; readonly exited: () => boolean };
+
+/** Outcomes the helper writes into `update-result.json`. */
+export const UPDATE_OUTCOMES = ["updated", "rolled-back", "rollback-failed", "rollback-blocked", "aborted"] as const;
 
 export type UpdateServiceDeps = {
   readonly currentVersion: string;
@@ -642,9 +590,24 @@ export type UpdateServiceDeps = {
   /** Only Developer ID signed packages (CHAOSLAND_REQUIRE_DEVELOPER_ID=1). */
   readonly requireDeveloperId?: boolean;
   readonly uid?: number | null;
+  /** Replaces the system's `kill(pid, 0)` check of "no such process" (tests). */
+  readonly probe?: ProcessProbe;
   readonly sleep?: (ms: number) => Promise<void>;
   readonly now?: () => number;
 };
+
+/**
+ * The environment of the replacing helper: a fixed minimal set, plus `CHAOSLAND_REQUIRE_DEVELOPER_ID` when this app
+ * runs with it, so the helper's own final check of the copy applies exactly the same signing policy.
+ */
+export function helperEnvironment(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const out: Record<string, string> = { PATH: "/usr/bin:/bin" };
+  for (const key of ["HOME", "TMPDIR", "USER", "LANG", REQUIRE_DEVELOPER_ID_ENV] as const) {
+    const value = Object.hasOwn(env, key) ? env[key] : undefined;
+    if (typeof value === "string") out[key] = value;
+  }
+  return out;
+}
 
 /** Only the two isolated-folder switches, only absolute paths; everything else is dropped. */
 export function pickRelaunchEnv(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
@@ -689,7 +652,8 @@ export class UpdateService {
     return typeof process.getuid === "function" ? process.getuid() : null;
   }
 
-  #readIdentity = (pid: number): Promise<ProcessIdentity> => readIdentityWith(this.#d.run, pid);
+  #readIdentity = (pid: number): Promise<ProcessIdentity> =>
+    readIdentityWith(this.#d.run, pid, this.#d.probe ? { probe: this.#d.probe } : {});
 
   async #self(): Promise<LockOwner> {
     const who = await this.#readIdentity(this.#d.pid);
@@ -704,26 +668,16 @@ export class UpdateService {
   }
 
   /**
-   * Startup: reads the outcome the helper left behind (shown once) and removes what an interrupted update left —
-   * only while holding the update lock, so the folder of an update still in progress (the helper is still running) is
-   * never touched; then `pending` is true and main tries again later. `leftovers` counts what could not be removed
-   * (reported, never silently ignored), including an unsafe updates folder.
+   * Startup: removes what an interrupted update left and reads the outcome the helper left behind (shown once) —
+   * both only while holding the update lock, so nothing of an update still in progress (the helper is still running)
+   * is read, removed or changed; then `pending` is true and main tries again later. `leftovers` counts what could not
+   * be removed (reported, never silently ignored), including an unsafe updates folder.
    */
   async startup(): Promise<{ readonly leftovers: number; readonly pending: boolean }> {
-    let updatesDir: string | null;
-    try {
-      updatesDir = this.#existingUpdatesDir();
-    } catch {
-      return { leftovers: 1, pending: false };
-    }
-    if (updatesDir === null) return { leftovers: 0, pending: false };
-    let leftovers = this.#readResult(updatesDir);
-    const cleaned = await this.#cleanup(updatesDir);
-    leftovers += cleaned.leftovers;
-    return { leftovers, pending: cleaned.pending };
+    return this.cleanupLeftovers();
   }
 
-  /** Later retry of the startup cleanup (after an update still in progress has finished). */
+  /** Later retry of the startup work (after an update still in progress has finished). */
   async cleanupLeftovers(): Promise<{ readonly leftovers: number; readonly pending: boolean }> {
     let updatesDir: string | null;
     try {
@@ -735,6 +689,7 @@ export class UpdateService {
     return this.#cleanup(updatesDir);
   }
 
+  /** Reads and removes `update-result.json`; called only while this app holds the update lock. */
   #readResult(updatesDir: string): number {
     const file = join(updatesDir, UPDATE_RESULT_FILE);
     try {
@@ -742,7 +697,8 @@ export class UpdateService {
       if (!read) return 0;
       const r = JSON.parse(read.bytes.toString("utf8")) as { outcome?: unknown; version?: unknown };
       if (
-        (r.outcome === "updated" || r.outcome === "rolled-back" || r.outcome === "rollback-failed" || r.outcome === "aborted") &&
+        typeof r.outcome === "string" &&
+        (UPDATE_OUTCOMES as readonly string[]).includes(r.outcome) &&
         typeof r.version === "string" &&
         parseSemver(r.version)
       ) {
@@ -756,6 +712,12 @@ export class UpdateService {
   }
 
   async #cleanup(updatesDir: string): Promise<{ leftovers: number; pending: boolean }> {
+    let folder: DirIdentity;
+    try {
+      folder = dirIdentity(updatesDir);
+    } catch {
+      return { leftovers: 1, pending: false };
+    }
     const lockPath = join(updatesDir, LOCK_FILE);
     let self: LockOwner;
     try {
@@ -764,10 +726,17 @@ export class UpdateService {
       return { leftovers: 0, pending: true };
     }
     const uid = this.#uid();
+    try {
+      assertSameDir(updatesDir, folder);
+    } catch {
+      return { leftovers: 1, pending: false };
+    }
     const got = await acquireLock(lockPath, { owner: self, planId: null, readIdentity: this.#readIdentity, uid });
     if (got !== "acquired") return { leftovers: 0, pending: true };
     let leftovers = 0;
     try {
+      assertSameDir(updatesDir, folder);
+      leftovers += this.#readResult(updatesDir);
       for (const name of readdirSync(updatesDir)) {
         if (!LEFTOVER_PATTERNS.some((re) => re.test(name))) continue;
         const full = join(updatesDir, name);
@@ -785,6 +754,8 @@ export class UpdateService {
           leftovers += 1;
         }
       }
+    } catch {
+      leftovers += 1;
     } finally {
       releaseLock(lockPath, self, { uid });
     }
@@ -851,7 +822,9 @@ export class UpdateService {
         return this.#state("done", UPDATE_TEXT.updated(last.version));
       }
       if (last.outcome === "rolled-back") return this.#state("error", UPDATE_TEXT.rolledBack);
-      if (last.outcome === "rollback-failed") return this.#state("error", UPDATE_TEXT.rollbackFailed);
+      if (last.outcome === "rollback-failed" || last.outcome === "rollback-blocked") {
+        return this.#state("error", UPDATE_TEXT.rollbackFailed);
+      }
     }
     if (this.#available) return this.#state("available", UPDATE_TEXT.available(this.#available));
     try {
@@ -947,14 +920,25 @@ export class UpdateService {
     this.#lastResult = null;
     const uid = this.#uid();
     let updatesDir: string;
+    let folder: DirIdentity;
     try {
       updatesDir = ensurePrivateUpdatesDir(this.#d.dataDir, { uid });
+      folder = dirIdentity(updatesDir);
     } catch {
       throw new UpdateRefusedError("failed");
     }
+    /** The updates folder is still the very one checked above (never swapped underneath). */
+    const sameFolder = () => {
+      try {
+        assertSameDir(updatesDir, folder);
+      } catch {
+        throw new UpdateRefusedError("failed");
+      }
+    };
     const self = await this.#self();
     const id = randomUUID();
     const lockPath = join(updatesDir, LOCK_FILE);
+    sameFolder();
     const got = await acquireLock(lockPath, { owner: self, planId: id, readIdentity: this.#readIdentity, uid });
     if (got !== "acquired") throw new UpdateRefusedError("busy");
     const stageDir = join(updatesDir, `stage-${id}`);
@@ -962,21 +946,17 @@ export class UpdateService {
     const ackPath = join(updatesDir, `ack-${id}.json`);
     let handedOver = false;
     try {
+      sameFolder();
       mkdirSync(stageDir, { mode: 0o700 });
       chmodSync(stageDir, 0o700);
       const expectedVersion = await fetchPackage(stageDir);
       const archive = join(stageDir, "package.zip");
 
-      // The whole listing (names, entry types, sizes) is checked before anything is unpacked.
-      let listing: string;
+      // Unpacked by this app's own controlled unpacker: names, types and link targets checked before anything is
+      // written, the real unpacked bytes counted while they are written (a lying package is stopped at once).
+      sameFolder();
       try {
-        listing = (await this.#d.run("/usr/bin/zipinfo", ["-l", "--", archive])).stdout;
-      } catch {
-        throw new UpdateRefusedError("bad-package");
-      }
-      parseZipListing(listing);
-      try {
-        await this.#d.run("/usr/bin/ditto", ["-x", "-k", "--", archive, stageDir]);
+        await safeUnzip(archive, stageDir, { top: UPDATE_APP_DIR_NAME });
       } catch {
         throw new UpdateRefusedError("bad-package");
       }
@@ -1014,11 +994,16 @@ export class UpdateService {
         relaunchEnv: pickRelaunchEnv(this.#d.relaunchEnv ?? {}),
         timeoutMs: this.#d.helperTimeoutMs ?? 90_000,
         readyTimeoutMs: this.#d.readyTimeoutMs ?? 120_000,
+        nonce: randomBytes(32).toString("hex"),
       };
+      sameFolder();
+      // Created exclusively, without following a link, with mode exactly 0600.
       writeNewPrivateFile(planPath, JSON.stringify(plan));
-      const helper = this.#d.launchHelper(join(stagedApp, "Contents", "MacOS", info.executable), planPath);
-      // This app quits only once the helper has checked the plan on its own and taken the update over.
-      if (!(await this.#waitForAck(ackPath, id, helper))) throw new UpdateRefusedError("failed");
+      const helperProgram = join(stagedApp, "Contents", "MacOS", info.executable);
+      const helper = this.#d.launchHelper(helperProgram, planPath);
+      // This app quits only once exactly the helper it started has checked the plan on its own and taken it over.
+      const accepted = await this.#waitForAck({ ackPath, plan, planPath, helperProgram, helper, sameFolder });
+      if (!accepted) throw new UpdateRefusedError("failed");
       handedOver = true;
       this.#restarting = true;
       this.#available = info.version;
@@ -1034,20 +1019,61 @@ export class UpdateService {
     }
   }
 
-  async #waitForAck(ackPath: string, id: string, helper: UpdateHelperHandle | undefined): Promise<boolean> {
+  /**
+   * Waits for the helper's acknowledgement and accepts it only when it is a plain 0600 file of this user that says
+   * "accepted" for this plan, carries this plan's `nonce`, comes from exactly the process this app started
+   * (`helperPid`), and that process is — right now, by `ps` — the staged new app's own program started with this plan,
+   * with the start time and command the helper reported.
+   */
+  async #waitForAck(input: {
+    readonly ackPath: string;
+    readonly plan: UpdatePlan;
+    readonly planPath: string;
+    readonly helperProgram: string;
+    readonly helper: UpdateHelperHandle | undefined;
+    readonly sameFolder: () => void;
+  }): Promise<boolean> {
+    const { ackPath, plan, planPath, helperProgram, helper, sameFolder } = input;
     const sleep = this.#d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
     const now = this.#d.now ?? Date.now;
     const deadline = now() + (this.#d.ackTimeoutMs ?? 15_000);
+    const helperPid = helper?.pid;
+    if (!Number.isSafeInteger(helperPid) || (helperPid as number) <= 1) return false;
     for (;;) {
+      let read: { readonly bytes: Buffer } | null;
       try {
-        const read = readPrivateFile(ackPath, 4096, { uid: this.#uid(), privateMode: true });
-        if (read) {
-          const ack = JSON.parse(read.bytes.toString("utf8")) as { planId?: unknown; pid?: unknown };
-          if (ack.planId === id && Number.isSafeInteger(ack.pid) && (ack.pid as number) > 1) return true;
-          return false;
-        }
+        sameFolder();
+        read = readPrivateFile(ackPath, 4096, { uid: this.#uid(), exactMode: 0o600 });
       } catch {
         return false;
+      }
+      if (read) {
+        let ack: Record<string, unknown>;
+        try {
+          ack = JSON.parse(read.bytes.toString("utf8")) as Record<string, unknown>;
+        } catch {
+          return false;
+        }
+        if (
+          ack.status !== "accepted" ||
+          ack.planId !== plan.planId ||
+          typeof ack.nonce !== "string" ||
+          !NONCE_RE.test(ack.nonce) ||
+          ack.nonce !== plan.nonce ||
+          ack.helperPid !== helperPid ||
+          typeof ack.helperLstart !== "string" ||
+          typeof ack.helperCommand !== "string"
+        ) {
+          return false;
+        }
+        const who = await this.#readIdentity(helperPid as number);
+        const seen = who.state === "alive" ? splitIdentity(who.identity) : null;
+        return (
+          seen !== null &&
+          seen.lstart === ack.helperLstart &&
+          seen.command === ack.helperCommand &&
+          seen.command === `${helperProgram} ${APPLY_UPDATE_SWITCH}${planPath}`
+        );
       }
       if (helper?.exited() === true) return false;
       if (now() >= deadline) return false;

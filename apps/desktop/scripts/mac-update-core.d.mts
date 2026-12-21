@@ -1,6 +1,7 @@
 export const BUNDLE_ID: "com.chaosland.desktop";
 export const UPDATES_DIR_NAME: "updates";
 export const LOCK_FILE: ".update.lock";
+export const RECLAIM_SUFFIX: ".reclaim";
 export const REQUIRE_DEVELOPER_ID_ENV: "CHAOSLAND_REQUIRE_DEVELOPER_ID";
 export const PS: "/bin/ps";
 
@@ -33,23 +34,42 @@ export function checkSigningUpgrade(
   options?: { readonly requireDeveloperId?: boolean },
 ): SigningVerdict;
 export function requireDeveloperIdFromEnv(env: Readonly<Record<string, string | undefined>>): boolean;
+export function developerIdRequirement(team: string): string;
+export function developerIdRequirementArgs(team: string, appPath: string): string[];
+export function confirmDeveloperId(info: SigningInfo | null | undefined, requirementExit: number | null): SigningInfo;
 export function readSigningInfo(run: ToolRunner, appPath: string): Promise<SigningInfo>;
 export function signingLabel(info: SigningInfo | null | undefined): SigningKind;
 
 export type ProcessIdentity =
   { readonly state: "alive"; readonly identity: string } | { readonly state: "gone" } | { readonly state: "unknown" };
+export type ProcessProbe = (pid: number) => "no-such-process" | "exists" | "error";
 
 export function psIdentityArgs(pid: number): string[];
-export function identityFromPsResult(result: unknown): ProcessIdentity;
-export function readIdentityWith(run: ToolRunner, pid: number): Promise<ProcessIdentity>;
+export function probeProcess(pid: number): "no-such-process" | "exists" | "error";
+export function identityFromPsResult(
+  result: unknown,
+  options?: { readonly pid?: number; readonly probe?: ProcessProbe },
+): ProcessIdentity;
+export function readIdentityWith(
+  run: ToolRunner,
+  pid: number,
+  options?: { readonly probe?: ProcessProbe },
+): Promise<ProcessIdentity>;
+export function splitIdentity(identity: unknown): { readonly lstart: string; readonly command: string } | null;
 
 export function readPrivateFile(
   filePath: string,
   maxBytes: number,
-  options?: { readonly uid?: number | null; readonly privateMode?: boolean },
-): { readonly bytes: Buffer; readonly mtimeMs: number } | null;
+  options?: { readonly uid?: number | null; readonly privateMode?: boolean; readonly exactMode?: number },
+): { readonly bytes: Buffer; readonly mtimeMs: number; readonly dev: number; readonly ino: number } | null;
 export function writeNewPrivateFile(filePath: string, text: string): void;
-export function replacePrivateFile(filePath: string, text: string): void;
+export function replacePrivateFile(filePath: string, text: string, tmpPath?: string): void;
+
+export type DirIdentity = { readonly dev: number; readonly ino: number };
+export function expandSystemLinks(p: string): string;
+export function assertSecurePath(dir: string, options?: { readonly uid?: number | null }): string;
+export function dirIdentity(dir: string): DirIdentity;
+export function assertSameDir(dir: string, identity: DirIdentity | null | undefined): void;
 export function ensurePrivateUpdatesDir(
   dataDir: string,
   options?: { readonly uid?: number | null; readonly create?: boolean },
@@ -70,7 +90,12 @@ export type LockOptions = {
 export function inspectLock(
   lockPath: string,
   options: LockOptions,
-): Promise<{ readonly state: "free" | "active" | "stale"; readonly lock: LockInfo | null }>;
+): Promise<{
+  readonly state: "free" | "active" | "stale";
+  readonly lock: LockInfo | null;
+  readonly dev?: number;
+  readonly ino?: number;
+}>;
 export function acquireLock(
   lockPath: string,
   options: LockOptions & { readonly owner: LockOwner; readonly planId?: string | null },

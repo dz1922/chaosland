@@ -1,6 +1,6 @@
-import type { LockOwner, ProcessIdentity } from "./mac-update-core.mjs";
+import type { DirIdentity, LockOwner, ProcessIdentity } from "./mac-update-core.mjs";
 
-export const PLAN_VERSION: 2;
+export const PLAN_VERSION: 3;
 export const TXN_ENV: "CHAOSLAND_UPDATE_TXN";
 export const RESULT_FILE: "update-result.json";
 
@@ -10,7 +10,7 @@ export class ApplyError extends Error {
 }
 
 export type ApplyPlan = {
-  readonly v: 2;
+  readonly v: 3;
   readonly planId: string;
   readonly oldPid: number;
   readonly oldIdentity: string;
@@ -22,9 +22,18 @@ export type ApplyPlan = {
   readonly relaunchEnv: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
   readonly readyTimeoutMs: number;
+  readonly nonce: string;
 };
 
-export type AuthorizedPlan = { readonly plan: ApplyPlan; readonly planPath: string; readonly oldVersion: string };
+export type AuthorizedPlan = {
+  readonly plan: ApplyPlan;
+  readonly planPath: string;
+  readonly oldVersion: string;
+  /** (device, inode) of the updates folder as authorized. */
+  readonly folder: DirIdentity;
+  /** CFBundleExecutable of the new app. */
+  readonly newExecutable: string;
+};
 
 export type SyncToolResult = {
   readonly status: number | null;
@@ -56,9 +65,18 @@ export type ApplyDeps = {
   readonly uid?: number | null;
   readonly pid?: number;
   readonly requireDeveloperId?: boolean;
+  /** Real program file of a process (`lsof`), or null. */
+  readonly programOf?: (pid: number) => string | null;
+  /** Sends a signal (only ever to the new app's own verified processes). */
+  readonly signal?: (pid: number, sig: "SIGTERM" | "SIGKILL") => void;
+  readonly stopWaitMs?: number;
+  readonly killWaitMs?: number;
 };
 
+export type ApplyOutcome = "updated" | "rolled-back" | "rollback-failed" | "rollback-blocked" | "aborted";
+
 export function isStrictlyNewer(a: string, b: string): boolean;
+export function isExecutableName(name: unknown): name is string;
 export function validatePlan(plan: unknown, planPath: string): ApplyPlan;
 export function programOfPid(runSync: SyncRunner, pid: number): string | null;
 export function authorizePlan(planPath: string, deps?: AuthorizeDeps): AuthorizedPlan;
@@ -95,13 +113,18 @@ export function restoreBackup(options: {
   readonly ops?: { readonly rename: RenameOp };
 }): string;
 export function readReadyReceipt(plan: ApplyPlan, uid?: number | null): boolean;
+export function findProcessesOf(
+  program: string,
+  deps: Required<Pick<ApplyDeps, "run" | "readIdentity" | "programOf">> & Pick<ApplyDeps, "pid">,
+): Promise<{ readonly pid: number; readonly identity: string }[] | null>;
+export function stopNewApp(authorized: AuthorizedPlan, deps: ApplyDeps): Promise<boolean>;
 export const defaultApplyDeps: Required<
-  Pick<ApplyDeps, "readIdentity" | "run" | "rename" | "log" | "uid" | "requireDeveloperId">
+  Pick<ApplyDeps, "readIdentity" | "run" | "rename" | "log" | "uid" | "programOf" | "signal">
 >;
 export function applyUpdate(
   authorized: AuthorizedPlan,
   owner: LockOwner | null,
   deps?: ApplyDeps,
-): Promise<{ readonly outcome: "updated" | "rolled-back" | "rollback-failed" | "aborted" }>;
+): Promise<{ readonly outcome: ApplyOutcome }>;
 export function runAuthorizedApply(authorized: AuthorizedPlan, deps?: ApplyDeps): Promise<number>;
 export function runApplyFromPlan(planPath: string, deps?: AuthorizeDeps & ApplyDeps): Promise<number>;
