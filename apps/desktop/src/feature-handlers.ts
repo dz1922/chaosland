@@ -210,9 +210,9 @@ function imageBytesParam(p: Obj): Uint8Array {
   return new Uint8Array(Buffer.from(raw, "base64"));
 }
 
-const ASSISTANT_NOT_READY_PICTURE = "本机 AI 助手现在用不了（需要在这台电脑上安装并登录 Claude），这张截图没有自动识别。";
-const ASSISTANT_NOT_READY_SUGGEST = "本机 AI 助手现在用不了（需要在这台电脑上安装并登录 Claude）。";
-const ASSISTANT_FALLBACK_NOTE = "本机 AI 助手这次没有响应，已改用本地离线规则核验";
+const ASSISTANT_NOT_READY_PICTURE = "本机 AI 不可用（需安装并登录 Claude），未自动识别。";
+const ASSISTANT_NOT_READY_SUGGEST = "本机 AI 不可用（需安装并登录 Claude）。";
+const ASSISTANT_FALLBACK_NOTE = "本机 AI 未响应，已改用本地问答";
 
 function noteForm(p: Obj) {
   return {
@@ -368,16 +368,16 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
             s.cognition.assistantSuggest(instrument, (thesis, tool) => assistant.suggest(thesis, tool, signal)),
           );
           if (result) return result;
-          fallback = "本机 AI 助手这次没有提出可用的建议。";
+          fallback = "本机 AI 没有可用建议。";
         } catch (error) {
           if (error instanceof HostCommandError && error.code === "notice") throw error;
-          fallback = "本机 AI 助手这次没有响应。";
+          fallback = "本机 AI 未响应。";
         }
       }
       const local = s.cognition.suggest(instrument);
       // Said plainly: these come from the local fixed rules, not from the assistant.
       if (fallback === null) return local;
-      return { ...local, message: `${fallback}以下是本地固定规则给出的建议${local.message ? `：${local.message}` : "。"}` };
+      return { ...local, message: `${fallback}以下是本地规则的建议${local.message ? `：${local.message}` : "。"}` };
     },
     "notes.proposals": async (params) => {
       const p = paramsObject(params, ["instrument"]);

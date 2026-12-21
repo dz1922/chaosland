@@ -45,14 +45,14 @@ export const CONNECTOR_KIND_INFO: Readonly<Record<ConnectorKind, ConnectorKindIn
   "futu-opend": {
     kind: "futu-opend",
     label: "富途 / moomoo 牛牛（本机行情程序）",
-    description: "读取港股、美股、A 股持仓与行情。需要在本机先打开官方行情程序。",
-    fields: [{ key: "token", label: "连接凭证（没有设置可以留空）", optional: true }],
+    description: "港股、美股、A 股持仓与行情。需先打开官方行情程序。",
+    fields: [{ key: "token", label: "连接凭证（可留空）", optional: true }],
     needsHost: true,
   },
   okx: {
     kind: "okx",
     label: "欧易 OKX",
-    description: "读取数字资产余额。请在交易所后台创建「只读」权限的密钥。",
+    description: "数字资产余额。请创建只读密钥。",
     fields: [
       { key: "apiKey", label: "只读密钥", optional: false },
       { key: "secretKey", label: "签名密钥", optional: false },
@@ -63,7 +63,7 @@ export const CONNECTOR_KIND_INFO: Readonly<Record<ConnectorKind, ConnectorKindIn
   binance: {
     kind: "binance",
     label: "币安 Binance",
-    description: "读取数字资产余额。请在交易所后台创建只勾选「读取」的密钥。",
+    description: "数字资产余额。请创建只勾选「读取」的密钥。",
     fields: [
       { key: "apiKey", label: "只读密钥", optional: false },
       { key: "secretKey", label: "签名密钥", optional: false },
@@ -80,7 +80,7 @@ export const CONNECTOR_KIND_INFO: Readonly<Record<ConnectorKind, ConnectorKindIn
   snaptrade: {
     kind: "snaptrade",
     label: "SnapTrade（美国券商汇总）",
-    description: "通过官方授权读取美国券商账户持仓。",
+    description: "经官方授权读取美国券商持仓。",
     fields: [
       { key: "clientId", label: "客户编号", optional: false },
       { key: "consumerKey", label: "只读密钥", optional: false },
@@ -97,7 +97,7 @@ const CAPABILITY_LABELS: Readonly<Record<ConnectorCapability, string>> = {
   fundamentals: "财报指标",
 };
 
-export const READ_ONLY_NOTICE = "仅需只读权限，本应用不支持任何下单或转账。";
+export const READ_ONLY_NOTICE = "只需只读权限，不支持下单或转账";
 
 export type StoredSource = {
   readonly id: number;
@@ -237,8 +237,7 @@ function maxId(ids: Iterable<number>): number {
   return m;
 }
 
-export const SOURCES_FILE_DAMAGED_MESSAGE =
-  "数据来源的设置文件已损坏，无法读取。为避免数据来源编号重复，暂时不能添加或修改数据来源，也不会用它同步。请联系支持人员恢复这个文件后再试。";
+export const SOURCES_FILE_DAMAGED_MESSAGE = "来源设置已损坏，暂时不能添加、修改或同步。请联系支持。";
 
 /** The source list file exists but cannot be read safely: nothing may be added (no number is handed out). */
 export class SourcesFileDamagedError extends HostCommandError {
@@ -310,8 +309,7 @@ function permissionLabel(status: string): string {
       : "无法自动确认权限，请自行确认只开了只读";
 }
 
-export const DANGEROUS_SOURCE_WARNING =
-  "危险：重新检查时发现这把密钥带有交易或转账权限，已自动停用，不会再用它同步。请到券商或交易所后台换一把只读密钥，删除这个数据来源后重新添加。";
+export const DANGEROUS_SOURCE_WARNING = "危险：这把密钥有交易或转账权限，已停用。请删除后用只读密钥重新添加。";
 
 /** A source on which trading / withdrawal rights were ever found: permanently dangerous and off. */
 export function isLockedDangerous(s: StoredSource): boolean {
@@ -387,10 +385,7 @@ export function toProbeView(probe: ConnectorProbeResult): ProbeView {
     permissionLabel: permissionLabel(audit.status),
     dangerous,
     warnings: dangerous
-      ? [
-          "危险：这把密钥带有交易或转账权限。为保护你的资产，本应用拒绝保存它。请回到券商或交易所后台，重新创建一把只读密钥。",
-          ...audit.warnings.map((w) => w.message),
-        ]
+      ? ["危险：这把密钥有交易或转账权限，未保存。请换一把只读密钥。", ...audit.warnings.map((w) => w.message)]
       : audit.warnings.map((w) => w.message),
     reason: described?.reason ?? null,
     remediation: probe.remediation ?? described?.remediation ?? null,
@@ -555,11 +550,11 @@ export class ConnectorHostService {
     const usedMax = maxId(file.sources.map((s) => s.id));
     const ledgerFloor = ledgerUsedSourceIdFloor(this.#o.ledgerDb);
     if (usedMax >= Number.MAX_SAFE_INTEGER || ledgerFloor >= Number.MAX_SAFE_INTEGER) {
-      throw new HostCommandError("notice", "数据来源编号已达上限，无法继续添加新的数据来源");
+      throw new HostCommandError("notice", "来源数量已达上限");
     }
     const id = Math.max(file.nextSourceId, usedMax + 1, ledgerFloor + 1, FIRST_SOURCE_ID);
     if (!Number.isSafeInteger(id) || id >= Number.MAX_SAFE_INTEGER) {
-      throw new HostCommandError("notice", "数据来源编号已达上限，无法继续添加新的数据来源");
+      throw new HostCommandError("notice", "来源数量已达上限");
     }
     return id;
   }
@@ -590,7 +585,7 @@ export class ConnectorHostService {
       if (!field.optional && v.length === 0) throw new HostCommandError("notice", `请填写「${field.label}」`);
     }
     for (const key of Object.keys(input.credentials)) {
-      if (!info.fields.some((f) => f.key === key)) throw new HostCommandError("notice", "填写的内容和所选数据来源不匹配");
+      if (!info.fields.some((f) => f.key === key)) throw new HostCommandError("notice", "填写内容与来源类型不符");
     }
     const id = this.#allocateId(this.#file());
     const refs: Record<string, string> = {};
@@ -613,7 +608,7 @@ export class ConnectorHostService {
         refs,
       });
     } catch {
-      throw new HostCommandError("notice", "检查连接时出错，请确认填写内容后再试");
+      throw new HostCommandError("notice", "连接检查出错，请核对后重试");
     }
     const view = toProbeView(probe);
     if (view.dangerous) {
@@ -643,7 +638,7 @@ export class ConnectorHostService {
       }
     } catch {
       for (const ref of written) await this.#o.secretStore.delete(ref).catch(() => false);
-      throw new HostCommandError("notice", "无法写入系统钥匙串，请确认已允许本应用访问钥匙串后再试");
+      throw new HostCommandError("notice", "无法写入系统钥匙串，请允许访问后重试");
     }
     // Roll back newly written Keychain refs only if re-reading or persisting fails; once saved to disk, keep them.
     let stored: StoredSource;
@@ -675,10 +670,7 @@ export class ConnectorHostService {
     return {
       ledgerMode: this.#o.mode,
       saved: true,
-      message:
-        stored.auditStatus === "verified_readonly"
-          ? "已添加，权限检查通过（只读）。"
-          : "已添加。没能自动确认只读权限，请自行确认没有开启交易或转账。",
+      message: stored.auditStatus === "verified_readonly" ? "已添加，只读权限已确认。" : "已添加。未能确认只读，请自行检查。",
       probe: view,
       sources: this.list(),
     };
@@ -703,7 +695,7 @@ export class ConnectorHostService {
         refs: s.secretRefs,
       });
     } catch {
-      throw new HostCommandError("notice", "检查连接时出错，请稍后再试");
+      throw new HostCommandError("notice", "连接检查出错，请重试");
     }
     const view = toProbeView(probe);
     const checkedAt = instantFromDate(this.#now());
@@ -763,14 +755,13 @@ export class ConnectorHostService {
           warnings: [DANGEROUS_SOURCE_WARNING],
         },
         sources: this.list(),
-        message:
-          "这个数据来源之前检测到交易或转账权限，已永久停用。即使这次检查看起来正常，也不会恢复使用。请删除后用只读密钥重新添加。",
+        message: "此来源曾检测到交易或转账权限，已永久停用。请删除后用只读密钥重新添加。",
       };
     }
     const message = view.dangerous
       ? DANGEROUS_SOURCE_WARNING
       : updated.find((x) => x.id === id)?.enabled === false
-        ? "连接正常，但这个数据来源之前已停用。请删除后用只读密钥重新添加。"
+        ? "连接正常，但已停用。请删除后用只读密钥重新添加。"
         : probe.ok
           ? "连接正常"
           : "连接没有成功";
@@ -874,7 +865,7 @@ export class ConnectorHostService {
       try {
         await this.#o.secretStore.delete(ref);
       } catch {
-        throw new HostCommandError("notice", "无法从系统钥匙串删除凭证，请稍后再试");
+        throw new HostCommandError("notice", "无法从系统钥匙串删除，请重试");
       }
     }
     const latest = this.#file();
@@ -935,10 +926,10 @@ export class ConnectorHostService {
         endedAt: instantFromDate(this.#now()),
         summary:
           state === "ok"
-            ? `同步完成：${succeeded} 个数据来源已更新。`
+            ? `同步完成：${succeeded} 个来源已更新。`
             : state === "partial"
-              ? `部分完成：${succeeded} 个成功，${failed} 个失败，可在数据来源里检查连接。`
-              : "同步失败，请在数据来源里检查连接。",
+              ? `部分完成：${succeeded} 个成功，${failed} 个失败。`
+              : "同步失败，请检查来源连接。",
       };
     };
   }

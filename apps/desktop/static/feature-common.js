@@ -122,7 +122,7 @@ function stillCurrent(epoch) {
 function openFactSource(factId, factDetails) {
   const detail = factDetails?.[factId];
   if (!detail) {
-    showErrorBanner("这条出处暂时无法显示，请重新评估后再试。");
+    showErrorBanner("出处无法显示，请重新评估");
     return;
   }
   const inputs = (detail.inputFactIds || [])
@@ -142,12 +142,12 @@ function renderSegments(container, segments, factDetails) {
       const btn = create("button", "source-chip", "出处");
       btn.type = "button";
       btn.dataset.factId = seg.factId;
-      btn.title = "查看这个数字的来源";
+      btn.title = "查看来源";
       btn.addEventListener("click", () => openFactSource(seg.factId, factDetails));
       container.appendChild(btn);
     } else if (seg.type === "method") {
       const tag = create("span", "method-chip", seg.label);
-      tag.title = "这是彼得·林奇方法里规定的标准值";
+      tag.title = "林奇方法的标准值";
       container.appendChild(tag);
     } else if (seg.type === "note") {
       const btn = create("button", "note-chip", `笔记第 ${seg.line} 行`);
@@ -155,7 +155,7 @@ function renderSegments(container, segments, factDetails) {
       btn.dataset.noteInstrument = seg.instrument;
       btn.dataset.noteRevision = String(seg.revision);
       btn.dataset.noteLine = String(seg.line);
-      btn.title = "打开持仓逻辑的对应版本和行";
+      btn.title = "打开对应版本和行";
       btn.addEventListener("click", () => openNoteAt(seg.instrument, seg.revision, seg.line));
       container.appendChild(btn);
     }

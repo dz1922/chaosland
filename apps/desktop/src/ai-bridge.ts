@@ -56,7 +56,7 @@ export const ASSISTANT_ALLOWED_TOOLS: readonly string[] = [
   "calc",
 ];
 
-const WITHHELD_TEXT = "这次回答里有数字没能核对出处，为了不给你错误的信息，已经停止显示。请稍后再试。";
+const WITHHELD_TEXT = "数字出处核对未通过，未显示。";
 
 export type AssistantAdapterLocation = {
   /** Entry script of the pinned adapter package (Claude). */
@@ -391,9 +391,9 @@ type TurnOptions = {
   readonly signal?: AbortSignal;
 };
 
-const IMAGE_UNSUPPORTED_MESSAGE = "本机 AI 助手目前不支持读取图片，请对照截图手动录入。";
-const TIMED_OUT_MESSAGE = "本机 AI 助手这次没有在规定时间内完成，已经停止。";
-const CANCELLED_MESSAGE = "已取消这次本机 AI 助手的处理。";
+const IMAGE_UNSUPPORTED_MESSAGE = "本机 AI 暂不能读图，请手动录入。";
+const TIMED_OUT_MESSAGE = "本机 AI 超时，已停止。";
+const CANCELLED_MESSAGE = "已取消识别。";
 
 /** The prompt finished normally only with `end_turn`; anything else (cancelled, refusal, cut short) is refused. */
 const ACCEPTED_STOP_REASONS: ReadonlySet<string> = new Set(["end_turn"]);
@@ -615,7 +615,7 @@ export class AssistantBridge {
       const runtime = await this.#ensureRuntime();
       const result = await this.#turn(runtime, turn, (footer) => questionPrompt(question, footer, viewHint));
       const footer = `数据截止至 ${formatLocalTime(result.knownAt, this.#o.timeZone)}`;
-      const usage = `本次由本机 AI 助手调用 ${result.toolCalls} 次只读账本查询`;
+      const usage = `本机 AI 查询账本 ${result.toolCalls} 次`;
       const verdict = verifyNumericProvenance(result.text, runtime.registry, {
         sessionId: result.sessionId,
         turn: result.turn,
@@ -627,9 +627,7 @@ export class AssistantBridge {
           ledgerMode: this.#o.mode,
           question,
           answered: false,
-          paragraphs: [
-            [{ type: "text", text: text.length === 0 ? "本机 AI 助手这次没有给出回答，请稍后再试。" : WITHHELD_TEXT }],
-          ],
+          paragraphs: [[{ type: "text", text: text.length === 0 ? "本机 AI 没有回答，请重试。" : WITHHELD_TEXT }]],
           factDetails: {},
           footer,
           usage,

@@ -476,7 +476,7 @@ export function factDetailView(record: FactRecord, timeZone: string, options: Fa
     ...(typeof instrumentSymbol === "string" ? { instrumentSymbol } : {}),
     accounts,
     breakdown,
-    note: "这个数字来自本机账本，在本次分析锁定的时间点之前就已经记录；不会读取之后才写入的数据。",
+    note: "来自本机账本，只用分析时间点之前的数据。",
     inputFactIds: inputs,
   };
 }
@@ -623,8 +623,7 @@ export type LynchView = {
   readonly legacy?: "migrated" | "unverifiable";
 };
 
-export const LYNCH_BLOCKED_REASON =
-  "这份评估里有数字或引用没能通过出处核对。为了不给你错误的信息，评分、明细和报告正文都没有显示，也不能保存。请稍后重新评估。";
+export const LYNCH_BLOCKED_REASON = "数字出处核对未通过，未显示，也不能保存。请重新评估。";
 
 export type LynchCandidate = {
   readonly instrumentId: number;
@@ -671,7 +670,7 @@ export function autoCategory(
   knownAt: string,
 ): { category: LynchCategory; reason: string } {
   const growth = latestFundamental(db, instrumentId, "revenue_growth_yoy", knownAt);
-  if (growth === null) return { category: "stalwart", reason: "账本里没有营收增速，先按稳健股评估，你可以手动改成别的类别" };
+  if (growth === null) return { category: "stalwart", reason: "没有营收增速，先按稳健股评估" };
   const manifest = defaultLynchManifest();
   const fast = Number(manifest.constants.b1_rev_growth_yes_min.value);
   const slow = Number(manifest.constants.b1_rev_growth_partial_min.value);
@@ -717,7 +716,7 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
   const inst = db.prepare("SELECT id, symbol, name, class FROM instrument WHERE id = ?").get(options.instrumentId) as
     | { id: number; symbol: string; name: string | null; class: string }
     | undefined;
-  if (inst?.class !== "equity") throw new HostCommandError("notice", "这个标的暂时不支持彼得·林奇评估（只支持股票）");
+  if (inst?.class !== "equity") throw new HostCommandError("notice", "林奇评估只支持股票");
   const auto = autoCategory(db, inst.id, options.knownAt);
   const category = options.category ?? auto.category;
   const judgments: LynchJudgments = {
@@ -751,7 +750,7 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new HostCommandError("notice", `暂时无法评估这个标的：${issueText(message)}`);
+    throw new HostCommandError("notice", `无法评估：${issueText(message)}`);
   }
   const report = buildLynchReport(ev, { thesis, registry });
   const verification = (options.verifier ?? verifyLynchReport)(report, registry, {
@@ -880,9 +879,7 @@ export function evaluateLynchView(db: DatabaseSync, options: EvaluateViewOptions
     categoryNote: judgments.categoryReason ?? "",
     categoryCheckLabel,
     judgmentNote:
-      options.mode === "demo"
-        ? "演示模式：质量与特征两组清单使用预置的演示判断。"
-        : "质量与特征两组清单需要人工判断，目前缺判断的项目按「部分符合」计分。",
+      options.mode === "demo" ? "演示：质量与特征使用预置判断。" : "质量与特征需人工判断，未判断项按「部分符合」计分。",
     blocks,
     valuationNote:
       ev.valuation.status === "ok"
@@ -926,8 +923,8 @@ export type QaAnswer = {
   readonly verified: boolean;
 };
 
-export const OFFLINE_QA_LABEL = "本地离线规则核验（只读）";
-export const ASSISTANT_QA_LABEL = "本机 AI 助手（已锁定只读）";
+export const OFFLINE_QA_LABEL = "本地问答（只读）";
+export const ASSISTANT_QA_LABEL = "本机 AI（只读）";
 
 type ToolPayload = Record<string, unknown>;
 
@@ -1014,7 +1011,7 @@ export class QaEngine {
     const sorted = [...holdings].filter((h) => h.usd !== null).sort((a, b) => Number(b.usd?.value) - Number(a.usd?.value));
 
     if (!holdingsPayload || !total?.usd) {
-      lines.push("账本里还没有可以回答的持仓数据。可以先连接数据来源，或者用截图导入一份持仓。");
+      lines.push("还没有持仓数据。先连接来源或导入截图。");
     } else if (target && /市盈率|估值|PEG|增速|盈利|负债|指标/i.test(q)) {
       const metrics =
         target.instrumentId !== null
@@ -1025,7 +1022,7 @@ export class QaEngine {
         | undefined;
       const name = target.name ?? target.symbol ?? "这个标的";
       if (!m) {
-        lines.push(`账本里没有${name}的财报指标，暂时回答不了估值问题。`);
+        lines.push(`没有${name}的财报指标。`);
       } else {
         lines.push(`${name}的估值指标（按账本记录计算）：`);
         const describe = (key: string, label: string, suffix: string) => {
@@ -1058,7 +1055,7 @@ export class QaEngine {
           lines.push(`占合并持仓总市值的 ${pct}% [fact:${share.factId}]。`);
         }
       } else {
-        lines.push("这个标的暂时没有可用的价格，算不出市值。");
+        lines.push("没有价格，算不出市值。");
       }
     } else if (/多少钱|总资产|总市值|一共|合计|总共|身家/.test(q)) {
       lines.push(`你的合并持仓总市值为 ${usd(total.usd.value, total.usd.factId)}。`);
@@ -1074,7 +1071,7 @@ export class QaEngine {
       }
       lines.push(`合计 ${usd(total.usd.value, total.usd.factId)}。`);
     } else {
-      lines.push("这个问题目前还回答不了。可以试试这样问：");
+      lines.push("暂不支持，试试：");
       for (const ex of QA_EXAMPLES) lines.push(`· ${ex}`);
     }
 
@@ -1090,7 +1087,7 @@ export class QaEngine {
         ledgerMode: this.#mode,
         question: q,
         answered: false,
-        paragraphs: [[{ type: "text", text: "这次回答里有数字没能核对出处，为了不给你错误的信息，已经停止显示。请稍后再试。" }]],
+        paragraphs: [[{ type: "text", text: "数字出处核对未通过，未显示。" }]],
         factDetails: {},
         footer,
         usage: `本次调用 ${callNo} 次账本查询`,
@@ -1158,10 +1155,10 @@ export type ProvidersResult = {
 
 const PROVIDER_NAMES: Readonly<Record<string, string>> = { claude: "Claude", codex: "Codex", copilot: "Copilot" };
 const PROVIDER_GUIDANCE: Readonly<Record<string, string>> = {
-  logged_in: "已在本机登录，可以随时使用。",
-  not_logged_in: "已安装但还没登录：请打开它自己的应用，按官方流程登录后回到这里刷新。",
-  not_installed: "本机没有安装。需要时可以去官方网站下载安装并登录。",
-  probe_error: "暂时无法确认状态，请稍后刷新再试。",
+  logged_in: "可以使用",
+  not_logged_in: "在官方应用登录后刷新",
+  not_installed: "需要时从官网安装",
+  probe_error: "稍后刷新",
 };
 
 export function toProviderViews(detections: readonly LocalProviderDetection[], now: Date, timeZone: string): ProvidersResult {

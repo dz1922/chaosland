@@ -33,7 +33,7 @@ function routeWorkbenchPrompt(input) {
       ) ||
       /(?:^|\b)(?:buy|sell|short|place\s+(?:a|an|the)\s+order)\b/i.test(command))
   )
-    return { type: "refuse", message: "我不能替你交易。chaosland 只做研究和记账，不提供下单、买入、卖出或调仓功能。" };
+    return { type: "refuse", message: "不支持交易，仅用于研究和记账。" };
 
   if (/^(?:把刚才(?:那个|的视图)?换回来|撤销(?:刚才(?:的操作)?|上一次操作)?|恢复刚才的视图)$/.test(command)) {
     return { type: "undo" };
@@ -56,17 +56,17 @@ function routeWorkbenchPrompt(input) {
       type: "view",
       key: "displayCurrency",
       value,
-      label: `显示币种：${{ CNY: "人民币", USD: "美元", HKD: "港元", EUR: "欧元", JPY: "日元" }[value]}`,
+      label: `${{ CNY: "人民币", USD: "美元", HKD: "港元", EUR: "欧元", JPY: "日元" }[value]}显示`,
     };
   }
   const date = /^(?:把日期)?(?:切到|切换到|切换为|查看|打开|改成)\s*(\d{4}-\d{2}-\d{2})(?:\s*的记录)?$/.exec(command)?.[1];
-  if (date) return { type: "view", key: "date", value: date, label: `查看 ${date} 的记录` };
+  if (date) return { type: "view", key: "date", value: date, label: ` ${date}` };
   const page = /^(?:打开|进入|切到|切换到|去)\s*(.+?)(?:页面|页)?$/.exec(command)?.[1];
   if (page) {
     const value =
       Object.keys(WORKBENCH_PAGES).find((id) => WORKBENCH_PAGES[id] === page) ??
       { 持仓: "portfolio", 上传截图: "screenshot", 同步与来源: "sync" }[page];
-    if (typeof value === "string") return { type: "view", key: "tab", value, label: `打开${WORKBENCH_PAGES[value]}` };
+    if (typeof value === "string") return { type: "view", key: "tab", value, label: WORKBENCH_PAGES[value] };
   }
   if (/^(?:立即|立刻|马上|现在)?同步(?:一次|一下)?$/.test(command)) return { type: "action", command: "sync.trigger" };
   if (/^保存(?:刚才的|这份|上一份)?(?:林奇)?(?:评估|报告|评估报告)$/.test(command)) {

@@ -204,7 +204,7 @@ describe("desktop shell", () => {
 
     // Blocker 1: Fresh live ledger starts empty, demo-ledger.db does not exist yet
     await expect.poll(async () => await page.locator("#empty-live-state").isVisible(), { timeout: 15_000 }).toBe(true);
-    expect(await page.locator("#empty-live-state").textContent()).toContain("尚未连接任何账户");
+    expect(await page.locator("#empty-live-state").textContent()).toContain("还没有账户");
     expect(existsSync(join(dataDir, "demo-ledger.db"))).toBe(false);
 
     // Triggering sync in live mode does NOT fabricate fake snapshots
@@ -212,7 +212,7 @@ describe("desktop shell", () => {
     await page.locator("#sync-trigger-btn").click();
     await expect
       .poll(async () => (await page.locator("#sync-feedback").textContent()) ?? "", { timeout: 5_000 })
-      .toContain("尚未连接真实");
+      .toContain("未连接来源");
     expect(await page.locator("#sync-runs-list .sync-run-card").count()).toBe(0);
 
     // Switch back to portfolio tab and enter isolated demo mode explicitly
@@ -362,16 +362,16 @@ describe("desktop shell", () => {
     // Exit demo mode -> real ledger is still completely untouched and empty!
     await page.locator('button[data-tab="portfolio"]').click();
     expect(await page.locator("#ledger-mode-toggle-btn").isVisible()).toBe(true);
-    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("返回我的账本");
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("退出演示");
     await page.locator("#exit-demo-btn").click();
     await expect.poll(async () => await page.locator("#empty-live-state").isVisible(), { timeout: 10_000 }).toBe(true);
     expect(await page.locator("#ledger-mode-toggle-btn").isVisible()).toBe(true);
-    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("体验演示账本");
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("试试演示");
 
     // Re-enter demo mode via persistent topbar toggle, then KILL chaosland-host and prove independent chaosland-reader keeps serving!
     await page.locator("#ledger-mode-toggle-btn").click();
     await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 10_000 }).toBe(true);
-    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("返回我的账本");
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("退出演示");
 
     expect(await killHostProcess()).toBe(true);
     await expect
@@ -439,14 +439,14 @@ describe("desktop shell", () => {
       await page.locator('button[data-tab="portfolio"]').click();
 
       await send("打开设置");
-      await expect.poll(visibleText).toContain("已替你切换视图：打开设置");
+      await expect.poll(visibleText).toContain("已切到设置");
       const formalId = await rows.first().getAttribute("data-thread-id");
       expect(formalId).toBeTruthy();
       await page.locator("#chat-new").click();
       await expect.poll(() => rows.count()).toBe(2);
       expect(await visibleText()).not.toContain("打开设置");
       await rows.getByText("打开设置", { exact: true }).click();
-      await expect.poll(visibleText).toContain("已替你切换视图：打开设置");
+      await expect.poll(visibleText).toContain("已切到设置");
       await input.fill("不要带到演示账本的草稿");
       await page.locator("#ledger-mode-toggle-btn").click();
       await page.locator("#demo-mode-banner").waitFor();
@@ -463,7 +463,7 @@ describe("desktop shell", () => {
       await send("立即同步一次");
       await chat.locator('.ai-action[data-status="pending"]').waitFor();
       expect(existsSync(demoFile)).toBe(false);
-      expect(await visibleText()).toContain("目标：演示账本");
+      expect(await visibleText()).toContain("演示账本 · 刷新演示账本");
       await chat.getByRole("button", { name: "取消" }).click();
       await chat.locator('.ai-action[data-status="cancelled"]').waitFor();
       expect(readFileSync(demoFile, "utf8")).toContain('"cancelled"');
@@ -489,14 +489,14 @@ describe("desktop shell", () => {
       await chat.locator('.ai-action[data-status="pending"]').waitFor();
       const before = readFileSync(demoFile, "utf8");
       expect(before).not.toContain("保存刚才的林奇报告");
-      await chat.getByRole("button", { name: "确认执行" }).click();
+      await chat.getByRole("button", { name: "执行", exact: true }).click();
       await chat.locator('.ai-action[data-status="confirmed"]').waitFor();
       expect(readFileSync(demoFile, "utf8")).toContain('"confirmed"');
       expect(readdirSync(join(isolatedDir, "demo-reports")).length).toBeGreaterThan(0);
       expect(readFileSync(formalFile, "utf8")).toBe(formal);
 
       await send("帮我买入苹果");
-      await expect.poll(visibleText).toContain("只做研究和记账");
+      await expect.poll(visibleText).toContain("仅用于研究和记账");
       expect(await chat.locator('.ai-action[data-status="pending"]').count()).toBe(0);
 
       await send("立即同步一次");
@@ -537,7 +537,7 @@ describe("desktop shell", () => {
       expect(readFileSync(demoFile, "utf8")).toBe(beforeSwitch);
       expect(readFileSync(formalFile, "utf8")).toBe(formal);
       await rows.getByText("打开设置", { exact: true }).click();
-      await expect.poll(visibleText).toContain("已替你切换视图：打开设置");
+      await expect.poll(visibleText).toContain("已切到设置");
     } finally {
       await isolatedApp?.close();
       rmSync(isolatedDir, { recursive: true, force: true });
@@ -612,7 +612,7 @@ describe("desktop shell", () => {
       // The persistent ledger toggle remains visible even when real holdings exist.
       const toggleBtn = page.locator("#ledger-mode-toggle-btn");
       expect(await toggleBtn.isVisible()).toBe(true);
-      expect(await toggleBtn.textContent()).toBe("体验演示账本");
+      expect(await toggleBtn.textContent()).toBe("试试演示");
 
       // Both utility processes stay alive and healthy; capture exact PIDs to prove zero crash/restart.
       const launchedApp = isolatedApp;
@@ -642,7 +642,7 @@ describe("desktop shell", () => {
       expect(pidsAfter["chaosland-reader"]).toBe(pidsBefore["chaosland-reader"]);
       expect(await page.locator("#summary-total-display").textContent()).toBe("$2,500.00");
       expect(await toggleBtn.isEnabled()).toBe(true);
-      expect(await toggleBtn.textContent()).toBe("体验演示账本");
+      expect(await toggleBtn.textContent()).toBe("试试演示");
     } finally {
       await isolatedApp?.close();
       rmSync(isolatedDir, { recursive: true, force: true });
@@ -847,7 +847,7 @@ describe("desktop shell", () => {
         .poll(async () => (await page.locator("#qa-answer").textContent()) ?? "", { timeout: 15_000 })
         .toContain("数据截止至");
       expect(await page.locator("#qa-answer .source-chip").count()).toBeGreaterThan(0);
-      expect(await page.locator("#qa-mode-label").textContent()).toContain("本地离线规则核验（只读）");
+      expect(await page.locator("#qa-mode-label").textContent()).toContain("本地问答（只读）");
       await visibleTextIsPlain();
 
       // ---- 数据来源 ----
@@ -856,7 +856,7 @@ describe("desktop shell", () => {
         .poll(async () => await page.locator("#sources-list .source-card").count(), { timeout: 10_000 })
         .toBeGreaterThanOrEqual(2);
       expect(await page.locator("#sources-list").textContent()).toContain("演示富途牛牛");
-      expect(await page.locator("#sources-readonly-note").textContent()).toContain("本应用不支持任何下单或转账");
+      expect(await page.locator("#sources-readonly-note").textContent()).toContain("不支持下单或转账");
       await page.locator("#sources-add-toggle").click();
       await page.locator("#sources-kind").selectOption("okx");
       for (const input of await page.locator("#sources-fields input[data-credential]").all())

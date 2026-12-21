@@ -72,6 +72,13 @@ export function ledgerLayout(dataDir: string, mode: LedgerMode): LedgerLayout {
   };
 }
 
+/** Device-level system preferences (not part of either ledger): start at login, dock icon, first-run guide. */
+export const SYSTEM_PREFS_FILE_NAME = "system-prefs.json";
+
+export function systemPrefsPath(dataDir: string): string {
+  return join(dataDir, SYSTEM_PREFS_FILE_NAME);
+}
+
 export class DataLayoutError extends Error {
   constructor(message: string) {
     super(message);
@@ -174,6 +181,13 @@ export function assertSafeDataLayout(dataDir: string): void {
         throw new DataLayoutError("演示数据和正式数据指向了同一个位置，为保护账本已停止打开");
       }
     }
+  }
+  // The device preferences file: a plain single-name file inside the data folder, never the same file as ledger data.
+  const prefsPath = systemPrefsPath(dataDir);
+  assertNoSymlinkBelow(dataDir, prefsPath);
+  const prefsId = physicalId(prefsPath, realRoot, true);
+  if (prefsId && ids.some((x) => x.id.real === prefsId.real || (x.id.dev === prefsId.dev && x.id.ino === prefsId.ino))) {
+    throw new DataLayoutError("本机设置和账本数据指向了同一个位置，为保护账本已停止打开");
   }
 }
 

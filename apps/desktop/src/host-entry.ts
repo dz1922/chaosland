@@ -16,8 +16,14 @@ import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
-import { createPortfolioWriterService, ensureDemoLedgerSeeded, type PortfolioWriterService } from "./portfolio-view.js";
+import {
+  createPortfolioWriterService,
+  ensureDemoLedgerSeeded,
+  type PortfolioWriterService,
+  readSnapshotCatchUpFacts,
+} from "./portfolio-view.js";
 import { ScreenshotHostService } from "./screenshot-service.js";
+import { decideWakeCatchUp, type WakeResult } from "./system-service.js";
 import { validateEmptyParams, validateModeOnlyParams, validateSettingsUpdateParams } from "./validation.js";
 
 // Electron utilityProcess entry: `host-entry <dataDir>`.
@@ -282,6 +288,34 @@ const chatHandlers = createChatHostHandlers(dataDir, async (command, params, con
   return handler(params, context);
 });
 
+/** Snapshot slots this process already tried to catch up after a wake (each slot at most once). */
+const wakeAttempted = new Set<string>();
+
+/**
+ * Internal command sent by main (with the launch password) after the Mac wakes or is unlocked: runs any scheduled
+ * analysis that is due (each planned run at most once, keeping its planned time), and catches up today's formal
+ * snapshot only when it was really missed. Never runs during automated smoke runs.
+ */
+async function handleWake(): Promise<WakeResult> {
+  if (isSmoke) return { advisorRuns: 0, catchUp: "skipped", reason: "smoke", statusLabel: null, summary: null };
+  let advisorRuns = await liveServices.advisor.runDueTasks().catch(() => 0);
+  if (demoServices) advisorRuns += await demoServices.advisor.runDueTasks().catch(() => 0);
+  const facts = readSnapshotCatchUpFacts(liveDb, timeZone);
+  const decision = decideWakeCatchUp({
+    nowMs: Date.now(),
+    timeZone,
+    snapshotTime: facts.snapshotTime,
+    hasSources: liveServices.connectors.syncableSources().length > 0,
+    syncInFlight: liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null,
+    succeededStartsMs: facts.succeededStartsMs,
+    attempted: wakeAttempted,
+  });
+  if (!decision.run) return { advisorRuns, catchUp: "skipped", reason: decision.reason, statusLabel: null, summary: null };
+  wakeAttempted.add(decision.slotKey);
+  const result = await triggerSync("live");
+  return { advisorRuns, catchUp: "ran", reason: null, statusLabel: result.statusLabel, summary: result.summary };
+}
+
 const socketPath = join(runtimeDir, "host.sock");
 await startHostServer(
   socketPath,
@@ -293,7 +327,7 @@ await startHostServer(
       return {
         mode: "demo",
         ready: true,
-        message: "已进入演示模式（独立模拟账本，不影响您的正式数据）",
+        message: "已进入演示模式",
       };
     },
     "settings.update": (params) => {
@@ -307,6 +341,10 @@ await startHostServer(
     ...featureHandlers,
     ...chatHandlers,
     "sync.trigger": (params) => triggerSync(validateModeOnlyParams(params).mode),
+    "system.wake": (params) => {
+      validateEmptyParams(params);
+      return handleWake();
+    },
   },
   {
     authToken: ipcAuthToken,

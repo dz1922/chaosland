@@ -613,15 +613,15 @@ function addDays(date: string, days: number): string {
 export function describeStartupCheck(report: StartupCheckReport): string[] {
   const out: string[] = [];
   if (report.recorded.length > 0) {
-    out.push(`发现 ${report.recorded.length} 处持仓逻辑在应用之外被修改过，已作为新版本保存，原有历史全部保留。`);
+    out.push(`${report.recorded.length} 处在应用外被修改，已存为新版本。`);
   }
-  if (report.removedTempFiles.length > 0) out.push(`清理了 ${report.removedTempFiles.length} 个上次未完成保存留下的临时文件。`);
-  if (report.recoveredArchives.length > 0) out.push(`补完了 ${report.recoveredArchives.length} 次上次中断的归档。`);
-  if (report.caseFixes.length > 0) out.push(`有 ${report.caseFixes.length} 份持仓逻辑的文件名大小写被改动过，已恢复原名。`);
+  if (report.removedTempFiles.length > 0) out.push(`清理了 ${report.removedTempFiles.length} 个未完成的临时文件。`);
+  if (report.recoveredArchives.length > 0) out.push(`补完 ${report.recoveredArchives.length} 次中断的归档。`);
+  if (report.caseFixes.length > 0) out.push(`${report.caseFixes.length} 份文件名大小写被改，已恢复。`);
   if (report.caseConflicts.length > 0) {
-    out.push(`有 ${report.caseConflicts.length} 份持仓逻辑的文件名只差大小写，无法自动处理，请检查笔记文件夹。`);
+    out.push(`${report.caseConflicts.length} 份文件名只差大小写，请检查笔记文件夹。`);
   }
-  if (report.ignoredFiles.length > 0) out.push(`笔记文件夹里有 ${report.ignoredFiles.length} 个其他文件，已保持原样未作处理。`);
+  if (report.ignoredFiles.length > 0) out.push(`笔记文件夹有 ${report.ignoredFiles.length} 个其他文件，未改动。`);
   return out;
 }
 
@@ -655,13 +655,13 @@ export class CognitionHostService {
       this.#health = {
         ledgerMode: this.mode,
         ok: true,
-        messages: messages.length > 0 ? messages : ["持仓逻辑自检完成，一切正常。"],
+        messages: messages.length > 0 ? messages : ["持仓逻辑正常"],
       };
     } catch {
       this.#health = {
         ledgerMode: this.mode,
         ok: false,
-        messages: ["持仓逻辑自检没有完成，已有内容和历史不受影响，可以稍后重启应用再试。"],
+        messages: ["持仓逻辑自检未完成，内容不受影响。请重启后再试。"],
       };
     }
     return this.#health;
@@ -694,7 +694,7 @@ export class CognitionHostService {
         instrument: form.instrument,
         revision: result.revision.revision,
         unchanged: result.unchanged,
-        message: result.unchanged ? "内容没有变化，未生成新版本。" : `已保存为第 ${result.revision.revision} 版。`,
+        message: result.unchanged ? "内容没变，未生成新版本。" : `已保存为第 ${result.revision.revision} 版。`,
       };
     } catch (error) {
       cognitionNotice(error);
@@ -719,8 +719,8 @@ export class CognitionHostService {
         revision: result.revision.revision,
         unchanged: result.unchanged,
         message: result.unchanged
-          ? "当前内容和这个版本相同，无需恢复。"
-          : `已恢复第 ${revision} 版的内容，保存为新的第 ${result.revision.revision} 版，历史全部保留。`,
+          ? "与当前版本相同，无需恢复。"
+          : `已恢复第 ${revision} 版，存为第 ${result.revision.revision} 版。`,
       };
     } catch (error) {
       cognitionNotice(error);
@@ -735,7 +735,7 @@ export class CognitionHostService {
         instrument,
         revision: result.archived.revision,
         unchanged: false,
-        message: "已归档：这份持仓逻辑标记为「已结束」并移入归档，历史版本全部保留。",
+        message: "已归档，历史保留。",
       };
     } catch (error) {
       cognitionNotice(error);
@@ -768,7 +768,7 @@ export class CognitionHostService {
       now: () => instantFromDate(this.#now()),
     });
     const tool = tools.find((t) => t.name === "note_propose");
-    if (!tool) throw new HostCommandError("failed", "建议功能暂时不可用");
+    if (!tool) throw new HostCommandError("failed", "建议暂不可用");
     return tool;
   }
 
@@ -794,14 +794,14 @@ export class CognitionHostService {
   ): Promise<ProposalListResult | null> {
     const notePath = resolveNotePath(instrument, false);
     const latest = this.store.latest(notePath);
-    if (!latest || isNoteTombstone(latest)) throw new HostCommandError("notice", "请先保存这份持仓逻辑，再生成修改建议");
+    if (!latest || isNoteTombstone(latest)) throw new HostCommandError("notice", "请先保存，再生成建议");
     for (const p of this.#approvals.pending()) {
       if (p.instrument === instrument) this.#proposals.take(p.proposalId);
     }
     const created = await run({ notePath, content: latest.content }, this.noteProposeTool());
     if (created === 0) return null;
     const list = this.pendingProposals(instrument);
-    return { ...list, message: "以下建议由本机 AI 助手（已锁定只读）提出，采纳前不会保存任何内容。" };
+    return { ...list, message: "本机 AI 的建议，采纳前不会保存。" };
   }
 
   pendingProposals(instrument: string | null): ProposalListResult {
@@ -816,9 +816,9 @@ export class CognitionHostService {
   suggest(instrument: string): ProposalListResult {
     const notePath = resolveNotePath(instrument, false);
     const latest = this.store.latest(notePath);
-    if (!latest || isNoteTombstone(latest)) throw new HostCommandError("notice", "请先保存这份持仓逻辑，再生成修改建议");
+    if (!latest || isNoteTombstone(latest)) throw new HostCommandError("notice", "请先保存，再生成建议");
     const { form } = thesisToForm(latest.content);
-    if (!form) throw new HostCommandError("notice", "这份持仓逻辑的格式需要先修正，才能生成修改建议");
+    if (!form) throw new HostCommandError("notice", "请先修正格式，再生成建议");
     for (const p of this.#approvals.pending()) {
       if (p.instrument === instrument) this.#proposals.take(p.proposalId);
     }
@@ -851,7 +851,7 @@ export class CognitionHostService {
     return {
       ledgerMode: this.mode,
       proposals: created.map((p) => this.#proposalView(p)),
-      message: created.length === 0 ? "暂时没有新的修改建议，这份持仓逻辑已经比较完整。" : null,
+      message: created.length === 0 ? "暂无新建议" : null,
     };
   }
 
@@ -874,7 +874,7 @@ export class CognitionHostService {
   rejectProposal(proposalId: string): { readonly ledgerMode: LedgerMode; readonly message: string } {
     try {
       this.#approvals.rejectProposal(proposalId);
-      return { ledgerMode: this.mode, message: "已忽略这条建议，持仓逻辑和历史都没有变化。" };
+      return { ledgerMode: this.mode, message: "已忽略，内容未变。" };
     } catch (error) {
       cognitionNotice(error);
     }

@@ -310,7 +310,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(ov.dailyChanges.comparisonStatus).toBe("fx_unavailable");
     expect(ov.dailyChanges.comparisonCurrency).toBe("USD");
     expect(ov.dailyChanges.sumMatchesTotal).toBe(false);
-    expect(ov.dailyChanges.comparisonWarning).toContain("缺少对比日");
+    expect(ov.dailyChanges.comparisonWarning).toContain("每日变化按美元显示");
     expect(ov.dailyChanges.totalDeltaDisplay).toBe("+$100.00");
     expect(ov.dailyChanges.totalDeltaDisplay).not.toContain("¥");
     expect(ov.summary.dailyChangeDisplay).toBe("+$100.00");
@@ -578,7 +578,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     const unsavedSettings = laReader.getSettings("Asia/Shanghai");
     expect(unsavedSettings.snapshotTimeSaved).toBe(false);
     expect(unsavedSettings.dailySnapshotTime).toBe("07:00");
-    expect(unsavedSettings.scheduleNotice).toContain("当前使用默认推荐（尚未单独保存）");
+    expect(unsavedSettings.scheduleNotice).toContain("使用推荐时间");
     expect(unsavedSettings.scheduleNotice).not.toContain("已保存");
 
     const writer = createPortfolioWriterService(db, { ledgerMode: "live", defaultTimeZone: "Asia/Shanghai" });
@@ -747,8 +747,8 @@ describe("P3-a desktop portfolio reader/writer services", () => {
   });
 
   it("Nit 1: friendly Chinese error mapping and zero forbidden developer jargon across views & index.html", async () => {
-    expect(toFriendlyErrorMessage(new HostCommandError("invalid-date", "bad"))).toContain("有效日历日期");
-    expect(toFriendlyErrorMessage(new HostCommandError("host-unavailable", "ECONNREFUSED"))).toContain("仍可查看历史");
+    expect(toFriendlyErrorMessage(new HostCommandError("invalid-date", "bad"))).toContain("日期无效");
+    expect(toFriendlyErrorMessage(new HostCommandError("host-unavailable", "ECONNREFUSED"))).toContain("仍可查看记录");
     expect(toFriendlyErrorMessage(new Error("SQLITE_BUSY: database is locked"))).not.toContain("SQLITE");
 
     const dbPath = makeTempDbPath("jargon.db");
@@ -888,7 +888,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(settings.snapshotTimeSaved).toBe(false);
     expect(settings.recommendedSnapshotTime).toBe("07:00");
     expect(settings.dailySnapshotTime).toBe("07:00");
-    expect(settings.scheduleNotice).toContain("当前使用默认推荐（尚未单独保存）");
+    expect(settings.scheduleNotice).toContain("使用推荐时间");
     expect(settings.scheduleNotice).not.toContain("已保存");
 
     db.close();
@@ -1094,12 +1094,12 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     const src1 = latestRun.sources.find((s) => s.sourceName === "测试券商甲");
     const src2 = latestRun.sources.find((s) => s.sourceName === "测试平台乙");
     expect(src1?.reason).toBeTruthy();
-    expect(src1?.reason).toContain("当前暂无历史有效记录");
-    expect(src1?.reason).not.toContain("已保留上次有效记录");
+    expect(src1?.reason).toContain("无历史记录");
+    expect(src1?.reason).not.toContain("已保留上次记录");
     expect(src1?.reason).not.toContain("持久化");
     expect(src1?.reason).not.toContain("SQLite");
     expect(src1?.reason).not.toContain("ECONNRESET");
-    expect(src2?.reason).toContain("授权已过期");
+    expect(src2?.reason).toContain("授权失效");
     expect(src2?.reason).not.toContain("持久化");
     expect(src2?.reason).not.toContain("IPC");
 
@@ -1459,7 +1459,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     db.close();
   });
 
-  it("Nit N1: brand-new account first-sync failure reports 当前暂无历史有效记录 while accounts with prior ok/partial snapshots report 已保留上次有效记录", async () => {
+  it("Nit N1: brand-new account first-sync failure reports 无历史记录 while accounts with prior ok/partial snapshots report 已保留上次记录", async () => {
     const dbPath = makeTempDbPath("n1-prior-capture-check.db");
     const { db } = await openLedgerWriter(dbPath);
     const repo = createLedgerRepository(db);
@@ -1569,27 +1569,27 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     const r3View = history.runs.find((r) => r.runId === run3.id);
     if (!r1View || !r2View || !r3View) throw new Error("expected all 3 runs");
 
-    // Run 1: brandNewAcc had NO prior valid capture -> must say 当前暂无历史有效记录 (NOT 已保留上次有效记录)!
+    // Run 1: brandNewAcc had NO prior valid capture -> must say 无历史记录 (NOT 已保留上次记录)!
     const r1New = r1View.sources.find((s) => s.sourceName === "全新首败账户");
-    expect(r1New?.reason).toContain("当前暂无历史有效记录");
-    expect(r1New?.reason).not.toContain("已保留上次有效记录");
+    expect(r1New?.reason).toContain("无历史记录");
+    expect(r1New?.reason).not.toContain("已保留上次记录");
     // Run 1: partialAcc also had NO prior valid capture -> suggestion must NOT claim 沿用上次有效记录!
     const r1Partial = r1View.sources.find((s) => s.sourceName === "部分快照账户");
-    expect(r1Partial?.suggestion).toContain("当前暂无历史有效记录");
+    expect(r1Partial?.suggestion).toContain("无历史记录");
     expect(r1Partial?.suggestion).not.toContain("已自动沿用上次");
 
-    // Run 2: establishedAcc (prior ok) & partialAcc (prior partial) BOTH had prior valid captures -> 已保留上次有效记录!
+    // Run 2: establishedAcc (prior ok) & partialAcc (prior partial) BOTH had prior valid captures -> 已保留上次记录!
     const r2Est = r2View.sources.find((s) => s.sourceName === "已有快照账户");
     const r2Partial = r2View.sources.find((s) => s.sourceName === "部分快照账户");
-    expect(r2Est?.reason).toContain("已保留上次有效记录");
-    expect(r2Est?.reason).not.toContain("当前暂无历史有效记录");
-    expect(r2Partial?.reason).toContain("已保留上次有效记录");
-    expect(r2Partial?.reason).not.toContain("当前暂无历史有效记录");
+    expect(r2Est?.reason).toContain("已保留上次记录");
+    expect(r2Est?.reason).not.toContain("无历史记录");
+    expect(r2Partial?.reason).toContain("已保留上次记录");
+    expect(r2Partial?.reason).not.toContain("无历史记录");
 
-    // Run 3: brandNewAcc now has Run 2's ok capture before it -> 已保留上次有效记录!
+    // Run 3: brandNewAcc now has Run 2's ok capture before it -> 已保留上次记录!
     const r3New = r3View.sources.find((s) => s.sourceName === "全新首败账户");
-    expect(r3New?.reason).toContain("已保留上次有效记录");
-    expect(r3New?.reason).not.toContain("当前暂无历史有效记录");
+    expect(r3New?.reason).toContain("已保留上次记录");
+    expect(r3New?.reason).not.toContain("无历史记录");
 
     // Verify auth-expired, rate-limited, and network-error branches ALSO distinguish prior valid capture vs none.
     const authOnlyAcc = repo.insertAccount({
@@ -1657,36 +1657,36 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     if (!r4View) throw new Error("expected run4");
 
     const r4AuthNew = r4View.sources.find((s) => s.sourceName === "授权首败账户");
-    expect(r4AuthNew?.reason).toContain("访问授权已过期");
-    expect(r4AuthNew?.reason).toContain("当前暂无历史有效记录");
-    expect(r4AuthNew?.reason).not.toContain("已保留上次有效记录");
+    expect(r4AuthNew?.reason).toContain("授权失效");
+    expect(r4AuthNew?.reason).toContain("无历史记录");
+    expect(r4AuthNew?.reason).not.toContain("已保留上次记录");
 
     const r4AuthEst = r4View.sources.find((s) => s.sourceName === "已有快照账户");
-    expect(r4AuthEst?.reason).toContain("访问授权已过期");
-    expect(r4AuthEst?.reason).toContain("已保留上次有效记录");
-    expect(r4AuthEst?.reason).not.toContain("当前暂无历史有效记录");
+    expect(r4AuthEst?.reason).toContain("授权失效");
+    expect(r4AuthEst?.reason).toContain("已保留上次记录");
+    expect(r4AuthEst?.reason).not.toContain("无历史记录");
 
     const r4RateNew = r4View.sources.find((s) => s.sourceName === "频繁首败账户");
-    expect(r4RateNew?.reason).toContain("请求过于频繁");
-    expect(r4RateNew?.reason).toContain("当前暂无历史有效记录");
-    expect(r4RateNew?.reason).not.toContain("已保留上次有效记录");
+    expect(r4RateNew?.reason).toContain("请求太频繁");
+    expect(r4RateNew?.reason).toContain("无历史记录");
+    expect(r4RateNew?.reason).not.toContain("已保留上次记录");
     expect(r4RateNew?.reason).not.toContain("限流");
 
     const r4RateEst = r4View.sources.find((s) => s.sourceName === "部分快照账户");
-    expect(r4RateEst?.reason).toContain("请求过于频繁");
-    expect(r4RateEst?.reason).toContain("已保留上次有效记录");
-    expect(r4RateEst?.reason).not.toContain("当前暂无历史有效记录");
+    expect(r4RateEst?.reason).toContain("请求太频繁");
+    expect(r4RateEst?.reason).toContain("已保留上次记录");
+    expect(r4RateEst?.reason).not.toContain("无历史记录");
     expect(r4RateEst?.reason).not.toContain("限流");
 
     const r4NetNew = r4View.sources.find((s) => s.sourceName === "网络首败账户");
-    expect(r4NetNew?.reason).toContain("网络连接不稳定");
-    expect(r4NetNew?.reason).toContain("当前暂无历史有效记录");
-    expect(r4NetNew?.reason).not.toContain("已保留上次有效记录");
+    expect(r4NetNew?.reason).toContain("网络不稳定");
+    expect(r4NetNew?.reason).toContain("无历史记录");
+    expect(r4NetNew?.reason).not.toContain("已保留上次记录");
 
     const r4NetEst = r4View.sources.find((s) => s.sourceName === "全新首败账户");
-    expect(r4NetEst?.reason).toContain("网络连接不稳定");
-    expect(r4NetEst?.reason).toContain("已保留上次有效记录");
-    expect(r4NetEst?.reason).not.toContain("当前暂无历史有效记录");
+    expect(r4NetEst?.reason).toContain("网络不稳定");
+    expect(r4NetEst?.reason).toContain("已保留上次记录");
+    expect(r4NetEst?.reason).not.toContain("无历史记录");
 
     const allText = historyAfterRun4.runs
       .flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)])
@@ -1782,23 +1782,13 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     const r6View = historyAfterRun6.runs.find((r) => r.runId === run6.id);
     if (!r5View || !r6View) throw new Error("expected run5 and run6");
 
-    expect(r5View.summary).toBe("请求过于频繁，请稍后再试。");
-    expect(r6View.summary).toBe("请求过于频繁，请稍后再试。");
-    expect(r5View.sources.find((s) => s.sourceName === "HTTP429账户")?.reason).toBe(
-      "请求过于频繁，当前暂无历史有效记录，请稍后再试。",
-    );
-    expect(r5View.sources.find((s) => s.sourceName === "连接器频繁账户")?.reason).toBe(
-      "请求过于频繁，当前暂无历史有效记录，请稍后再试。",
-    );
-    expect(r5View.sources.find((s) => s.sourceName === "连接器超时账户")?.reason).toBe(
-      "连接数据源超时，当前暂无历史有效记录，请稍后重试。",
-    );
-    expect(r5View.sources.find((s) => s.sourceName === "连接器授权账户")?.reason).toBe(
-      "该账户的访问授权已过期或无效，当前暂无历史有效记录，请重新验证授权后再试。",
-    );
-    expect(r6View.sources.find((s) => s.sourceName === "已有快照账户")?.reason).toBe(
-      "请求过于频繁，已保留上次有效记录，请稍后再试。",
-    );
+    expect(r5View.summary).toBe("请求太频繁，稍后再试。");
+    expect(r6View.summary).toBe("请求太频繁，稍后再试。");
+    expect(r5View.sources.find((s) => s.sourceName === "HTTP429账户")?.reason).toBe("请求太频繁，无历史记录，稍后再试。");
+    expect(r5View.sources.find((s) => s.sourceName === "连接器频繁账户")?.reason).toBe("请求太频繁，无历史记录，稍后再试。");
+    expect(r5View.sources.find((s) => s.sourceName === "连接器超时账户")?.reason).toBe("连接超时，无历史记录，稍后重试。");
+    expect(r5View.sources.find((s) => s.sourceName === "连接器授权账户")?.reason).toBe("授权失效，无历史记录，请重新授权。");
+    expect(r6View.sources.find((s) => s.sourceName === "已有快照账户")?.reason).toBe("请求太频繁，已保留上次记录，稍后再试。");
 
     const allText2 = historyAfterRun6.runs
       .flatMap((r) => [r.summary, ...r.sources.map((s) => `${s.reason ?? ""} ${s.suggestion ?? ""}`)])

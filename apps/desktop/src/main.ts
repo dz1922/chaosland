@@ -14,6 +14,7 @@ import {
   Notification,
   nativeImage,
   nativeTheme,
+  powerMonitor,
   Tray,
   type UtilityProcess,
   utilityProcess,
@@ -38,6 +39,14 @@ import {
   stripReadRoutingKeys,
   validateDroppedImage,
 } from "./mode-guard.js";
+import {
+  type AssistantStatus,
+  createWakeDebouncer,
+  detectAssistants,
+  requireBoolean,
+  SystemService,
+  standardProgramDirs,
+} from "./system-service.js";
 
 // Main owns the tray, the window and the child processes. It never opens the ledger.
 
@@ -108,10 +117,15 @@ let activeMode: LedgerMode = process.env.CHAOSLAND_DEMO_MODE === "1" ? "demo" : 
 /** Strictly increasing; bumped on every ledger switch. Writes from a page of an older epoch are refused. */
 let activeModeEpoch = 1;
 let modeSwitchInFlight = false;
+let systemService: SystemService | undefined;
+let wakeDebouncer: ReturnType<typeof createWakeDebouncer> | undefined;
+let onWake: (() => void) | undefined;
+const isMac = process.platform === "darwin";
+const isSmoke = process.env.CHAOSLAND_SMOKE_TEST === "1";
 
 function modeResult(): AppModeResult {
   return activeMode === "demo"
-    ? { mode: "demo", isDemo: true, label: "演示模式（模拟数据）", modeEpoch: activeModeEpoch }
+    ? { mode: "demo", isDemo: true, label: "演示模式", modeEpoch: activeModeEpoch }
     : { mode: "live", isDemo: false, label: "正式账本", modeEpoch: activeModeEpoch };
 }
 
@@ -293,11 +307,14 @@ function createWindow(): BrowserWindow {
     if (quitting) return;
     event.preventDefault();
     created.hide();
+    // Stay in the menu bar only; the dock icon comes back whenever the window is opened again.
+    if (systemService?.shouldHideDockOnClose()) app.dock?.hide();
   });
   return created;
 }
 
 async function showWindow(): Promise<void> {
+  if (isMac && app.dock && !app.dock.isVisible()) await app.dock.show();
   if (!window || window.isDestroyed()) {
     window = createWindow();
     await window.loadURL(INDEX_URL);
@@ -326,15 +343,28 @@ async function navigateTo(tab: "sync"): Promise<void> {
   window?.webContents.send("chaosland:navigate", { tab });
 }
 
-function maybeNotifySyncResult(result: SyncTriggerResult): void {
-  if (process.env.CHAOSLAND_SMOKE_TEST === "1") return;
+function notifySync(title: string, body: string): void {
+  if (isSmoke) return;
   if (!Notification.isSupported()) return;
-  const title = result.isDemo ? `chaosland · ${result.statusLabel}（演示）` : `chaosland · ${result.statusLabel}`;
-  const notification = new Notification({ title, body: result.summary });
+  const notification = new Notification({ title, body });
   notification.on("click", () => {
     void navigateTo("sync").catch((error: unknown) => console.error(error));
   });
   notification.show();
+}
+
+function maybeNotifySyncResult(result: SyncTriggerResult): void {
+  notifySync(result.isDemo ? `chaosland · ${result.statusLabel}（演示）` : `chaosland · ${result.statusLabel}`, result.summary);
+}
+
+/** Read-only: the locked Claude adapter can start (loaded on demand so the window opens quickly). */
+async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
+  const [{ sanitizePathEnv }, { locatePinnedAdapter }] = await Promise.all([import("@chaosland/ai"), import("./ai-bridge.js")]);
+  return detectAssistants({
+    searchPath: sanitizePathEnv(Object.hasOwn(process.env, "PATH") ? process.env.PATH : undefined),
+    extraDirs: standardProgramDirs(),
+    claudeAdapterReady: () => locatePinnedAdapter("claude") !== null,
+  });
 }
 
 function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
@@ -363,6 +393,13 @@ function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
 }
 
 function cleanupRuntime(): void {
+  if (onWake) {
+    powerMonitor.removeListener("resume", onWake);
+    powerMonitor.removeListener("unlock-screen", onWake);
+    onWake = undefined;
+  }
+  wakeDebouncer?.dispose();
+  wakeDebouncer = undefined;
   if (window && !window.isDestroyed()) {
     window.destroy();
   }
@@ -410,6 +447,41 @@ async function boot(): Promise<void> {
 
   const hostSocket = host.ready.socketPath;
   const readerSocket = reader.ready.socketPath;
+
+  // Device settings (start at login, dock icon, first-run guide) and read-only checks of this Mac.
+  const system = new SystemService({
+    dataDir,
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    loginItems: app,
+    assistants: detectLocalAssistants,
+  });
+  systemService = system;
+
+  ipcMain.handle("system:get-status", async (event, refresh?: unknown) => {
+    assertTrustedSender(event);
+    return system.getStatus(refresh === true);
+  });
+  ipcMain.handle("system:set-login-item", (event, enabled: unknown) => {
+    assertTrustedSender(event);
+    return system.setLoginItem(requireBoolean(enabled));
+  });
+  ipcMain.handle("system:set-hide-dock", (event, enabled: unknown) => {
+    assertTrustedSender(event);
+    try {
+      return system.setHideDockOnClose(requireBoolean(enabled));
+    } catch {
+      throw new Error("设置未保存，请重试。");
+    }
+  });
+  ipcMain.handle("system:set-onboarding-dismissed", (event, dismissed: unknown) => {
+    assertTrustedSender(event);
+    try {
+      return system.setOnboardingDismissed(requireBoolean(dismissed));
+    } catch {
+      throw new Error("设置未保存，请重试。");
+    }
+  });
 
   // Health remains on host.sock for host readiness/PID check.
   ipcMain.handle("host:health", async (event) => {
@@ -601,12 +673,27 @@ async function boot(): Promise<void> {
   }
   await showWindow();
   bootReady = true;
+
+  // After sleep / unlock: one merged check 10 s later (scheduled analysis, and today's snapshot only if missed).
+  if (!isSmoke) {
+    wakeDebouncer = createWakeDebouncer(async () => {
+      const result = await requestDesktopWriter(hostSocket, "system.wake", undefined, 120_000, ipcAuthToken);
+      if (result.catchUp === "ran" && result.statusLabel && result.summary) {
+        notifySync(`chaosland · 自动补同步：${result.statusLabel}`, result.summary);
+      }
+    });
+    onWake = () => wakeDebouncer?.notify();
+    powerMonitor.on("resume", onWake);
+    powerMonitor.on("unlock-screen", onWake);
+  }
 }
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", requestShowWindow);
+  // Clicking the dock icon (when it is shown) opens the window again.
+  app.on("activate", requestShowWindow);
   app.on("before-quit", () => {
     quitting = true;
     cleanupRuntime();

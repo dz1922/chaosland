@@ -241,9 +241,8 @@ function lynchHeadlineScore(view: LynchView): string {
   return typeof view.scoreText === "string" && view.scoreText.length > 0 ? view.scoreText : "—";
 }
 
-export const LEGACY_REPORT_NOTICE = "这是旧版本保存的报告，已按现在的口径（满分 10 分、中文计算说明）显示。";
-export const LEGACY_REPORT_UNVERIFIABLE =
-  "这是旧版本保存的报告，缺少核对出处所需的信息，评分和明细已停止显示。请重新评估这只标的，生成一份新的报告。";
+export const LEGACY_REPORT_NOTICE = "旧版报告，已按当前口径显示。";
+export const LEGACY_REPORT_UNVERIFIABLE = "旧版报告无法核对出处，未显示评分。请重新评估。";
 
 const TEN_POINT_RE = /^(\d+(?:\.\d+)?)$/;
 
@@ -364,7 +363,7 @@ export function migrateLynchView(raw: unknown): LynchView {
       falsifiers: [],
       factDetails: {},
       verifyIssues: arr<unknown>(v.verifyIssues).filter((x): x is string => typeof x === "string"),
-      blockedReason: str(v.blockedReason, "这份评估没有通过出处核对，已停止显示"),
+      blockedReason: str(v.blockedReason, "数字出处核对未通过，未显示"),
       footer: str(v.footer),
     };
   }
@@ -567,7 +566,7 @@ function slotTitleSuffix(slot: { readonly date: string; readonly catchUp: boolea
 export function getReport(reportsDir: string, id: string): SavedReport {
   if (!REPORT_ID_RE.test(id)) throw new HostCommandError("notice", "找不到这份报告");
   const r = readReportFile(reportsDir, id);
-  if (!r) throw new HostCommandError("notice", "找不到这份报告，可能已经被删除");
+  if (!r) throw new HostCommandError("notice", "找不到这份报告");
   return r;
 }
 
@@ -644,7 +643,7 @@ export class AdvisorHostService {
       category: input.category,
       timeZone: this.#o.timeZone,
     });
-    if (!view.verified || view.blocked) throw new HostCommandError("notice", "这份评估没有通过出处核对，不能保存");
+    if (!view.verified || view.blocked) throw new HostCommandError("notice", "出处核对未通过，不能保存");
     return this.#write({
       kind: "lynch",
       id: slot?.reportId ?? `r${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
@@ -724,17 +723,17 @@ export class AdvisorHostService {
     time: string;
   }): TaskListResult {
     const tasks = this.#tasks();
-    if (tasks.length >= MAX_TASKS) throw new HostCommandError("notice", `最多只能保存 ${MAX_TASKS} 个定时任务`);
+    if (tasks.length >= MAX_TASKS) throw new HostCommandError("notice", `最多 ${MAX_TASKS} 个定时任务`);
     let instrumentLabel: string | null = null;
     if (input.kind === "lynch") {
       if (input.instrumentId === null) throw new HostCommandError("notice", "请选择要评估的标的");
       const row = this.#o.db.prepare("SELECT symbol, name, class FROM instrument WHERE id = ?").get(input.instrumentId) as
         | { symbol: string; name: string | null; class: string }
         | undefined;
-      if (row?.class !== "equity") throw new HostCommandError("notice", "这个标的暂时不支持彼得·林奇评估");
+      if (row?.class !== "equity") throw new HostCommandError("notice", "林奇评估只支持股票");
       instrumentLabel = row.name ? `${row.name}（${row.symbol}）` : row.symbol;
     } else if (!input.question || input.question.trim().length === 0) {
-      throw new HostCommandError("notice", "请填写要定时回答的问题");
+      throw new HostCommandError("notice", "请填写问题");
     }
     tasks.push({
       id: `t${Date.now().toString(36)}${randomUUID().slice(0, 6)}`,
@@ -772,7 +771,7 @@ export class AdvisorHostService {
   ): Promise<{ readonly tasks: TaskListResult; readonly report: ReportSummary | null; readonly message: string }> {
     const task = this.#tasks().find((t) => t.id === id);
     if (!task) throw new HostCommandError("notice", "找不到这个定时任务");
-    if (this.#running.has(id)) throw new HostCommandError("notice", "这个任务正在运行，请稍候");
+    if (this.#running.has(id)) throw new HostCommandError("notice", "任务运行中，请稍候");
     this.#running.add(id);
     let report: ReportSummary | null = null;
     let message: string;
@@ -781,9 +780,9 @@ export class AdvisorHostService {
         task.kind === "lynch"
           ? this.saveLynchReport({ instrumentId: task.instrumentId ?? -1, category: task.category, knownAt: null }, task.id)
           : await this.saveQuestionReport(task.question ?? "", task.id);
-      message = "已完成，报告已保存到历史列表";
+      message = "已完成，报告已保存";
     } catch (error) {
-      message = error instanceof HostCommandError && error.code === "notice" ? error.message : "运行失败，请稍后再试";
+      message = error instanceof HostCommandError && error.code === "notice" ? error.message : "运行失败，请重试";
     } finally {
       this.#running.delete(id);
     }
@@ -878,7 +877,7 @@ export class AdvisorHostService {
           message: null,
         });
         let status: TaskRunStatus = "ok";
-        let message = catchUp ? "补跑完成，报告已保存到历史列表" : "已完成，报告已保存到历史列表";
+        let message = catchUp ? "补跑完成，报告已保存到历史列表" : "已完成，报告已保存";
         try {
           const slot = { date: slotDate, catchUp, reportId };
           // Every planned run reads the ledger exactly as it was at its planned time — on time, a few minutes late or
@@ -897,7 +896,7 @@ export class AdvisorHostService {
         } catch (error) {
           if (error instanceof SimulatedCrash) throw error;
           status = "failed";
-          message = error instanceof HostCommandError && error.code === "notice" ? error.message : "运行失败，请稍后再试";
+          message = error instanceof HostCommandError && error.code === "notice" ? error.message : "运行失败，请重试";
         }
         this.#putRun({
           slotKey: key,

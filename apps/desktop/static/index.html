@@ -9,7 +9,7 @@
   </head>
   <body>
     <div id="mode-switch-overlay" class="mode-switch-overlay" role="status" aria-live="polite" hidden>
-      <div class="mode-switch-card">正在切换账本，请稍候…</div>
+      <div class="mode-switch-card">正在切换账本…</div>
     </div>
     <div id="workbench" class="app-shell">
       <aside class="workbench-sidebar" aria-label="对话与工作区">
@@ -18,8 +18,8 @@
           <output id="health" class="health-badge" data-status="pending">正在启动…</output>
         </header>
         <section class="sidebar-threads" aria-labelledby="chat-list-title">
-          <button type="button" id="chat-new" class="secondary-btn">＋ 新建对话</button>
-          <h2 id="chat-list-title" class="sidebar-label">对话记录</h2>
+          <button type="button" id="chat-new" class="secondary-btn">＋ 新对话</button>
+          <h2 id="chat-list-title" class="sidebar-label">对话</h2>
           <div id="chat-list"></div>
         </section>
         <div class="sidebar-navigation">
@@ -36,7 +36,7 @@
         <footer class="sidebar-footer">
           <div class="sidebar-footer-row">
             <span id="ledger-current" class="sidebar-label">正式账本</span>
-            <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">体验演示账本</button>
+            <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">试试演示</button>
           </div>
           <div class="sidebar-footer-row">
             <label for="sidebar-theme" class="sidebar-label">外观</label>
@@ -46,7 +46,7 @@
               <option value="light">浅色</option>
             </select>
           </div>
-          <p id="sidebar-sync" class="sidebar-sync">正在读取上次同步…</p>
+          <p id="sidebar-sync" class="sidebar-sync">读取中…</p>
         </footer>
       </aside>
 
@@ -55,11 +55,11 @@
         <div id="workspace-title" class="workspace-title">持仓与变化</div>
         <div class="topbar-controls">
           <label class="control-field" for="date-select">
-            <span class="control-label">历史日期</span>
+            <span class="control-label">日期</span>
             <select id="date-select" aria-label="选择历史日期"></select>
           </label>
           <label class="control-field" for="currency-select">
-            <span class="control-label">显示币种</span>
+            <span class="control-label">币种</span>
             <select id="currency-select" aria-label="选择显示币种"></select>
           </label>
           <button type="button" id="top-sync-btn" class="primary-btn">立即同步</button>
@@ -69,10 +69,10 @@
 
       <section id="demo-mode-banner" class="demo-banner" aria-label="演示模式提示" hidden>
         <div class="demo-banner-text">
-          <span class="demo-pill">演示模式（模拟数据）</span>
-          <span>当前正在浏览独立的演示账本，所有操作与您的正式账本完全隔离。</span>
+          <span class="demo-pill">演示模式</span>
+          <span>模拟数据，不影响正式账本</span>
         </div>
-        <button type="button" id="exit-demo-btn" class="secondary-btn">返回正式账本</button>
+        <button type="button" id="exit-demo-btn" class="secondary-btn">退出演示</button>
       </section>
 
       <div id="error-banner" class="error-banner" role="alert" aria-live="assertive" hidden>
@@ -85,14 +85,42 @@
       <main class="main-content">
         <!-- 页面 1：持仓与变化 -->
         <section id="page-portfolio" class="page-panel is-active" data-page="portfolio">
-          <section id="empty-live-state" class="card empty-onboarding" aria-label="空账本引导" hidden>
-            <h2 class="onboarding-title">尚未连接任何账户</h2>
-            <p class="onboarding-desc">
-              您的正式账本只保存在这台电脑本地，目前还没有添加券商、交易平台或手动记账账户。
-              后续版本将开放接入真实账户与补录历史持仓；现在您可以先体验独立的演示账本，不会向正式账本写入任何模拟数据。
-            </p>
-            <div class="onboarding-actions">
-              <button type="button" id="enter-demo-btn" class="primary-btn btn-lg">体验演示账本</button>
+          <section id="empty-live-state" class="card first-run" aria-labelledby="first-run-title" hidden>
+            <div class="first-run-head">
+              <div>
+                <h2 id="first-run-title" class="first-run-title">还没有账户</h2>
+                <p class="first-run-sub">数据只存在这台 Mac 上</p>
+              </div>
+              <button type="button" id="first-run-dismiss" class="icon-btn" hidden>不再提示</button>
+            </div>
+            <div id="first-run-steps" class="first-run-steps" hidden>
+              <article class="first-run-step">
+                <h3 class="first-run-step-title">添加持仓</h3>
+                <p class="first-run-step-desc">连接券商，或导入截图</p>
+                <div class="first-run-actions">
+                  <button type="button" id="first-run-sources" class="primary-btn">连接来源</button>
+                  <button type="button" id="first-run-screenshot" class="secondary-btn">导入截图</button>
+                </div>
+              </article>
+              <article class="first-run-step">
+                <h3 class="first-run-step-title">本机环境</h3>
+                <ul class="env-list">
+                  <li><span>Claude</span><span id="first-run-claude" class="health-badge" data-status="pending">检测中</span></li>
+                  <li><span>全盘加密</span><span id="first-run-disk" class="health-badge" data-status="pending">检测中</span></li>
+                </ul>
+                <p id="first-run-disk-hint" class="first-run-step-desc" hidden>建议打开全盘加密</p>
+              </article>
+              <article class="first-run-step">
+                <h3 class="first-run-step-title">先看看</h3>
+                <p class="first-run-step-desc">用模拟数据试一试</p>
+                <div class="first-run-actions">
+                  <button type="button" id="enter-demo-btn" class="secondary-btn">试试演示账本</button>
+                </div>
+              </article>
+            </div>
+            <div id="first-run-plain" class="first-run-actions">
+              <button type="button" id="first-run-sources-plain" class="primary-btn">连接来源</button>
+              <button type="button" id="enter-demo-btn-plain" class="secondary-btn">试试演示账本</button>
             </div>
           </section>
 
@@ -101,32 +129,32 @@
             <article class="card summary-card summary-card-primary">
               <div class="card-label">总资产</div>
               <div id="summary-total-display" class="summary-figure tabular">—</div>
-              <div id="summary-fx-note" class="card-subtext">正在加载持仓数据…</div>
+              <div id="summary-fx-note" class="card-subtext">加载中…</div>
             </article>
 
             <article class="card summary-card">
-              <div class="card-label">基准美元估值</div>
+              <div class="card-label">美元估值</div>
               <div id="summary-total-usd" class="summary-figure-md tabular">—</div>
               <div id="summary-meta" class="card-subtext">—</div>
             </article>
 
             <article class="card summary-card">
-              <div class="card-label">当日净变化</div>
+              <div class="card-label">当日变化</div>
               <div id="summary-daily-change" class="summary-figure-md tabular">—</div>
               <div id="summary-daily-pct" class="card-subtext">—</div>
             </article>
 
             <article class="card summary-card">
               <div class="card-label">数据完整度</div>
-              <div id="summary-completeness" class="completeness-pill" data-incomplete="false">检查中…</div>
+              <div id="summary-completeness" class="completeness-pill" data-incomplete="false">检查中</div>
               <div id="summary-date-caption" class="card-subtext">—</div>
             </article>
           </section>
 
-          <section id="gaps-section" class="gaps-banner" aria-label="数据缺口提醒" hidden>
+          <section id="gaps-section" class="gaps-banner" aria-label="数据缺口" hidden>
             <div class="gaps-header">
               <span class="gaps-dot" aria-hidden="true"></span>
-              <h2 class="gaps-title">发现数据缺口，已明确标注原因</h2>
+              <h2 class="gaps-title">数据缺口</h2>
               <span id="gaps-count" class="gaps-count"></span>
             </div>
             <div id="gaps-list" class="gaps-list"></div>
@@ -136,7 +164,7 @@
             <div class="section-header">
               <div>
                 <h2 class="section-title">合并持仓</h2>
-                <p class="section-desc">点击任意数量或金额，即可按需查看该数字对应的逐账户记录来源与换算明细</p>
+                <p class="section-desc">点击数字看来源</p>
               </div>
               <fieldset class="segmented-control" aria-label="持仓分组方式">
                 <button type="button" class="seg-btn is-active" data-group-by="instrument" aria-pressed="true">按标的合并</button>
@@ -152,9 +180,9 @@
             <summary class="section-header">
               <div>
                 <h2 class="section-title">每日变化</h2>
-                <p id="changes-range" class="section-desc">相对上一记录日的逐项变化</p>
+                <p id="changes-range" class="section-desc">对比上一记录日</p>
               </div>
-              <div id="changes-rounding-note" class="conservation-badge">等待核对</div>
+              <div id="changes-rounding-note" class="conservation-badge">待核对</div>
             </summary>
 
             <div id="changes-fx-warning" class="fx-warning-banner" role="status" hidden></div>
@@ -163,19 +191,19 @@
               <div id="changes-list" class="changes-list"></div>
               <div id="changes-footer" class="changes-footer">
                 <div class="changes-footer-item">
-                  <span class="footer-label">前日显示总额</span>
+                  <span class="footer-label">前日总额</span>
                   <strong id="changes-prev-total" class="tabular">—</strong>
                 </div>
                 <div class="changes-footer-item">
-                  <span class="footer-label">当日显示总额</span>
+                  <span class="footer-label">当日总额</span>
                   <strong id="changes-curr-total" class="tabular">—</strong>
                 </div>
                 <div class="changes-footer-item">
-                  <span class="footer-label">两日净变化</span>
+                  <span class="footer-label">净变化</span>
                   <strong id="changes-total" class="tabular">—</strong>
                 </div>
                 <div class="changes-footer-item">
-                  <span class="footer-label">逐项变化合计</span>
+                  <span class="footer-label">逐项合计</span>
                   <strong id="changes-sum" class="tabular">—</strong>
                 </div>
                 <div id="changes-match-pill" class="match-pill" data-matched="na">不适用</div>
@@ -190,16 +218,16 @@
           <section class="card feature-hero">
             <div>
               <h2 class="section-title">截图导入持仓</h2>
-              <p class="section-desc">把券商 App 的持仓截图导入到一个手动账户。每一行都要你确认后才会写入账本，之前的记录会完整保留。</p>
+              <p class="section-desc">导入到手动账户，逐行确认后写入</p>
             </div>
             <div class="feature-form-row">
               <label class="control-field" for="shot-account-select">
-                <span class="control-label">导入到账户</span>
+                <span class="control-label">账户</span>
                 <select id="shot-account-select" class="form-control"></select>
               </label>
               <label class="control-field" for="shot-new-account">
-                <span class="control-label">或新建一个手动账户</span>
-                <input id="shot-new-account" class="form-control" maxlength="40" placeholder="例如：我的港股账户" />
+                <span class="control-label">或新建账户</span>
+                <input id="shot-new-account" class="form-control" maxlength="40" placeholder="如：港股账户" />
               </label>
               <button type="button" id="shot-start-btn" class="primary-btn">开始导入</button>
             </div>
@@ -207,18 +235,18 @@
 
           <section id="shot-workspace" class="section-block" hidden>
             <div id="shot-dropzone" class="card shot-dropzone">
-              <p class="shot-drop-title">把截图拖到这里，可以一次放入多张（会自动合并跨页重复的持仓）</p>
+              <p class="shot-drop-title">拖入截图，可多张</p>
               <div class="shot-drop-actions">
                 <button type="button" id="shot-pick-btn" class="secondary-btn">选择图片</button>
-                <button type="button" id="shot-sample-btn" class="secondary-btn" hidden>载入示例持仓截图</button>
+                <button type="button" id="shot-sample-btn" class="secondary-btn" hidden>载入示例截图</button>
               </div>
               <p id="shot-account-label" class="hint-text"></p>
               <ul id="shot-pages" class="shot-pages"></ul>
             </div>
 
             <section id="shot-pending" class="card shot-pending" hidden>
-              <h3 class="section-subtitle">对照截图逐行录入</h3>
-              <p class="hint-text">截图原图已安全保存在本机。请对照每张截图，用下方「手动补录一行」逐行录入，选择对应的截图；录完一张后点「完成这张截图的录入」，再经过核对后写入账本。</p>
+              <h3 class="section-subtitle">对照截图录入</h3>
+              <p class="hint-text">原图已存本机。用「补录一行」逐行录入，录完点「完成这张」。</p>
               <ul id="shot-pending-list" class="shot-pending-list"></ul>
             </section>
 
@@ -243,13 +271,13 @@
                 </thead>
                 <tbody id="shot-rows"></tbody>
               </table>
-              <p id="shot-empty" class="hint-text">还没有内容：请先放入截图，或在下方手动补录一行。</p>
+              <p id="shot-empty" class="hint-text">暂无内容</p>
             </div>
 
             <details class="card shot-manual">
-              <summary>手动补录一行</summary>
+              <summary>补录一行</summary>
               <form id="shot-manual-form" class="feature-form-grid">
-                <label class="control-field" id="shot-manual-image-field" hidden><span class="control-label">对照哪张截图</span>
+                <label class="control-field" id="shot-manual-image-field" hidden><span class="control-label">对应截图</span>
                   <select name="imageId" id="shot-manual-image" class="form-control"></select>
                 </label>
                 <label class="control-field"><span class="control-label">名称</span><input name="name" class="form-control" maxlength="60" required /></label>
@@ -275,16 +303,16 @@
                     <option value="JPY">日元</option>
                   </select>
                 </label>
-                <div class="form-actions"><button type="submit" class="secondary-btn">加入这一行</button></div>
+                <div class="form-actions"><button type="submit" class="secondary-btn">加入</button></div>
               </form>
             </details>
 
             <section class="card shot-correction">
-              <h3 class="sub-heading">用一句话修正</h3>
-              <p class="hint-text">例如：「把腾讯控股数量改为 300 股」。修改前会先给你看改动前后的对比。</p>
+              <h3 class="sub-heading">一句话修正</h3>
+              <p class="hint-text">修改前会先显示对比</p>
               <div class="feature-form-row">
                 <input id="shot-correction-input" class="form-control grow" maxlength="200" placeholder="把小米集团数量改为 2000 股" />
-                <button type="button" id="shot-correction-preview-btn" class="secondary-btn">预览修改</button>
+                <button type="button" id="shot-correction-preview-btn" class="secondary-btn">预览</button>
               </div>
               <div id="shot-correction-preview" class="correction-preview" hidden>
                 <p id="shot-correction-text"></p>
@@ -297,12 +325,12 @@
 
             <section class="card shot-commit-bar">
               <div>
-                <h3 class="sub-heading">写入账本前的检查</h3>
+                <h3 class="sub-heading">写入前检查</h3>
                 <ul id="shot-blockers" class="blocker-list"></ul>
               </div>
               <div class="form-actions">
-                <button type="button" id="shot-discard-btn" class="secondary-btn">放弃这次导入</button>
-                <button type="button" id="shot-commit-btn" class="primary-btn" disabled>确认写入账本</button>
+                <button type="button" id="shot-discard-btn" class="secondary-btn">放弃导入</button>
+                <button type="button" id="shot-commit-btn" class="primary-btn" disabled>写入账本</button>
               </div>
             </section>
           </section>
@@ -317,7 +345,7 @@
           <div class="notes-layout">
             <aside class="card notes-sidebar">
               <div class="feature-form-row">
-                <input id="notes-search" class="form-control grow" maxlength="100" placeholder="搜索关键词" aria-label="搜索持仓逻辑" />
+                <input id="notes-search" class="form-control grow" maxlength="100" placeholder="搜索" aria-label="搜索持仓逻辑" />
                 <select id="notes-status-filter" class="form-control" aria-label="按状态筛选">
                   <option value="">全部状态</option>
                   <option value="holding">持有中</option>
@@ -327,7 +355,7 @@
               </div>
               <label class="check-label"><input type="checkbox" id="notes-include-archived" /> 显示已归档</label>
               <p id="notes-search-note" class="hint-text"></p>
-              <button type="button" id="notes-new-btn" class="primary-btn full-width">新建持仓逻辑</button>
+              <button type="button" id="notes-new-btn" class="primary-btn full-width">新建</button>
               <ul id="notes-list" class="notes-list"></ul>
             </aside>
 
@@ -338,7 +366,7 @@
                   <span id="note-revision-label" class="hint-text"></span>
                 </div>
                 <div class="feature-form-grid">
-                  <label class="control-field"><span class="control-label">标的代码</span><input id="note-instrument" class="form-control" maxlength="32" required placeholder="例如 AAPL 或 0700.HK" /></label>
+                  <label class="control-field"><span class="control-label">标的代码</span><input id="note-instrument" class="form-control" maxlength="32" required placeholder="如 AAPL、0700.HK" /></label>
                   <label class="control-field"><span class="control-label">状态</span>
                     <select id="note-status" class="form-control">
                       <option value="holding">持有中</option>
@@ -348,25 +376,25 @@
                   </label>
                   <label class="control-field"><span class="control-label">复看日期</span><input id="note-review-by" type="date" class="form-control" /></label>
                 </div>
-                <label class="control-field"><span class="control-label">核心买入逻辑</span><textarea id="note-buy" class="form-control" rows="4" maxlength="3000"></textarea></label>
+                <label class="control-field"><span class="control-label">买入逻辑</span><textarea id="note-buy" class="form-control" rows="4" maxlength="3000"></textarea></label>
                 <label class="control-field"><span class="control-label">关键假设</span><textarea id="note-assumptions" class="form-control" rows="3" maxlength="3000"></textarea></label>
                 <label class="control-field"><span class="control-label">什么时候卖</span><textarea id="note-sell" class="form-control" rows="3" maxlength="3000"></textarea></label>
                 <div class="control-field">
-                  <span class="control-label">证伪条件（每条一行，例如「P/E &gt; 35」「营收增速 &lt; 5%」）</span>
+                  <span class="control-label">证伪条件（如「P/E &gt; 35」）</span>
                   <ul id="note-falsifiers" class="falsifier-edit-list"></ul>
-                  <button type="button" id="note-add-falsifier" class="secondary-btn">添加一条</button>
+                  <button type="button" id="note-add-falsifier" class="secondary-btn">添加</button>
                 </div>
                 <div class="form-actions">
-                  <button type="submit" id="note-save-btn" class="primary-btn">保存为新版本</button>
-                  <button type="button" id="note-suggest-btn" class="secondary-btn">请求修改建议</button>
+                  <button type="submit" id="note-save-btn" class="primary-btn">保存</button>
+                  <button type="button" id="note-suggest-btn" class="secondary-btn">请 AI 建议</button>
                   <button type="button" id="note-archive-btn" class="secondary-btn danger-text">归档</button>
                   <span id="note-feedback" class="save-feedback" role="status" aria-live="polite"></span>
                 </div>
               </form>
 
               <section id="note-proposals" class="card" hidden>
-                <h3 class="sub-heading">修改建议（需要你确认）</h3>
-                <p class="hint-text">建议只是草稿：接受后才会保存为新版本，忽略则什么都不会改变。</p>
+                <h3 class="sub-heading">待确认建议</h3>
+                <p class="hint-text">接受后才会保存</p>
                 <div id="note-proposals-list"></div>
               </section>
 
@@ -377,8 +405,8 @@
                   <div class="version-view-head">
                     <strong id="note-version-title"></strong>
                     <div class="form-actions">
-                      <button type="button" id="note-version-diff-btn" class="secondary-btn">和当前版本对比</button>
-                      <button type="button" id="note-version-restore-btn" class="secondary-btn">恢复为新版本</button>
+                      <button type="button" id="note-version-diff-btn" class="secondary-btn">对比当前</button>
+                      <button type="button" id="note-version-restore-btn" class="secondary-btn">恢复此版</button>
                     </div>
                   </div>
                   <ol id="note-version-lines" class="note-lines"></ol>
@@ -386,7 +414,7 @@
                 </div>
               </section>
 
-              <section id="note-empty" class="card empty-state">从左侧选择一份持仓逻辑，或新建一份。</section>
+              <section id="note-empty" class="card empty-state">选择或新建一份</section>
             </section>
           </div>
         </section>
@@ -398,7 +426,7 @@
               <h2 class="section-title">本机 AI 助手</h2>
               <button type="button" id="advisor-providers-refresh" class="secondary-btn">重新检查</button>
             </div>
-            <p class="hint-text">只检查本机是否安装和登录，不会读取或转发你的登录信息。</p>
+            <p class="hint-text">只检查是否安装和登录，不读取登录信息</p>
             <ul id="advisor-providers" class="provider-list"></ul>
           </section>
 
@@ -413,7 +441,7 @@
             <div id="lynch-result" class="lynch-result" hidden>
               <div class="lynch-score-row">
                 <div class="lynch-score">
-                  <span class="card-label">总分（满分 10 分）</span>
+                  <span class="card-label">总分（满分 10）</span>
                   <button type="button" id="lynch-score" class="num-btn lynch-score-figure tabular"></button>
                   <span id="lynch-score-unit" class="lynch-score-unit"></span>
                 </div>
@@ -428,7 +456,7 @@
               <div id="lynch-blocks" class="lynch-blocks"></div>
               <p id="lynch-valuation-note" class="hint-text"></p>
               <div class="section-block">
-                <h3 class="sub-heading">持仓逻辑与证伪检查</h3>
+                <h3 class="sub-heading">证伪检查</h3>
                 <ul id="lynch-falsifiers" class="falsifier-check-list"></ul>
               </div>
               <div id="lynch-sections" class="report-sections"></div>
@@ -438,9 +466,9 @@
 
           <section class="card">
             <h2 class="section-title">持仓问答</h2>
-            <p id="qa-mode-label" class="hint-text">本地离线规则核验（只读）</p>
+            <p id="qa-mode-label" class="hint-text">本地问答（只读）</p>
             <form id="qa-form" class="feature-form-row">
-              <input id="qa-input" class="form-control grow" maxlength="200" placeholder="例如：我现在一共有多少钱？" />
+              <input id="qa-input" class="form-control grow" maxlength="200" placeholder="如：我一共有多少钱？" />
               <button type="submit" id="qa-ask-btn" class="primary-btn">提问</button>
             </form>
             <div id="qa-answer" class="qa-answer" hidden></div>
@@ -454,9 +482,9 @@
                 <option value="question">自定义问题</option>
               </select>
               <select id="task-instrument" class="form-control" aria-label="评估标的"></select>
-              <input id="task-question" class="form-control grow" maxlength="200" placeholder="要定时回答的问题" hidden />
+              <input id="task-question" class="form-control grow" maxlength="200" placeholder="问题" hidden />
               <input id="task-time" type="time" class="form-control" value="08:30" aria-label="每天运行时间" />
-              <button type="submit" class="secondary-btn">添加任务</button>
+              <button type="submit" class="secondary-btn">添加</button>
             </form>
             <ul id="task-list" class="task-list"></ul>
           </section>
@@ -473,8 +501,8 @@
           <section class="card sync-hero">
             <div>
               <h2 class="section-title">数据同步</h2>
-              <p id="sync-last-summary" class="section-desc">正在读取最近同步记录…</p>
-              <p id="sync-mode-hint" class="hint-text">单个来源失败不影响其他账户，也绝不会被误算为 0。</p>
+              <p id="sync-last-summary" class="section-desc">读取中…</p>
+              <p id="sync-mode-hint" class="hint-text">单个来源失败不影响其他账户</p>
             </div>
             <div class="sync-hero-actions">
               <button type="button" id="sync-trigger-btn" class="primary-btn btn-lg">立即同步</button>
@@ -488,9 +516,9 @@
             <div class="section-header">
               <div>
                 <h3 class="section-title">数据来源</h3>
-                <p id="sources-readonly-note" class="section-desc">仅需只读权限，本应用不支持任何下单或转账。</p>
+                <p id="sources-readonly-note" class="section-desc">只需只读权限，不支持下单或转账</p>
               </div>
-              <button type="button" id="sources-add-toggle" class="secondary-btn">添加数据来源</button>
+              <button type="button" id="sources-add-toggle" class="secondary-btn">添加来源</button>
             </div>
             <div id="sources-warning" class="danger-banner" role="alert" hidden></div>
             <form id="sources-form" class="card feature-form-stack" hidden>
@@ -500,7 +528,7 @@
               </div>
               <p id="sources-kind-desc" class="hint-text"></p>
               <div id="sources-fields" class="feature-form-grid"></div>
-              <p class="hint-text">填写的凭证只会保存到这台 Mac 的系统钥匙串里，不会写进任何文件。保存前会先检查连接和权限。</p>
+              <p class="hint-text">密钥只存系统钥匙串，保存前先检查连接</p>
               <div class="form-actions">
                 <button type="submit" id="sources-save-btn" class="primary-btn">检查并保存</button>
                 <span id="sources-feedback" class="save-feedback" role="status" aria-live="polite"></span>
@@ -512,7 +540,7 @@
 
           <section class="section-block" aria-label="最近同步记录">
             <div class="section-header">
-              <h3 class="section-title">最近同步任务</h3>
+              <h3 class="section-title">最近同步</h3>
             </div>
             <div id="sync-runs-list" class="sync-runs-stack"></div>
           </section>
@@ -522,25 +550,24 @@
         <section id="page-settings" class="page-panel" data-page="settings" hidden>
           <div class="settings-grid">
             <form id="settings-form" class="card settings-card">
-              <h2 class="section-title">显示与每日快照</h2>
-              <p class="section-desc">账本内部统一以美元合并，界面按您选择的币种自动换算展示。</p>
+              <h2 class="section-title">显示与快照</h2>
+              <p class="section-desc">按美元合并，按所选币种显示</p>
 
               <div class="form-group">
-                <label class="form-label" for="settings-currency">默认显示币种</label>
+                <label class="form-label" for="settings-currency">显示币种</label>
                 <select id="settings-currency" class="form-control"></select>
-                <p class="form-help">保存后立即生效到本机账本，并同步更新主界面显示币种。</p>
-              </div>
+                              </div>
 
               <div class="form-group">
                 <label class="form-label" for="settings-snapshot-time">每日快照时间</label>
                 <div class="time-input-row">
                   <input id="settings-snapshot-time" type="time" class="form-control" required />
-                  <button type="button" id="settings-use-recommended" class="secondary-btn">采用推荐时间</button>
+                  <button type="button" id="settings-use-recommended" class="secondary-btn">用推荐时间</button>
                 </div>
                 <div class="recommendation-box">
                   <div class="recommendation-head">
-                    <span>检测到持仓市场：<strong id="settings-markets">—</strong></span>
-                    <span>系统推荐：<strong id="settings-recommended-time" class="tabular">—</strong></span>
+                    <span>持仓市场：<strong id="settings-markets">—</strong></span>
+                    <span>推荐：<strong id="settings-recommended-time" class="tabular">—</strong></span>
                   </div>
                   <p id="settings-recommendation-reason" class="form-help">—</p>
                   <p id="settings-schedule-notice" class="form-help">—</p>
@@ -548,7 +575,7 @@
               </div>
 
               <div class="form-actions">
-                <button type="submit" id="settings-save-btn" class="primary-btn">保存设置</button>
+                <button type="submit" id="settings-save-btn" class="primary-btn">保存</button>
                 <span id="settings-feedback" class="save-feedback" role="status" aria-live="polite"></span>
               </div>
             </form>
@@ -562,12 +589,40 @@
                 <option value="light">浅色</option>
               </select>
               <div class="notice-divider"></div>
-              <h2 id="settings-backup-title" class="section-title">本地账本安全保护</h2>
+              <h2 id="settings-backup-title" class="section-title">本地备份</h2>
               <p id="settings-backup-notice" class="body-copy">—</p>
               <div class="notice-divider"></div>
-              <h3 class="sub-heading">清除账户记录说明</h3>
+              <h3 class="sub-heading">清除账户记录</h3>
               <p id="settings-purge-notice" class="body-copy">—</p>
             </aside>
+
+            <section id="system-card" class="card settings-card system-card" aria-labelledby="system-title">
+              <div class="provider-head">
+                <h2 id="system-title" class="section-title">本机设置</h2>
+                <button type="button" id="system-refresh" class="secondary-btn">刷新</button>
+              </div>
+              <label class="switch-row" for="system-login-item">
+                <span>开机自动启动</span>
+                <input type="checkbox" id="system-login-item" class="switch" role="switch" aria-checked="false" />
+              </label>
+              <p id="system-login-note" class="form-help" hidden></p>
+              <label class="switch-row" for="system-hide-dock">
+                <span>关闭窗口时隐藏程序坞图标</span>
+                <input type="checkbox" id="system-hide-dock" class="switch" role="switch" aria-checked="false" />
+              </label>
+              <div class="switch-row">
+                <span>全盘加密</span>
+                <span id="system-disk" class="health-badge" data-status="pending">检测中</span>
+              </div>
+              <div class="switch-row">
+                <span>本机 AI</span>
+                <span id="system-ai" class="env-badges"></span>
+              </div>
+              <div class="form-actions">
+                <button type="button" id="system-show-guide" class="secondary-btn">显示引导</button>
+                <span id="system-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+              </div>
+            </section>
           </div>
         </section>
       </main>
@@ -582,26 +637,26 @@
         </div>
         <button type="button" id="chat-collapse" class="icon-btn" aria-controls="ai-panel" aria-label="折叠 AI 面板" title="折叠 AI 面板">›</button>
       </header>
-      <div id="chat-context" class="ai-context">当前视野：持仓与变化</div>
+      <div id="chat-context" class="ai-context">当前：持仓与变化</div>
       <section id="chat-panel" class="ai-content" role="tabpanel" aria-labelledby="chat-tab">
         <div id="chat-messages" class="ai-messages" aria-live="polite"></div>
         <p id="chat-feedback" class="ai-feedback" role="status"></p>
         <form id="chat-form" class="ai-composer">
-          <textarea id="chat-input" rows="3" maxlength="200" aria-label="对话内容" placeholder="问问当前页面，或让我帮你切换视图…"></textarea>
+          <textarea id="chat-input" rows="3" maxlength="200" aria-label="对话内容" placeholder="提问或下指令..."></textarea>
           <div class="ai-shortcuts">
-            <button type="button" id="chat-current" class="secondary-btn" disabled>＋ 当前选中</button>
+            <button type="button" id="chat-current" class="secondary-btn" disabled>＋ 选中项</button>
             <button type="button" id="chat-lynch" class="secondary-btn">林奇评估</button>
             <button type="button" id="chat-currency" class="secondary-btn">换币种</button>
             <button type="button" id="chat-screenshot" class="secondary-btn">传截图</button>
           </div>
           <div class="ai-composer-footer">
-            <span id="chat-ready" class="health-badge" data-status="pending">正在检查本机 AI…</span>
+            <span id="chat-ready" class="health-badge" data-status="pending">检查中…</span>
             <button type="submit" id="chat-send" class="primary-btn">发送</button>
           </div>
         </form>
       </section>
       <section id="source-panel" class="ai-content" role="tabpanel" aria-labelledby="source-tab" hidden>
-        <p id="source-empty" class="ai-empty">点击持仓里的数字或回答里的「出处」，在这里核对来源。</p>
+        <p id="source-empty" class="ai-empty">点击数字或「出处」查看来源</p>
     <div id="lineage-backdrop" class="drawer-backdrop" hidden></div>
     <section id="lineage-drawer" class="lineage-drawer" aria-labelledby="lineage-title" hidden>
       <div class="drawer-header">
@@ -609,7 +664,7 @@
           <div class="drawer-eyebrow">数字出处</div>
           <h2 id="lineage-title" class="drawer-title">—</h2>
         </div>
-        <button type="button" id="lineage-close" class="icon-btn" aria-label="关闭出处面板">关闭</button>
+        <button type="button" id="lineage-close" class="icon-btn" aria-label="关闭">关闭</button>
       </div>
 
       <div class="drawer-body">
@@ -633,7 +688,7 @@
             <dd id="lineage-recorded" class="tabular">—</dd>
           </div>
           <div class="meta-row">
-            <dt>实际报价/估值时间</dt>
+            <dt>报价时间</dt>
             <dd id="lineage-data-time" class="tabular">—</dd>
           </div>
           <div class="meta-row">
@@ -647,17 +702,17 @@
         </dl>
 
         <div id="lineage-accounts-section" class="drawer-section" hidden>
-          <h3 class="drawer-subtitle">逐账户快照与单价出处</h3>
+          <h3 class="drawer-subtitle">各账户明细</h3>
           <div id="lineage-accounts" class="lineage-accounts-stack"></div>
         </div>
 
         <div class="drawer-section">
-          <h3 class="drawer-subtitle">计算与分解明细</h3>
+          <h3 class="drawer-subtitle">计算明细</h3>
           <ul id="lineage-breakdown" class="breakdown-list"></ul>
         </div>
 
         <div id="lineage-note-box" class="lineage-note" hidden>
-          <div class="lineage-note-title">补充说明</div>
+          <div class="lineage-note-title">说明</div>
           <p id="lineage-note"></p>
         </div>
       </div>
@@ -672,6 +727,7 @@
     <script src="notes.js"></script>
     <script src="advisor.js"></script>
     <script src="sources.js"></script>
+    <script src="system.js"></script>
     <script src="workbench-routing.js"></script>
     <script src="workbench.js"></script>
   </body>
