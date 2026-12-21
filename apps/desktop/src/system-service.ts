@@ -394,21 +394,53 @@ export type TimerApi = {
   readonly clear: (handle: unknown) => void;
 };
 
-// Letters only (plus `-` / `_` between words in a code): a key, a token or a path can never pass as a "kind".
-const SAFE_ERROR_NAME = /^[A-Z][A-Za-z]{0,47}$/;
-const SAFE_ERROR_CODE = /^[A-Za-z]{1,24}(?:[-_][A-Za-z]{1,24}){0,5}$/;
+// Fixed allowlists only: no caller-supplied string (even a letters-only secret in `name` or `code`) can ever appear.
+const ALLOWED_ERROR_NAMES = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "SyntaxError",
+  "URIError",
+  "AbortError",
+  "HostCommandError",
+  "SystemPrefsDamagedError",
+]);
+const ALLOWED_ERROR_CODES = new Set([
+  "busy",
+  "bad-request",
+  "unauthorized",
+  "not-found",
+  "conflict",
+  "timeout",
+  "failed",
+  "demo-not-ready",
+  "unknown-command",
+  "ENOENT",
+  "EACCES",
+  "EPERM",
+  "EEXIST",
+  "EISDIR",
+  "ENOTDIR",
+  "EPIPE",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "SQLITE_BUSY",
+  "SQLITE_LOCKED",
+  "SQLITE_READONLY",
+  "SQLITE_CORRUPT",
+]);
 
 /**
- * Structured, leak-free label of an error for default logs: only its class name and (for errors that carry one, such
- * as `HostCommandError` or Node's `ENOENT`) its short code, e.g. `HostCommandError:busy`. The message is never used:
- * it may contain a key, an absolute path or a value. A name or code that is not a short letters-only word (no digits,
- * no `/`, no spaces) is left out, so a secret or a path can never slip in through them either.
+ * Structured, leak-free label of an error for default logs: only a fixed allowlisted class name and (when present) an
+ * allowlisted error code, e.g. `HostCommandError:busy`. Dynamic strings — message, stack, paths, or arbitrary values
+ * placed in `name` or `code` (including letters-only tokens) — are never emitted.
  */
 export function safeErrorKind(error: unknown): string {
   if (!(error instanceof Error)) return "Error";
-  const name = typeof error.name === "string" && SAFE_ERROR_NAME.test(error.name) ? error.name : "Error";
+  const name = typeof error.name === "string" && ALLOWED_ERROR_NAMES.has(error.name) ? error.name : "Error";
   const code = (error as { code?: unknown }).code;
-  return typeof code === "string" && SAFE_ERROR_CODE.test(code) ? `${name}:${code}` : name;
+  return typeof code === "string" && ALLOWED_ERROR_CODES.has(code) ? `${name}:${code}` : name;
 }
 
 /** One fixed-format line: only the structured error kind, never the message, stack, paths or environment. */

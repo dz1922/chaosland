@@ -693,10 +693,19 @@ describe("wake from sleep", () => {
       ]);
       const out = logged.flat().map(String).join("\n");
       for (const leak of [SECRET, PATH, "/Users/", "secret.db", "private"]) expect(out).not.toContain(leak);
-      // Nor through the error's name or code: anything but a short letters-only word is left out.
+      // Nor through the error's name or code — even an all-letters secret is rejected because only fixed allowlists pass.
+      const ALPHA_SECRET = "SyntheticSecretToken";
       const named = new Error("x");
       named.name = `${SECRET} ${PATH}`;
       expect(wakeErrorLine(named)).toBe("[chaosland] wake check failed (Error)");
+      const alphaNamed = new Error("x");
+      alphaNamed.name = ALPHA_SECRET;
+      expect(wakeErrorLine(alphaNamed)).toBe("[chaosland] wake check failed (Error)");
+      expect(catchUpErrorLine(alphaNamed)).toBe("[chaosland] wake catch-up failed (Error)");
+      expect(wakeErrorLine(Object.assign(new Error("x"), { code: ALPHA_SECRET }))).toBe("[chaosland] wake check failed (Error)");
+      expect(catchUpErrorLine(Object.assign(new Error("x"), { code: ALPHA_SECRET }))).toBe(
+        "[chaosland] wake catch-up failed (Error)",
+      );
       expect(catchUpErrorLine(Object.assign(new Error("x"), { code: PATH }))).toBe("[chaosland] wake catch-up failed (Error)");
       expect(catchUpErrorLine(Object.assign(new Error("x"), { code: SECRET }))).toBe("[chaosland] wake catch-up failed (Error)");
       expect(catchUpErrorLine(Object.assign(new Error("x"), { code: "ENOENT" }))).toBe(
@@ -1091,14 +1100,11 @@ describe("wake from sleep", () => {
         }),
     );
     const wake = runWakeCheck({ gate, hasSources: () => true, runAdvisors });
-    let wakeSettled = false;
-    void wake.then(() => {
-      wakeSettled = true;
-    });
-    // Recorded synchronously, before the (blocked) analysis is awaited.
+    // Recorded synchronously and replies `deferred` right away, without waiting for the blocked analysis.
     expect(runAdvisors).toHaveBeenCalledTimes(1);
     expect(gate.wakePending).toBe(true);
     expect(catchUp).not.toHaveBeenCalled();
+    expect(await wake).toEqual({ advisorRuns: 0, catchUp: "skipped", reason: "deferred", statusLabel: null, summary: null });
     // The manual sync ends while the analysis is still blocked: the catch-up starts right away, not after the analysis.
     finishManual();
     expect(await manual).toBe("manual-done");
@@ -1107,10 +1113,7 @@ describe("wake from sleep", () => {
     expect(gate.wakePending).toBe(false);
     finishCatchUp();
     await vi.waitFor(() => expect(deferred).toHaveLength(1));
-    await new Promise((r) => setTimeout(r, 10));
-    expect(wakeSettled).toBe(false);
     releaseAdvisor(2);
-    expect(await wake).toEqual({ advisorRuns: 2, catchUp: "skipped", reason: "deferred", statusLabel: null, summary: null });
     expect(catchUp).toHaveBeenCalledTimes(1);
     expect(gate.inFlight).toBe(0);
     // Without any data source the gate is never touched; the analysis still runs.

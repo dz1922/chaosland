@@ -120,14 +120,21 @@ export type WakeCheckDeps = {
 };
 
 /**
- * One wake / unlock: the gate decision is taken synchronously, before any scheduled analysis is awaited, so a wake
- * that arrives during a manual sync is always recorded as `deferred` while that sync still runs (and caught up the
- * moment it ends), even when an analysis task blocks for a long time. Analysis and catch-up then run side by side.
+ * One wake / unlock: the gate decision is taken synchronously before any scheduled analysis is awaited, so a wake that
+ * arrives during a manual sync is recorded as `deferred` immediately and replies `deferred` without waiting for a
+ * long-running or blocked analysis task (which continues in the background). Otherwise analysis and catch-up run side
+ * by side.
  */
-export function runWakeCheck(deps: WakeCheckDeps): Promise<WakeResult> {
+export async function runWakeCheck(deps: WakeCheckDeps): Promise<WakeResult> {
   const gated: Promise<GateWakeResult> | null = deps.hasSources() ? deps.gate.wake() : null;
-  const advisors = deps.runAdvisors();
-  return Promise.all([advisors, gated]).then(([advisorRuns, gate]): WakeResult => {
+  const advisors = deps.runAdvisors().catch(() => 0);
+  if (gated !== null) {
+    const gate = await gated;
+    if (gate.kind === "deferred") {
+      void advisors;
+      return { advisorRuns: 0, catchUp: "skipped", reason: "deferred", statusLabel: null, summary: null };
+    }
+    const advisorRuns = await advisors;
     const skipped = (reason: string): WakeResult => ({
       advisorRuns,
       catchUp: "skipped",
@@ -135,7 +142,6 @@ export function runWakeCheck(deps: WakeCheckDeps): Promise<WakeResult> {
       statusLabel: null,
       summary: null,
     });
-    if (gate === null) return skipped("no-sources");
     if (gate.kind !== "ran") return skipped(gate.kind);
     const result = gate.result;
     if (!result.ran) return skipped(result.reason);
@@ -146,5 +152,7 @@ export function runWakeCheck(deps: WakeCheckDeps): Promise<WakeResult> {
       statusLabel: CATCH_UP_LABELS[result.outcome.state],
       summary: result.outcome.summary,
     };
-  });
+  }
+  const advisorRuns = await advisors;
+  return { advisorRuns, catchUp: "skipped", reason: "no-sources", statusLabel: null, summary: null };
 }
