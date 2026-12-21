@@ -1206,8 +1206,13 @@ describe("read-only checks of this Mac", () => {
     ).toBe("unknown");
   });
 
-  it.skipIf(process.platform !== "darwin")("reads the real full-disk encryption status on this Mac", async () => {
-    expect(["on", "off", "unknown"]).toContain(await detectDiskEncryption());
+  it("reads the real full-disk encryption status on this host", async () => {
+    const status = await detectDiskEncryption();
+    if (process.platform === "darwin") {
+      expect(["on", "off", "unknown"]).toContain(status);
+    } else {
+      expect(status).toBe("unknown");
+    }
   });
 
   it("detects assistants only by checking that a program exists; Claude also needs the locked adapter", async () => {
