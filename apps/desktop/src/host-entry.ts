@@ -10,18 +10,13 @@ import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
-import {
-  ConnectorHostService,
-  createSecretStoreForMode,
-  demoProbeFactory,
-  type MissedSnapshotResult,
-  realProbeFactory,
-} from "./connector-service.js";
+import { ConnectorHostService, createSecretStoreForMode, demoProbeFactory, realProbeFactory } from "./connector-service.js";
 import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
+import { createLiveSyncGate } from "./live-sync-gate.js";
 import {
   createPortfolioWriterService,
   ensureDemoLedgerSeeded,
@@ -134,11 +129,29 @@ function makeLiveWriter(): PortfolioWriterService {
 
 let liveWriter = makeLiveWriter();
 let liveWriterStale = false;
-let liveSyncsInFlight = 0;
+
+/**
+ * Every formal sync goes through this gate: a wake during a manual sync is remembered and caught up right after
+ * it; a manual sync during a wake catch-up is refused at once (never queued, so no sync starts after the caller left).
+ */
+const liveGate = createLiveSyncGate({
+  beforeManual: () => {
+    if (liveWriterStale) refreshLiveWriter();
+  },
+  manualSync: () => liveWriter.triggerSync(),
+  catchUp: () =>
+    liveServices.connectors.reconcileMissedSnapshot({
+      db: liveDb,
+      repo: liveHandle.repo,
+      snapshotTime: readEffectiveSnapshotTime(liveDb, timeZone),
+      timeZone,
+    }),
+  activeRunId: () => liveWriter.getActiveRunId(),
+});
 
 /** Rebuilds the live writer after the source list changed, but never while a sync is running. */
 function refreshLiveWriter(): void {
-  if (liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) {
+  if (liveGate.inFlight > 0 || liveWriter.getActiveRunId() !== null) {
     liveWriterStale = true;
     return;
   }
@@ -263,21 +276,13 @@ function health(): Health {
   };
 }
 
-/** The wake catch-up of the daily snapshot that is running right now (at most one). */
-let wakeCatchUp: Promise<MissedSnapshotResult> | null = null;
-
 async function triggerSync(mode: LedgerMode) {
   if (mode === "demo") {
     if (!demoWriter) throw new HostCommandError("demo-not-ready", "演示账本尚未激活");
     return demoWriter.triggerSync();
   }
-  // Never two syncs of the formal ledger at once: a manual sync waits for a running wake catch-up to finish.
-  while (wakeCatchUp !== null) await wakeCatchUp.catch(() => undefined);
-  if (liveWriterStale) refreshLiveWriter();
-  liveSyncsInFlight += 1;
-  return liveWriter.triggerSync().finally(() => {
-    liveSyncsInFlight -= 1;
-  });
+  // Never two syncs of the formal ledger at once: refused with `busy` while a wake catch-up runs.
+  return liveGate.manual();
 }
 
 const featureHandlers = createHostFeatureHandlers({
@@ -306,30 +311,19 @@ const CATCH_UP_LABELS = { ok: "同步完成", partial: "部分完成", failed: "
  * analysis that is due (each planned run at most once, keeping its planned time), and catches up the formal daily
  * snapshot only when it was really missed. "Missed" is decided by the ledger's durable per-day slot records (so a
  * restart never re-runs a finished day and a partly successful day retries only its failed sources), never by
- * memory. Skipped while another formal sync runs and when no source is set up; never runs during automated smoke runs.
+ * memory. Skipped when no source is set up or a catch-up already runs; during a manual sync it is deferred and runs
+ * once right after it. Never runs during automated smoke runs.
  */
 async function handleWake(): Promise<WakeResult> {
   if (isSmoke) return { advisorRuns: 0, catchUp: "skipped", reason: "smoke", statusLabel: null, summary: null };
   let advisorRuns = await liveServices.advisor.runDueTasks().catch(() => 0);
   if (demoServices) advisorRuns += await demoServices.advisor.runDueTasks().catch(() => 0);
   const skipped = (reason: string): WakeResult => ({ advisorRuns, catchUp: "skipped", reason, statusLabel: null, summary: null });
-  if (wakeCatchUp !== null || liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) return skipped("in-flight");
   if (liveServices.connectors.syncableSources().length === 0) return skipped("no-sources");
-  const run = liveServices.connectors.reconcileMissedSnapshot({
-    db: liveDb,
-    repo: liveHandle.repo,
-    snapshotTime: readEffectiveSnapshotTime(liveDb, timeZone),
-    timeZone,
-  });
-  wakeCatchUp = run;
-  liveSyncsInFlight += 1;
-  let result: MissedSnapshotResult;
-  try {
-    result = await run;
-  } finally {
-    liveSyncsInFlight -= 1;
-    wakeCatchUp = null;
-  }
+  // During a manual sync the wake is kept and caught up right after that sync ends ("deferred").
+  const gated = await liveGate.wake();
+  if (gated.kind !== "ran") return skipped(gated.kind);
+  const result = gated.result;
   if (!result.ran) return skipped(result.reason);
   return {
     advisorRuns,

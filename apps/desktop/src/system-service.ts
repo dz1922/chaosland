@@ -394,6 +394,16 @@ export type TimerApi = {
   readonly clear: (handle: unknown) => void;
 };
 
+/** One short line without stack, paths or environment: only the error kind and its first 200 characters. */
+export function wakeErrorLine(error: unknown): string {
+  const raw = error instanceof Error ? `${error.name}: ${error.message}` : typeof error === "string" ? error : "unknown error";
+  return `[chaosland] 唤醒后检查失败：${raw.replace(/\s+/g, " ").slice(0, 200)}`;
+}
+
+function reportWakeError(error: unknown): void {
+  console.error(wakeErrorLine(error));
+}
+
 const realTimers: TimerApi = {
   set: (fn, ms) => {
     const t = setTimeout(fn, ms);
@@ -407,8 +417,14 @@ const realTimers: TimerApi = {
  * Trailing debounce: every wake / unlock event restarts the wait; once things have been quiet for `delayMs` the job
  * runs exactly once. While a job runs, further events are merged into at most one follow-up run: a timer that came
  * due during the run and a new event during the run share the same single follow-up (never two).
+ * A failed job is reported through `onError` (default: one short console line) and never stops later events.
  */
-export function createWakeDebouncer(run: () => Promise<void>, delayMs = 10_000, timers: TimerApi = realTimers) {
+export function createWakeDebouncer(
+  run: () => Promise<void>,
+  delayMs = 10_000,
+  timers: TimerApi = realTimers,
+  onError: (error: unknown) => void = reportWakeError,
+) {
   let handle: unknown = null;
   let running = false;
   let again = false;
@@ -421,8 +437,20 @@ export function createWakeDebouncer(run: () => Promise<void>, delayMs = 10_000, 
       return;
     }
     running = true;
-    void run()
-      .catch(() => undefined)
+    let job: Promise<void>;
+    try {
+      job = run();
+    } catch (error) {
+      job = Promise.reject(error);
+    }
+    void job
+      .catch((error: unknown) => {
+        try {
+          onError(error);
+        } catch {
+          // A failing reporter must never stop the next wake check.
+        }
+      })
       .finally(() => {
         running = false;
         const wanted = again;

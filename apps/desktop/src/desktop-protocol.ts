@@ -369,6 +369,7 @@ export type DesktopErrorCode =
   | "host-unavailable"
   | "reader-unavailable"
   | "notice"
+  | "busy"
   | "failed";
 
 const ERROR_CODE_MESSAGES: Readonly<Record<DesktopErrorCode, string>> = {
@@ -391,6 +392,7 @@ const ERROR_CODE_MESSAGES: Readonly<Record<DesktopErrorCode, string>> = {
   "host-unavailable": "暂时无法保存，仍可查看记录。",
   "reader-unavailable": "暂时无法读取，请稍后重试。",
   notice: "未完成，请检查后重试。",
+  busy: "正在补跑每日快照，请稍后再试。",
   failed: "未完成，请重试。",
 };
 

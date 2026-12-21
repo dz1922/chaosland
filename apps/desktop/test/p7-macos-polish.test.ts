@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,10 +10,13 @@ import { type ReadOnlyConnector, SyncEngine } from "@chaosland/connectors";
 import { type Currency, type Decimal, type Instant, parseInstant } from "@chaosland/kernel";
 import { openLedgerWriter } from "@chaosland/ledger";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createProcessTracker, type PsRow, parsePsRows, takeOverSignals } from "../scripts/process-tracker.mjs";
 import { hasSystemNodeFile, isPinnedAdapterInstalled, locateSystemNode } from "../src/ai-bridge.js";
 import { DAILY_SNAPSHOT_SCHEDULE_ID, reconcileMissedSnapshotSlot } from "../src/connector-service.js";
 import { assertSafeDataLayout, systemPrefsPath } from "../src/data-layout.js";
+import { toFriendlyErrorMessage } from "../src/desktop-protocol.js";
 import { FEATURE_CHANNELS } from "../src/feature-protocol.js";
+import { CATCH_UP_BUSY_MESSAGE, createLiveSyncGate } from "../src/live-sync-gate.js";
 import { readEffectiveSnapshotTime } from "../src/portfolio-view.js";
 import {
   ASSISTANT_LABELS,
@@ -38,6 +42,7 @@ import {
   setLoginItem,
   standardProgramDirs,
   systemSaveErrorMessage,
+  wakeErrorLine,
   writeSystemPrefs,
 } from "../src/system-service.js";
 import { findP7ForbiddenTerms } from "../src/ui-terms.js";
@@ -599,6 +604,50 @@ describe("wake from sleep", () => {
     }
   });
 
+  it("a failing wake check is reported through onError and never stops the next event", async () => {
+    const timers = manualTimers();
+    const errors: unknown[] = [];
+    let calls = 0;
+    const run = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("host did not answer");
+    });
+    const d = createWakeDebouncer(run, 10_000, timers.api, (error) => errors.push(error));
+    d.notify();
+    timers.fireAll();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe("host did not answer");
+    // The next wake event still schedules and runs normally.
+    d.notify();
+    expect(timers.pending.size).toBe(1);
+    timers.fireAll();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(errors).toHaveLength(1);
+    // A job that throws before returning a promise is reported the same way.
+    const sync = createWakeDebouncer(
+      () => {
+        throw new Error("boom");
+      },
+      10_000,
+      timers.api,
+      (error) => errors.push(error),
+    );
+    sync.notify();
+    timers.fireAll();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(errors).toHaveLength(2);
+    d.dispose();
+    sync.dispose();
+    // The default report is one short line: kind + message only, no stack.
+    const line = wakeErrorLine(new Error("a\nb\n    at secret (/Users/x/y.js:1:1)"));
+    expect(line.split("\n")).toHaveLength(1);
+    expect(line).toContain("Error: a b");
+    expect(wakeErrorLine({ token: "x" })).toBe("[chaosland] 唤醒后检查失败：unknown error");
+  });
+
   // ------------------------------------------------------------------------------------------------------------
   // Missed daily snapshot after a wake: decided only by the ledger's durable per-day slot records (in-memory SQLite).
   // ------------------------------------------------------------------------------------------------------------
@@ -808,6 +857,149 @@ describe("wake from sleep", () => {
     }
   });
 
+  // The live sync gate as wired in host-entry: a real in-memory ledger and the durable per-day slot records.
+  function gateFixture(sourceState: { fail: boolean; calls: number }, opts: { blockFetch?: Promise<void> } = {}) {
+    return openLedgerWriter(":memory:").then(({ db, repo }) => {
+      const clock = fixedClock("2026-12-21T10:00:00.000Z"); // 18:00 Shanghai, after 16:30
+      const source = fakeSource(1, "okx", clock, sourceState);
+      if (opts.blockFetch) {
+        const original = source.connector.fetchHoldings;
+        const block = opts.blockFetch;
+        if (!original) throw new Error("fake source has no fetch");
+        source.connector = {
+          ...source.connector,
+          fetchHoldings: async (signal?: AbortSignal) => {
+            await block;
+            return original(signal);
+          },
+        };
+      }
+      const catchUp = vi.fn(() =>
+        reconcileMissedSnapshotSlot({
+          db,
+          repo,
+          sources: [source],
+          snapshotTime: "16:30",
+          timeZone: tz,
+          clock,
+          bootId: "launch-1",
+        }),
+      );
+      return { db, catchUp };
+    });
+  }
+
+  it("a single wake during a manual sync is kept and caught up right after it (today's slot goes from 0 to 1)", async () => {
+    const a = { fail: false, calls: 0 };
+    const { db, catchUp } = await gateFixture(a);
+    try {
+      let finishManual!: () => void;
+      const manualSync = vi.fn(
+        () =>
+          new Promise<string>((resolve) => {
+            finishManual = () => resolve("manual-done");
+          }),
+      );
+      const deferred: unknown[] = [];
+      const gate = createLiveSyncGate({
+        manualSync,
+        catchUp,
+        activeRunId: () => null,
+        onDeferredCatchUp: (r) => deferred.push(r),
+        onError: (e) => {
+          throw e;
+        },
+      });
+      const manual = gate.manual();
+      expect(gate.inFlight).toBe(1);
+      // The only wake of the day arrives while the manual sync runs: it is kept, not dropped.
+      expect(await gate.wake()).toEqual({ kind: "deferred" });
+      expect(gate.wakePending).toBe(true);
+      expect(catchUp).not.toHaveBeenCalled();
+      expect(slotRows(db)).toHaveLength(0);
+      finishManual();
+      expect(await manual).toBe("manual-done");
+      // Started synchronously as the manual sync ended: a new manual sync is now refused until it finishes.
+      expect(catchUp).toHaveBeenCalledTimes(1);
+      expect(gate.catchUpRunning).toBe(true);
+      await vi.waitFor(() => expect(deferred).toHaveLength(1));
+      expect(deferred[0]).toMatchObject({ ran: true, slot: "2026-12-21", outcome: { state: "ok" } });
+      expect(slotRows(db).map((r) => [r.slot, r.state, r.trigger_kind])).toEqual([["2026-12-21", "succeeded", "catch-up"]]);
+      expect(a.calls).toBe(1);
+      expect(gate.wakePending).toBe(false);
+      expect(gate.inFlight).toBe(0);
+      // Only once: the next manual sync does not start another catch-up.
+      const again = gate.manual();
+      finishManual();
+      await again;
+      expect(catchUp).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a manual sync during a wake catch-up is refused at once (busy) and no sync starts after the catch-up ends", async () => {
+    let releaseFetch!: () => void;
+    const blockFetch = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const a = { fail: false, calls: 0 };
+    const { db, catchUp } = await gateFixture(a, { blockFetch });
+    try {
+      const manualSync = vi.fn(async () => "manual-done");
+      const gate = createLiveSyncGate({ manualSync, catchUp, activeRunId: () => null });
+      const wake = gate.wake();
+      expect(gate.catchUpRunning).toBe(true);
+      // Refused immediately with a clear reason: nothing waits in a queue.
+      const refused = await gate.manual().then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(refused).toMatchObject({ code: "busy", message: CATCH_UP_BUSY_MESSAGE });
+      expect(CATCH_UP_BUSY_MESSAGE).toBe("正在补跑每日快照，请稍后再试");
+      // The window shows the same short reason (not the generic "cannot save" text).
+      expect(toFriendlyErrorMessage(refused, "host-unavailable")).toBe("正在补跑每日快照，请稍后再试。");
+      // A second wake while it runs does not start a second catch-up either.
+      expect(await gate.wake()).toEqual({ kind: "in-flight" });
+      releaseFetch();
+      expect(await wake).toMatchObject({ kind: "ran", result: { ran: true, slot: "2026-12-21" } });
+      await new Promise((r) => setTimeout(r, 20));
+      // The caller that was refused (and may have left) never gets a late "ghost" sync.
+      expect(manualSync).not.toHaveBeenCalled();
+      expect(catchUp).toHaveBeenCalledTimes(1);
+      expect(gate.inFlight).toBe(0);
+      expect(slotRows(db)).toHaveLength(1);
+      // Afterwards a manual sync runs normally.
+      expect(await gate.manual()).toBe("manual-done");
+      expect(manualSync).toHaveBeenCalledTimes(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("a deferred catch-up that fails is reported, never an unhandled rejection", async () => {
+    const errors: unknown[] = [];
+    let finish!: () => void;
+    const gate = createLiveSyncGate({
+      manualSync: () =>
+        new Promise<void>((r) => {
+          finish = r;
+        }),
+      catchUp: async () => {
+        throw new Error("ledger busy");
+      },
+      activeRunId: () => null,
+      onError: (e) => errors.push(e),
+    });
+    const manual = gate.manual();
+    expect(await gate.wake()).toEqual({ kind: "deferred" });
+    finish();
+    await manual;
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(gate.catchUpRunning).toBe(false);
+    expect(gate.inFlight).toBe(0);
+  });
+
   it("the wake command is internal: host-only with the launch password, never a window channel, never during smoke runs", () => {
     expect(Object.values(FEATURE_CHANNELS).some((r) => (r as { cmd: string }).cmd === "system.wake")).toBe(false);
     expect(Object.keys(FEATURE_CHANNELS).some((c) => c.includes("wake"))).toBe(false);
@@ -820,16 +1012,20 @@ describe("wake from sleep", () => {
     expect(host).toMatch(/liveServices\.connectors\.reconcileMissedSnapshot\(\{/);
     const wakeBody = host.slice(host.indexOf("async function handleWake()"), host.indexOf("const socketPath"));
     expect(wakeBody).not.toContain("triggerSync(");
-    expect(wakeBody).toContain(
-      'if (wakeCatchUp !== null || liveSyncsInFlight > 0 || liveWriter.getActiveRunId() !== null) return skipped("in-flight");',
-    );
+    expect(wakeBody).toContain("const gated = await liveGate.wake();");
+    expect(wakeBody).toContain('if (gated.kind !== "ran") return skipped(gated.kind);');
     expect(wakeBody).toContain('if (liveServices.connectors.syncableSources().length === 0) return skipped("no-sources");');
-    // A manual sync waits for a running catch-up (never two formal syncs at once).
-    expect(host).toContain("while (wakeCatchUp !== null) await wakeCatchUp.catch(() => undefined);");
+    // Every formal manual sync goes through the gate (refused with `busy` during a catch-up, never queued).
+    expect(host).toContain("return liveGate.manual();");
+    expect(host).not.toMatch(/while \(wakeCatchUp/);
+    expect(host).not.toMatch(/liveSyncsInFlight/);
     expect(host).toContain('publicCommands: new Set(["health"])');
     const main = src("src", "main.ts");
     expect(main).toMatch(/requestDesktopWriter\(hostSocket, "system\.wake", undefined, 120_000, ipcAuthToken\)/);
     expect(main).toMatch(/if \(!isSmoke\) \{\s*wakeDebouncer = createWakeDebouncer\(/);
+    // A failed wake check is reported (one short line), never swallowed.
+    expect(main).toContain("(error) => console.error(wakeErrorLine(error)),");
+    expect(src("src", "system-service.ts")).not.toContain(".catch(() => undefined)");
     expect(main).toContain('powerMonitor.on("resume", onWake);');
     expect(main).toContain('powerMonitor.on("unlock-screen", onWake);');
     expect(main).toContain('powerMonitor.removeListener("resume", onWake);');
@@ -1069,5 +1265,112 @@ describe("plain, short interface text", () => {
     expect(src("src", "portfolio-view.ts")).not.toContain("请在完成数据源配置后执行同步");
     // Every visible script still builds its text without injecting markup.
     expect(src("static", "system.js")).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML/);
+  });
+});
+
+describe("pre-release Mac check: process identity and signals (verify:mac)", () => {
+  const ELECTRON = "/Applications/Electron.app/Contents/MacOS/Electron /x/apps/desktop";
+  const HELPER =
+    "/Applications/Electron.app/Contents/Frameworks/Electron Helper.app/Contents/MacOS/Electron Helper --type=utility";
+  const row = (pid: number, ppid: number, lstart: string, command: string, stat = "S"): PsRow => ({
+    pid,
+    ppid,
+    stat,
+    lstart,
+    command,
+  });
+
+  it("parses ps rows with their start time and full command", () => {
+    const rows = parsePsRows(
+      [
+        "  4242     1 S    Mon Dec 21 10:00:00 2026     /Applications/Electron.app/Contents/MacOS/Electron /x",
+        "  4243  4242 Ss   Mon Dec  7 9:05:01 2026 /bin/zsh -l",
+        "garbage line",
+      ].join("\n"),
+    );
+    expect(rows).toEqual([
+      row(4242, 1, "Mon Dec 21 10:00:00 2026", "/Applications/Electron.app/Contents/MacOS/Electron /x"),
+      row(4243, 4242, "Mon Dec 7 9:05:01 2026", "/bin/zsh -l", "Ss"),
+    ]);
+  });
+
+  it("a reused process id (same number, other start time / program) never gets a signal", async () => {
+    let table: PsRow[] = [
+      row(9000, 1, "Mon Dec 21 10:00:00 2026", "node verify-mac-readiness.mjs"),
+      row(4242, 9000, "Mon Dec 21 10:00:01 2026", ELECTRON),
+      row(4243, 4242, "Mon Dec 21 10:00:02 2026", HELPER),
+    ];
+    const ps = (pids?: number[]) => (pids ? table.filter((r) => pids.includes(r.pid)) : table);
+    const kills: [number, string][] = [];
+    const tracker = createProcessTracker({
+      ps,
+      kill: (pid, sig) => kills.push([pid, sig]),
+      selfPid: 9000,
+      sleep: async () => {},
+    });
+    tracker.trackTree(4242);
+    expect([...tracker.tracked.keys()].sort()).toEqual([4242, 4243]);
+
+    // Both exit; their ids are handed to unrelated programs (one even a child of ours by number only).
+    table = [
+      row(9000, 1, "Mon Dec 21 10:00:00 2026", "node verify-mac-readiness.mjs"),
+      row(4242, 1, "Mon Dec 21 11:30:00 2026", "/usr/bin/vim notes.txt"),
+      row(4243, 4242, "Mon Dec 21 10:00:02 2026", "/bin/zsh -l"),
+    ];
+    expect(tracker.signal([4242, 4243], "SIGTERM")).toBe(0);
+    expect(await tracker.waitGone([4242, 4243], 1_000)).toEqual([]);
+    expect(await tracker.reap({ termWaitMs: 10, killWaitMs: 10 })).toEqual([]);
+    expect(kills).toEqual([]);
+    expect(tracker.tracked.size).toBe(0);
+  });
+
+  it("only the process with the remembered identity is stopped; an unreadable table sends nothing", async () => {
+    let table: PsRow[] = [row(4242, 9000, "Mon Dec 21 10:00:01 2026", ELECTRON)];
+    let psWorks = true;
+    const ps = (pids?: number[]) => (psWorks ? (pids ? table.filter((r) => pids.includes(r.pid)) : table) : null);
+    const kills: [number, string][] = [];
+    const tracker = createProcessTracker({
+      ps,
+      kill: (pid, sig) => {
+        kills.push([pid, sig]);
+        if (sig === "SIGTERM") table = [];
+      },
+      selfPid: 9000,
+      sleep: async () => {},
+    });
+    tracker.trackTree(4242);
+    psWorks = false;
+    expect(tracker.signal([4242], "SIGTERM")).toBe(0);
+    expect(tracker.check([4242])).toEqual({ alive: [], unknown: [4242] });
+    psWorks = true;
+    expect(await tracker.reap({ termWaitMs: 100, killWaitMs: 100 })).toEqual([]);
+    expect(kills).toEqual([[4242, "SIGTERM"]]);
+  });
+
+  it("this script is the only signal handler: a handler added later (Playwright's) is removed before a signal arrives", async () => {
+    const proc = new EventEmitter();
+    const ours = vi.fn();
+    const strip = takeOverSignals(proc as unknown as Parameters<typeof takeOverSignals>[0], { SIGINT: ours, SIGTERM: vi.fn() });
+    const foreignEarly = vi.fn();
+    proc.on("SIGINT", foreignEarly);
+    const foreignLater = vi.fn();
+    proc.once("SIGINT", foreignLater);
+    await new Promise((r) => process.nextTick(r));
+    proc.emit("SIGINT");
+    expect(ours).toHaveBeenCalledTimes(1);
+    expect(foreignEarly).not.toHaveBeenCalled();
+    expect(foreignLater).not.toHaveBeenCalled();
+    expect(proc.listeners("SIGINT")).toEqual([ours]);
+    expect(typeof strip).toBe("function");
+  });
+
+  it("the script uses identity tracking, takes over signals, and keeps a synchronous last cleanup on exit", () => {
+    const script = src("scripts", "verify-mac-readiness.mjs");
+    expect(script).toContain('import { createProcessTracker, takeOverSignals } from "./process-tracker.mjs";');
+    expect(script).not.toMatch(/process\.kill\(/);
+    expect(script).not.toMatch(/trackedPids|new Set\(\);\s*$/m);
+    expect(script).toMatch(/takeOverSignals\(process, \{\s*SIGINT: onSignal\(130\),/);
+    expect(script).toContain('process.on("exit", () => {');
+    expect(script).toContain("stripForeignSignalHandlers();");
   });
 });

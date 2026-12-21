@@ -47,6 +47,7 @@ import {
   SystemService,
   standardProgramDirs,
   systemSaveErrorMessage,
+  wakeErrorLine,
 } from "./system-service.js";
 
 // Main owns the tray, the window and the child processes. It never opens the ledger.
@@ -686,12 +687,18 @@ async function boot(): Promise<void> {
 
   // After sleep / unlock: one merged check 10 s later (scheduled analysis, and today's snapshot only if missed).
   if (!isSmoke) {
-    wakeDebouncer = createWakeDebouncer(async () => {
-      const result = await requestDesktopWriter(hostSocket, "system.wake", undefined, 120_000, ipcAuthToken);
-      if (result.catchUp === "ran" && result.statusLabel && result.summary) {
-        notifySync(`chaosland · 自动补同步：${result.statusLabel}`, result.summary);
-      }
-    });
+    wakeDebouncer = createWakeDebouncer(
+      async () => {
+        const result = await requestDesktopWriter(hostSocket, "system.wake", undefined, 120_000, ipcAuthToken);
+        if (result.catchUp === "ran" && result.statusLabel && result.summary) {
+          notifySync(`chaosland · 自动补同步：${result.statusLabel}`, result.summary);
+        }
+      },
+      10_000,
+      undefined,
+      // A failed check is reported as one short line (no details of keys or settings); the next wake still runs.
+      (error) => console.error(wakeErrorLine(error)),
+    );
     onWake = () => wakeDebouncer?.notify();
     powerMonitor.on("resume", onWake);
     powerMonitor.on("unlock-screen", onWake);
