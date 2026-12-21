@@ -149,6 +149,8 @@ describe("AI workbench conversation storage", () => {
     expect(confirmed.thread.turns.at(-1)).toMatchObject({ reply: { action: { status: "confirmed" } } });
     expect(execute).toHaveBeenCalledExactlyOnceWith("sync.trigger", { mode: "live" }, undefined);
     await expect(send({ ...card, modeEpoch: 5, decision: "confirm" })).rejects.toThrow("已处理");
+    host["chat.delete"]({ mode: "live", threadId: cancelled.thread.id });
+    await expect(send({ ...card, modeEpoch: 5, threadId: null, decision: "confirm" })).rejects.toThrow("已处理");
     expect(reader["chat.list"]({ mode: "demo" }).threads).toEqual([]);
     execute.mockRejectedValueOnce(new Error("not shown"));
     const failed = await send({ ...card, modeEpoch: 5, actionId: "action-3", decision: "confirm" });
@@ -202,6 +204,8 @@ describe("AI workbench routing and appearance", () => {
   });
 
   it("previews allow-listed writes, but never offers a trading action", () => {
+    expect(route("帮我立刻同步一次")).toEqual({ type: "action", command: "sync.trigger" });
+    expect(route("马上同步一下")).toEqual({ type: "action", command: "sync.trigger" });
     expect(route("评估苹果的林奇分数")).toEqual({ type: "lynch", target: "苹果" });
     expect(route("帮我给苹果建一个每天 09:00 的林奇定时评估")).toMatchObject({
       type: "action",
@@ -211,9 +215,28 @@ describe("AI workbench routing and appearance", () => {
     });
     expect(route("帮我保存刚才的林奇报告")).toEqual({ type: "action", command: "advisor.saveLynch" });
     expect(route("帮我给苹果起草一条持仓逻辑建议")).toMatchObject({ type: "action", command: "notes.suggest", target: "苹果" });
-    for (const prompt of ["帮我买入苹果", "卖出腾讯", "帮我把苹果卖掉", "给我下单", "立即同步一次，然后买入苹果", "替我调仓"]) {
+    for (const prompt of [
+      "帮我买入苹果",
+      "卖出腾讯",
+      "帮我把苹果卖掉",
+      "给我下单",
+      "立即同步一次，然后买入苹果",
+      "替我调仓",
+      "我想买点苹果",
+      "把苹果卖了",
+      "帮我把AAPL全部卖了",
+      "苹果全部卖出",
+      "建仓英伟达",
+      "开仓英伟达",
+      "做空苹果",
+      "short AAPL",
+      "下个单买苹果",
+      "帮我挂一个苹果的止损",
+      "把苹果的仓位降到5%",
+    ]) {
       expect(route(prompt)).toMatchObject({ type: "refuse", message: expect.stringContaining("只做研究和记账") });
     }
+    expect(route("买入苹果的理由是什么")).toEqual({ type: "ask" });
     expect(route("苹果的持仓市值是多少？")).toEqual({ type: "ask" });
   });
 

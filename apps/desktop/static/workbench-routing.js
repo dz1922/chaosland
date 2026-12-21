@@ -14,14 +14,24 @@ function routeWorkbenchPrompt(input) {
     .trim()
     .replace(/[。.!！?？]+$/, "");
   const command = text.replace(/^(?:(?:请(?:你)?|麻烦(?:你)?|帮我|替我|为我|给我)\s*)+/, "");
+  const isThesisQuestion =
+    /(?:理由|逻辑|原因|标准|条件|依据|记录|明细)(?:是什么|有哪些|怎么样|吗)?$/.test(command) &&
+    !/下单|下个单|挂单|撤单|调仓|执行交易|市价单|限价单|把[^。！？?]*(?:买|卖|清仓|平仓|仓位)|^(?:请|麻烦|帮我|替我|我要|我想)/.test(
+      text,
+    );
   if (
-    /下单|挂单|撤单|调仓|市价单|限价单|执行交易|提交[买卖]单/.test(command) ||
-    /(?:^|[，,、；;。]|然后|再帮我|并且|并|马上|直接|帮我|替我|现在|想要|我要)\s*(?:买(?:入|进)?|卖(?:出|掉)?|清仓|平仓|加仓|减仓)(?!理由|标准|条件|入理由|出理由)/.test(
+    !isThesisQuestion &&
+    (/下单|下个单|挂单|撤单|调仓|市价单|限价单|执行交易|提交[买卖]单|止损|止盈|建仓|开仓|做空|做多|清仓|平仓|加仓|减仓|补仓|减持|增持/.test(
       command,
     ) ||
-    /(?:买入|卖出)\s*\d+\s*(?:股|手|份)/.test(command) ||
-    /把[^。！？?]+(?:卖出|卖掉|买入|买进|清仓|平仓|换成.*(?:股票|基金))/.test(command) ||
-    /^(?:please\s+)?(?:buy|sell|place\s+(?:a|an|the)\s+order)\b/i.test(command)
+      /(?:^|[，,、；;。]|然后|再帮我|并且|并|马上|立刻|直接|帮我|替我|现在|想要|我想|我要|全部)\s*(?:买(?:入|进|点)?|卖(?:出|掉|了)?)/.test(
+        command,
+      ) ||
+      /(?:买入|卖出|买点|卖了|卖掉)\s*(?:\d+\s*(?:股|手|份)|[^\s，,。！？?]+)/.test(command) ||
+      /把[^。！？?]+(?:卖出|卖掉|卖了|买入|买进|清仓|平仓|换成.*(?:股票|基金)|仓位[^。！？?]*(?:降到|调到|提到|降为|调为|改成|减到|加到))/.test(
+        command,
+      ) ||
+      /(?:^|\b)(?:buy|sell|short|place\s+(?:a|an|the)\s+order)\b/i.test(command))
   )
     return { type: "refuse", message: "我不能替你交易。chaosland 只做研究和记账，不提供下单、买入、卖出或调仓功能。" };
 
@@ -58,7 +68,7 @@ function routeWorkbenchPrompt(input) {
       { 持仓: "portfolio", 上传截图: "screenshot", 同步与来源: "sync" }[page];
     if (typeof value === "string") return { type: "view", key: "tab", value, label: `打开${WORKBENCH_PAGES[value]}` };
   }
-  if (/^(?:立即|现在)?同步(?:一次|一下)?$/.test(command)) return { type: "action", command: "sync.trigger" };
+  if (/^(?:立即|立刻|马上|现在)?同步(?:一次|一下)?$/.test(command)) return { type: "action", command: "sync.trigger" };
   if (/^保存(?:刚才的|这份|上一份)?(?:林奇)?(?:评估|报告|评估报告)$/.test(command)) {
     return { type: "action", command: "advisor.saveLynch" };
   }

@@ -460,14 +460,14 @@ body {
   background: var(--warning-bg);
   border: 1px solid var(--warning-border);
   border-radius: var(--radius-md);
-  padding: 14px 18px;
+  padding: 10px 14px;
 }
 
 .gaps-header {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 10px;
+  margin-bottom: 6px;
 }
 
 .gaps-dot {
@@ -479,7 +479,7 @@ body {
 
 .gaps-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 650;
   color: var(--warning);
 }
@@ -492,21 +492,21 @@ body {
 .gaps-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
 }
 
 .gap-item {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 10px 12px;
+  padding: 7px 10px;
 }
 
 .gap-item-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 2px;
 }
 
 .gap-tag {
@@ -2251,6 +2251,11 @@ body.is-mode-switching .app-shell {
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
+  transition: border-color 0.14s ease;
+}
+
+.ai-composer:focus-within {
+  border-color: var(--text-secondary);
 }
 
 .ai-composer textarea {
@@ -2261,6 +2266,7 @@ body.is-mode-switching .app-shell {
   color: var(--text);
   background: transparent;
   border: 0;
+  outline: none;
   font: inherit;
 }
 

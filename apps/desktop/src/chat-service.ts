@@ -45,12 +45,17 @@ type ActionResult = {
 };
 type Turn = { readonly question: string; readonly reply: Reply | { readonly kind: "action"; readonly action: ActionResult } };
 type Thread = { readonly id: string; readonly title: string; readonly updatedAt: string; readonly turns: readonly Turn[] };
-type Store = { readonly version: 1; readonly threads: readonly Thread[] };
+type Store = {
+  readonly version: 1;
+  readonly threads: readonly Thread[];
+  readonly resolvedActionIds?: readonly string[];
+};
 
 const MAX_THREADS = 200;
+const MAX_RESOLVED_ACTION_IDS = 1000;
 const MAX_THREAD_BYTES = 950 * 1024;
 const MAX_STORE_BYTES = 16 * 1024 * 1024;
-const EMPTY: Store = { version: 1, threads: [] };
+const EMPTY: Store = { version: 1, threads: [], resolvedActionIds: [] };
 const STORAGE_ERROR = "对话记录无法安全读取或保存，已停止操作。";
 const ACTION_LABELS = {
   "sync.trigger": "立即同步一次",
@@ -152,6 +157,10 @@ function isStore(value: unknown): value is Store {
   return (
     object(value) &&
     value.version === 1 &&
+    (value.resolvedActionIds === undefined ||
+      (Array.isArray(value.resolvedActionIds) &&
+        value.resolvedActionIds.length <= MAX_RESOLVED_ACTION_IDS &&
+        value.resolvedActionIds.every((id: unknown) => typeof id === "string"))) &&
     Array.isArray(value.threads) &&
     value.threads.every(
       (t: unknown) =>
@@ -180,8 +189,14 @@ function read(root: string, mode: LedgerMode): Store {
   }
 }
 
-function write(root: string, mode: LedgerMode, threads: readonly Thread[]): void {
-  const store: Store = { version: 1, threads };
+function mergeResolvedIds(store: Store, addId?: string): readonly string[] {
+  const existing = store.resolvedActionIds ?? [];
+  const next = addId && !existing.includes(addId) ? [...existing, addId] : [...existing];
+  return next.slice(-MAX_RESOLVED_ACTION_IDS);
+}
+
+function write(root: string, mode: LedgerMode, threads: readonly Thread[], resolvedActionIds: readonly string[]): void {
+  const store: Store = { version: 1, threads, resolvedActionIds };
   if (threads.length > MAX_THREADS || Buffer.byteLength(JSON.stringify(store, null, 2)) + 1 > MAX_STORE_BYTES) {
     throw new HostCommandError("notice", "对话记录已满，请先删除不再需要的对话。");
   }
@@ -198,11 +213,11 @@ function find(store: Store, id: string): Thread {
   return thread;
 }
 
-function put(root: string, mode: LedgerMode, store: Store, thread: Thread): Thread {
+function put(root: string, mode: LedgerMode, store: Store, thread: Thread, addResolvedId?: string): Thread {
   if (Buffer.byteLength(JSON.stringify(thread)) > MAX_THREAD_BYTES) {
     throw new HostCommandError("notice", "这段对话已满，请新建对话。");
   }
-  write(root, mode, [thread, ...store.threads.filter((t) => t.id !== thread.id)]);
+  write(root, mode, [thread, ...store.threads.filter((t) => t.id !== thread.id)], mergeResolvedIds(store, addResolvedId));
   return thread;
 }
 
@@ -324,6 +339,7 @@ export function createChatHostHandlers(
         root,
         mode,
         store.threads.filter((t) => t.id !== id),
+        mergeResolvedIds(store),
       );
       return { ledgerMode: mode };
     },
@@ -337,7 +353,10 @@ export function createChatHostHandlers(
       const args = actionParams(command, p.args);
       const question = readQuestion(p);
       const store = read(root, mode);
-      if (store.threads.some((t) => t.turns.some((v) => v.reply.kind === "action" && v.reply.action.id === actionId))) {
+      if (
+        (store.resolvedActionIds ?? []).includes(actionId) ||
+        store.threads.some((t) => t.turns.some((v) => v.reply.kind === "action" && v.reply.action.id === actionId))
+      ) {
         throw new HostCommandError("notice", "这项操作已处理，请勿重复提交。");
       }
       const base = id === null ? newThread() : find(store, id);
@@ -349,7 +368,7 @@ export function createChatHostHandlers(
         message: decision === "cancel" ? "已取消，账本没有改变。" : "完成状态未能确认，请先在对应页面查看。",
       };
       // Persist a non-retryable record before invoking a write so an interrupted response cannot replay the action.
-      const initial = put(root, mode, store, addTurn(base, { question, reply: { kind: "action", action } }));
+      const initial = put(root, mode, store, addTurn(base, { question, reply: { kind: "action", action } }), actionId);
       if (decision === "cancel") return { ledgerMode: mode, thread: initial };
       const key = `${mode}:${initial.id}`;
       running.add(key);
