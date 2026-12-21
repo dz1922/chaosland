@@ -1121,7 +1121,7 @@ describe("cross-process update lease (one SQLite file, never removed)", () => {
     expect(() => assertSameDir(dir, id, { uid, mode: 0o700 })).toThrow();
     chmodSync(dir, 0o700);
     expect(() => assertSameDir(dir, id, { uid: uid + 1, mode: 0o700 })).toThrow();
-    rmSync(dir, { recursive: true });
+    renameSync(dir, `${dir}-moved`);
     mkdirSync(dir, { mode: 0o700 });
     chmodSync(dir, 0o700);
     expect(() => assertSameDir(dir, id, { uid, mode: 0o700 })).toThrow();
