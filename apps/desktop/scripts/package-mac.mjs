@@ -15,21 +15,29 @@
 //   5. Signing: `APPLE_SIGNING_IDENTITY` (Developer ID + hardened runtime) when set, otherwise a local ad-hoc
 //      signature; nested code is signed inside-out (the separately signed assistant program shipped with the adapter
 //      package keeps its own signature untouched), then `codesign --verify --deep --strict` must pass.
-//   6. Outputs: the app, `chaosland-<v>-arm64.zip` (ditto, keeps links / modes / signature), `chaosland-<v>-arm64.dmg`
-//      (with an Applications shortcut, unless --skip-dmg) and `latest-mac.json`. `--publish` copies the package and
-//      description atomically into the release folder read by the installed app; `--install` puts the app into
-//      /Applications (same-folder rename swap with rollback).
+//   6. Outputs: the app, `chaosland-<v>-arm64-<sha8>.zip` (ditto, keeps links / modes / signature; the name carries
+//      the start of its own fingerprint, so a published package is never overwritten), `chaosland-<v>-arm64.dmg`
+//      (with an Applications shortcut, unless --skip-dmg) and `latest-mac.json` (with the signature kind actually read
+//      back: developer-id / ad-hoc / custom-identity). `--publish` puts the package (new name, created exclusively)
+//      and then the description (under a cross-process lock, through a temporary file and one rename) into the
+//      release folder read by the installed app, and removes only packages no description refers to any more;
+//      `--install` puts the app into /Applications: rename to backup, rename into place, automatic rollback (a failed
+//      rollback is reported and the backup kept), and the backup is removed only after the installed copy passed its
+//      checks.
 //
 // No environment value is ever printed. Only `APPLE_SIGNING_IDENTITY` is read (and only used, never shown).
 
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   closeSync,
   copyFileSync,
   cpSync,
   createReadStream,
   existsSync,
+  constants as fsConstants,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -49,8 +57,18 @@ import {
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { atomicReplaceApp } from "./apply-mac-update.mjs";
+import { atomicReplaceApp, restoreBackup } from "./apply-mac-update.mjs";
 import { buildIcns } from "./mac-icon.mjs";
+import {
+  acquireLock,
+  classifySigning,
+  identityFromPsResult,
+  psIdentityArgs,
+  readPrivateFile,
+  releaseLock,
+  replacePrivateFile,
+  signingLabel,
+} from "./mac-update-core.mjs";
 
 const APP_DIR = resolve(import.meta.dirname, "..");
 const REPO = resolve(APP_DIR, "..", "..");
@@ -60,6 +78,8 @@ const ADAPTER = "@agentclientprotocol/claude-agent-acp";
 const ADAPTER_VERSION = "0.118.1";
 const SEMVER_RE = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const PLISTBUDDY = "/usr/libexec/PlistBuddy";
+export const SHIPPED_SCRIPTS = ["apply-mac-update.mjs", "mac-update-core.mjs"];
+const PUBLISHED_ZIP_RE = /^chaosland-\d+\.\d+\.\d+-arm64(-[0-9a-f]{8})?\.zip$/;
 
 function fail(message) {
   console.error(`package-mac: ${message}`);
@@ -171,10 +191,10 @@ function exportProduction(stage, version) {
     }
   }
   if (!existsSync(join(stage, "dist", "main.js"))) cpSync(join(APP_DIR, "dist"), join(stage, "dist"), { recursive: true });
-  // Only the replacing helper is shipped from `scripts/`.
+  // Only the replacing helper and the update rules it shares with the app are shipped from `scripts/`.
   rmSync(join(stage, "scripts"), { recursive: true, force: true });
   mkdirSync(join(stage, "scripts"));
-  copyFileSync(join(APP_DIR, "scripts", "apply-mac-update.mjs"), join(stage, "scripts", "apply-mac-update.mjs"));
+  for (const f of SHIPPED_SCRIPTS) copyFileSync(join(APP_DIR, "scripts", f), join(stage, "scripts", f));
   for (const f of readdirSync(join(stage, "dist"))) {
     if (f.endsWith(".tsbuildinfo")) rmSync(join(stage, "dist", f));
   }
@@ -235,7 +255,7 @@ function exportProduction(stage, version) {
     "dist/update-service.js",
     "static/index.html",
     "static/trayTemplate.png",
-    "scripts/apply-mac-update.mjs",
+    ...SHIPPED_SCRIPTS.map((f) => `scripts/${f}`),
     "node_modules/@chaosland/mcp/dist/process.js",
     `node_modules/${ADAPTER}/package.json`,
     `node_modules/${ADAPTER}/dist/index.js`,
@@ -474,7 +494,20 @@ function signApp(appPath, work) {
     console.error(verify.stderr);
     fail("codesign --verify --deep --strict failed");
   }
-  return formal ? "developer-id" : "adhoc";
+  // The label comes from the signature actually made, never from the identity that was asked for.
+  const info = spawnSync("/usr/bin/codesign", ["-d", "--verbose=2", appPath], {
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+  });
+  const kind = signingKindFromCodesign(`${info.stdout ?? ""}\n${info.stderr ?? ""}`);
+  if (kind === "unknown") fail("could not tell which kind of signature the app has");
+  if (formal && kind === "ad-hoc") fail("asked for a signing identity but the app is signed ad-hoc");
+  return kind;
+}
+
+/** "developer-id" | "ad-hoc" | "custom-identity" | "unknown", read from `codesign -dv --verbose=2` output. */
+export function signingKindFromCodesign(text) {
+  return signingLabel(classifySigning(text));
 }
 
 /** The assistant program inside the adapter package keeps its maker's signature (checked, never changed). */
@@ -528,23 +561,147 @@ function makeDmg(appPath, dmgPath, work) {
   run("/usr/bin/hdiutil", ["create", "-volname", PRODUCT, "-srcfolder", src, "-ov", "-format", "UDZO", "-fs", "HFS+", dmgPath]);
 }
 
-function privateDir(dir) {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) fail("release folder must be a real folder");
+/** `chaosland-<version>-arm64-<first 8 of sha256>.zip`: a different package can never get the same name. */
+export function immutableArchiveName(version, sha256) {
+  if (!SEMVER_RE.test(version) || !/^[0-9a-f]{64}$/.test(sha256)) throw new Error("bad version or fingerprint");
+  return `${PRODUCT}-${version}-arm64-${sha256.slice(0, 8)}.zip`;
 }
 
-/** Package first, description last (so the description never names a package that is not there yet). */
-function publish(releaseDir, zipPath, manifest) {
-  step("publishing to the local release folder");
-  privateDir(releaseDir);
-  const tmpZip = join(releaseDir, `.${manifest.archive}.${randomBytes(6).toString("hex")}.tmp`);
-  copyFileSync(zipPath, tmpZip);
-  renameSync(tmpZip, join(releaseDir, manifest.archive));
-  writeFileAtomic(join(releaseDir, "latest-mac.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-  for (const name of readdirSync(releaseDir)) {
-    if (/^chaosland-\d+\.\d+\.\d+-arm64\.zip$/.test(name) && name !== manifest.archive) unlinkSync(join(releaseDir, name));
+function sha256FileSync(file) {
+  const hash = createHash("sha256");
+  const fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+  try {
+    const buf = Buffer.alloc(1024 * 1024);
+    let off = 0;
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, off);
+      if (n <= 0) break;
+      hash.update(buf.subarray(0, n));
+      off += n;
+    }
+  } finally {
+    closeSync(fd);
   }
+  return hash.digest("hex");
+}
+
+function currentUid() {
+  return typeof process.getuid === "function" ? process.getuid() : null;
+}
+
+/**
+ * The release folder: created 0700 when missing; no link anywhere on its path; this user's folder (its parent this
+ * user's or the system's); mode set to 0700.
+ */
+export function ensureReleaseDir(dir, uid = currentUid()) {
+  if (!isAbsolute(dir) || resolve(dir) !== dir) throw new Error("release folder must be a plain absolute path");
+  // Before creating anything: the part of the path that already exists must contain no links (otherwise the folder
+  // would be created wherever the link points).
+  let existing = dir;
+  while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
+  let realExisting;
+  try {
+    realExisting = realpathSync(existing);
+  } catch {
+    throw new Error("release folder cannot be resolved");
+  }
+  if (realExisting !== existing) throw new Error("release folder path must not contain links");
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  let real;
+  try {
+    real = realpathSync(dir);
+  } catch {
+    throw new Error("release folder cannot be resolved");
+  }
+  if (real !== dir) throw new Error("release folder path must not contain links");
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("release folder must be a real folder");
+  if (uid !== null && st.uid !== uid) throw new Error("release folder must belong to you");
+  const parent = lstatSync(dirname(dir));
+  if (parent.isSymbolicLink() || !parent.isDirectory()) throw new Error("release folder parent must be a real folder");
+  if (uid !== null && parent.uid !== uid && parent.uid !== 0) throw new Error("release folder parent must belong to you");
+  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+  if ((lstatSync(dir).mode & 0o777) !== 0o700) throw new Error("release folder must be private (0700)");
+  return dir;
+}
+
+function readIdentitySync(pid) {
+  const r = spawnSync("/bin/ps", psIdentityArgs(pid), { encoding: "utf8", env: { PATH: "/usr/bin:/bin" }, timeout: 5000 });
+  return identityFromPsResult({ status: r.status, stdout: r.stdout ?? "", error: r.error, signal: r.signal });
+}
+
+/**
+ * Publishes one package and its description into the local release folder:
+ *   1. the package under its fingerprint name, created exclusively (temporary file + `link`, which never replaces an
+ *      existing name); an existing file of that name is reused only when it is byte-for-byte the same package;
+ *   2. under the cross-process lock `.publish.lock`: `latest-mac.json` through a temporary file and one rename;
+ *   3. still under the lock: packages that neither the new nor the previous description names are removed (the one
+ *      the previous description named stays, for an app that may be reading it right now).
+ */
+export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
+  const uid = deps.uid !== undefined ? deps.uid : currentUid();
+  const readIdentity = deps.readIdentity ?? (async (pid) => readIdentitySync(pid));
+  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = deps.now ?? Date.now;
+  const lockWaitMs = deps.lockWaitMs ?? 30_000;
+  ensureReleaseDir(releaseDir, uid);
+  if (!PUBLISHED_ZIP_RE.test(manifest.archive)) throw new Error("package name is not a release package name");
+
+  // 1. The package.
+  const final = join(releaseDir, manifest.archive);
+  const existing = lstatSync(final, { throwIfNoEntry: false });
+  if (existing) {
+    if (existing.isSymbolicLink() || !existing.isFile() || existing.nlink !== 1 || existing.size !== manifest.size) {
+      throw new Error("a different file already has this package name");
+    }
+    if (sha256FileSync(final) !== manifest.sha256) throw new Error("a different package already has this name");
+  } else {
+    const tmp = join(releaseDir, `.${manifest.archive}.${randomBytes(6).toString("hex")}.tmp`);
+    copyFileSync(zipPath, tmp, fsConstants.COPYFILE_EXCL);
+    try {
+      chmodSync(tmp, 0o600);
+      if (statSync(tmp).size !== manifest.size || sha256FileSync(tmp) !== manifest.sha256) {
+        throw new Error("package changed while it was copied");
+      }
+      linkSync(tmp, final);
+    } finally {
+      rmSync(tmp, { force: true });
+    }
+  }
+
+  // 2–3. The description and the clean-up, one publisher at a time.
+  const me = await readIdentity(process.pid);
+  if (me.state !== "alive") throw new Error("cannot read this process's identity");
+  const owner = { pid: process.pid, identity: me.identity };
+  const lockPath = join(releaseDir, ".publish.lock");
+  const deadline = now() + lockWaitMs;
+  while ((await acquireLock(lockPath, { owner, readIdentity, uid })) !== "acquired") {
+    if (now() >= deadline) throw new Error("another publish is still running");
+    await sleep(200);
+  }
+  const removed = [];
+  try {
+    let previous = null;
+    try {
+      const read = readPrivateFile(join(releaseDir, "latest-mac.json"), 64 * 1024, { uid });
+      const parsed = read ? JSON.parse(read.bytes.toString("utf8")) : null;
+      if (parsed && typeof parsed.archive === "string" && PUBLISHED_ZIP_RE.test(parsed.archive)) previous = parsed.archive;
+    } catch {
+      previous = null;
+    }
+    replacePrivateFile(join(releaseDir, "latest-mac.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    const keep = new Set([manifest.archive, previous].filter(Boolean));
+    for (const name of readdirSync(releaseDir)) {
+      if (!PUBLISHED_ZIP_RE.test(name) || keep.has(name)) continue;
+      const st = lstatSync(join(releaseDir, name));
+      if (!st.isFile() || st.isSymbolicLink()) continue;
+      unlinkSync(join(releaseDir, name));
+      removed.push(name);
+    }
+  } finally {
+    releaseLock(lockPath, owner, { uid });
+  }
+  return { archive: manifest.archive, removed };
 }
 
 function runningFrom(appPath) {
@@ -552,21 +709,74 @@ function runningFrom(appPath) {
   return out.split("\n").some((line) => line.startsWith(`${appPath}/Contents/`));
 }
 
-function install(appPath, applicationsDir) {
+function uniqueSibling(target, label) {
+  for (let i = 0; i < 16; i += 1) {
+    const candidate = join(dirname(target), `.chaosland-${label}-${randomBytes(6).toString("hex")}.app`);
+    if (!lstatSync(candidate, { throwIfNoEntry: false })) return candidate;
+  }
+  throw new Error("no free name next to the app");
+}
+
+/** Full check of an installed copy: intact signature, identity and the expected version. */
+function verifyAppCopy(app, version) {
+  run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app]);
+  const plist = join(app, "Contents", "Info.plist");
+  const id = run("/usr/bin/plutil", ["-extract", "CFBundleIdentifier", "raw", plist]).trim();
+  const v = run("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", plist]).trim();
+  if (id !== BUNDLE_ID || v !== version) throw new Error("installed copy has the wrong identity or version");
+}
+
+/**
+ * Installs the app into `applicationsDir` with the same transaction as the in-app update: copy next to the installed
+ * app and check it, rename the installed app to a backup, rename the copy into place (rolled straight back when that
+ * fails; a failed rollback is reported and the backup kept), check the installed copy again, and only then remove the
+ * backup. If that last check fails, the backup is put back.
+ */
+export function installApp(appPath, applicationsDir, deps = {}) {
+  const d = {
+    copy: (src, dst) => run("/usr/bin/ditto", [src, dst]),
+    verify: (app) => verifyAppCopy(app, deps.version),
+    rename: renameSync,
+    remove: (p) => rmSync(p, { recursive: true, force: true }),
+    isRunning: runningFrom,
+    ...deps,
+  };
   const target = join(applicationsDir, `${PRODUCT}.app`);
   step("installing");
-  if (runningFrom(target)) fail("quit chaosland before installing over it");
-  const prepared = join(applicationsDir, `.chaosland-new-${randomBytes(6).toString("hex")}.app`);
-  run("/usr/bin/ditto", [appPath, prepared]);
+  if (d.isRunning(target)) throw new Error("quit chaosland before installing over it");
+  const prepared = uniqueSibling(target, "new");
+  d.copy(appPath, prepared);
   try {
-    run("/usr/bin/codesign", ["--verify", "--deep", "--strict", prepared]);
-    const backup = join(applicationsDir, `.chaosland-old-${randomBytes(6).toString("hex")}.app`);
-    const old = atomicReplaceApp({ prepared, target, backup });
-    if (old) rmSync(old, { recursive: true, force: true });
+    d.verify(prepared);
   } catch (error) {
-    rmSync(prepared, { recursive: true, force: true });
+    d.remove(prepared);
     throw error;
   }
+  const backupPath = uniqueSibling(target, "old");
+  let backup;
+  try {
+    backup = atomicReplaceApp({ prepared, target, backup: backupPath, ops: { rename: d.rename } });
+  } catch (error) {
+    if (lstatSync(prepared, { throwIfNoEntry: false })) d.remove(prepared);
+    if (error?.code === "rollback-failed") {
+      throw new Error(`install: rollback-failed — the previous app is kept, complete, at ${backupPath}`);
+    }
+    throw new Error("install: the new app could not be put in place; the previous app was restored");
+  }
+  try {
+    d.verify(target);
+  } catch {
+    if (!backup) throw new Error("install: the installed copy failed its check");
+    let discard;
+    try {
+      discard = restoreBackup({ target, backup, discard: uniqueSibling(target, "failed"), ops: { rename: d.rename } });
+    } catch {
+      throw new Error(`install: rollback-failed — the previous app is kept, complete, at ${backup}`);
+    }
+    d.remove(discard);
+    throw new Error("install: the installed copy failed its check; the previous app was restored");
+  }
+  if (backup) d.remove(backup);
   return target;
 }
 
@@ -592,13 +802,20 @@ async function main() {
     const signing = signApp(appPath, work);
     const vendorTeams = checkVendorSignatures(appPath);
 
-    const archive = `${PRODUCT}-${version}-arm64.zip`;
-    const zipPath = join(opts.out, archive);
     step("building the update package (ditto)");
-    rmSync(zipPath, { force: true });
-    run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appPath, zipPath]);
-    const sha256 = await sha256File(zipPath);
-    const size = statSync(zipPath).size;
+    const building = join(opts.out, `.${PRODUCT}-${version}-arm64.${randomBytes(6).toString("hex")}.zip`);
+    run("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", appPath, building]);
+    const sha256 = await sha256File(building);
+    const size = statSync(building).size;
+    const archive = immutableArchiveName(version, sha256);
+    const zipPath = join(opts.out, archive);
+    // Earlier builds of this version in the output folder are replaced by this one.
+    for (const name of readdirSync(opts.out)) {
+      if (name.startsWith(`${PRODUCT}-${version}-arm64`) && name.endsWith(".zip") && name !== archive) {
+        rmSync(join(opts.out, name), { force: true });
+      }
+    }
+    renameSync(building, zipPath);
     const manifest = {
       version,
       publishedAt: new Date().toISOString(),
@@ -617,8 +834,11 @@ async function main() {
       dmgPath = join(opts.out, `${PRODUCT}-${version}-arm64.dmg`);
       makeDmg(appPath, dmgPath, work);
     }
-    if (opts.publish) publish(opts.publish, zipPath, manifest);
-    const installed = opts.install ? install(appPath, opts.install) : null;
+    if (opts.publish) {
+      step("publishing to the local release folder");
+      await publishRelease(opts.publish, zipPath, manifest);
+    }
+    const installed = opts.install ? installApp(appPath, opts.install, { version }) : null;
 
     console.log("");
     console.log(`chaosland ${version} (arm64, ${signing})`);

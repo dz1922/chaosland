@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { HostToMain, MainToHost } from "@chaosland/host/mcp-link";
 import type { McpSession } from "@chaosland/host/protocol";
@@ -20,6 +20,9 @@ import {
   type UtilityProcess,
   utilityProcess,
 } from "electron";
+import { ApplyError, type AuthorizedPlan, authorizePlan, runAuthorizedApply } from "../scripts/apply-mac-update.mjs";
+import { requireDeveloperIdFromEnv } from "../scripts/mac-update-core.mjs";
+import { type StoppableChild, stopChildrenInOrder } from "./child-shutdown.js";
 import {
   type AppModeResult,
   type LedgerMode,
@@ -55,6 +58,8 @@ import {
   type ProcessRunner,
   parseUpdateIpcArgs,
   resolveUpdateDir,
+  UPDATE_TXN_ENV,
+  type UpdateHelperHandle,
   UpdateService,
   updateErrorLine,
   updateErrorMessage,
@@ -68,9 +73,12 @@ const HOST_ENTRY = join(import.meta.dirname, "host-entry.js");
 const READER_ENTRY = join(import.meta.dirname, "reader-entry.js");
 const CHILD_START_TIMEOUT_MS = 15_000;
 const SESSION_CONTROL_TIMEOUT_MS = 5000;
+/** On quit: how long each background process gets to stop on its own before it is force-stopped. */
+const CHILD_STOP_TIMEOUT_MS = 3000;
 
-const dataDirOverride = process.env.CHAOSLAND_DATA_DIR;
-if (dataDirOverride) app.setPath("userData", dataDirOverride);
+/** Set by the update helper on the relaunched new version only; read once, never passed on to any child. */
+const updateTxn = Object.hasOwn(process.env, UPDATE_TXN_ENV) ? process.env[UPDATE_TXN_ENV] : undefined;
+delete process.env[UPDATE_TXN_ENV];
 
 type Ready<T> = { proc: UtilityProcess; ready: T };
 
@@ -121,6 +129,11 @@ function registerPickedFile(filePath: string, epoch: number): { token: string; n
 }
 
 const children: UtilityProcess[] = [];
+/** The background processes by role, for the ordered shutdown (read-only ones first, the ledger writer last). */
+const roles: { host?: UtilityProcess; reader?: UtilityProcess; mcp?: UtilityProcess } = {};
+let childrenStopped = false;
+let childrenStopping = false;
+let updateCleanupTimer: ReturnType<typeof setInterval> | undefined;
 let tray: Tray | undefined;
 let window: BrowserWindow | undefined;
 let bootReady = false;
@@ -410,7 +423,12 @@ function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
   return created;
 }
 
-function cleanupRuntime(): void {
+/** Window, menu bar icon, wake listeners and timers (no background process is touched here). */
+function cleanupUi(): void {
+  if (updateCleanupTimer) {
+    clearInterval(updateCleanupTimer);
+    updateCleanupTimer = undefined;
+  }
   if (onWake) {
     powerMonitor.removeListener("resume", onWake);
     powerMonitor.removeListener("unlock-screen", onWake);
@@ -428,6 +446,11 @@ function cleanupRuntime(): void {
   delete (globalThis as Record<symbol, unknown>)[SESSIONS_SYMBOL];
   delete (globalThis as Record<symbol, unknown>)[HOST_PROC_SYMBOL];
   delete (globalThis as Record<symbol, unknown>)[NAVIGATE_SYMBOL];
+}
+
+/** Immediate stop of everything (only when the app could not start at all). */
+function cleanupRuntime(): void {
+  cleanupUi();
   while (children.length > 0) {
     const child = children.pop();
     try {
@@ -436,6 +459,24 @@ function cleanupRuntime(): void {
       // Ignore already-exited child.
     }
   }
+}
+
+/**
+ * Normal quit: the read-only processes (assistant data service, reader) are stopped and waited for first, so no read
+ * keeps the write-ahead log open; then the ledger writer is asked to stop (it checkpoints and closes the ledger) and
+ * waited for. Each one gets CHILD_STOP_TIMEOUT_MS (3 s) before it is force-stopped.
+ */
+async function stopChildrenGracefully(): Promise<void> {
+  const readers = [roles.mcp, roles.reader].filter((p): p is UtilityProcess => p !== undefined);
+  const writers = [roles.host].filter((p): p is UtilityProcess => p !== undefined);
+  const others = children.filter((p) => !readers.includes(p) && !writers.includes(p));
+  children.length = 0;
+  const groups: StoppableChild[][] = [readers, writers, others];
+  const results = await stopChildrenInOrder(groups, {
+    timeoutMs: CHILD_STOP_TIMEOUT_MS,
+    forceKill: (pid) => process.kill(pid, "SIGKILL"),
+  });
+  if (results.flat().some((r) => r !== "exited")) console.error("quit: background-process-forced");
 }
 
 function wrapIpcError(error: unknown, fallbackCode: "host-unavailable" | "reader-unavailable"): never {
@@ -450,22 +491,53 @@ const runSystemTool: ProcessRunner = (file, args) =>
       [...args],
       { env: { PATH: "/usr/bin:/bin" }, timeout: 300_000, maxBuffer: 64 * 1024 * 1024, encoding: "utf8" },
       (error, stdout, stderr) => {
-        if (error) reject(new Error("system tool failed"));
-        else resolve({ stdout: String(stdout), stderr: String(stderr) });
+        if (!error) {
+          resolve({ stdout: String(stdout), stderr: String(stderr) });
+          return;
+        }
+        // Only the exit status and the standard output travel on (never the tool's error text).
+        const failure = new Error("system tool failed") as Error & { exitCode: number | null; stdout: string };
+        failure.exitCode = typeof error.code === "number" && !error.killed ? error.code : null;
+        failure.stdout = String(stdout ?? "");
+        reject(failure);
       },
     );
   });
 
 /** Starts the new version's own program in helper mode, detached, so it outlives this app. */
-function launchUpdateHelper(program: string, planPath: string): void {
+function launchUpdateHelper(program: string, planPath: string): UpdateHelperHandle {
   const env: Record<string, string> = { PATH: "/usr/bin:/bin" };
   for (const key of ["HOME", "TMPDIR", "USER", "LANG"] as const) {
     const value = process.env[key];
     if (typeof value === "string") env[key] = value;
   }
+  let exited = false;
   const child = spawn(program, [`${APPLY_UPDATE_SWITCH}${planPath}`], { detached: true, stdio: "ignore", env });
-  child.on("error", () => console.error("update: helper-failed"));
+  child.on("error", () => {
+    exited = true;
+    console.error("update: helper-failed");
+  });
+  child.on("exit", () => {
+    exited = true;
+  });
   child.unref();
+  return { exited: () => exited };
+}
+
+/** While an update is still finishing (its helper holds the lock), its leftovers are removed a little later. */
+function scheduleUpdateCleanup(updates: UpdateService): void {
+  let tries = 0;
+  updateCleanupTimer = setInterval(() => {
+    tries += 1;
+    void updates.cleanupLeftovers().then(({ leftovers, pending }) => {
+      if (!pending || tries >= 60) {
+        if (updateCleanupTimer) clearInterval(updateCleanupTimer);
+        updateCleanupTimer = undefined;
+        if (leftovers > 0) console.error("update: cleanup-failed");
+      }
+    });
+  }, 3000);
+  updateCleanupTimer.unref();
 }
 
 async function boot(): Promise<void> {
@@ -475,10 +547,13 @@ async function boot(): Promise<void> {
   const childAuthEnv = { CHAOSLAND_IPC_TOKEN: ipcAuthToken };
 
   const host = await start<{ socketPath: string }>("chaosland-host", HOST_ENTRY, [dataDir], { extraEnv: childAuthEnv });
+  roles.host = host.proc;
   const reader = await start<{ socketPath: string }>("chaosland-reader", READER_ENTRY, [dataDir], { extraEnv: childAuthEnv });
+  roles.reader = reader.proc;
   const mcp = await start<{ url: string }>("chaosland-mcp", fileURLToPath(import.meta.resolve("@chaosland/mcp/process")), [
     join(dataDir, "chaosland.db"),
   ]);
+  roles.mcp = mcp.proc;
 
   const { port1, port2 } = new MessageChannelMain();
   host.proc.postMessage({ type: "mcp.attach", url: mcp.ready.url } satisfies MainToHost, [port1]);
@@ -548,8 +623,11 @@ async function boot(): Promise<void> {
       CHAOSLAND_DATA_DIR: process.env.CHAOSLAND_DATA_DIR,
       CHAOSLAND_UPDATE_DIR: process.env.CHAOSLAND_UPDATE_DIR,
     },
+    requireDeveloperId: requireDeveloperIdFromEnv(process.env),
   });
-  if (updates.startup().leftovers > 0) console.error("update: cleanup-failed");
+  const firstCleanup = await updates.startup();
+  if (firstCleanup.leftovers > 0) console.error("update: cleanup-failed");
+  if (firstCleanup.pending) scheduleUpdateCleanup(updates);
   const updateCall = async <T>(run: () => T | Promise<T>): Promise<T> => {
     try {
       return await run();
@@ -573,18 +651,22 @@ async function boot(): Promise<void> {
     parseUpdateIpcArgs("update:install-feed", args);
     return updateCall(() => updates.installFromFeed());
   });
-  ipcMain.handle("update:pick-and-install", async (event, ...args: unknown[]) => {
+  // The dialog is shown while the update lock is already held (a second click cannot open a second one), and any
+  // error of the dialog or the install becomes one fixed line.
+  ipcMain.handle("update:pick-and-install", (event, ...args: unknown[]) => {
     assertTrustedSender(event);
     parseUpdateIpcArgs("update:pick-and-install", args);
-    const options = {
-      title: "选择安装包",
-      properties: ["openFile"] as "openFile"[],
-      filters: [{ name: "安装包", extensions: ["zip"] }],
-    };
-    const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
-    const chosen = picked.filePaths[0];
-    if (picked.canceled || chosen === undefined) return updates.getState();
-    return updateCall(() => updates.installFromFile(chosen));
+    return updateCall(() =>
+      updates.installFromPicker(async () => {
+        const options = {
+          title: "选择安装包",
+          properties: ["openFile"] as "openFile"[],
+          filters: [{ name: "安装包", extensions: ["zip"] }],
+        };
+        const picked = window ? await dialog.showOpenDialog(window, options) : await dialog.showOpenDialog(options);
+        return picked.canceled ? null : (picked.filePaths[0] ?? null);
+      }),
+    );
   });
 
   // Health remains on host.sock for host readiness/PID check.
@@ -777,6 +859,8 @@ async function boot(): Promise<void> {
   }
   await showWindow();
   bootReady = true;
+  // Relaunched by an update: report "ready" so the helper can remove the previous version's backup.
+  if (updateTxn !== undefined && !updates.confirmReady(updateTxn)) console.error("update: ready-not-saved");
 
   // After sleep / unlock: one merged check 10 s later (scheduled analysis, and today's snapshot only if missed).
   if (!isSmoke) {
@@ -799,6 +883,8 @@ async function boot(): Promise<void> {
 }
 
 function startApp(): void {
+  const dataDirOverride = process.env.CHAOSLAND_DATA_DIR;
+  if (dataDirOverride) app.setPath("userData", dataDirOverride);
   if (!app.requestSingleInstanceLock()) {
     app.quit();
     return;
@@ -806,9 +892,20 @@ function startApp(): void {
   app.on("second-instance", requestShowWindow);
   // Clicking the dock icon (when it is shown) opens the window again.
   app.on("activate", requestShowWindow);
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
     quitting = true;
-    cleanupRuntime();
+    cleanupUi();
+    if (childrenStopped) return;
+    // Hold the quit until every background process has stopped in order (the ledger is checkpointed and closed).
+    event.preventDefault();
+    if (childrenStopping) return;
+    childrenStopping = true;
+    void stopChildrenGracefully()
+      .catch(() => console.error("quit: background-process-stop-failed"))
+      .finally(() => {
+        childrenStopped = true;
+        app.quit();
+      });
   });
   app.on("window-all-closed", () => {
     // Stay in the menu bar.
@@ -825,11 +922,24 @@ function startApp(): void {
 }
 
 /**
- * Helper mode of an installed new version (started by the old version right before it quits): replaces the app
- * folder, then opens it again. No window, no ledger, no data folder of the user is opened in this mode.
+ * Helper mode of an installed new version (started by the old version, which waits for this helper's acknowledgement
+ * before it quits): replaces the app folder, then opens it again. No window, no ledger, no data folder of the user is
+ * opened in this mode.
+ *
+ * Every check of the plan (its file and folder, this program being the staged new app's own, the installed app's
+ * identity, the old process) runs first, synchronously, before the app is even ready — nothing is written, created,
+ * copied or removed, and no folder is set from the plan, before all of them have passed.
  */
 function runApplyMode(planPath: string): void {
-  if (!app.isPackaged || !isMac || !isAbsolute(planPath) || basename(planPath) !== "plan.json") {
+  if (!app.isPackaged || !isMac) {
+    app.exit(2);
+    return;
+  }
+  let authorized: AuthorizedPlan;
+  try {
+    authorized = authorizePlan(planPath);
+  } catch (error) {
+    console.error(`apply: ${error instanceof ApplyError ? error.code : "refused"}`);
     app.exit(2);
     return;
   }
@@ -840,18 +950,15 @@ function runApplyMode(planPath: string): void {
   }
   // Nothing is drawn in this mode.
   app.disableHardwareAcceleration();
-  // Keep the helper's own runtime files inside the update's work folder (removed when it is done).
-  app.setPath("userData", join(dirname(planPath), "helper"));
-  const helper = pathToFileURL(join(import.meta.dirname, "..", "scripts", "apply-mac-update.mjs")).href;
-  void (import(helper) as Promise<{ runApplyFromPlan(plan: string): Promise<number> }>)
-    .then((mod) => mod.runApplyFromPlan(planPath))
-    .then(
-      (code) => app.exit(code),
-      () => {
-        console.error("apply: failed");
-        app.exit(1);
-      },
-    );
+  // Only now: the helper's own runtime files go inside the checked work folder (removed by the app's next start).
+  app.setPath("userData", join(authorized.plan.stageDir, "helper"));
+  void runAuthorizedApply(authorized).then(
+    (code) => app.exit(code),
+    () => {
+      console.error("apply: failed");
+      app.exit(1);
+    },
+  );
 }
 
 const applySwitch = process.argv.find((arg) => arg.startsWith(APPLY_UPDATE_SWITCH));

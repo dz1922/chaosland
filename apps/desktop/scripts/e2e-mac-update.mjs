@@ -9,10 +9,12 @@
 //      real data folder is never used) and driven through its own page (loopback debugging port, this script only);
 //   3. ledger data is written through the page (a holding note + a display setting), then Settings → 检查更新 →
 //      立即升级并重启 is clicked;
-//   4. checks: the old process exits, the app folder is swapped in place (version in Info.plist), the helper relaunches
-//      the new version with the same isolated folders and its background services start, no work folder / backup /
-//      prepared copy is left behind; the relaunched app is closed, started again and must reach 「已就绪」 showing the
-//      new version, with the note / setting intact and the ledger passing `PRAGMA integrity_check`;
+//   4. checks: the old process exits (only after the helper acknowledged the plan), the app folder is swapped in place
+//      (version in Info.plist), the helper relaunches the new version with the same isolated folders and its background
+//      services start; the old version's backup stays until the new version reports ready and is removed right after;
+//      the helper exits and no work folder / plan / receipt / lock / backup / prepared copy is left behind; the
+//      relaunched app is closed, started again and must reach 「已就绪」 showing the new version, with the note /
+//      setting intact and the ledger passing `PRAGMA integrity_check`;
 //   5. every process started from the throw-away folder is stopped and the folder removed; leftovers must be 0.
 
 import { execFileSync, spawn } from "node:child_process";
@@ -237,16 +239,22 @@ async function main() {
     plistVersion(target) === manifest.version,
     `Info.plist ${plistVersion(target)}; new main pid ${relaunched.pid}; ${services} background services; ${Date.now() - t0} ms`,
   );
-  const leftoversApps = readdirSync(appsDir).filter((n) => n !== "chaosland.app");
-  // The work folder (the helper ran from it) is removed by the relaunched app as it starts.
+  // The backup of the old version is removed only after the new version reported ready; then the helper exits and
+  // the relaunched app removes the work folder (the helper ran from it) as soon as the update lock is free.
+  const helpers = () => ourProcesses().filter((p) => p.command.includes("--chaosland-apply-update"));
+  await waitFor(() => helpers().length === 0, 60_000, "helper exit").catch(() => {});
   const updatesDir = join(data, "updates");
-  const stages = () => (existsSync(updatesDir) ? readdirSync(updatesDir).filter((n) => n.startsWith("stage-")) : []);
-  await waitFor(() => stages().length === 0, 20_000, "work folder removed").catch(() => {});
-  const leftoversStage = stages();
+  const txnLeft = () =>
+    existsSync(updatesDir)
+      ? readdirSync(updatesDir).filter((n) => /^(stage-|plan-|ack-|ready-|backup-)|^\.update\.lock/.test(n))
+      : [];
+  await waitFor(() => txnLeft().length === 0, 30_000, "work folder removed").catch(() => {});
+  const leftoversApps = readdirSync(appsDir).filter((n) => n !== "chaosland.app");
+  const leftoversTxn = txnLeft();
   record(
-    "E2E-7 nothing left behind",
-    leftoversApps.length === 0 && leftoversStage.length === 0,
-    `app folder extras ${leftoversApps.length}; work folders ${leftoversStage.length}`,
+    "E2E-7 backup removed after ready, nothing left behind",
+    helpers().length === 0 && leftoversApps.length === 0 && leftoversTxn.length === 0,
+    `helper running ${helpers().length}; app folder extras ${leftoversApps.length}; update leftovers ${leftoversTxn.length}`,
   );
   execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", target]);
   record("E2E-8 new app signature", true, "codesign --verify --deep --strict OK");
