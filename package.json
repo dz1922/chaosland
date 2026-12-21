@@ -15,6 +15,8 @@
     "verify": "vitest run --reporter=default --reporter=./packages/testkit/src/check-reporter.ts",
     "smoke": "pnpm build && node apps/desktop/test/run-smoke.mjs",
     "verify:mac": "pnpm build && node apps/desktop/scripts/verify-mac-readiness.mjs",
+    "package:mac": "pnpm build && node apps/desktop/scripts/package-mac.mjs --skip-dmg",
+    "release:mac": "pnpm build && node apps/desktop/scripts/package-mac.mjs",
     "demo:p1": "pnpm build && node packages/ledger/dist/demo.js",
     "probe:sqlite": "pnpm build && node apps/desktop/test/run-sqlite-probe.mjs",
     "start": "pnpm build && electron apps/desktop"

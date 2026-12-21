@@ -4,6 +4,10 @@
 //   V7-MAC-1   a synthetic canary variable never reaches an assistant child process (allow-list only)
 //   V12-MAC    the local data service only listens on 127.0.0.1 and has no outside connection
 //   V16        read-only: full-disk encryption status, Gatekeeper, signing / notarization prerequisites
+//   V16-MAC-1  the packaged app: not built → PENDING; built with a broken signature → FAIL (non-zero exit); ad-hoc or
+//              another certificate → PENDING; Developer ID accepted by Gatekeeper → PASS (otherwise PENDING)
+//
+//   node verify-mac-readiness.mjs --signing-only [--app <path to chaosland.app>]   only V16-MAC-1 (no app launch)
 //
 // Everything runs against a throw-away data folder that is removed on exit. No environment value is ever printed:
 // only key counts and PASS / FAIL lines.
@@ -28,11 +32,33 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { buildAdapterLaunchConfig, DEFAULT_CHILD_ENV_ALLOWLIST } from "@chaosland/ai";
+import { assessPackagedApp } from "./mac-signing-readiness.mjs";
 import { createProcessTracker, takeOverSignals } from "./process-tracker.mjs";
 
 const execFileAsync = promisify(execFile);
 const APP_DIR = join(import.meta.dirname, "..");
+const DEFAULT_PACKAGED_APP = join(APP_DIR, "..", "..", "release", "mac-arm64", "chaosland.app");
+
+/** Read-only system tool for the signature checks (minimal environment; output is never printed). */
+const runTool = (file, args) =>
+  execFileAsync(file, args, { timeout: 120_000, env: { PATH: "/usr/bin:/bin:/usr/sbin" }, maxBuffer: 8 * 1024 * 1024 });
+
+/** V16-MAC-1 for one packaged app. */
+async function packagedAppCheck(appPath) {
+  return assessPackagedApp(appPath, { run: runTool });
+}
+
+// Only the packaged app's signature (no app is started, nothing is created).
+if (process.argv.includes("--signing-only")) {
+  const at = process.argv.indexOf("--app");
+  const appPath = at > 0 && process.argv[at + 1] ? process.argv[at + 1] : DEFAULT_PACKAGED_APP;
+  const verdict = await packagedAppCheck(appPath);
+  console.log(`${verdict.status.padEnd(7)} V16-MAC-1  ${verdict.detail}`);
+  process.exit(verdict.status === "FAIL" ? 1 : 0);
+}
+
+// Loaded only for the full run (the signature-only check above needs neither).
+const { buildAdapterLaunchConfig, DEFAULT_CHILD_ENV_ALLOWLIST } = await import("@chaosland/ai");
 const electronPath = createRequire(import.meta.url)("electron");
 const RUNS = 5;
 const P95_LIMIT_MS = 2000;
@@ -384,11 +410,13 @@ async function readOnlyMacChecks() {
   } catch {
     identities = 0;
   }
-  const packaged = ["dist/chaosland.app", "out/chaosland-darwin-arm64/chaosland.app"].some((p) => existsSync(join(APP_DIR, p)));
+  // The release build of `pnpm release:mac` / `pnpm package:mac` (read-only check of its signature). A broken
+  // signature is a FAIL of the whole run, never hidden behind PENDING.
+  const verdict = await packagedAppCheck(DEFAULT_PACKAGED_APP);
   record(
     "V16-MAC-1",
-    "PENDING",
-    `Gatekeeper=${gatekeeper} · Developer ID signing identities=${identities} · packaged app=${packaged ? "found" : "not built yet"} (signing / notarization needs the release build)`,
+    verdict.status,
+    `Gatekeeper=${gatekeeper} · Developer ID signing identities=${identities} · ${verdict.detail}`,
   );
 }
 

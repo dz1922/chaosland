@@ -156,6 +156,13 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     setHideDockOnClose: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-hide-dock", ...args),
     setOnboardingDismissed: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-onboarding-dismissed", ...args),
   },
+  // Version and update. No argument is accepted (and none is added here): main refuses anything passed.
+  update: {
+    getState: (...args: unknown[]) => electron.ipcRenderer.invoke("update:get-state", ...args),
+    check: (...args: unknown[]) => electron.ipcRenderer.invoke("update:check", ...args),
+    installFeed: (...args: unknown[]) => electron.ipcRenderer.invoke("update:install-feed", ...args),
+    pickAndInstall: (...args: unknown[]) => electron.ipcRenderer.invoke("update:pick-and-install", ...args),
+  },
   sources: {
     list: reader("sources.list"),
     add: host("sources.add"),

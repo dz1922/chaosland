@@ -2525,3 +2525,9 @@ body.is-mode-switching .app-shell {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
+
+/* 设置页：版本与更新 */
+.update-version {
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}

@@ -16,6 +16,7 @@ import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
+import { closeLedgersCleanly } from "./ledger-shutdown.js";
 import { createLiveSyncGate, runWakeCheck } from "./live-sync-gate.js";
 import {
   createPortfolioWriterService,
@@ -169,6 +170,24 @@ process.once("exit", () => {
   } catch {
     // Ignore close errors during exit.
   }
+});
+
+// Normal quit (including the quit right before an in-app update) ends this process with SIGTERM, after main has
+// already stopped (and waited for) the read-only processes. Here: stop accepting requests, then for every open ledger
+// fold the write-ahead log back with a checked `PRAGMA wal_checkpoint(TRUNCATE)` (a still-busy result is retried for
+// up to 500 ms) and close it — each ledger on its own, a failed checkpoint never skips the close — so the next start
+// (possibly a new version) opens complete files. Failures are reported as fixed lines; the log itself stays valid and
+// is replayed on the next open.
+let hostServer: { close(): unknown } | null = null;
+process.once("SIGTERM", () => {
+  try {
+    hostServer?.close();
+  } catch {
+    // already closed
+  }
+  closeLedgersCleanly([demoHandle?.db, liveDb], { maxWaitMs: 500 });
+  demoHandle = null;
+  process.exit(0);
 });
 
 async function ensureDemoWriter(): Promise<PortfolioWriterService> {
@@ -327,7 +346,7 @@ function handleWake(): Promise<WakeResult> {
 }
 
 const socketPath = join(runtimeDir, "host.sock");
-await startHostServer(
+hostServer = await startHostServer(
   socketPath,
   {
     health,
