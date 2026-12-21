@@ -12,9 +12,9 @@
 //     `/etc` are allowed at the top), never writable by others; the `<data>/updates` folder is this user's, 0700,
 //     and an existing one that is looser is refused (never silently tightened); its (device, inode) is recorded and
 //     checked again before each important step;
-//   - a cross-process lock file (created with O_CREAT | O_EXCL | O_NOFOLLOW) whose owner is checked by identity; a
-//     stale lock is removed only under a short second lock (`<lock>.reclaim`), after reading it again and checking
-//     that it is still the very same file (device, inode) whose owner has exited.
+//   - a cross-process lease in one SQLite file that is never removed (`.update.lock.sqlite`, `.publish.lock.sqlite`):
+//     taking it, taking over a lease whose holder has certainly exited, handing it to the helper (state "handoff" +
+//     the plan's nonce) and releasing it each happen inside one `BEGIN EXCLUSIVE` transaction (system file locks).
 
 import { randomBytes } from "node:crypto";
 import {
@@ -34,18 +34,16 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { isAbsolute, join, normalize } from "node:path";
+import { dirname, isAbsolute, join, normalize } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 export const BUNDLE_ID = "com.chaosland.desktop";
 export const UPDATES_DIR_NAME = "updates";
-export const LOCK_FILE = ".update.lock";
-export const RECLAIM_SUFFIX = ".reclaim";
+export const LOCK_FILE = ".update.lock.sqlite";
+export const PUBLISH_LOCK_FILE = ".publish.lock.sqlite";
 export const REQUIRE_DEVELOPER_ID_ENV = "CHAOSLAND_REQUIRE_DEVELOPER_ID";
 
 const TEAM_RE = /^[A-Z0-9]{10}$/;
-const MAX_LOCK_BYTES = 8 * 1024;
-/** A lock whose content cannot be read is only treated as left over once it is this old (it may be half-written). */
-const UNREADABLE_LOCK_GRACE_MS = 60_000;
 
 /** Thrown with a fixed code only (never a path or a tool's output). */
 export class CoreError extends Error {
@@ -282,7 +280,8 @@ function currentUid(uid) {
 
 /**
  * Reads a small plain file of this user (one link only). Missing → null; anything unsafe → CoreError("unsafe-file").
- * `privateMode`: no group / other bits; `exactMode`: the permission bits must be exactly that (e.g. 0o600).
+ * `privateMode`: no group / other bits; `exactMode`: the permission bits, special bits included (`mode & 0o7777`),
+ * must be exactly that (e.g. 0o600: a set-id or sticky bit is refused).
  * Returns `{ bytes, mtimeMs, dev, ino }` of the handle actually read.
  */
 export function readPrivateFile(filePath, maxBytes, options = {}) {
@@ -299,7 +298,7 @@ export function readPrivateFile(filePath, maxBytes, options = {}) {
     if (!st.isFile() || st.nlink !== 1 || st.size > maxBytes) throw new CoreError("unsafe-file");
     if (uid !== null && st.uid !== uid) throw new CoreError("unsafe-file");
     if (options.privateMode === true && (st.mode & 0o077) !== 0) throw new CoreError("unsafe-file");
-    if (typeof options.exactMode === "number" && (st.mode & 0o777) !== options.exactMode) throw new CoreError("unsafe-file");
+    if (typeof options.exactMode === "number" && (st.mode & 0o7777) !== options.exactMode) throw new CoreError("unsafe-file");
     const buf = Buffer.alloc(st.size);
     let off = 0;
     while (off < st.size) {
@@ -396,7 +395,7 @@ export function assertSecurePath(dir, options = {}) {
   }
   let real;
   try {
-    real = realpathSync(path);
+    real = realpathSync.native(path);
   } catch {
     throw unsafe();
   }
@@ -416,20 +415,22 @@ export function dirIdentity(dir) {
   return { dev: st.dev, ino: st.ino };
 }
 
-/** The folder is still the very same one (device, inode) that was checked before; otherwise CoreError("folder-changed"). */
-export function assertSameDir(dir, identity) {
-  let now;
-  try {
-    now = dirIdentity(dir);
-  } catch {
-    throw new CoreError("folder-changed");
-  }
-  if (!identity || now.dev !== identity.dev || now.ino !== identity.ino) throw new CoreError("folder-changed");
+/**
+ * The folder is still the very same one (device, inode) that was checked before — and, when `expect` gives them,
+ * still this user's (`uid`) with exactly that mode, special bits included (`mode`, compared with `mode & 0o7777`).
+ * Otherwise CoreError("folder-changed").
+ */
+export function assertSameDir(dir, identity, expect = {}) {
+  const st = lstatSync(dir, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) throw new CoreError("folder-changed");
+  if (!identity || st.dev !== identity.dev || st.ino !== identity.ino) throw new CoreError("folder-changed");
+  if (typeof expect.uid === "number" && st.uid !== expect.uid) throw new CoreError("folder-changed");
+  if (typeof expect.mode === "number" && (st.mode & 0o7777) !== expect.mode) throw new CoreError("folder-changed");
 }
 
 /**
  * `<data>/updates`: every level of the data folder's path checked (`assertSecurePath`), the data folder this user's;
- * `updates` a real folder of this user with mode exactly 0700. Created (0700) when missing — an existing folder that
+ * `updates` a real folder of this user with mode exactly 0700 (`mode & 0o7777`: no set-id or sticky bit either). Created (0700) when missing — an existing folder that
  * is a link, another user's, or open to anyone else is refused as it is (never tightened behind the user's back).
  * Returns the canonical path (free of links), so every path written into a plan is free of links.
  */
@@ -447,162 +448,296 @@ export function ensurePrivateUpdatesDir(dataDir, options = {}) {
     st = lstatSync(updates, { throwIfNoEntry: false });
   }
   assertOwnDir(st, uid);
-  if ((st.mode & 0o777) !== 0o700) throw new CoreError("unsafe-folder");
-  if (realpathSync(updates) !== updates) throw new CoreError("unsafe-folder");
+  if ((st.mode & 0o7777) !== 0o700) throw new CoreError("unsafe-folder");
+  if (realpathSync.native(updates) !== updates) throw new CoreError("unsafe-folder");
   return updates;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Cross-process lock
+// Cross-process lease: one SQLite file that is never removed
 // ---------------------------------------------------------------------------------------------------------------
+//
+// `<dir>/.update.lock.sqlite` (and `<release folder>/.publish.lock.sqlite`) holds at most one row: the current lease.
+// Every step — taking a free lease, judging and taking over a stale one, handing it from the app to its helper,
+// releasing it — reads and writes that row inside one `BEGIN EXCLUSIVE … COMMIT` transaction. The exclusive
+// transaction is enforced by the system's file locks (fcntl), so two processes can never both see "stale" and both
+// take over; within this process a set of lock files that are inside a transaction right now keeps a second
+// connection out. The file itself is never removed (nothing can remove someone else's fresh lock by mistake): it is
+// created once with O_CREAT | O_EXCL | O_NOFOLLOW and mode 0600 in a 0700 folder of this user, checked with `lstat`
+// before every use (plain file, one name, this user's, mode exactly 0600), and kept in rollback-journal mode
+// (`journal_mode = DELETE`, so no `-wal` / `-shm` files).
 
-function parseLock(bytes) {
-  try {
-    const v = JSON.parse(bytes.toString("utf8"));
-    if (typeof v !== "object" || v === null || Array.isArray(v)) return null;
-    if (v.v !== 1 || !Number.isSafeInteger(v.pid) || v.pid <= 0) return null;
-    if (typeof v.identity !== "string" || v.identity.length === 0 || v.identity.length > 4096) return null;
-    if (v.planId !== null && (typeof v.planId !== "string" || v.planId.length > 64)) return null;
-    if (typeof v.createdAt !== "string" || v.createdAt.length > 40) return null;
-    return { pid: v.pid, identity: v.identity, planId: v.planId, createdAt: v.createdAt };
-  } catch {
-    return null;
-  }
+export const LEASE_SCHEMA = `CREATE TABLE IF NOT EXISTS lease (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  token TEXT NOT NULL,
+  pid INTEGER NOT NULL,
+  lstart TEXT NOT NULL,
+  command TEXT NOT NULL,
+  state TEXT NOT NULL,
+  nonce TEXT,
+  updated_at INTEGER NOT NULL
+)`;
+const LEASE_STATES = new Set(["held", "handoff", "applying"]);
+const TOKEN_RE = /^[0-9a-f]{32}$/;
+const NONCE_RE = /^[0-9a-f]{64}$/;
+const TXN_BUSY = Symbol("busy");
+/** Lock files of this process that are inside a transaction right now. */
+const IN_TRANSACTION = new Set();
+
+function isBusyError(error) {
+  const code = error && typeof error === "object" ? error.errcode : undefined;
+  if (typeof code === "number" && ((code & 0xff) === 5 || (code & 0xff) === 6)) return true;
+  return /database is locked|database table is locked|SQLITE_BUSY/i.test(String(error?.message ?? ""));
 }
 
-function lockText(owner, planId, now) {
-  return JSON.stringify({
-    v: 1,
-    pid: owner.pid,
-    identity: owner.identity,
-    planId: planId ?? null,
-    createdAt: new Date(now()).toISOString(),
-  });
-}
-
-/**
- * State of a lock file: "free" (none), "active" (its owner process is alive with the same identity, or it cannot be
- * told: fail-closed), or "stale" (owner gone / id reused). An unsafe lock file (a link, another owner, an alias) is
- * "active": it is never removed automatically. `dev` / `ino` are those of the very file that was read.
- */
-export async function inspectLock(lockPath, options) {
-  const now = options.now ?? Date.now;
-  let read;
-  try {
-    read = readPrivateFile(lockPath, MAX_LOCK_BYTES, { uid: options.uid });
-  } catch {
-    return { state: "active", lock: null };
-  }
-  if (read === null) return { state: "free", lock: null };
-  const file = { dev: read.dev, ino: read.ino };
-  const lock = parseLock(read.bytes);
-  if (!lock) {
-    return now() - read.mtimeMs > UNREADABLE_LOCK_GRACE_MS
-      ? { state: "stale", lock: null, ...file }
-      : { state: "active", lock: null };
-  }
-  const who = await options.readIdentity(lock.pid);
-  if (who.state === "alive" && who.identity === lock.identity) return { state: "active", lock };
-  if (who.state === "unknown") return { state: "active", lock };
-  return { state: "stale", lock, ...file };
-}
-
-/** Removes `path` only while it is still the file (device, inode) that was judged; true when removed. */
-function unlinkIfSameFile(path, file) {
-  const st = lstatSync(path, { throwIfNoEntry: false });
-  if (!st || st.isSymbolicLink() || st.dev !== file.dev || st.ino !== file.ino) return false;
-  try {
-    unlinkSync(path);
-    return true;
-  } catch {
-    return false;
-  }
+function assertLeaseFile(st, uid) {
+  if (!st || st.isSymbolicLink() || !st.isFile() || st.nlink !== 1) throw new CoreError("unsafe-lock");
+  if (uid !== null && st.uid !== uid) throw new CoreError("unsafe-lock");
+  if ((st.mode & 0o7777) !== 0o600) throw new CoreError("unsafe-lock");
 }
 
 /**
- * Runs `work` while holding the short reclaim lock `<lock>.reclaim` (O_CREAT | O_EXCL | O_NOFOLLOW). A reclaim lock
- * left behind by a process that has exited is itself removed (same file, owner gone) and taken once more. Returns
- * "busy" when another live process is reclaiming right now.
+ * Checks the folder and the lease file (creating the file, empty, 0600, when missing). Returns its (device, inode).
+ * The file is never opened by this code once it exists (closing any handle of it would drop this process's locks).
  */
-async function withReclaimLock(lockPath, options, work) {
-  const now = options.now ?? Date.now;
-  const reclaimPath = `${lockPath}${RECLAIM_SUFFIX}`;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+function prepareLeaseFile(lockPath, uid) {
+  if (typeof lockPath !== "string" || !isAbsolute(lockPath) || normalize(lockPath) !== lockPath) {
+    throw new CoreError("unsafe-lock");
+  }
+  const dst = lstatSync(dirname(lockPath), { throwIfNoEntry: false });
+  if (!dst || dst.isSymbolicLink() || !dst.isDirectory()) throw new CoreError("unsafe-lock");
+  if (uid !== null && dst.uid !== uid) throw new CoreError("unsafe-lock");
+  if ((dst.mode & 0o7777) !== 0o700) throw new CoreError("unsafe-lock");
+  let st = lstatSync(lockPath, { throwIfNoEntry: false });
+  if (!st) {
     try {
-      writeNewPrivateFile(reclaimPath, lockText(options.owner, null, now));
+      writeNewPrivateFile(lockPath, "");
     } catch (error) {
-      if (error?.code !== "EEXIST") return "busy";
-      const seen = await inspectLock(reclaimPath, options);
-      if (seen.state !== "stale" || seen.dev === undefined) return "busy";
-      unlinkIfSameFile(reclaimPath, seen);
-      continue;
+      if (error?.code !== "EEXIST") throw new CoreError("unsafe-lock");
     }
-    let mine;
+    st = lstatSync(lockPath, { throwIfNoEntry: false });
+  }
+  assertLeaseFile(st, uid);
+  // A journal left by an interrupted transaction is rolled back by SQLite: it too must be a plain private file.
+  const journal = lstatSync(`${lockPath}-journal`, { throwIfNoEntry: false });
+  if (journal) assertLeaseFile(journal, uid);
+  for (const suffix of ["-wal", "-shm"]) {
+    if (lstatSync(`${lockPath}${suffix}`, { throwIfNoEntry: false })) throw new CoreError("unsafe-lock");
+  }
+  return { dev: st.dev, ino: st.ino };
+}
+
+/** One `BEGIN EXCLUSIVE` attempt: the result of `work(db)` (committed), or TXN_BUSY when someone else is inside. */
+async function tryLeaseTransaction(lockPath, uid, work) {
+  if (IN_TRANSACTION.has(lockPath)) return TXN_BUSY;
+  IN_TRANSACTION.add(lockPath);
+  let db;
+  try {
+    const file = prepareLeaseFile(lockPath, uid);
     try {
-      const st = lstatSync(reclaimPath);
-      mine = { dev: st.dev, ino: st.ino };
+      db = new DatabaseSync(lockPath);
+      db.exec("PRAGMA busy_timeout = 0");
+      // Still the very file that was checked (never a link swapped in between).
+      const now = lstatSync(lockPath, { throwIfNoEntry: false });
+      if (!now || now.isSymbolicLink() || now.dev !== file.dev || now.ino !== file.ino) throw new CoreError("unsafe-lock");
+      const mode = db.prepare("PRAGMA journal_mode = DELETE").get();
+      if (String(mode?.journal_mode ?? "").toLowerCase() !== "delete") throw new CoreError("unsafe-lock");
+      db.exec("BEGIN EXCLUSIVE");
+    } catch (error) {
+      if (isBusyError(error)) return TXN_BUSY;
+      throw error;
+    }
+    let result;
+    try {
+      db.exec(LEASE_SCHEMA);
+      result = await work(db);
+      db.exec("COMMIT");
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // closing the connection rolls back as well
+      }
+      throw error;
+    }
+    return result;
+  } finally {
+    try {
+      db?.close();
     } catch {
-      return "busy";
+      // nothing more to do
     }
-    try {
-      return await work();
-    } finally {
-      unlinkIfSameFile(reclaimPath, mine);
-    }
+    IN_TRANSACTION.delete(lockPath);
   }
-  return "busy";
+}
+
+/** Runs `work(db)` inside one exclusive transaction, waiting (without blocking the thread) while another one runs. */
+async function withLeaseTransaction(lockPath, options, work) {
+  const uid = currentUid(options.uid);
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const deadline = now() + (options.txnWaitMs ?? 5_000);
+  for (;;) {
+    const result = await tryLeaseTransaction(lockPath, uid, work);
+    if (result !== TXN_BUSY) return result;
+    if (now() >= deadline) return TXN_BUSY;
+    await sleep(20);
+  }
+}
+
+function readLeaseRow(db) {
+  const row = db.prepare("SELECT token, pid, lstart, command, state, nonce, updated_at FROM lease WHERE id = 1").get();
+  if (!row) return null;
+  const valid =
+    typeof row.token === "string" &&
+    TOKEN_RE.test(row.token) &&
+    Number.isSafeInteger(row.pid) &&
+    row.pid > 0 &&
+    typeof row.lstart === "string" &&
+    typeof row.command === "string" &&
+    LEASE_STATES.has(row.state) &&
+    (row.nonce === null || (typeof row.nonce === "string" && NONCE_RE.test(row.nonce)));
+  return valid
+    ? {
+        token: row.token,
+        pid: row.pid,
+        lstart: row.lstart,
+        command: row.command,
+        state: row.state,
+        nonce: row.nonce,
+        updatedAt: Number(row.updated_at),
+      }
+    : { invalid: true };
+}
+
+function ownerOf(owner) {
+  if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0) return null;
+  const parts = splitIdentity(owner.identity);
+  return parts ? { pid: owner.pid, lstart: parts.lstart, command: parts.command } : null;
 }
 
 /**
- * Takes the lock: `"acquired"` or `"busy"`. Never follows a link and never overwrites an existing lock file. A stale
- * lock (owner gone) is removed only under the reclaim lock, after it was read once more and found to be the same
- * file (device, inode) with its owner still gone; then the lock is created exclusively again.
+ * The holder of `row` has certainly exited: `ps` and the system agree the id is gone, or the id now runs another
+ * process (other start time or command). Anything else — alive with the same identity, unreadable — is not gone.
  */
-export async function acquireLock(lockPath, options) {
-  const now = options.now ?? Date.now;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      writeNewPrivateFile(lockPath, lockText(options.owner, options.planId, now));
-      return "acquired";
-    } catch (error) {
-      if (error?.code !== "EEXIST") return "busy";
-    }
-    const seen = await inspectLock(lockPath, options);
-    if (seen.state === "free") continue;
-    if (seen.state !== "stale") return "busy";
-    const reclaimed = await withReclaimLock(lockPath, options, async () => {
-      const again = await inspectLock(lockPath, options);
-      if (again.state === "free") return "free";
-      if (again.state !== "stale" || again.dev === undefined) return "busy";
-      return unlinkIfSameFile(lockPath, again) ? "removed" : "busy";
-    });
-    if (reclaimed === "busy") return "busy";
-  }
-  return "busy";
+export function leaseHolderGone(row, who) {
+  if (who?.state === "gone") return true;
+  if (who?.state !== "alive") return false;
+  const parts = splitIdentity(who.identity);
+  return parts !== null && (parts.lstart !== row.lstart || parts.command !== row.command);
 }
 
-/** Removes the lock only when `owner` (pid + identity) still holds it. Returns true when it was removed. */
-export function releaseLock(lockPath, owner, options = {}) {
+/**
+ * Takes the lease: `{ state: "acquired", token }` or `{ state: "busy" }`. Inside one exclusive transaction: no row →
+ * a new lease; a row whose holder has certainly exited (`leaseHolderGone`) → taken over in place; anything else
+ * (alive, unreadable, a damaged row, an unsafe file) → busy. The file is never removed.
+ * `options`: `{ owner: { pid, identity }, readIdentity, uid, now, sleep, txnWaitMs }`.
+ */
+export async function acquireLease(lockPath, options) {
+  const me = ownerOf(options?.owner);
+  if (!me || typeof options.readIdentity !== "function") return { state: "busy" };
+  const now = options.now ?? Date.now;
+  const token = randomBytes(16).toString("hex");
   try {
-    const read = readPrivateFile(lockPath, MAX_LOCK_BYTES, { uid: options.uid });
-    const lock = read ? parseLock(read.bytes) : null;
-    if (!lock || lock.pid !== owner.pid || lock.identity !== owner.identity) return false;
-    return unlinkIfSameFile(lockPath, read);
+    const result = await withLeaseTransaction(lockPath, options, async (db) => {
+      const row = readLeaseRow(db);
+      if (row) {
+        if (row.invalid) return "busy";
+        const who = await options.readIdentity(row.pid);
+        if (!leaseHolderGone(row, who)) return "busy";
+        const r = db
+          .prepare(
+            "UPDATE lease SET token = ?, pid = ?, lstart = ?, command = ?, state = 'held', nonce = NULL, updated_at = ? " +
+              "WHERE id = 1 AND token = ?",
+          )
+          .run(token, me.pid, me.lstart, me.command, now(), row.token);
+        return Number(r.changes) === 1 ? "acquired" : "busy";
+      }
+      db.prepare(
+        "INSERT INTO lease (id, token, pid, lstart, command, state, nonce, updated_at) VALUES (1, ?, ?, ?, ?, 'held', NULL, ?)",
+      ).run(token, me.pid, me.lstart, me.command, now());
+      return "acquired";
+    });
+    return result === "acquired" ? { state: "acquired", token } : { state: "busy" };
+  } catch {
+    return { state: "busy" };
+  }
+}
+
+/**
+ * The app that holds the lease (`token`) marks it for its helper: state "handoff" with the plan's one-time `nonce`.
+ * True when done (the lease was still exactly this one, held and not yet handed off).
+ */
+export async function handoffLease(lockPath, options) {
+  if (typeof options?.token !== "string" || !TOKEN_RE.test(options.token)) return false;
+  if (typeof options.nonce !== "string" || !NONCE_RE.test(options.nonce)) return false;
+  const now = options.now ?? Date.now;
+  try {
+    const result = await withLeaseTransaction(lockPath, options, async (db) => {
+      const r = db
+        .prepare("UPDATE lease SET state = 'handoff', nonce = ?, updated_at = ? WHERE id = 1 AND token = ? AND state = 'held'")
+        .run(options.nonce, now(), options.token);
+      return Number(r.changes) === 1;
+    });
+    return result === true;
   } catch {
     return false;
   }
 }
 
 /**
- * Hands the lock over from `from` (the app that started the update) to `to` (the replacing helper) for `planId`.
- * Refused unless the lock exists, is safe, and is held by exactly `from` for that same plan.
+ * The helper takes the lease over from the app that started it. Inside one exclusive transaction the row must be held
+ * by exactly `from` (process id, start time, command), in state "handoff" with exactly `nonce`; it then becomes this
+ * helper's (`to`), state "applying", with a new token, which is returned. Otherwise CoreError("lock-not-held").
  */
-export function takeOverLock(lockPath, options) {
-  const now = options.now ?? Date.now;
-  const read = readPrivateFile(lockPath, MAX_LOCK_BYTES, { uid: options.uid });
-  const lock = read ? parseLock(read.bytes) : null;
-  if (!lock || lock.pid !== options.from.pid || lock.identity !== options.from.identity || lock.planId !== options.planId) {
+export async function takeOverLease(lockPath, options) {
+  const from = ownerOf(options?.from);
+  const to = ownerOf(options?.to);
+  if (!from || !to || typeof options.nonce !== "string" || !NONCE_RE.test(options.nonce)) {
     throw new CoreError("lock-not-held");
   }
-  replacePrivateFile(lockPath, lockText(options.to, options.planId, now));
+  const now = options.now ?? Date.now;
+  const token = randomBytes(16).toString("hex");
+  let result;
+  try {
+    result = await withLeaseTransaction(lockPath, options, async (db) => {
+      const row = readLeaseRow(db);
+      if (!row || row.invalid) return false;
+      if (row.pid !== from.pid || row.lstart !== from.lstart || row.command !== from.command) return false;
+      if (row.state !== "handoff" || row.nonce !== options.nonce) return false;
+      const r = db
+        .prepare(
+          "UPDATE lease SET token = ?, pid = ?, lstart = ?, command = ?, state = 'applying', nonce = NULL, updated_at = ? " +
+            "WHERE id = 1 AND token = ? AND state = 'handoff' AND nonce = ?",
+        )
+        .run(token, to.pid, to.lstart, to.command, now(), row.token, options.nonce);
+      return Number(r.changes) === 1;
+    });
+  } catch {
+    throw new CoreError("lock-not-held");
+  }
+  if (result !== true) throw new CoreError("lock-not-held");
+  return token;
+}
+
+/** Ends the lease held with `token` (the row is deleted; the file stays). True when it was this lease. */
+export async function releaseLease(lockPath, token, options = {}) {
+  if (typeof token !== "string" || !TOKEN_RE.test(token)) return false;
+  try {
+    const result = await withLeaseTransaction(lockPath, options, async (db) => {
+      const r = db.prepare("DELETE FROM lease WHERE id = 1 AND token = ?").run(token);
+      return Number(r.changes) === 1;
+    });
+    return result === true;
+  } catch {
+    return false;
+  }
+}
+
+/** The current lease (read in one exclusive transaction), null when free; throws CoreError("busy") / ("unsafe-lock"). */
+export async function readLease(lockPath, options = {}) {
+  const result = await withLeaseTransaction(lockPath, options, async (db) => readLeaseRow(db));
+  if (result === TXN_BUSY) throw new CoreError("busy");
+  if (result?.invalid) throw new CoreError("unsafe-lock");
+  return result;
 }

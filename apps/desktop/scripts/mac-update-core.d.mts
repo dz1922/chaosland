@@ -1,7 +1,7 @@
 export const BUNDLE_ID: "com.chaosland.desktop";
 export const UPDATES_DIR_NAME: "updates";
-export const LOCK_FILE: ".update.lock";
-export const RECLAIM_SUFFIX: ".reclaim";
+export const LOCK_FILE: ".update.lock.sqlite";
+export const PUBLISH_LOCK_FILE: ".publish.lock.sqlite";
 export const REQUIRE_DEVELOPER_ID_ENV: "CHAOSLAND_REQUIRE_DEVELOPER_ID";
 export const PS: "/bin/ps";
 
@@ -69,45 +69,53 @@ export type DirIdentity = { readonly dev: number; readonly ino: number };
 export function expandSystemLinks(p: string): string;
 export function assertSecurePath(dir: string, options?: { readonly uid?: number | null }): string;
 export function dirIdentity(dir: string): DirIdentity;
-export function assertSameDir(dir: string, identity: DirIdentity | null | undefined): void;
+export function assertSameDir(
+  dir: string,
+  identity: DirIdentity | null | undefined,
+  expect?: { readonly uid?: number | null; readonly mode?: number },
+): void;
 export function ensurePrivateUpdatesDir(
   dataDir: string,
   options?: { readonly uid?: number | null; readonly create?: boolean },
 ): string;
 
 export type LockOwner = { readonly pid: number; readonly identity: string };
-export type LockInfo = {
+export type LeaseState = "held" | "handoff" | "applying";
+export type Lease = {
+  readonly token: string;
   readonly pid: number;
-  readonly identity: string;
-  readonly planId: string | null;
-  readonly createdAt: string;
+  readonly lstart: string;
+  readonly command: string;
+  readonly state: LeaseState;
+  readonly nonce: string | null;
+  readonly updatedAt: number;
 };
-export type LockOptions = {
-  readonly readIdentity: (pid: number) => Promise<ProcessIdentity>;
+export type LeaseTxnOptions = {
   readonly uid?: number | null;
   readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<void>;
+  /** How long to wait for another process's transaction (not for the lease itself). Default 5 s. */
+  readonly txnWaitMs?: number;
 };
-export function inspectLock(
+export const LEASE_SCHEMA: string;
+export function leaseHolderGone(
+  row: { readonly lstart: string; readonly command: string },
+  who: ProcessIdentity | null | undefined,
+): boolean;
+export function acquireLease(
   lockPath: string,
-  options: LockOptions,
-): Promise<{
-  readonly state: "free" | "active" | "stale";
-  readonly lock: LockInfo | null;
-  readonly dev?: number;
-  readonly ino?: number;
-}>;
-export function acquireLock(
-  lockPath: string,
-  options: LockOptions & { readonly owner: LockOwner; readonly planId?: string | null },
-): Promise<"acquired" | "busy">;
-export function releaseLock(lockPath: string, owner: LockOwner, options?: { readonly uid?: number | null }): boolean;
-export function takeOverLock(
-  lockPath: string,
-  options: {
-    readonly from: LockOwner;
-    readonly to: LockOwner;
-    readonly planId: string;
-    readonly uid?: number | null;
-    readonly now?: () => number;
+  options: LeaseTxnOptions & {
+    readonly owner: LockOwner;
+    readonly readIdentity: (pid: number) => Promise<ProcessIdentity>;
   },
-): void;
+): Promise<{ readonly state: "acquired"; readonly token: string } | { readonly state: "busy" }>;
+export function handoffLease(
+  lockPath: string,
+  options: LeaseTxnOptions & { readonly token: string; readonly nonce: string },
+): Promise<boolean>;
+export function takeOverLease(
+  lockPath: string,
+  options: LeaseTxnOptions & { readonly from: LockOwner; readonly to: LockOwner; readonly nonce: string },
+): Promise<string>;
+export function releaseLease(lockPath: string, token: string, options?: LeaseTxnOptions): Promise<boolean>;
+export function readLease(lockPath: string, options?: LeaseTxnOptions): Promise<Lease | null>;

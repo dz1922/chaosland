@@ -5,9 +5,10 @@
 //   0. Authorization (`authorizePlan`, synchronous, nothing written before it passes):
 //        - the plan is `<data>/updates/plan-<id>.json`; every level of that folder's path is a real folder (only the
 //          fixed macOS system links at the top are allowed), never writable by others; `updates` is this user's, mode
-//          exactly 0700, and its (device, inode) is recorded and checked again before each later read, the lock
-//          hand-over and every write; the plan file is opened once without following links and must be a plain file
-//          of this user with one name only and mode exactly 0600;
+//          exactly 0700 (`mode & 0o7777`: no set-id / sticky bit), and its (device, inode), owner and mode are
+//          checked again before each later read, the lease hand-over, every write and — once the copy is made and
+//          checked — right before the swap; the plan file is opened once without following links and must be a plain
+//          file of this user with one name only and mode exactly 0600 (`mode & 0o7777`);
 //        - the staged app is `<data>/updates/stage-<id>/chaosland.app` and this helper must be exactly that app's own
 //          program: `realpath(process.execPath)` equals `<staged app>/Contents/MacOS/<its CFBundleExecutable>`;
 //        - the installed app is a real `.app` folder (no link on its path) whose identity, read by `plutil` here, is
@@ -15,7 +16,8 @@
 //        - the old process still runs with the recorded (start time, command), and its program (read by `lsof`) is
 //          exactly `<installed app>/Contents/MacOS/<its CFBundleExecutable>`.
 //      Any failure ends the helper at once with nothing written and nothing removed.
-//   1. Acknowledgement: the update lock is taken over from the old app, then `{ status: "accepted", helperPid,
+//   1. Acknowledgement: the update lease is taken over from the old app inside one exclusive SQLite transaction
+//      (held by exactly the old process, in state "handoff" with exactly this plan's nonce), then `{ status: "accepted", helperPid,
 //      helperLstart, helperCommand, nonce }` is written to a fresh 0600 temporary file and renamed onto
 //      `ack-<id>.json` in one step; only then does the old app quit (it checks the plan's nonce and that the
 //      acknowledgement comes from exactly the process it started).
@@ -31,7 +33,8 @@
 //      new app does not become ready in time, the new app's own processes (found by their real program file, exactly
 //      `<installed app>/Contents/MacOS/<executable>`) are asked to stop, then force-stopped, and only once every one
 //      of them is confirmed gone is the backup put back and the old app opened again. If they cannot be confirmed
-//      gone, nothing is put back and nothing is opened: the outcome is "rollback-blocked" and the backup is kept.
+//      gone — `ps` fails, or `lsof` cannot tell the real program of any candidate — nothing is put back and nothing
+//      is opened: the outcome is "rollback-blocked" and the backup is kept.
 //
 // Only the new app this helper itself opened is ever signalled, never the old app or anything else. The user's data
 // folder is never touched (it lives outside the app). Log lines come from a fixed list only (never a path, a name or
@@ -54,11 +57,11 @@ import {
   readIdentityWith,
   readPrivateFile,
   readSigningInfo,
-  releaseLock,
+  releaseLease,
   replacePrivateFile,
   requireDeveloperIdFromEnv,
   splitIdentity,
-  takeOverLock,
+  takeOverLease,
 } from "./mac-update-core.mjs";
 
 export const PLAN_VERSION = 3;
@@ -252,7 +255,7 @@ export function programOfPid(runSync, pid) {
   const path = line?.slice(1) ?? "";
   if (!isAbsolute(path)) return null;
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
     return null;
   }
@@ -285,12 +288,12 @@ export function authorizePlan(planPath, deps = {}) {
   }
   if (securePath !== updatesDir) throw new ApplyError("unsafe-folder");
   const ust = lstatSync(updatesDir, { throwIfNoEntry: false });
-  if (!ownDir(ust, uid) || (ust.mode & 0o777) !== 0o700) throw new ApplyError("unsafe-folder");
+  if (!ownDir(ust, uid) || (ust.mode & 0o7777) !== 0o700) throw new ApplyError("unsafe-folder");
   if (!ownDir(lstatSync(dirname(updatesDir), { throwIfNoEntry: false }), uid)) throw new ApplyError("unsafe-folder");
   const folder = { dev: ust.dev, ino: ust.ino };
   const sameFolder = () => {
     try {
-      assertSameDir(updatesDir, folder);
+      assertSameDir(updatesDir, folder, folderExpectation(uid));
     } catch {
       throw new ApplyError("unsafe-folder");
     }
@@ -320,7 +323,7 @@ export function authorizePlan(planPath, deps = {}) {
   if (!ast || ast.isSymbolicLink() || !ast.isDirectory()) throw new ApplyError("bad-plan");
   let realStaged;
   try {
-    realStaged = realpathSync(plan.stagedAppPath);
+    realStaged = realpathSync.native(plan.stagedAppPath);
   } catch {
     throw new ApplyError("bad-plan");
   }
@@ -330,7 +333,7 @@ export function authorizePlan(planPath, deps = {}) {
   const target = plan.targetAppPath;
   let realTarget;
   try {
-    realTarget = realpathSync(target);
+    realTarget = realpathSync.native(target);
   } catch {
     throw new ApplyError("not-chaosland");
   }
@@ -346,7 +349,7 @@ export function authorizePlan(planPath, deps = {}) {
   // This helper must be exactly the staged app's own program (its CFBundleExecutable).
   let self;
   try {
-    self = realpathSync(execPath);
+    self = realpathSync.native(execPath);
   } catch {
     throw new ApplyError("not-staged-helper");
   }
@@ -379,11 +382,16 @@ function folderOf(authorized) {
   return authorized.folder ?? null;
 }
 
-/** The updates folder is still the very one authorized (device, inode). */
-function sameFolderAs(authorized) {
+/** What the updates folder must still be: this user's (when known), mode exactly 0700 (special bits included). */
+function folderExpectation(uid) {
+  return typeof uid === "number" ? { uid, mode: 0o700 } : { mode: 0o700 };
+}
+
+/** The updates folder is still the very one authorized (device, inode), this user's, mode exactly 0700. */
+function sameFolderAs(authorized, uid) {
   const folder = folderOf(authorized);
   try {
-    assertSameDir(authorized.plan.updatesDir, folder);
+    assertSameDir(authorized.plan.updatesDir, folder, folderExpectation(uid));
     return true;
   } catch {
     return false;
@@ -391,9 +399,10 @@ function sameFolderAs(authorized) {
 }
 
 /**
- * Takes the update lock over from the old app and publishes the acknowledgement atomically: a fresh 0600 temporary
- * file `<ack>.tmp.<pid>` (created exclusively, without following links), then one rename onto `ack-<id>.json`.
- * Returns this helper's lock owner.
+ * Takes the update lease over from the old app (one exclusive transaction: held by exactly the old process, state
+ * "handoff", exactly this plan's nonce) and only then publishes the acknowledgement atomically: a fresh 0600
+ * temporary file `<ack>.tmp.<pid>` (created exclusively, without following links), then one rename onto
+ * `ack-<id>.json`. Returns this helper's lease owner `{ pid, identity, token }`.
  */
 export async function acknowledgePlan(authorized, deps = {}) {
   const d = { ...defaultApplyDeps, ...deps };
@@ -403,21 +412,22 @@ export async function acknowledgePlan(authorized, deps = {}) {
   if (me.state !== "alive") throw new ApplyError("helper-identity");
   const parts = splitIdentity(me.identity);
   if (!parts) throw new ApplyError("helper-identity");
-  const owner = { pid, identity: me.identity };
-  if (!sameFolderAs(authorized)) throw new ApplyError("unsafe-folder");
+  if (!sameFolderAs(authorized, d.uid)) throw new ApplyError("unsafe-folder");
+  let token;
   try {
-    takeOverLock(join(plan.updatesDir, LOCK_FILE), {
+    token = await takeOverLease(join(plan.updatesDir, LOCK_FILE), {
       from: { pid: plan.oldPid, identity: plan.oldIdentity },
-      to: owner,
-      planId: plan.planId,
+      to: { pid, identity: me.identity },
+      nonce: plan.nonce,
       uid: d.uid,
     });
   } catch {
     throw new ApplyError("lock-not-held");
   }
+  const owner = { pid, identity: me.identity, token };
   const ackPath = ackPathOf(plan);
   const tmp = `${ackPath}.tmp.${pid}`;
-  if (!sameFolderAs(authorized)) throw new ApplyError("unsafe-folder");
+  if (!sameFolderAs(authorized, d.uid)) throw new ApplyError("unsafe-folder");
   if (exists(ackPath)) throw new ApplyError("ack-exists");
   const text = JSON.stringify({
     status: "accepted",
@@ -612,7 +622,7 @@ async function waitForReady(authorized, d) {
   const now = d.now ?? Date.now;
   const deadline = now() + plan.readyTimeoutMs;
   for (;;) {
-    if (sameFolderAs(authorized) && readReadyReceipt(plan, d.uid)) return true;
+    if (sameFolderAs(authorized, d.uid) && readReadyReceipt(plan, d.uid)) return true;
     if (now() >= deadline) return false;
     await pause(250);
   }
@@ -637,8 +647,10 @@ async function openApp(d, plan, withTxn) {
 
 /**
  * The running processes whose real program file is exactly `program` (the installed app's own executable):
- * `[{ pid, identity }]`, or null when the processes cannot be listed (then nothing can be confirmed).
- * Candidates come from `ps`; each one is kept only when `lsof` shows that very program file.
+ * `[{ pid, identity }]`, or null when that cannot be confirmed (fail-closed). Candidates come from `ps`; each one is
+ * kept only when `lsof` shows that very program file. When `ps` fails, or `lsof` fails, times out or cannot name the
+ * real program of *any* candidate, the answer is null — such a candidate is never skipped (it may be the new app,
+ * still holding the single-instance lock).
  */
 export async function findProcessesOf(program, d) {
   let out;
@@ -655,7 +667,14 @@ export async function findProcessesOf(program, d) {
     const command = m[2] ?? "";
     if (!Number.isSafeInteger(pid) || pid <= 1 || pid === (d.pid ?? process.pid)) continue;
     if (command !== program && !command.startsWith(`${program} `)) continue;
-    if (d.programOf(pid) !== program) continue;
+    let real;
+    try {
+      real = d.programOf(pid);
+    } catch {
+      return null;
+    }
+    if (typeof real !== "string" || real.length === 0) return null;
+    if (real !== program) continue;
     const who = await d.readIdentity(pid);
     if (who.state === "alive") found.push({ pid, identity: who.identity });
     else if (who.state === "unknown") return null;
@@ -736,14 +755,14 @@ export async function applyUpdate(authorized, owner, deps = {}) {
   const { plan } = authorized;
   const target = plan.targetAppPath;
   const result = (outcome) => {
-    if (sameFolderAs(authorized)) writeResult(plan.updatesDir, outcome, plan.version);
+    if (sameFolderAs(authorized, d.uid)) writeResult(plan.updatesDir, outcome, plan.version);
     else d.log("apply: folder-changed");
   };
-  const finish = (outcome) => {
-    if (sameFolderAs(authorized)) {
+  const finish = async (outcome) => {
+    if (sameFolderAs(authorized, d.uid)) {
       for (const p of [join(plan.updatesDir, `plan-${plan.planId}.json`), ackPathOf(plan), readyPathOf(plan)]) removeFile(p);
       // The work folder holds this helper's own program: the app's next start removes it.
-      if (owner) releaseLock(join(plan.updatesDir, LOCK_FILE), owner, { uid: d.uid });
+      if (owner?.token) await releaseLease(join(plan.updatesDir, LOCK_FILE), owner.token, { uid: d.uid });
     }
     return { outcome };
   };
@@ -765,10 +784,13 @@ export async function applyUpdate(authorized, owner, deps = {}) {
   // 3. The final copy, next to the installed app, checked again in full.
   let prepared = null;
   try {
-    if (!sameFolderAs(authorized)) throw new ApplyError("folder-changed");
+    if (!sameFolderAs(authorized, d.uid)) throw new ApplyError("folder-changed");
     prepared = uniqueSibling(target, "new");
     await d.run("/usr/bin/ditto", ["--", plan.stagedAppPath, prepared]);
     await verifyFinalCopy({ prepared, target, expectedVersion: plan.version, run: d.run, requireDeveloperId });
+    // The copy and its checks took time: right before the swap the updates folder must still be the very one
+    // authorized (device, inode), this user's, mode exactly 0700. Otherwise the copy is removed, the app untouched.
+    if (!sameFolderAs(authorized, d.uid)) throw new ApplyError("folder-changed");
   } catch (error) {
     d.log(`apply: ${error instanceof ApplyError ? error.code : "prepare-failed"}`);
     if (prepared && exists(prepared)) removeTree(prepared, "prepared", d.log);

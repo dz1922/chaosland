@@ -2,20 +2,23 @@
 // (`ditto`, `plutil`, `codesign`, `ps`, `lsof`, `open`) are replaced by fakes; real files, links, pipes and real zip
 // packages (written here byte by byte, unpacked by the app's own controlled unpacker) are used.
 
-import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import {
   chmodSync,
+  closeSync,
   cpSync,
   existsSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -24,6 +27,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
 import { deflateRawSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -34,6 +38,7 @@ import {
   acknowledgePlan,
   atomicReplaceApp,
   authorizePlan,
+  findProcessesOf,
   PLAN_VERSION,
   readyPathOf,
   restoreBackup,
@@ -47,7 +52,8 @@ import {
 import { encodePng, renderIcon } from "../scripts/mac-icon.mjs";
 import { assessPackagedApp } from "../scripts/mac-signing-readiness.mjs";
 import {
-  acquireLock,
+  acquireLease,
+  assertSameDir,
   assertSecurePath,
   checkSigningUpgrade,
   classifySigning,
@@ -56,17 +62,20 @@ import {
   developerIdRequirementArgs,
   ensurePrivateUpdatesDir,
   expandSystemLinks,
+  handoffLease,
   identityFromPsResult,
-  inspectLock,
+  LEASE_SCHEMA,
   LOCK_FILE,
   type ProcessIdentity,
-  RECLAIM_SUFFIX,
+  PUBLISH_LOCK_FILE,
   readIdentityWith,
+  readLease,
+  readPrivateFile,
   readSigningInfo,
-  releaseLock,
+  releaseLease,
   type SigningInfo,
   splitIdentity,
-  takeOverLock,
+  takeOverLease,
 } from "../scripts/mac-update-core.mjs";
 import {
   checkLinks,
@@ -84,7 +93,9 @@ import {
   checkLinkTarget,
   crc32,
   isStrictlyInside,
+  resolveRealTarget,
   safeUnzip,
+  sharedFdReader,
   UNZIP_LIMITS,
   UnzipError,
 } from "../scripts/safe-unzip.mjs";
@@ -501,6 +512,26 @@ type ZipItem = {
   readonly madeBy?: number;
   /** Sizes and offset through the ZIP64 extra field (0x0001). */
   readonly zip64?: boolean;
+  /** General-purpose flags of both headers (default 0x800: UTF-8 names). */
+  readonly flags?: number;
+  /** Bytes added after the compressed data (counted in both headers' compressed size). */
+  readonly trailing?: Buffer;
+  /** Bytes cut from the end of the compressed data (counted in both headers' compressed size). */
+  readonly truncate?: number;
+  /** A data descriptor after the data (use with flag bit 3). */
+  readonly descriptor?: boolean;
+  /** Lies in the local header only (the central directory keeps the true values). */
+  readonly local?: {
+    readonly signature?: number;
+    readonly flags?: number;
+    readonly method?: number;
+    readonly name?: string;
+    readonly crc?: number;
+    readonly compressedSize?: number;
+    readonly size?: number;
+    /** The local header's own ZIP64 field: both sizes (unpacked first). */
+    readonly zip64?: { readonly size: number; readonly compressedSize: number };
+  };
 };
 
 /** A real zip package (PKZip): local headers, central directory, end record (optionally the ZIP64 end records). */
@@ -512,22 +543,44 @@ function buildZip(items: readonly ZipItem[], options: { readonly zip64End?: bool
     const type = it.type ?? (it.name.endsWith("/") ? "dir" : "file");
     const data = Buffer.isBuffer(it.data) ? it.data : Buffer.from(it.data ?? (type === "dir" ? "" : "x"));
     const method = it.method ?? (type === "dir" ? 0 : 8);
-    const comp = method === 8 ? deflateRawSync(data) : data;
+    let comp = method === 8 ? deflateRawSync(data) : data;
+    if (it.trailing) comp = Buffer.concat([comp, it.trailing]);
+    if (it.truncate) comp = comp.subarray(0, comp.length - it.truncate);
     const crc = crc32(data);
     const size = it.fakeSize ?? data.length;
     const name = Buffer.from(it.name, "utf8");
     const fmt = type === "dir" ? 0o040000 : type === "link" ? 0o120000 : 0o100000;
     const mode = it.rawMode ?? fmt + (it.mode ?? (type === "file" ? 0o644 : 0o755));
+    const flags = it.flags ?? 0x800;
+    const lf = it.local ?? {};
+    const localName = lf.name !== undefined ? Buffer.from(lf.name, "utf8") : name;
+    let localExtra = Buffer.alloc(0);
+    if (lf.zip64) {
+      localExtra = Buffer.alloc(20);
+      localExtra.writeUInt16LE(0x0001, 0);
+      localExtra.writeUInt16LE(16, 2);
+      localExtra.writeBigUInt64LE(BigInt(lf.zip64.size), 4);
+      localExtra.writeBigUInt64LE(BigInt(lf.zip64.compressedSize), 12);
+    }
     const local = Buffer.alloc(30);
-    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt32LE(lf.signature ?? 0x04034b50, 0);
     local.writeUInt16LE(20, 4);
-    local.writeUInt16LE(0x800, 6);
-    local.writeUInt16LE(method, 8);
-    local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(comp.length, 18);
-    local.writeUInt32LE(Math.min(size, 0xfffffffe), 22);
-    local.writeUInt16LE(name.length, 26);
-    parts.push(local, name, comp);
+    local.writeUInt16LE(lf.flags ?? flags, 6);
+    local.writeUInt16LE(lf.method ?? method, 8);
+    local.writeUInt32LE(lf.crc ?? crc, 14);
+    local.writeUInt32LE(lf.compressedSize ?? comp.length, 18);
+    local.writeUInt32LE(lf.size ?? Math.min(size, 0xfffffffe), 22);
+    local.writeUInt16LE(localName.length, 26);
+    local.writeUInt16LE(localExtra.length, 28);
+    let descriptor = Buffer.alloc(0);
+    if (it.descriptor) {
+      descriptor = Buffer.alloc(16);
+      descriptor.writeUInt32LE(0x08074b50, 0);
+      descriptor.writeUInt32LE(crc, 4);
+      descriptor.writeUInt32LE(comp.length, 8);
+      descriptor.writeUInt32LE(size, 12);
+    }
+    parts.push(local, localName, localExtra, comp, descriptor);
     let extra = Buffer.alloc(0);
     if (it.zip64) {
       extra = Buffer.alloc(28);
@@ -541,7 +594,7 @@ function buildZip(items: readonly ZipItem[], options: { readonly zip64End?: bool
     c.writeUInt32LE(0x02014b50, 0);
     c.writeUInt16LE(it.madeBy ?? 0x031e, 4);
     c.writeUInt16LE(20, 6);
-    c.writeUInt16LE(0x800, 8);
+    c.writeUInt16LE(flags, 8);
     c.writeUInt16LE(method, 10);
     c.writeUInt32LE(crc, 16);
     c.writeUInt32LE(it.zip64 ? 0xffffffff : comp.length, 20);
@@ -551,7 +604,7 @@ function buildZip(items: readonly ZipItem[], options: { readonly zip64End?: bool
     c.writeUInt32LE(mode * 0x10000, 38);
     c.writeUInt32LE(it.zip64 ? 0xffffffff : offset, 42);
     central.push(c, name, extra);
-    offset += 30 + name.length + comp.length;
+    offset += 30 + localName.length + localExtra.length + comp.length + descriptor.length;
   }
   const cd = Buffer.concat(central);
   const tail: Buffer[] = [];
@@ -766,123 +819,311 @@ describe("process identity: a failed lookup is never 'gone'", () => {
   });
 });
 
-describe("cross-process update lock", () => {
-  const alive =
-    (map: Record<number, ProcessIdentity>) =>
-    async (pid: number): Promise<ProcessIdentity> =>
-      map[pid] ?? { state: "gone" };
+/** A `ps -o lstart= -o command=` line for a test process. */
+const psLine = (name: string, lstart = "Mon Dec 21 10:00:00 2026") => `${lstart}     /x/${name}`;
 
-  it("is created exclusively; a live owner keeps it; a gone owner's lock is taken over; unknown is fail-closed", async () => {
+type LeaseRow = { token: string; pid: number; lstart: string; command: string; state: string; nonce: string | null };
+
+/** The lease row of a lock file, read directly with SQLite (null when free or never used). */
+function leaseOf(lockPath: string): LeaseRow | null {
+  if (!existsSync(lockPath)) return null;
+  const db = new DatabaseSync(lockPath);
+  try {
+    if (!db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'lease'").get()) return null;
+    const row = db.prepare("SELECT token, pid, lstart, command, state, nonce FROM lease WHERE id = 1").get();
+    return row ? ({ ...row } as LeaseRow) : null;
+  } finally {
+    db.close();
+  }
+}
+
+/** Puts a lease in place directly, as another process would have left it (file created 0600 first). */
+function writeLease(
+  lockPath: string,
+  lease: { pid: number; identity: string; state?: string; nonce?: string | null; token?: string },
+): void {
+  if (!existsSync(lockPath)) writeFileSync(lockPath, "", { mode: 0o600 });
+  chmodSync(lockPath, 0o600);
+  const parts = splitIdentity(lease.identity);
+  if (!parts) throw new Error("a test lease needs a ps-like identity");
+  const db = new DatabaseSync(lockPath);
+  try {
+    db.exec("PRAGMA journal_mode = DELETE");
+    db.exec(LEASE_SCHEMA);
+    db.prepare(
+      "INSERT OR REPLACE INTO lease (id, token, pid, lstart, command, state, nonce, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, 0)",
+    ).run(lease.token ?? "c".repeat(32), lease.pid, parts.lstart, parts.command, lease.state ?? "held", lease.nonce ?? null);
+  } finally {
+    db.close();
+  }
+}
+
+const tokenOf = (r: { readonly state: string; readonly token?: string }): string => {
+  if (r.state !== "acquired" || typeof r.token !== "string") throw new Error(`lease not acquired: ${r.state}`);
+  return r.token;
+};
+
+/** Tries `chmod`; returns the mode the file really has afterwards (some systems refuse or drop special bits). */
+const chmodAs = (path: string, mode: number): number => {
+  try {
+    chmodSync(path, mode);
+  } catch {
+    // e.g. macOS refuses the sticky bit on a plain file for a normal user (EFTYPE)
+  }
+  return lstatSync(path).mode & 0o7777;
+};
+
+describe("cross-process update lease (one SQLite file, never removed)", () => {
+  it("free → taken; a live holder keeps it; a holder that certainly exited is taken over in place; unknown is fail-closed", async () => {
     const lock = join(root, LOCK_FILE);
-    const a = { pid: 100, identity: "A" };
-    const b = { pid: 200, identity: "B" };
-    const readIdentity = alive({ 100: { state: "alive", identity: "A" }, 200: { state: "alive", identity: "B" } });
-    expect(await acquireLock(lock, { owner: a, planId: "p1", readIdentity })).toBe("acquired");
-    expect(statSync(lock).mode & 0o777).toBe(0o600);
-    expect(await acquireLock(lock, { owner: b, readIdentity })).toBe("busy");
-    expect((await inspectLock(lock, { readIdentity })).state).toBe("active");
-    // the owner's process id now belongs to another program → stale → taken over
-    const reused = alive({ 100: { state: "alive", identity: "someone else" }, 200: { state: "alive", identity: "B" } });
-    expect((await inspectLock(lock, { readIdentity: reused })).state).toBe("stale");
-    expect(await acquireLock(lock, { owner: b, readIdentity: reused })).toBe("acquired");
-    expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({ pid: 200, identity: "B" });
-    // cannot tell whether the owner runs → never removed
-    const unknown = async (): Promise<ProcessIdentity> => ({ state: "unknown" });
-    expect(await acquireLock(lock, { owner: a, readIdentity: unknown })).toBe("busy");
-    // only the owner releases it
-    expect(releaseLock(lock, a)).toBe(false);
-    expect(releaseLock(lock, b)).toBe(true);
-    expect(existsSync(lock)).toBe(false);
-    // a link in place of the lock is never followed nor removed
-    writeFileSync(join(root, "elsewhere"), "x");
-    symlinkSync(join(root, "elsewhere"), lock);
-    expect(await acquireLock(lock, { owner: a, readIdentity })).toBe("busy");
-    expect((await inspectLock(lock, { readIdentity })).state).toBe("active");
-    expect(lstatSync(lock).isSymbolicLink()).toBe(true);
+    const a = { pid: 100, identity: psLine("A") };
+    const b = { pid: 200, identity: psLine("B") };
+    const ids: Record<number, ProcessIdentity> = {
+      100: { state: "alive", identity: a.identity },
+      200: { state: "alive", identity: b.identity },
+    };
+    const readIdentity = async (pid: number): Promise<ProcessIdentity> => ids[pid] ?? { state: "gone" };
+    const first = await acquireLease(lock, { owner: a, readIdentity });
+    const tokenA = tokenOf(first);
+    expect(tokenA).toMatch(/^[0-9a-f]{32}$/);
+    const file = lstatSync(lock);
+    expect(file.mode & 0o7777).toBe(0o600);
+    expect(leaseOf(lock)).toMatchObject({ pid: 100, command: "/x/A", state: "held", nonce: null });
+    expect(await readLease(lock)).toMatchObject({ pid: 100, state: "held", token: tokenA });
+    // a live holder (same start time and command) keeps it
+    expect(await acquireLease(lock, { owner: b, readIdentity })).toEqual({ state: "busy" });
+    // the holder's process id now runs another program (other start time) → it certainly exited → taken over in place
+    ids[100] = { state: "alive", identity: psLine("A", "Tue Dec 22 08:00:00 2026") };
+    const tokenB = tokenOf(await acquireLease(lock, { owner: b, readIdentity }));
+    expect(leaseOf(lock)).toMatchObject({ pid: 200, command: "/x/B", state: "held" });
+    // cannot tell whether the holder runs (ps failed, or an identity that is not a ps line) → never taken over
+    expect(await acquireLease(lock, { owner: a, readIdentity: async () => ({ state: "unknown" }) })).toEqual({ state: "busy" });
+    expect(await acquireLease(lock, { owner: a, readIdentity: async () => ({ state: "alive", identity: "garbled" }) })).toEqual({
+      state: "busy",
+    });
+    expect(
+      await acquireLease(lock, {
+        owner: a,
+        readIdentity: async () => {
+          throw new Error("ps crashed");
+        },
+      }),
+    ).toEqual({ state: "busy" });
+    expect(leaseOf(lock)).toMatchObject({ pid: 200 });
+    // an owner whose own identity is not a ps line never takes it
+    expect(
+      await acquireLease(lock, { owner: { pid: 300, identity: "x" }, readIdentity: async () => ({ state: "gone" }) }),
+    ).toEqual({ state: "busy" });
+    // only the current token releases it: A's old token does nothing
+    expect(await releaseLease(lock, tokenA)).toBe(false);
+    expect(await releaseLease(lock, "not-a-token")).toBe(false);
+    expect(await releaseLease(lock, tokenB)).toBe(true);
+    expect(leaseOf(lock)).toBeNull();
+    expect(await releaseLease(lock, tokenB)).toBe(false);
+    // the file itself is never removed: the very same file (device, inode) all along; no journal, -wal or -shm left
+    const after = lstatSync(lock);
+    expect([after.dev, after.ino]).toEqual([file.dev, file.ino]);
+    expect(readdirSync(root).filter((n) => n.startsWith(LOCK_FILE))).toEqual([LOCK_FILE]);
+    const db = new DatabaseSync(lock);
+    expect({ ...db.prepare("PRAGMA journal_mode").get() }).toEqual({ journal_mode: "delete" });
+    db.close();
+    // the lease code removes no file at all and does every step in one exclusive transaction
+    const core = src("scripts", "mac-update-core.mjs");
+    const leaseCode = core.slice(core.indexOf("// Cross-process lease"));
+    expect(leaseCode).not.toMatch(/unlink|rmSync|rename|\.reclaim/);
+    expect(leaseCode).toContain('db.exec("BEGIN EXCLUSIVE")');
+    expect(leaseCode).toContain("PRAGMA journal_mode = DELETE");
+    expect(core).not.toMatch(/acquireLock|releaseLock|takeOverLock|RECLAIM_SUFFIX/);
   });
 
-  it("is handed over only from its exact holder for the same plan", async () => {
+  it("refuses an unsafe lease file or folder as it is (link, alias, loose or special permission bits, stray -wal)", async () => {
+    const dir = join(root, "locks");
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const lock = join(dir, LOCK_FILE);
+    const owner = { pid: 100, identity: psLine("A") };
+    const readIdentity = async (): Promise<ProcessIdentity> => ({ state: "gone" });
+    const busy = async () => (await acquireLease(lock, { owner, readIdentity, txnWaitMs: 0 })).state;
+    // the folder: anything but exactly 0700 (special bits included) → refused, nothing created, mode left as it is
+    const dirModes: number[] = [];
+    for (const mode of [0o1700, 0o2700, 0o4700, 0o750, 0o755, 0o701]) {
+      const actual = chmodAs(dir, mode);
+      if (actual === 0o700) continue;
+      dirModes.push(actual);
+      expect([mode, await busy()]).toEqual([mode, "busy"]);
+      expect(existsSync(lock)).toBe(false);
+      expect(lstatSync(dir).mode & 0o7777).toBe(actual);
+    }
+    expect(dirModes).toContain(0o1700);
+    chmodSync(dir, 0o700);
+    expect(await busy()).toBe("acquired");
+    rmSync(lock);
+    // the file: anything but a plain 0600 file of this user with one name → refused, never changed
+    writeFileSync(lock, "", { mode: 0o600 });
+    const fileModes: number[] = [];
+    for (const mode of [0o4600, 0o2600, 0o1600, 0o644, 0o640, 0o400]) {
+      const actual = chmodAs(lock, mode);
+      if (actual === 0o600) continue;
+      fileModes.push(actual);
+      expect([mode, await busy()]).toEqual([mode, "busy"]);
+      expect(lstatSync(lock).mode & 0o7777).toBe(actual);
+    }
+    expect(fileModes).toContain(0o4600);
+    chmodSync(lock, 0o600);
+    linkSync(lock, join(dir, "alias"));
+    expect(await busy()).toBe("busy");
+    rmSync(join(dir, "alias"));
+    rmSync(lock);
+    writeFileSync(join(root, "elsewhere.sqlite"), "", { mode: 0o600 });
+    symlinkSync(join(root, "elsewhere.sqlite"), lock);
+    expect(await busy()).toBe("busy");
+    expect(readFileSync(join(root, "elsewhere.sqlite"), "utf8")).toBe("");
+    expect(lstatSync(lock).isSymbolicLink()).toBe(true);
+    rmSync(lock);
+    // a stray -wal / -shm, or a journal that is a link, is refused
+    writeFileSync(`${lock}-wal`, "");
+    expect(await busy()).toBe("busy");
+    rmSync(`${lock}-wal`);
+    symlinkSync(join(root, "elsewhere.sqlite"), `${lock}-journal`);
+    expect(await busy()).toBe("busy");
+    rmSync(`${lock}-journal`);
+    expect(await busy()).toBe("acquired");
+    // another user's folder
+    expect((await acquireLease(lock, { owner, readIdentity, uid: (process.getuid?.() ?? 0) + 1, txnWaitMs: 0 })).state).toBe(
+      "busy",
+    );
+  });
+
+  it("concurrent callers racing for one stale lease: exactly one wins, and the winner's lease is never removed", async () => {
+    const lock = join(root, LOCK_FILE);
+    const tick = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    for (let round = 0; round < 10; round += 1) {
+      writeLease(lock, { pid: 100, identity: psLine("gone-holder") });
+      const ino = lstatSync(lock).ino;
+      const owners = [201, 202, 203, 204, 205, 206].map((pid) => ({ pid, identity: psLine(`p${pid}`) }));
+      const readIdentity = async (pid: number): Promise<ProcessIdentity> => {
+        await tick(2);
+        if (pid === 100) return { state: "gone" };
+        return { state: "alive", identity: psLine(`p${pid}`) };
+      };
+      const results = await Promise.all(owners.map((owner) => acquireLease(lock, { owner, readIdentity })));
+      const winners = results.flatMap((r, i) => (r.state === "acquired" ? [owners[i]?.pid] : []));
+      expect(winners).toHaveLength(1);
+      expect(leaseOf(lock)).toMatchObject({ pid: winners[0], state: "held" });
+      expect(lstatSync(lock).ino).toBe(ino);
+      expect(readdirSync(root).filter((n) => n.startsWith(LOCK_FILE))).toEqual([LOCK_FILE]);
+    }
+  });
+
+  it("separate processes racing for one stale lease: exactly one wins (system file locks), the file stays", async () => {
+    const lock = join(root, LOCK_FILE);
+    writeLease(lock, { pid: 99_999_999, identity: psLine("gone-holder") });
+    const ino = lstatSync(lock).ino;
+    const coreUrl = pathToFileURL(join(APP_DIR, "scripts", "mac-update-core.mjs")).href;
+    const child = join(root, "racer.mjs");
+    writeFileSync(
+      child,
+      [
+        `import { acquireLease } from ${JSON.stringify(coreUrl)};`,
+        "const [lock, startAt, stale] = process.argv.slice(2);",
+        "const line = (pid) => 'Mon Dec 21 10:00:00 2026     /x/racer-' + pid;",
+        "const readIdentity = async (pid) => {",
+        "  await new Promise((r) => setTimeout(r, 25));",
+        "  return pid === Number(stale) ? { state: 'gone' } : { state: 'alive', identity: line(pid) };",
+        "};",
+        "while (Date.now() < Number(startAt)) {}",
+        "const r = await acquireLease(lock, { owner: { pid: process.pid, identity: line(process.pid) }, readIdentity, txnWaitMs: 20000 });",
+        "process.stdout.write(JSON.stringify({ pid: process.pid, state: r.state }));",
+      ].join("\n"),
+    );
+    const startAt = Date.now() + 1500;
+    const runs = Array.from(
+      { length: 6 },
+      () =>
+        new Promise<{ pid: number; state: string }>((resolve, reject) => {
+          const p = spawn(process.execPath, ["--no-warnings", child, lock, String(startAt), "99999999"], {
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "";
+          p.stdout.on("data", (c) => {
+            out += String(c);
+          });
+          p.on("error", reject);
+          p.on("close", (code) => (code === 0 ? resolve(JSON.parse(out)) : reject(new Error(`racer exited ${code}`))));
+        }),
+    );
+    const results = await Promise.all(runs);
+    const winners = results.filter((r) => r.state === "acquired");
+    expect(winners).toHaveLength(1);
+    expect(results.filter((r) => r.state === "busy")).toHaveLength(5);
+    expect(leaseOf(lock)).toMatchObject({ pid: winners[0]?.pid, command: `/x/racer-${winners[0]?.pid}`, state: "held" });
+    expect(lstatSync(lock).ino).toBe(ino);
+    expect(readdirSync(root).filter((n) => n.startsWith(LOCK_FILE))).toEqual([LOCK_FILE]);
+  }, 30_000);
+
+  it("is handed to the helper only from its exact holder, in state handoff, with exactly the plan's nonce", async () => {
     const lock = join(root, LOCK_FILE);
     const oldApp = { pid: 4242, identity: OLD_ID };
-    const helper = { pid: 5555, identity: "helper" };
-    await acquireLock(lock, {
-      owner: oldApp,
-      planId: "plan-1",
-      readIdentity: async () => ({ state: "alive", identity: OLD_ID }),
+    const helper = {
+      pid: 5555,
+      identity: "Mon Dec 21 10:05:00 2026     /stage/chaosland.app/Contents/MacOS/chaosland --chaosland-apply-update=/x",
+    };
+    const nonce = "ab".repeat(32);
+    const token = tokenOf(
+      await acquireLease(lock, { owner: oldApp, readIdentity: async () => ({ state: "alive", identity: OLD_ID }) }),
+    );
+    // not yet handed off → never taken over
+    await expect(takeOverLease(lock, { from: oldApp, to: helper, nonce })).rejects.toMatchObject({ code: "lock-not-held" });
+    expect(await handoffLease(lock, { token: "0".repeat(32), nonce })).toBe(false);
+    expect(await handoffLease(lock, { token, nonce: "short" })).toBe(false);
+    expect(await handoffLease(lock, { token, nonce })).toBe(true);
+    expect(leaseOf(lock)).toMatchObject({ pid: 4242, state: "handoff", nonce });
+    expect(await handoffLease(lock, { token, nonce })).toBe(false);
+    // other nonce, other process id, same id with another start time or command → refused, lease unchanged
+    const wrong: [{ pid: number; identity: string }, string][] = [
+      [oldApp, "cd".repeat(32)],
+      [{ pid: 4243, identity: OLD_ID }, nonce],
+      [{ pid: 4242, identity: OLD_ID.replace("10:00:00", "10:00:01") }, nonce],
+      [{ pid: 4242, identity: "Mon Dec 21 10:00:00 2026     /tmp/evil" }, nonce],
+    ];
+    for (const [from, n] of wrong) {
+      await expect(takeOverLease(lock, { from, to: helper, nonce: n })).rejects.toMatchObject({ code: "lock-not-held" });
+      expect(leaseOf(lock)).toMatchObject({ pid: 4242, state: "handoff", nonce, token });
+    }
+    const helperToken = await takeOverLease(lock, { from: oldApp, to: helper, nonce });
+    expect(helperToken).toMatch(/^[0-9a-f]{32}$/);
+    expect(helperToken).not.toBe(token);
+    expect(leaseOf(lock)).toMatchObject({
+      pid: 5555,
+      lstart: "Mon Dec 21 10:05:00 2026",
+      state: "applying",
+      nonce: null,
+      token: helperToken,
     });
-    expect(() => takeOverLock(lock, { from: { pid: 4242, identity: "other" }, to: helper, planId: "plan-1" })).toThrow();
-    expect(() => takeOverLock(lock, { from: oldApp, to: helper, planId: "plan-2" })).toThrow();
-    takeOverLock(lock, { from: oldApp, to: helper, planId: "plan-1" });
-    expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({ pid: 5555, identity: "helper", planId: "plan-1" });
-    expect(releaseLock(lock, oldApp)).toBe(false);
-    expect(readdirSync(root).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    // the same nonce cannot be replayed; the old app's token no longer releases anything; the helper's does
+    await expect(takeOverLease(lock, { from: oldApp, to: helper, nonce })).rejects.toMatchObject({ code: "lock-not-held" });
+    expect(await releaseLease(lock, token)).toBe(false);
+    expect(await releaseLease(lock, helperToken)).toBe(true);
+    expect(leaseOf(lock)).toBeNull();
+    expect(existsSync(lock)).toBe(true);
   });
 
-  it("a stale lock is reclaimed only under the reclaim lock: concurrent reclaimers never remove a fresh lock", async () => {
-    const lock = join(root, LOCK_FILE);
-    const staleText = JSON.stringify({ v: 1, pid: 100, identity: "gone", planId: null, createdAt: new Date().toISOString() });
-    const tick = () => new Promise((r) => setImmediate(r));
-    const ids: Record<number, ProcessIdentity> = {
-      100: { state: "gone" },
-      200: { state: "alive", identity: "A" },
-      300: { state: "alive", identity: "B" },
-    };
-    const readIdentity = async (pid: number): Promise<ProcessIdentity> => {
-      await tick();
-      return ids[pid] ?? { state: "gone" };
-    };
-    for (let round = 0; round < 20; round += 1) {
-      rmSync(lock, { force: true });
-      writeFileSync(lock, staleText, { mode: 0o600 });
-      const results = await Promise.all([
-        acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity }),
-        acquireLock(lock, { owner: { pid: 300, identity: "B" }, readIdentity }),
-      ]);
-      // exactly one wins; the winner's lock is in place and the reclaim lock is gone
-      expect(results.filter((r) => r === "acquired")).toHaveLength(1);
-      const holder = JSON.parse(readFileSync(lock, "utf8"));
-      expect(holder.pid).toBe(results[0] === "acquired" ? 200 : 300);
-      expect(existsSync(`${lock}${RECLAIM_SUFFIX}`)).toBe(false);
-    }
-
-    // the stale lock is replaced by a fresh one while it is being judged → the fresh one is never removed
-    rmSync(lock, { force: true });
-    writeFileSync(lock, staleText, { mode: 0o600 });
-    let calls = 0;
-    const swapping = async (pid: number): Promise<ProcessIdentity> => {
-      if (pid === 100) {
-        calls += 1;
-        if (calls === 2) {
-          // second look (under the reclaim lock): someone else's new lock appears with a new file
-          rmSync(lock);
-          writeFileSync(lock, JSON.stringify({ v: 1, pid: 300, identity: "B", planId: null, createdAt: "x" }), { mode: 0o600 });
-        }
-        return { state: "gone" };
-      }
-      return ids[pid] ?? { state: "gone" };
-    };
-    expect(await acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity: swapping })).toBe("busy");
-    expect(JSON.parse(readFileSync(lock, "utf8"))).toMatchObject({ pid: 300, identity: "B" });
-    expect(existsSync(`${lock}${RECLAIM_SUFFIX}`)).toBe(false);
-
-    // a live reclaimer holds the reclaim lock → busy (nothing removed); a reclaim lock left by a gone process is cleared
-    writeFileSync(`${lock}${RECLAIM_SUFFIX}`, JSON.stringify({ v: 1, pid: 300, identity: "B", planId: null, createdAt: "x" }), {
-      mode: 0o600,
-    });
-    rmSync(lock);
-    writeFileSync(lock, staleText, { mode: 0o600 });
-    expect(await acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity })).toBe("busy");
-    expect(readFileSync(lock, "utf8")).toBe(staleText);
-    rmSync(`${lock}${RECLAIM_SUFFIX}`);
-    writeFileSync(
-      `${lock}${RECLAIM_SUFFIX}`,
-      JSON.stringify({ v: 1, pid: 100, identity: "gone", planId: null, createdAt: "x" }),
-      {
-        mode: 0o600,
-      },
-    );
-    expect(await acquireLock(lock, { owner: { pid: 200, identity: "A" }, readIdentity })).toBe("acquired");
-    expect(existsSync(`${lock}${RECLAIM_SUFFIX}`)).toBe(false);
+  it("checks a folder again by (device, inode), owner and the exact mode with special bits", () => {
+    const dir = join(root, "u");
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, 0o700);
+    const st = lstatSync(dir);
+    const id = { dev: st.dev, ino: st.ino };
+    const uid = process.getuid?.() ?? 0;
+    expect(() => assertSameDir(dir, id, { uid, mode: 0o700 })).not.toThrow();
+    expect(chmodAs(dir, 0o1700)).toBe(0o1700);
+    expect(() => assertSameDir(dir, id, { uid, mode: 0o700 })).toThrow();
+    chmodSync(dir, 0o700);
+    expect(() => assertSameDir(dir, id, { uid: uid + 1, mode: 0o700 })).toThrow();
+    rmSync(dir, { recursive: true });
+    mkdirSync(dir, { mode: 0o700 });
+    chmodSync(dir, 0o700);
+    expect(() => assertSameDir(dir, id, { uid, mode: 0o700 })).toThrow();
   });
 
   it("the updates folder must be a real 0700 folder of this user: a link, another owner or a loose mode is refused as is", () => {
@@ -898,6 +1139,16 @@ describe("cross-process update lock", () => {
       expect(() => ensurePrivateUpdatesDir(data, { create: false })).toThrow();
       expect(statSync(updates).mode & 0o777).toBe(loose);
     }
+    // special bits count too (`mode & 0o7777` must be exactly 0700): sticky / set-group-id / set-user-id refused as is
+    const specials: number[] = [];
+    for (const special of [0o1700, 0o2700, 0o4700]) {
+      const actual = chmodAs(updates, special);
+      if (actual === 0o700) continue;
+      specials.push(actual);
+      expect([special, refusal(() => ensurePrivateUpdatesDir(data))]).toEqual([special, "other:unsafe-folder"]);
+      expect(lstatSync(updates).mode & 0o7777).toBe(actual);
+    }
+    expect(specials).toContain(0o1700);
     chmodSync(updates, 0o700);
     expect(ensurePrivateUpdatesDir(data)).toBe(updates);
     rmSync(updates, { recursive: true });
@@ -952,6 +1203,8 @@ const toolFailure = (exitCode: number | null, stderrEmpty = true) =>
 
 const HELPER_PID = 5555;
 const HELPER_LSTART = "Mon Dec 21 10:05:00 2026";
+/** The `ps` line of another update's helper (process 7777) that holds the lease. */
+const OTHER_HELPER_ID = "Tue Dec 22 09:00:00 2026     /x/chaosland.app/Contents/MacOS/chaosland --chaosland-apply-update=/y";
 
 /**
  * Fake system tools. `signing`: kind of signature per path part; `forged`: path parts whose Developer ID text does
@@ -1088,11 +1341,16 @@ function setupService(
 const stageDirsIn = (data: string) =>
   existsSync(join(data, "updates")) ? readdirSync(join(data, "updates")).filter((n) => n.startsWith("stage-")) : [];
 
-/** Nothing of an update is left: no work folder, no plan, no acknowledgement, no lock. */
-const txnFilesIn = (data: string) =>
-  existsSync(join(data, "updates"))
-    ? readdirSync(join(data, "updates")).filter((n) => /^(stage-|plan-|ack-|ready-)|^\.update\.lock/.test(n))
-    : [];
+/**
+ * Nothing of an update is left: no work folder, no plan, no acknowledgement, no journal, and the lease is free (the
+ * lease file itself always stays).
+ */
+const txnFilesIn = (data: string) => {
+  const updates = join(data, "updates");
+  if (!existsSync(updates)) return [];
+  const names = readdirSync(updates).filter((n) => /^(stage-|plan-|ack-|ready-)|^\.update\.lock/.test(n) && n !== LOCK_FILE);
+  return leaseOf(join(updates, LOCK_FILE)) ? [...names, "lease-held"] : names;
+};
 
 describe("UpdateService", () => {
   it("check: none / older / same version → 已是最新; newer → 发现新版 (reads only this Mac)", () => {
@@ -1152,8 +1410,9 @@ describe("UpdateService", () => {
     const fw = join(plan.stagedAppPath, "Contents", "Frameworks", "X.framework");
     expect(lstatSync(join(fw, "Versions", "Current")).isSymbolicLink()).toBe(true);
     expect(readFileSync(join(fw, "X"), "utf8")).toBe("framework code");
-    // the lock is held for this plan (the helper takes it over)
-    expect(JSON.parse(readFileSync(join(s.updates, LOCK_FILE), "utf8"))).toMatchObject({ pid: 4242, planId: plan.planId });
+    // the lease is held by this app and marked for exactly this plan's helper (state handoff + the plan's nonce)
+    expect(leaseOf(join(s.updates, LOCK_FILE))).toMatchObject({ pid: 4242, state: "handoff", nonce: plan.nonce });
+    expect(lstatSync(join(s.updates, LOCK_FILE)).mode & 0o7777).toBe(0o600);
     // no system tool unpacks anything
     expect(s.calls.some((c) => c.file === "/usr/bin/ditto" || c.file === "/usr/bin/zipinfo" || c.file === "/usr/bin/unzip")).toBe(
       false,
@@ -1388,20 +1647,18 @@ describe("UpdateService", () => {
     expect(readdirSync(elsewhere)).toEqual([]);
   });
 
-  it("an update in progress elsewhere (lock held by a live process) refuses a second install", async () => {
-    const s = setupService({ run: { ps: (pid) => (pid === 7777 ? "Tue helper" : OLD_ID) } });
+  it("an update in progress elsewhere (lease held by a live process) refuses a second install", async () => {
+    const s = setupService({ run: { ps: (pid) => (pid === 7777 ? OTHER_HELPER_ID : OLD_ID) } });
     mkdirSync(s.updates, { mode: 0o700 });
-    writeFileSync(
-      join(s.updates, LOCK_FILE),
-      JSON.stringify({ v: 1, pid: 7777, identity: "Tue helper", planId: null, createdAt: new Date().toISOString() }),
-      { mode: 0o600 },
-    );
+    chmodSync(s.updates, 0o700);
+    writeLease(join(s.updates, LOCK_FILE), { pid: 7777, identity: OTHER_HELPER_ID, state: "applying" });
     await expect(s.service.installFromFeed()).rejects.toMatchObject({ code: "busy" });
     expect(s.launched).toEqual([]);
+    expect(leaseOf(join(s.updates, LOCK_FILE))).toMatchObject({ pid: 7777, state: "applying" });
   });
 
   it("startup cleans only while holding the lock: an active update's work folder is never touched", async () => {
-    const s = setupService({ run: { ps: (pid) => (pid === 7777 ? "Tue helper" : OLD_ID) } });
+    const s = setupService({ run: { ps: (pid) => (pid === 7777 ? OTHER_HELPER_ID : OLD_ID) } });
     const updates = s.updates;
     mkdirSync(updates, { mode: 0o700 });
     const id = "11111111-2222-3333-4444-555555555555";
@@ -1417,13 +1674,9 @@ describe("UpdateService", () => {
     writeFileSync(join(root, "victim", "precious"), "x");
     symlinkSync(join(root, "victim"), join(updates, "stage-99999999-2222-3333-4444-555555555555"));
     writeFileSync(join(updates, "update-result.json"), JSON.stringify({ outcome: "updated", version: "1.0.0", at: "x" }));
-    // the helper of an update in progress holds the lock
-    const lock = join(updates, LOCK_FILE);
-    writeFileSync(
-      lock,
-      JSON.stringify({ v: 1, pid: 7777, identity: "Tue helper", planId: id, createdAt: new Date().toISOString() }),
-      { mode: 0o600 },
-    );
+    // the helper of an update in progress holds the lease
+    chmodSync(updates, 0o700);
+    writeLease(join(updates, LOCK_FILE), { pid: 7777, identity: OTHER_HELPER_ID, state: "applying" });
     expect(await s.service.startup()).toEqual({ leftovers: 0, pending: true });
     expect(existsSync(stale)).toBe(true);
     expect(existsSync(join(updates, `plan-${id}.json`))).toBe(true);
@@ -1443,14 +1696,12 @@ describe("UpdateService", () => {
     mkdirSync(join(root, "victim"));
     writeFileSync(join(root, "victim", "precious"), "x");
     symlinkSync(join(root, "victim"), join(t.updates, "stage-99999999-2222-3333-4444-555555555555"));
-    writeFileSync(
-      join(t.updates, LOCK_FILE),
-      JSON.stringify({ v: 1, pid: 7777, identity: "Tue helper", planId: id, createdAt: new Date().toISOString() }),
-      { mode: 0o600 },
-    );
     chmodSync(t.updates, 0o700);
+    writeLease(join(t.updates, LOCK_FILE), { pid: 7777, identity: OTHER_HELPER_ID, state: "applying" });
     expect(await t.service.cleanupLeftovers()).toEqual({ leftovers: 1, pending: false });
-    expect(readdirSync(t.updates).sort()).toEqual(["keep-me", "stage-99999999-2222-3333-4444-555555555555"]);
+    expect(readdirSync(t.updates).sort()).toEqual([LOCK_FILE, "keep-me", "stage-99999999-2222-3333-4444-555555555555"]);
+    // the gone helper's lease was taken over in place and then released (the file stays)
+    expect(leaseOf(join(t.updates, LOCK_FILE))).toBeNull();
     // read (shown once) and removed only now, while holding the lock
     expect(t.service.getState()).toMatchObject({ status: "done", label: "已升级到 v1.0.0" });
     expect(readFileSync(join(root, "victim", "precious"), "utf8")).toBe("x");
@@ -1460,12 +1711,8 @@ describe("UpdateService", () => {
     mkdirSync(root);
     const u = setupService({ run: { ps: (pid) => (pid === 7777 ? "fail" : OLD_ID) } });
     mkdirSync(join(u.updates, `stage-${id}`), { recursive: true, mode: 0o700 });
-    writeFileSync(
-      join(u.updates, LOCK_FILE),
-      JSON.stringify({ v: 1, pid: 7777, identity: "Tue helper", planId: id, createdAt: new Date().toISOString() }),
-      { mode: 0o600 },
-    );
     chmodSync(u.updates, 0o700);
+    writeLease(join(u.updates, LOCK_FILE), { pid: 7777, identity: OTHER_HELPER_ID, state: "applying" });
     expect(await u.service.startup()).toEqual({ leftovers: 0, pending: true });
     expect(existsSync(join(u.updates, `stage-${id}`))).toBe(true);
   });
@@ -1546,11 +1793,8 @@ function helperWorld(
   const planPath = join(updates, `plan-${PLAN_ID}.json`);
   writeFileSync(planPath, JSON.stringify(plan), { mode: 0o600 });
   chmodSync(planPath, 0o600);
-  writeFileSync(
-    join(updates, LOCK_FILE),
-    JSON.stringify({ v: 1, pid: 4242, identity: OLD_ID, planId: PLAN_ID, createdAt: new Date().toISOString() }),
-    { mode: 0o600 },
-  );
+  // the old app holds the lease and has marked it for this plan's helper
+  writeLease(join(updates, LOCK_FILE), { pid: 4242, identity: OLD_ID, state: "handoff", nonce: NONCE });
   const syncCalls: string[] = [];
   const runSync: SyncRunner = (file, args) => {
     syncCalls.push(file);
@@ -1834,6 +2078,46 @@ describe("replacing helper: the plan is bound to this helper, the installed app 
     }
   });
 
+  it("refuses a plan file or updates folder with any special permission bit (mode & 0o7777), with zero writes", () => {
+    const cases: [string, (w: HelperWorld) => number, string][] = [
+      ["plan set-user-id 4600", (w) => chmodAs(w.planPath, 0o4600), "bad-plan"],
+      ["plan set-group-id 2600", (w) => chmodAs(w.planPath, 0o2600), "bad-plan"],
+      ["plan sticky 1600", (w) => chmodAs(w.planPath, 0o1600), "bad-plan"],
+      ["updates sticky 1700", (w) => chmodAs(w.updates, 0o1700), "unsafe-folder"],
+      ["updates set-group-id 2700", (w) => chmodAs(w.updates, 0o2700), "unsafe-folder"],
+      ["updates set-user-id 4700", (w) => chmodAs(w.updates, 0o4700), "unsafe-folder"],
+    ];
+    const produced: string[] = [];
+    for (const [label, make, expected] of cases) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const w = helperWorld();
+      const actual = make(w);
+      // the system refused or dropped that bit for a normal user: nothing special to refuse on this system
+      if (actual === 0o600 || actual === 0o700) continue;
+      produced.push(label);
+      const before = snapshot(root);
+      let code: string | null = null;
+      try {
+        authorizePlan(w.planPath, { execPath: w.execPath, runSync: w.runSync });
+      } catch (error) {
+        code = error instanceof ApplyError ? error.code : String(error);
+      }
+      expect([label, code]).toEqual([label, expected]);
+      expect([label, snapshot(root)]).toEqual([label, before]);
+    }
+    expect(produced).toEqual(expect.arrayContaining(["plan set-user-id 4600", "updates sticky 1700"]));
+    // the shared reader compares all twelve bits too
+    const f = join(root, "f");
+    writeFileSync(f, "x", { mode: 0o600 });
+    expect(readPrivateFile(f, 10, { exactMode: 0o600 })?.bytes.toString()).toBe("x");
+    chmodSync(f, 0o4600);
+    expect(() => readPrivateFile(f, 10, { exactMode: 0o600 })).toThrow();
+    for (const file of ["mac-update-core.mjs", "apply-mac-update.mjs"]) {
+      expect(src("scripts", file)).not.toMatch(/mode & 0o777\)/);
+    }
+  });
+
   it("refuses when the old process is not the installed app (other program, other identity, unreadable)", () => {
     const other = () => join(root, "Other.app", "Contents", "MacOS", "chaosland");
     const worlds: [string, Parameters<typeof helperWorld>[0]][] = [
@@ -1909,6 +2193,8 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
      * force-stop, never, or the process list cannot be read at all.
      */
     newApp?: "exits-on-term" | "exits-on-kill" | "never" | "unlisted";
+    /** `lsof` for the new app's process: cannot tell (null), fails (throws) or names nothing. */
+    lsof?: "null" | "throw" | "empty";
     mutateCopy?: (prepared: string) => void;
     /** "env": not given, so taken from CHAOSLAND_REQUIRE_DEVELOPER_ID of this process. */
     requireDeveloperId?: boolean | "env";
@@ -1974,7 +2260,15 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
           }
           return { stdout: "", stderr: "" };
         },
-        programOf: (pid: number) => (pid === NEW_PID && newAlive ? newExe : pid === 9999 ? "/bin/sleep" : null),
+        programOf: (pid: number): string | null => {
+          if (pid === NEW_PID && newAlive) {
+            if (opts.lsof === "null") return null;
+            if (opts.lsof === "throw") throw new Error("lsof timed out");
+            if (opts.lsof === "empty") return "";
+            return newExe;
+          }
+          return pid === 9999 ? "/bin/sleep" : null;
+        },
         signal: (pid: number, sig: "SIGTERM" | "SIGKILL") => {
           signals.push(`${sig} ${pid}`);
           if (pid !== NEW_PID) return;
@@ -2064,7 +2358,7 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     const a = authorized(w);
     const { deps } = fakeApplyDeps(w);
     const owner = await acknowledgePlan(a, deps);
-    expect(owner).toEqual({ pid: HELPER_PID, identity: HELPER_ID });
+    expect(owner).toEqual({ pid: HELPER_PID, identity: HELPER_ID, token: expect.stringMatching(/^[0-9a-f]{32}$/) });
     const ackFile = join(w.updates, `ack-${PLAN_ID}.json`);
     expect(JSON.parse(readFileSync(ackFile, "utf8"))).toEqual({
       status: "accepted",
@@ -2078,17 +2372,44 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     expect(statSync(ackFile).mode & 0o777).toBe(0o600);
     expect(statSync(ackFile).nlink).toBe(1);
     expect(readdirSync(w.updates).filter((n) => n.includes(".tmp"))).toEqual([]);
-    expect(JSON.parse(readFileSync(join(w.updates, LOCK_FILE), "utf8"))).toMatchObject({ pid: 5555, planId: PLAN_ID });
-    // the lock is not held by the old app for this plan → no acknowledgement
-    rmSync(root, { recursive: true, force: true });
-    mkdirSync(root);
-    const v = helperWorld();
-    const b = authorized(v);
-    rmSync(join(v.updates, LOCK_FILE));
-    await expect(acknowledgePlan(b, fakeApplyDeps(v).deps)).rejects.toMatchObject({ code: "lock-not-held" });
-    expect(existsSync(join(v.updates, `ack-${PLAN_ID}.json`))).toBe(false);
-    expect(await runAuthorizedApply(b, fakeApplyDeps(v).deps)).toBe(2);
-    expect(program(join(v.apps, "chaosland.app"))).toBe("program 1.0.0");
+    expect(leaseOf(join(w.updates, LOCK_FILE))).toMatchObject({
+      pid: 5555,
+      state: "applying",
+      nonce: null,
+      token: owner.token,
+    });
+    // the lease is not handed to this plan by the old app → no acknowledgement, nothing changed
+    const notHanded: [string, (lock: string) => void][] = [
+      ["free", (lock) => writeLease(lock, { pid: 4242, identity: OLD_ID }) /* replaced just below */],
+      ["held, not handed off", (lock) => writeLease(lock, { pid: 4242, identity: OLD_ID, state: "held" })],
+      ["another nonce", (lock) => writeLease(lock, { pid: 4242, identity: OLD_ID, state: "handoff", nonce: "cd".repeat(32) })],
+      ["another process", (lock) => writeLease(lock, { pid: 4343, identity: OLD_ID, state: "handoff", nonce: NONCE })],
+      [
+        "same id, other start time",
+        (lock) =>
+          writeLease(lock, { pid: 4242, identity: OLD_ID.replace("10:00:00", "09:59:59"), state: "handoff", nonce: NONCE }),
+      ],
+      ["already applying", (lock) => writeLease(lock, { pid: 4242, identity: OLD_ID, state: "applying" })],
+    ];
+    for (const [label, make] of notHanded) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const v = helperWorld();
+      const b = authorized(v);
+      const lock = join(v.updates, LOCK_FILE);
+      make(lock);
+      if (label === "free") {
+        const db = new DatabaseSync(lock);
+        db.exec("DELETE FROM lease");
+        db.close();
+      }
+      const before = leaseOf(lock);
+      await expect(acknowledgePlan(b, fakeApplyDeps(v).deps)).rejects.toMatchObject({ code: "lock-not-held" });
+      expect([label, existsSync(join(v.updates, `ack-${PLAN_ID}.json`))]).toEqual([label, false]);
+      expect([label, leaseOf(lock)]).toEqual([label, before]);
+      expect(await runAuthorizedApply(b, fakeApplyDeps(v).deps)).toBe(2);
+      expect(program(join(v.apps, "chaosland.app"))).toBe("program 1.0.0");
+    }
   });
 
   it("full run: final copy checked, swapped, new app ready → backup removed only then; user data untouched", async () => {
@@ -2111,8 +2432,10 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
     expect(readdirSync(w.apps)).toEqual(["chaosland.app"]);
     expect(sha(readFileSync(join(w.data, "chaosland.db"))) + sha(readFileSync(join(w.data, "notes", "AAPL.md")))).toBe(before);
     expect(resultOf(w)).toMatchObject({ outcome: "updated", version: "1.0.1" });
-    // plan, acknowledgement, receipt and lock are gone; the work folder (this helper's own program) stays for the next start
-    expect(readdirSync(w.updates).sort()).toEqual([`stage-${PLAN_ID}`, "update-result.json"]);
+    // plan, acknowledgement and receipt are gone and the lease is free (its file stays); the work folder (this
+    // helper's own program) stays for the next start
+    expect(readdirSync(w.updates).sort()).toEqual([LOCK_FILE, `stage-${PLAN_ID}`, "update-result.json"]);
+    expect(leaseOf(join(w.updates, LOCK_FILE))).toBeNull();
     const opens = runs.filter((r) => r.file === "/usr/bin/open");
     expect(opens.map((r) => r.args)).toEqual([
       ["-n", "--env", `CHAOSLAND_DATA_DIR=${w.data}`, "--env", `${TXN_ENV}=${PLAN_ID}`, "--", join(w.apps, "chaosland.app")],
@@ -2148,7 +2471,7 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
       const order = f.runs.map((r) => (r.file === "/usr/bin/open" ? `open:${r.args.includes(`${TXN_ENV}=${PLAN_ID}`)}` : r.file));
       expect(order.indexOf("open:false")).toBeGreaterThan(order.lastIndexOf("/bin/ps"));
       expect(order.filter((o) => o.startsWith("open:"))).toEqual(["open:true", "open:false"]);
-      expect(existsSync(join(w.updates, LOCK_FILE))).toBe(false);
+      expect(leaseOf(join(w.updates, LOCK_FILE))).toBeNull();
     }
   });
 
@@ -2173,6 +2496,109 @@ describe("replacing helper: wait, final check, swap, readiness and rollback", ()
       expect(f.signals.every((x) => x.endsWith(" 6666"))).toBe(true);
       expect(newApp === "never" ? f.signals : []).toEqual(newApp === "never" ? ["SIGTERM 6666", "SIGKILL 6666"] : []);
     }
+  });
+
+  it("rollback scan is fail-closed: lsof cannot tell a candidate's program → never skipped, rollback-blocked, backup kept", async () => {
+    for (const lsof of ["null", "throw", "empty"] as const) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const w = helperWorld();
+      const f = fakeApplyDeps(w, { newAppReady: false, lsof });
+      expect(await runAuthorizedApply(authorized(w), f.deps)).toBe(1);
+      expect([lsof, resultOf(w).outcome]).toEqual([lsof, "rollback-blocked"]);
+      // nothing signalled, nothing put back, the old app not opened: the unknown process may be the new app
+      expect([lsof, f.signals]).toEqual([lsof, []]);
+      expect(f.newAppAlive()).toBe(true);
+      expect(program(join(w.apps, "chaosland.app"))).toBe("program 1.0.1");
+      const kept = readdirSync(w.apps).filter((n) => n.startsWith(".chaosland-old-"));
+      expect(kept).toHaveLength(1);
+      expect(program(join(w.apps, kept[0] as string))).toBe("program 1.0.0");
+      expect(f.runs.filter((r) => r.file === "/usr/bin/open").map((r) => r.args.includes(`${TXN_ENV}=${PLAN_ID}`))).toEqual([
+        true,
+      ]);
+      expect(leaseOf(join(w.updates, LOCK_FILE))).toBeNull();
+    }
+    // the scan itself
+    const exe = "/Applications/chaosland.app/Contents/MacOS/chaosland";
+    const listing =
+      (lines: string[]): AsyncRunner =>
+      async () => ({ stdout: `${lines.join("\n")}\n`, stderr: "" });
+    const readIdentity = async (pid: number): Promise<ProcessIdentity> => ({ state: "alive", identity: `${NEW_ID} ${pid}` });
+    const base = { readIdentity, pid: 1 };
+    const failing: AsyncRunner = async () => {
+      throw toolFailure(1, false);
+    };
+    expect(await findProcessesOf(exe, { ...base, run: failing, programOf: () => exe })).toBeNull();
+    const two = listing([`10 ${exe}`, `11 ${exe} --x`]);
+    expect(await findProcessesOf(exe, { ...base, run: two, programOf: (pid) => (pid === 10 ? exe : null) })).toBeNull();
+    expect(
+      await findProcessesOf(exe, {
+        ...base,
+        run: two,
+        programOf: (pid) => {
+          if (pid === 11) throw new Error("timeout");
+          return exe;
+        },
+      }),
+    ).toBeNull();
+    // a candidate whose real program is known to be something else is not the new app; others are never looked up
+    const looked: number[] = [];
+    expect(
+      await findProcessesOf(exe, {
+        ...base,
+        run: listing(["20 /bin/zsh", `10 ${exe}`, `11 ${exe} --x`]),
+        programOf: (pid) => {
+          looked.push(pid);
+          return pid === 10 ? exe : "/bin/sleep";
+        },
+      }),
+    ).toEqual([{ pid: 10, identity: `${NEW_ID} 10` }]);
+    expect(looked).toEqual([10, 11]);
+  });
+
+  it("right before the swap the updates folder is checked again: swapped, loosened or special bits → copy removed, app untouched", async () => {
+    const changes: [string, (w: HelperWorld) => void][] = [
+      [
+        "swapped for another folder (other device / inode)",
+        (w) => {
+          renameSync(w.updates, `${w.updates}-moved`);
+          mkdirSync(w.updates, { mode: 0o700 });
+          chmodSync(w.updates, 0o700);
+        },
+      ],
+      ["sticky bit added (0o1700)", (w) => chmodSync(w.updates, 0o1700)],
+      ["opened to the group (0o750)", (w) => chmodSync(w.updates, 0o750)],
+    ];
+    for (const [label, change] of changes) {
+      rmSync(root, { recursive: true, force: true });
+      mkdirSync(root);
+      const w = helperWorld();
+      const f = fakeApplyDeps(w);
+      const run = f.deps.run;
+      let changed = false;
+      f.deps.run = async (file, args) => {
+        // the copy is made; while its signature is being checked the folder changes underneath
+        if (file === "/usr/bin/codesign" && args[0] === "--verify" && !changed) {
+          changed = true;
+          change(w);
+        }
+        return run(file, args);
+      };
+      expect([label, await runAuthorizedApply(authorized(w), f.deps)]).toEqual([label, 1]);
+      expect(changed).toBe(true);
+      // never swapped: the installed app is the old one, the copy is gone, no backup was made
+      expect([label, program(join(w.apps, "chaosland.app"))]).toEqual([label, "program 1.0.0"]);
+      expect([label, readdirSync(w.apps)]).toEqual([label, ["chaosland.app"]]);
+      // nothing written into a folder that is not the authorized one; only the old app is opened again
+      expect([label, existsSync(join(w.updates, "update-result.json"))]).toEqual([label, false]);
+      expect(f.runs.filter((r) => r.file === "/usr/bin/open").map((r) => r.args.includes(`${TXN_ENV}=${PLAN_ID}`))).toEqual([
+        false,
+      ]);
+      chmodSync(w.updates, 0o700);
+    }
+    const helper = src("scripts", "apply-mac-update.mjs");
+    const prepare = helper.slice(helper.indexOf("await verifyFinalCopy({ prepared"), helper.indexOf("// 4. The swap."));
+    expect(prepare).toContain('if (!sameFolderAs(authorized, d.uid)) throw new ApplyError("folder-changed");');
   });
 
   it("a failed rollback is reported as rollback-failed and the backup is kept (never 'rolled-back')", async () => {
@@ -2453,7 +2879,7 @@ describe("packaging (package-mac.mjs)", () => {
 
   it("--publish: immutable fingerprint names, an atomic description under a lock, only unreferenced packages removed", async () => {
     const releases = join(root, "releases");
-    const me = { state: "alive", identity: "publisher" } as const;
+    const me = { state: "alive", identity: psLine("publisher") } as const;
     const deps = { readIdentity: async () => me };
     const build = (version: string, bytes: string) => {
       const zip = join(root, `build-${version}.zip`);
@@ -2489,20 +2915,21 @@ describe("packaging (package-mac.mjs)", () => {
     const third = await publishRelease(releases, v3.zip, v3.manifest, deps);
     // the previous description's package stays (it may be read right now); older ones go
     expect(third.removed).toEqual([v1.manifest.archive]);
-    expect(readdirSync(releases).sort()).toEqual([v2.manifest.archive, v3.manifest.archive, "latest-mac.json"].sort());
-    // no temporary file and no lock are left behind
-    expect(readdirSync(releases).filter((n) => n.startsWith("."))).toEqual([]);
-    // another publisher holds the lock → waits, then gives up without touching the description
-    writeFileSync(
-      join(releases, ".publish.lock"),
-      JSON.stringify({ v: 1, pid: 9999, identity: "other", planId: null, createdAt: new Date().toISOString() }),
-      { mode: 0o600 },
+    expect(readdirSync(releases).sort()).toEqual(
+      [PUBLISH_LOCK_FILE, v2.manifest.archive, v3.manifest.archive, "latest-mac.json"].sort(),
     );
+    // no temporary file is left behind; the lease file stays (never removed) and the lease is free
+    expect(readdirSync(releases).filter((n) => n.startsWith("."))).toEqual([PUBLISH_LOCK_FILE]);
+    expect(PUBLISH_LOCK_FILE).toBe(".publish.lock.sqlite");
+    expect(leaseOf(join(releases, PUBLISH_LOCK_FILE))).toBeNull();
+    expect(lstatSync(join(releases, PUBLISH_LOCK_FILE)).mode & 0o7777).toBe(0o600);
+    // another publisher holds the lease → waits, then gives up without touching the description
+    writeLease(join(releases, PUBLISH_LOCK_FILE), { pid: 9999, identity: psLine("other") });
     let clock = 0;
     const v4 = build("1.0.4", "package four");
     await expect(
       publishRelease(releases, v4.zip, v4.manifest, {
-        readIdentity: async (pid: number) => (pid === 9999 ? { state: "alive", identity: "other" } : me),
+        readIdentity: async (pid: number) => (pid === 9999 ? { state: "alive", identity: psLine("other") } : me),
         sleep: async (ms: number) => {
           clock += ms;
         },
@@ -2514,11 +2941,18 @@ describe("packaging (package-mac.mjs)", () => {
     // nothing was written before the lock was held: not even the package
     expect(existsSync(join(releases, v4.manifest.archive))).toBe(false);
     expect(readdirSync(releases).filter((n) => n.endsWith(".tmp"))).toEqual([]);
+    expect(leaseOf(join(releases, PUBLISH_LOCK_FILE))).toMatchObject({ pid: 9999 });
+    // that publisher has exited: its lease is taken over in place and the publish goes through
+    const v5 = await publishRelease(releases, v4.zip, v4.manifest, {
+      readIdentity: async (pid: number) => (pid === 9999 ? { state: "gone" } : me),
+    });
+    expect(v5.archive).toBe(v4.manifest.archive);
+    expect(leaseOf(join(releases, PUBLISH_LOCK_FILE))).toBeNull();
   });
 
   it("--publish: package, description and clean-up all happen inside one lock; concurrent publishers take turns", async () => {
     const releases = join(root, "releases");
-    const me = { state: "alive", identity: "publisher" } as const;
+    const me = { state: "alive", identity: psLine("publisher") } as const;
     const build = (version: string, bytes: string) => {
       const zip = join(root, `build-${version}.zip`);
       writeFileSync(zip, bytes);
@@ -2534,7 +2968,7 @@ describe("packaging (package-mac.mjs)", () => {
       };
     };
     const steps: string[] = [];
-    const lockState = () => (existsSync(join(releases, ".publish.lock")) ? "locked" : "free");
+    const lockState = () => (leaseOf(join(releases, PUBLISH_LOCK_FILE)) ? "locked" : "free");
     const v1 = build("1.0.1", "one");
     const v2 = build("1.0.2", "two");
     const v3 = build("1.0.3", "three");
@@ -2546,8 +2980,8 @@ describe("packaging (package-mac.mjs)", () => {
     // two publishers at once (different processes): never interleaved, every step of one inside its own lock
     const trace: string[] = [];
     const ids: Record<number, ProcessIdentity> = {
-      801: { state: "alive", identity: "p801" },
-      802: { state: "alive", identity: "p802" },
+      801: { state: "alive", identity: psLine("p801") },
+      802: { state: "alive", identity: psLine("p802") },
     };
     let clock = 0;
     const publisher = (pid: number, b: ReturnType<typeof build>) =>
@@ -2560,9 +2994,7 @@ describe("packaging (package-mac.mjs)", () => {
         },
         now: () => clock,
         onStep: (step) => {
-          const holder = existsSync(join(releases, ".publish.lock"))
-            ? JSON.parse(readFileSync(join(releases, ".publish.lock"), "utf8")).pid
-            : null;
+          const holder = leaseOf(join(releases, PUBLISH_LOCK_FILE))?.pid ?? null;
           trace.push(`${pid}:${step}:${holder}`);
         },
       });
@@ -2575,7 +3007,8 @@ describe("packaging (package-mac.mjs)", () => {
     expect(trace.slice(0, 4).every((t) => t.startsWith(`${first}:`))).toBe(true);
     const final = JSON.parse(readFileSync(join(releases, "latest-mac.json"), "utf8")).archive;
     expect([v2.manifest.archive, v3.manifest.archive]).toContain(final);
-    expect(readdirSync(releases).filter((n) => n.startsWith("."))).toEqual([]);
+    expect(readdirSync(releases).filter((n) => n.startsWith("."))).toEqual([PUBLISH_LOCK_FILE]);
+    expect(leaseOf(join(releases, PUBLISH_LOCK_FILE))).toBeNull();
   });
 
   it("--publish refuses a release folder that is a link, sits under a link, or is not a plain folder", async () => {
@@ -3229,6 +3662,192 @@ describe("controlled unpacking: names, types, link targets and sizes are enforce
     expect(isStrictlyInside("/tmp/stage-1", "/tmp/stage-1/x")).toBe(true);
     expect(() => checkLinkTarget(["chaosland.app", "a"], "../chaosland.app-2/x")).toThrow(UnzipError);
     expect(checkLinkTarget(["chaosland.app", "F", "Current"], "A")).toBe("chaosland.app/F/A");
+  });
+
+  it("a link whose real path escapes through another link ('..' after a link) is stopped before it is written", async () => {
+    // `up` → `../..` lands lexically and really on Contents/a; `esc` → `up/../../../..` is lexically inside
+    // (Contents) but the system resolves `up` first, then climbs three folders: out of the top folder.
+    const base: ZipItem[] = [
+      ...appItems("1.0.1"),
+      { name: "chaosland.app/Contents/a/" },
+      { name: "chaosland.app/Contents/a/b/" },
+      { name: "chaosland.app/Contents/a/b/c/" },
+    ];
+    const up: ZipItem = { name: "chaosland.app/Contents/a/b/c/up", type: "link", data: "../.." };
+    const esc: ZipItem = { name: "chaosland.app/Contents/a/b/c/esc", type: "link", data: "up/../../../.." };
+    expect(checkLinkTarget(["chaosland.app", "Contents", "a", "b", "c", "esc"], "up/../../../..")).toBe("chaosland.app/Contents");
+    for (const [label, items] of [
+      ["link first, escape second", [...base, up, esc]],
+      ["escape first, link second", [...base, esc, up]],
+    ] as const) {
+      rmSync(join(root, "stage"), { recursive: true, force: true });
+      const { code, dest } = await unpack(items);
+      expect([label, code]).toEqual([label, "bad-package"]);
+      expect([label, left(dest)]).toEqual([label, []]);
+      expect(readdirSync(root).sort()).toEqual(["stage"]);
+    }
+    // the step-by-step walk itself, on real folders: through the link the real path leaves the top folder
+    const top = join(root, "walk", "chaosland.app");
+    mkdirSync(join(top, "a", "b", "c"), { recursive: true });
+    symlinkSync("../..", join(top, "a", "b", "c", "up"));
+    const realTop = realpathSync.native(top);
+    expect(resolveRealTarget(realTop, join(realTop, "a", "b", "c"), "up/x")).toBe(join(realTop, "a", "x"));
+    expect(() => resolveRealTarget(realTop, join(realTop, "a", "b", "c"), "up/../../../..")).toThrow(UnzipError);
+    expect(() => resolveRealTarget(realTop, join(realTop, "a"), "/etc")).toThrow(UnzipError);
+    symlinkSync("loop2", join(top, "loop1"));
+    symlinkSync("loop1", join(top, "loop2"));
+    expect(() => resolveRealTarget(realTop, realTop, "loop1/x")).toThrow(UnzipError);
+    // checked before each link is written (its folder's real path, then the step-by-step walk), not only afterwards
+    const unzipSrc = src("scripts", "safe-unzip.mjs");
+    const loop = unzipSrc.slice(unzipSrc.indexOf("for (const { entry, target } of links)"));
+    const written = loop.indexOf("symlinkSync(target, path)");
+    expect(loop.indexOf("realParent = realpathSync.native(parent)")).toBeGreaterThan(0);
+    expect(loop.indexOf("realParent = realpathSync.native(parent)")).toBeLessThan(written);
+    expect(loop.indexOf("if (!isStrictlyInside(realTop, resolved)) throw bad();")).toBeGreaterThan(0);
+    expect(loop.indexOf("if (!isStrictlyInside(realTop, resolved)) throw bad();")).toBeLessThan(written);
+    // every path check of the unpacker and of the unpacked-tree check uses the system's own realpath(3)
+    for (const file of [src("scripts", "safe-unzip.mjs"), src("src", "update-service.ts")]) {
+      expect(file).toContain("realpathSync.native(");
+      expect(file).not.toMatch(/realpathSync\(/);
+    }
+  });
+
+  it("checks every local header against the central directory — folders too — and refuses any difference", async () => {
+    const file = "chaosland.app/Contents/Resources/x.txt";
+    const data = "local header test";
+    const withFile = (over: Partial<ZipItem>): ZipItem[] => [
+      ...appItems("1.0.1"),
+      { name: "chaosland.app/Contents/Resources/" },
+      { name: file, data, ...over },
+    ];
+    const withDir = (over: Partial<ZipItem>): ZipItem[] => [
+      ...appItems("1.0.1"),
+      { name: "chaosland.app/Contents/Resources/", ...over },
+    ];
+    const len = Buffer.byteLength(data);
+    const deflated = deflateRawSync(Buffer.from(data)).length;
+    const refused: [string, ZipItem[]][] = [
+      // folder entries are no longer taken on trust: their local header is read and checked too
+      ["folder: not a local header", withDir({ local: { signature: 0x12345678 } })],
+      ["folder: other name", withDir({ local: { name: "chaosland.app/Contents/Resourcez/" } })],
+      ["folder: other method", withDir({ local: { method: 8 } })],
+      ["folder: unpacked size", withDir({ local: { size: 5 } })],
+      ["folder: compressed size", withDir({ local: { compressedSize: 2 } })],
+      ["folder: other flags", withDir({ local: { flags: 0 } })],
+      ["folder: deflated in the central directory", withDir({ method: 8 })],
+      ["folder: with data", withDir({ data: "x", method: 0 })],
+      // files: method, name, flags, CRC-32 and both sizes must be identical
+      ["file: other method", withFile({ local: { method: 0 } })],
+      ["file: other name (same length)", withFile({ local: { name: file.replace("x.txt", "y.txt") } })],
+      ["file: other flags", withFile({ local: { flags: 0 } })],
+      ["file: encrypted in the local header", withFile({ local: { flags: 0x801 } })],
+      ["file: encrypted in both", withFile({ flags: 0x801 })],
+      ["file: other CRC-32", withFile({ local: { crc: 1 } })],
+      ["file: other unpacked size", withFile({ local: { size: len + 1 } })],
+      ["file: other compressed size", withFile({ local: { compressedSize: deflated + 1 } })],
+      ["file: zero sizes without a data descriptor", withFile({ local: { crc: 0, compressedSize: 0, size: 0 } })],
+      // with a data descriptor the local values are each 0 or equal — never another value
+      ["descriptor: other size", withFile({ flags: 0x808, descriptor: true, local: { crc: 0, compressedSize: 0, size: 3 } })],
+      ["descriptor: other CRC-32", withFile({ flags: 0x808, descriptor: true, local: { crc: 7, compressedSize: 0, size: 0 } })],
+      // ZIP64: the local header's own 0x0001 field must agree with the central directory's
+      [
+        "zip64: other local unpacked size",
+        withFile({
+          zip64: true,
+          local: { size: 0xffffffff, compressedSize: 0xffffffff, zip64: { size: len + 9, compressedSize: deflated } },
+        }),
+      ],
+      [
+        "zip64: other local compressed size",
+        withFile({
+          zip64: true,
+          local: { size: 0xffffffff, compressedSize: 0xffffffff, zip64: { size: len, compressedSize: deflated + 9 } },
+        }),
+      ],
+      ["zip64: saturated local size without the field", withFile({ zip64: true, local: { size: 0xffffffff } })],
+      // the compressed stream must be used up exactly; a stored entry's two sizes are equal
+      ["data after the end of the compressed stream", withFile({ trailing: Buffer.from("JUNKJUNKJUNK") })],
+      ["compressed stream cut short", withFile({ truncate: 3 })],
+      ["stored entry with extra bytes", withFile({ method: 0, trailing: Buffer.from("zz") })],
+      [
+        "link: data after the end of its compressed target",
+        [...appItems("1.0.1"), { name: "chaosland.app/Contents/l", type: "link", data: "MacOS", trailing: Buffer.from("XX") }],
+      ],
+    ];
+    for (const [label, items] of refused) {
+      rmSync(join(root, "stage"), { recursive: true, force: true });
+      const { code, dest } = await unpack(items);
+      expect([label, code]).toEqual([label, "bad-package"]);
+      expect([label, left(dest)]).toEqual([label, []]);
+    }
+    // accepted: a data descriptor with zero local values (as `ditto` writes), or with the true values; ZIP64 that agrees
+    const accepted: [string, ZipItem[]][] = [
+      [
+        "descriptor, zero local values",
+        withFile({ flags: 0x808, descriptor: true, local: { crc: 0, compressedSize: 0, size: 0 } }),
+      ],
+      ["descriptor, true local values", withFile({ flags: 0x808, descriptor: true })],
+      [
+        "zip64 in both headers",
+        withFile({
+          zip64: true,
+          local: { size: 0xffffffff, compressedSize: 0xffffffff, zip64: { size: len, compressedSize: deflated } },
+        }),
+      ],
+    ];
+    for (const [label, items] of accepted) {
+      rmSync(join(root, "stage"), { recursive: true, force: true });
+      const { code, dest } = await unpack(items);
+      expect([label, code]).toEqual([label, null]);
+      expect([label, readFileSync(join(dest, file), "utf8")]).toEqual([label, data]);
+    }
+  });
+
+  it("a stopped entry's read in flight is waited for before the shared package handle is closed (no EBADF, no reuse)", async () => {
+    // the reader on its own: a read in flight is finished before drain() returns; a late read never reaches the handle
+    const blob = join(root, "blob");
+    writeFileSync(blob, Buffer.alloc(8 * 1024 * 1024, 1));
+    const fd = openSync(blob, "r");
+    const reader = sharedFdReader();
+    const events: string[] = [];
+    const buf = Buffer.alloc(8 * 1024 * 1024);
+    reader.fs.read(fd, buf, 0, buf.length, 0, (error, n) => events.push(error ? `error:${error.code}` : `read:${n}`));
+    expect(reader.pending).toBe(1);
+    const drained = reader.drain().then(() => events.push("drained"));
+    reader.fs.read(fd, Buffer.alloc(1), 0, 1, 0, (error) => events.push(`late:${error?.code}`));
+    await drained;
+    expect(reader.pending).toBe(0);
+    closeSync(fd);
+    expect(events).toEqual(["late:EBADF", `read:${8 * 1024 * 1024}`, "drained"]);
+    // the unpacker drains the reader before closing the package, also when an entry is stopped past its limit
+    const unzipSrc = src("scripts", "safe-unzip.mjs");
+    const tail = unzipSrc.slice(unzipSrc.lastIndexOf("} finally {"));
+    expect(tail.indexOf("await reader.drain();")).toBeGreaterThan(0);
+    expect(tail.indexOf("await reader.drain();")).toBeLessThan(tail.indexOf("closeSync(fd);"));
+    expect(unzipSrc).not.toContain("SHARED_FD");
+    const errors: unknown[] = [];
+    const onError = (e: unknown) => errors.push(e);
+    process.on("uncaughtException", onError);
+    process.on("unhandledRejection", onError);
+    try {
+      // incompressible data: the stream holds megabytes of reads in flight when it is stopped after 100 bytes
+      const noise = randomBytes(12 * 1024 * 1024);
+      for (let i = 0; i < 5; i += 1) {
+        rmSync(join(root, "stage"), { recursive: true, force: true });
+        const stopped = await unpack([
+          ...appItems("1.0.1"),
+          { name: "chaosland.app/big", data: Buffer.alloc(3 * 1024 * 1024, i), method: 0 },
+          { name: "chaosland.app/bomb", data: noise, fakeSize: 100 },
+        ]);
+        expect(stopped.code).toBe("too-large");
+        expect(left(stopped.dest)).toEqual([]);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      process.off("uncaughtException", onError);
+      process.off("unhandledRejection", onError);
+    }
+    expect(errors).toEqual([]);
   });
 
   it("never writes through a link placed in the destination and never into a destination that is a link", async () => {

@@ -12,7 +12,8 @@
 //   4. checks: the old process exits (only after the helper acknowledged the plan), the app folder is swapped in place
 //      (version in Info.plist), the helper relaunches the new version with the same isolated folders and its background
 //      services start; the old version's backup stays until the new version reports ready and is removed right after;
-//      the helper exits and no work folder / plan / receipt / lock / backup / prepared copy is left behind; the
+//      the helper exits and no work folder / plan / receipt / backup / prepared copy is left behind and the update
+//      lease is free (its SQLite file `.update.lock.sqlite` is never removed, by design); the
 //      relaunched app is closed, started again and must reach 「已就绪」 showing the new version, with the note /
 //      setting intact and the ledger passing `PRAGMA integrity_check`;
 //   5. every process started from the throw-away folder is stopped and the folder removed; leftovers must be 0.
@@ -21,6 +22,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { LOCK_FILE } from "./mac-update-core.mjs";
 
 const results = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -244,10 +246,28 @@ async function main() {
   const helpers = () => ourProcesses().filter((p) => p.command.includes("--chaosland-apply-update"));
   await waitFor(() => helpers().length === 0, 60_000, "helper exit").catch(() => {});
   const updatesDir = join(data, "updates");
-  const txnLeft = () =>
-    existsSync(updatesDir)
-      ? readdirSync(updatesDir).filter((n) => /^(stage-|plan-|ack-|ready-|backup-)|^\.update\.lock/.test(n))
-      : [];
+  // The lease file stays (never removed); the lease itself must be free. A file that cannot be read counts as held.
+  const leaseHeld = () => {
+    const file = join(updatesDir, LOCK_FILE);
+    if (!existsSync(file)) return false;
+    let db;
+    try {
+      db = new DatabaseSync(file, { readOnly: true });
+      const table = db.prepare("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'lease'").get();
+      return table ? db.prepare("SELECT 1 AS x FROM lease").get() !== undefined : false;
+    } catch {
+      return true;
+    } finally {
+      db?.close();
+    }
+  };
+  const txnLeft = () => {
+    if (!existsSync(updatesDir)) return [];
+    const names = readdirSync(updatesDir).filter(
+      (n) => /^(stage-|plan-|ack-|ready-|backup-)|^\.update\.lock/.test(n) && n !== LOCK_FILE,
+    );
+    return leaseHeld() ? [...names, "lease-held"] : names;
+  };
   await waitFor(() => txnLeft().length === 0, 30_000, "work folder removed").catch(() => {});
   const leftoversApps = readdirSync(appsDir).filter((n) => n !== "chaosland.app");
   const leftoversTxn = txnLeft();

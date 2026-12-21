@@ -65,7 +65,7 @@ export type ApplyDeps = {
   readonly uid?: number | null;
   readonly pid?: number;
   readonly requireDeveloperId?: boolean;
-  /** Real program file of a process (`lsof`), or null. */
+  /** Real program file of a process (`lsof`), or null when it cannot be told (then nothing is confirmed). */
   readonly programOf?: (pid: number) => string | null;
   /** Sends a signal (only ever to the new app's own verified processes). */
   readonly signal?: (pid: number, sig: "SIGTERM" | "SIGKILL") => void;
@@ -82,7 +82,9 @@ export function programOfPid(runSync: SyncRunner, pid: number): string | null;
 export function authorizePlan(planPath: string, deps?: AuthorizeDeps): AuthorizedPlan;
 export function ackPathOf(plan: ApplyPlan): string;
 export function readyPathOf(plan: ApplyPlan): string;
-export function acknowledgePlan(authorized: AuthorizedPlan, deps?: ApplyDeps): Promise<LockOwner>;
+/** This helper's lease: its process and the token of the lease it took over from the old app. */
+export type HelperLease = LockOwner & { readonly token: string };
+export function acknowledgePlan(authorized: AuthorizedPlan, deps?: ApplyDeps): Promise<HelperLease>;
 export function readProcessIdentity(pid: number): Promise<ProcessIdentity>;
 export function waitForProcessExit(options: {
   readonly pid: number;
@@ -123,7 +125,7 @@ export const defaultApplyDeps: Required<
 >;
 export function applyUpdate(
   authorized: AuthorizedPlan,
-  owner: LockOwner | null,
+  owner: HelperLease | null,
   deps?: ApplyDeps,
 ): Promise<{ readonly outcome: ApplyOutcome }>;
 export function runAuthorizedApply(authorized: AuthorizedPlan, deps?: ApplyDeps): Promise<number>;

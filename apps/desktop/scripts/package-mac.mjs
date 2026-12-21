@@ -63,16 +63,18 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { atomicReplaceApp, restoreBackup } from "./apply-mac-update.mjs";
 import { buildIcns } from "./mac-icon.mjs";
 import {
-  acquireLock,
+  acquireLease,
   classifySigning,
   confirmDeveloperId,
   developerIdRequirementArgs,
   identityFromPsResult,
+  PUBLISH_LOCK_FILE,
   psIdentityArgs,
   readPrivateFile,
-  releaseLock,
+  releaseLease,
   replacePrivateFile,
   signingLabel,
+  splitIdentity,
 } from "./mac-update-core.mjs";
 
 const APP_DIR = resolve(import.meta.dirname, "..");
@@ -631,7 +633,7 @@ export function ensureReleaseDir(dir, uid = currentUid()) {
   while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
   let realExisting;
   try {
-    realExisting = realpathSync(existing);
+    realExisting = realpathSync.native(existing);
   } catch {
     throw new Error("release folder cannot be resolved");
   }
@@ -639,7 +641,7 @@ export function ensureReleaseDir(dir, uid = currentUid()) {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   let real;
   try {
-    real = realpathSync(dir);
+    real = realpathSync.native(dir);
   } catch {
     throw new Error("release folder cannot be resolved");
   }
@@ -650,8 +652,8 @@ export function ensureReleaseDir(dir, uid = currentUid()) {
   const parent = lstatSync(dirname(dir));
   if (parent.isSymbolicLink() || !parent.isDirectory()) throw new Error("release folder parent must be a real folder");
   if (uid !== null && parent.uid !== uid && parent.uid !== 0) throw new Error("release folder parent must belong to you");
-  if ((st.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
-  if ((lstatSync(dir).mode & 0o777) !== 0o700) throw new Error("release folder must be private (0700)");
+  if ((st.mode & 0o7777) !== 0o700) chmodSync(dir, 0o700);
+  if ((lstatSync(dir).mode & 0o7777) !== 0o700) throw new Error("release folder must be private (0700)");
   return dir;
 }
 
@@ -665,7 +667,9 @@ function readIdentitySync(pid) {
 
 /**
  * Publishes one package and its description into the local release folder, entirely inside the release folder's
- * cross-process lock `.publish.lock` (same exclusive lock and stale-lock reclaim as the update lock):
+ * cross-process lease `.publish.lock.sqlite` (the same never-removed SQLite lease as the update lock: taken, taken
+ * over from a publisher that has certainly exited, and released inside `BEGIN EXCLUSIVE` transactions; a busy lease
+ * is waited for, up to `lockWaitMs`):
  *   1. the package under its fingerprint name, created exclusively (temporary file + `link`, which never replaces an
  *      existing name); an existing file of that name is reused only when it is byte-for-byte the same package;
  *   2. `latest-mac.json` through a temporary file and one rename;
@@ -683,11 +687,14 @@ export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
   if (!PUBLISHED_ZIP_RE.test(manifest.archive)) throw new Error("package name is not a release package name");
 
   const me = await readIdentity(process.pid);
-  if (me.state !== "alive") throw new Error("cannot read this process's identity");
+  if (me.state !== "alive" || !splitIdentity(me.identity)) throw new Error("cannot read this process's identity");
   const owner = { pid: deps.pid ?? process.pid, identity: me.identity };
-  const lockPath = join(releaseDir, ".publish.lock");
+  const lockPath = join(releaseDir, PUBLISH_LOCK_FILE);
   const deadline = now() + lockWaitMs;
-  while ((await acquireLock(lockPath, { owner, readIdentity, uid, now })) !== "acquired") {
+  let lease;
+  for (;;) {
+    lease = await acquireLease(lockPath, { owner, readIdentity, uid, now, sleep });
+    if (lease.state === "acquired") break;
     if (now() >= deadline) throw new Error("another publish is still running");
     await sleep(200);
   }
@@ -739,7 +746,7 @@ export async function publishRelease(releaseDir, zipPath, manifest, deps = {}) {
     }
     deps.onStep?.("cleanup");
   } finally {
-    releaseLock(lockPath, owner, { uid });
+    await releaseLease(lockPath, lease.token, { uid, now, sleep });
     deps.onStep?.("unlocked");
   }
   return { archive: manifest.archive, removed };

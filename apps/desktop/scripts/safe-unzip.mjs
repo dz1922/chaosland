@@ -8,17 +8,26 @@
 //      a clean relative name under the one expected top folder (no absolute name, `..`, `.`, empty part, NUL / control
 //      character, backslash, `__MACOSX`, or duplicate — also when only letter case differs), Unix entry types only
 //      (plain file, folder, link: a pipe, device, socket or set-id bit is refused), stored (0) or deflated (8) data
-//      only, no encryption.
+//      only, no encryption; a folder entry is stored (0) with both sizes 0; a stored entry's two sizes are equal.
+//   1b. Every entry's local header — folders included — is read and compared with the central directory: signature,
+//      name (byte for byte), method and general-purpose flags must be identical (no encryption); without a data
+//      descriptor (flag bit 3) its CRC-32 and both sizes (through its own ZIP64 field 0x0001 when saturated) must equal
+//      the central directory's, with one they must each be 0 or equal.
 //   2. Every link's target is read into memory and checked before anything is written: relative, and — resolved
 //      against the link's own folder — strictly inside the top folder. No entry may sit "under" a link.
 //   3. Folders and plain files are written first. Before each one, every level of its path below the destination is
 //      checked with `lstat` (a real folder, never a link); files are created with
 //      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW and streamed through zlib while the real unpacked bytes are counted:
 //      the moment one file exceeds its declared size or 1 GiB, or the whole package exceeds 3 GiB, the stream is
-//      stopped (whatever the headers claim) and everything unpacked so far is removed. Size and CRC-32 must match.
-//   4. Links are created last, then each is checked again with `lstat` + `realpath`: it must resolve (no dangling or
-//      looping link) strictly inside the real top folder (a prefix such as `/x/stage-1` vs `/x/stage-10` does not
-//      count as inside).
+//      stopped (whatever the headers claim) and everything unpacked so far is removed. Size and CRC-32 must match,
+//      and the compressed stream must be used up exactly (no data after its end, nothing missing). The package is read
+//      through one shared handle; a stopped read is waited for before that handle is closed (never closed under a
+//      read still in flight).
+//   4. Links are created last. Before each one, its folder's real path (`realpath(3)`, `realpathSync.native`) must be
+//      inside the real top folder, and its target is walked step by step as the system will resolve it (a link met on
+//      the way is followed, `..` leaves the real folder reached so far) and must stay strictly inside. After all are
+//      written, each is checked again with `lstat` + `realpathSync.native`: it must resolve (no dangling or looping
+//      link) strictly inside the real top folder (a prefix such as `/x/stage-1` vs `/x/stage-10` does not count).
 //
 // Any failure throws `UnzipError` with a fixed code (never a path or a name) and removes the top folder it created.
 
@@ -33,13 +42,14 @@ import {
   mkdirSync,
   openSync,
   read,
+  readlinkSync,
   readSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeSync,
 } from "node:fs";
-import { isAbsolute, join, posix, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
 import * as zlib from "node:zlib";
 
 export const UNZIP_LIMITS = Object.freeze({
@@ -117,6 +127,10 @@ function u64(buf, at) {
 export function isStrictlyInside(root, target) {
   const rel = relative(root, target);
   return rel !== "" && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+}
+
+function isInsideOrEqual(root, target) {
+  return root === target || isStrictlyInside(root, target);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -268,7 +282,8 @@ export function readCentralDirectory(fd, size, options = {}) {
     if ((unixMode & 0o7000) !== 0) throw bad();
     let mode = unixMode & 0o777;
     if (mode === 0) mode = type === "dir" ? 0o755 : 0o644;
-    if (type === "dir" && (uncompressedSize !== 0 || compressedSize > 2)) throw bad();
+    if (type === "dir" && (method !== 0 || uncompressedSize !== 0 || compressedSize !== 0)) throw bad();
+    if (method === 0 && compressedSize !== uncompressedSize) throw bad();
     if (type === "link" && (uncompressedSize <= 0 || uncompressedSize > limits.maxLinkBytes)) throw bad();
     if (type === "file" && uncompressedSize > limits.maxFileBytes) throw bad();
     declaredTotal += uncompressedSize;
@@ -283,6 +298,7 @@ export function readCentralDirectory(fd, size, options = {}) {
       key,
       type,
       mode,
+      flags,
       method,
       crc,
       compressedSize,
@@ -304,15 +320,57 @@ export function readCentralDirectory(fd, size, options = {}) {
   return { entries, declaredTotal, dataLimit: end.cdOffset };
 }
 
-/** Start of an entry's data, after checking its local header against the central directory. */
-function dataStartOf(fd, entry, dataLimit) {
+/**
+ * Start of an entry's data, after checking its local header against the central directory: signature, name (byte for
+ * byte), method and flags identical (never encrypted); CRC-32 and both sizes — read through the local header's own
+ * ZIP64 field (0x0001) when a 32-bit size is saturated — equal to the central directory's, or (only with a data
+ * descriptor, flag bit 3) each 0 or equal. Folder entries are checked the same way.
+ */
+export function dataStartOf(fd, entry, dataLimit) {
+  if (entry.localOffset + 30 > dataLimit) throw bad();
   const head = readAt(fd, entry.localOffset, 30);
   if (head.readUInt32LE(0) !== SIG_LOCAL) throw bad();
+  const flags = head.readUInt16LE(6);
+  if (flags !== entry.flags || (flags & 0x0041) !== 0) throw bad();
   if (head.readUInt16LE(8) !== entry.method) throw bad();
+  const crc = head.readUInt32LE(14);
+  let compressedSize = head.readUInt32LE(18);
+  let size = head.readUInt32LE(22);
   const nameLen = head.readUInt16LE(26);
   const extraLen = head.readUInt16LE(28);
   if (nameLen !== entry.nameBytes.length) throw bad();
-  if (!readAt(fd, entry.localOffset + 30, nameLen).equals(entry.nameBytes)) throw bad();
+  if (entry.localOffset + 30 + nameLen + extraLen > dataLimit) throw bad();
+  const rest = readAt(fd, entry.localOffset + 30, nameLen + extraLen);
+  if (!rest.subarray(0, nameLen).equals(entry.nameBytes)) throw bad();
+  if (size === 0xffffffff || compressedSize === 0xffffffff) {
+    const extra = rest.subarray(nameLen);
+    let zip64 = null;
+    for (let e = 0; e + 4 <= extra.length; ) {
+      const id = extra.readUInt16LE(e);
+      const len = extra.readUInt16LE(e + 2);
+      if (e + 4 + len > extra.length) throw bad();
+      if (id === 0x0001) {
+        if (zip64) throw bad();
+        zip64 = extra.subarray(e + 4, e + 4 + len);
+      }
+      e += 4 + len;
+    }
+    // In a local header the ZIP64 field holds both sizes (unpacked first).
+    if (!zip64 || zip64.length < 16) throw bad();
+    if (size === 0xffffffff) size = u64(zip64, 0);
+    if (compressedSize === 0xffffffff) compressedSize = u64(zip64, 8);
+  }
+  const pairs = [
+    [crc, entry.crc],
+    [compressedSize, entry.compressedSize],
+    [size, entry.size],
+  ];
+  const descriptor = (flags & 0x0008) !== 0;
+  for (const [local, central] of pairs) {
+    if (local === central) continue;
+    if (descriptor && local === 0) continue;
+    throw bad();
+  }
   const start = entry.localOffset + 30 + nameLen + extraLen;
   if (start + entry.compressedSize > dataLimit) throw bad();
   return start;
@@ -325,7 +383,14 @@ function readLinkTarget(fd, entry, dataLimit, limits) {
   const raw = readAt(fd, start, entry.compressedSize);
   let data;
   try {
-    data = entry.method === 8 ? zlib.inflateRawSync(raw, { maxOutputLength: limits.maxLinkBytes }) : raw;
+    if (entry.method === 8) {
+      const out = zlib.inflateRawSync(raw, { maxOutputLength: limits.maxLinkBytes, info: true });
+      // The compressed data must be used up exactly (nothing after the end of the stream).
+      if (out.engine.bytesWritten !== raw.length) throw bad();
+      data = out.buffer;
+    } else {
+      data = raw;
+    }
   } catch {
     throw bad();
   }
@@ -359,6 +424,41 @@ export function checkLinkTarget(linkParts, target) {
 // 2–4. Writing
 // ---------------------------------------------------------------------------------------------------------------
 
+/**
+ * Where `target` (a relative link text) leads from the real folder `fromDir`, walked step by step as the system does:
+ * an existing link met on the way is followed (its own text walked from its folder, relative only), `..` leaves the
+ * real folder reached so far, a part that does not exist yet is taken as written. Every step must stay inside (or
+ * at) `realTop`; at most 40 links are followed. Returns the real path reached; otherwise UnzipError.
+ */
+export function resolveRealTarget(realTop, fromDir, target, budget = { links: 40 }) {
+  if (typeof target !== "string" || target.length === 0 || target.startsWith("/")) throw bad();
+  let cur = fromDir;
+  for (const seg of target.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") {
+      cur = dirname(cur);
+    } else {
+      const next = join(cur, seg);
+      const st = lstatSync(next, { throwIfNoEntry: false });
+      if (st?.isSymbolicLink()) {
+        budget.links -= 1;
+        if (budget.links < 0) throw bad();
+        let text;
+        try {
+          text = readlinkSync(next);
+        } catch {
+          throw bad();
+        }
+        cur = resolveRealTarget(realTop, cur, text, budget);
+      } else {
+        cur = next;
+      }
+    }
+    if (!isInsideOrEqual(realTop, cur)) throw bad();
+  }
+  return cur;
+}
+
 /** Every level from `root` down to `parts` is a real folder (created 0700 when missing); never a link. */
 function ensureDirChain(root, parts) {
   let cur = root;
@@ -374,11 +474,50 @@ function ensureDirChain(root, parts) {
   return cur;
 }
 
-/** Reads through the package's own handle and never closes it (the package stays open for the next entry). */
-const SHARED_FD = { read, close: (_fd, cb) => cb(null) };
+/**
+ * Reads through the package's own handle and never closes it (the package stays open for the next entry). Every
+ * read in flight is recorded; `drain()` refuses new reads (`closed`) and waits until the last one has finished, so
+ * the handle is never closed — and its number never reused — under a read that is still running.
+ */
+export function sharedFdReader() {
+  let closed = false;
+  let inFlightRead = null;
+  const pending = new Set();
+  const fsImpl = {
+    read(fd, buffer, offset, length, position, callback) {
+      if (closed) {
+        const error = new Error("closed");
+        error.code = "EBADF";
+        process.nextTick(callback, error);
+        return;
+      }
+      const done = new Promise((resolve) => {
+        read(fd, buffer, offset, length, position, (error, bytesRead, buf) => {
+          resolve();
+          callback(error, bytesRead, buf);
+        });
+      });
+      inFlightRead = done;
+      pending.add(done);
+      done.finally(() => pending.delete(done));
+    },
+    close: (_fd, cb) => cb(null),
+  };
+  return {
+    fs: fsImpl,
+    get pending() {
+      return pending.size;
+    },
+    async drain() {
+      closed = true;
+      await inFlightRead?.catch(() => undefined);
+      while (pending.size > 0) await Promise.all([...pending]).catch(() => undefined);
+    },
+  };
+}
 
 /** Streams one entry's data into `outFd`, counting the real unpacked bytes; stops at once past any limit. */
-function streamEntry(fd, start, entry, outFd, cap, totals, limits, onBytes) {
+function streamEntry(fd, start, entry, outFd, cap, totals, limits, onBytes, reader) {
   return new Promise((resolve, reject) => {
     let written = 0;
     let crc = 0;
@@ -394,11 +533,15 @@ function streamEntry(fd, start, entry, outFd, cap, totals, limits, onBytes) {
       end: start + entry.compressedSize - 1,
       autoClose: false,
       emitClose: false,
-      fs: SHARED_FD,
+      fs: reader.fs,
       highWaterMark: 1024 * 1024,
     });
     const inflate = entry.method === 8 ? zlib.createInflateRaw({ chunkSize: 64 * 1024 }) : null;
     const out = inflate ? source.pipe(inflate) : source;
+    let fed = 0;
+    source.on("data", (chunk) => {
+      fed += chunk.length;
+    });
     const stop = (error) => {
       if (settled) return;
       settled = true;
@@ -435,8 +578,14 @@ function streamEntry(fd, start, entry, outFd, cap, totals, limits, onBytes) {
     });
     out.on("end", () => {
       if (settled) return;
-      if (written !== entry.size || crc !== entry.crc) stop(bad());
-      else stop(null);
+      // The real unpacked bytes, the compressed bytes read and the compressed bytes the inflater used up must all
+      // match what the central directory declares (no data after the end of the stream, nothing missing).
+      const used = inflate ? inflate.bytesWritten : fed;
+      if (written !== entry.size || crc !== entry.crc || fed !== entry.compressedSize || used !== entry.compressedSize) {
+        stop(bad());
+      } else {
+        stop(null);
+      }
     });
   });
 }
@@ -453,7 +602,7 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
   if (!dst || dst.isSymbolicLink() || !dst.isDirectory()) throw bad("bad-destination");
   let realDest;
   try {
-    realDest = realpathSync(destDir);
+    realDest = realpathSync.native(destDir);
   } catch {
     throw bad("bad-destination");
   }
@@ -468,6 +617,7 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
     throw bad();
   }
   let created = false;
+  const reader = sharedFdReader();
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw bad();
@@ -489,6 +639,8 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
     let files = 0;
     for (const e of entries) {
       if (e.type === "dir") {
+        // A folder's local header is checked like any other (it carries no data).
+        dataStartOf(fd, e, dataLimit);
         ensureDirChain(destDir, e.parts);
         dirModes.set(join(destDir, ...e.parts), e.mode);
         continue;
@@ -499,7 +651,7 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
       const start = dataStartOf(fd, e, dataLimit);
       const out = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
       try {
-        await streamEntry(fd, start, e, out, Math.min(e.size, limits.maxFileBytes), totals, limits, options.onBytes);
+        await streamEntry(fd, start, e, out, Math.min(e.size, limits.maxFileBytes), totals, limits, options.onBytes, reader);
         fchmodSync(out, e.mode);
       } finally {
         closeSync(out);
@@ -507,10 +659,26 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
       files += 1;
     }
 
-    // Links last, each checked again on disk.
+    // Links last: each one's folder and target are checked by real paths before it is written, and again after.
+    let realTop;
+    try {
+      realTop = realpathSync.native(topPath);
+    } catch {
+      throw bad();
+    }
+    if (realTop !== topPath) throw bad();
     const made = [];
     for (const { entry, target } of links) {
       const parent = ensureDirChain(destDir, entry.parts.slice(0, -1));
+      let realParent;
+      try {
+        realParent = realpathSync.native(parent);
+      } catch {
+        throw bad();
+      }
+      if (!isInsideOrEqual(realTop, realParent)) throw bad();
+      const resolved = resolveRealTarget(realTop, realParent, target);
+      if (!isStrictlyInside(realTop, resolved)) throw bad();
       const path = join(parent, entry.parts.at(-1));
       try {
         symlinkSync(target, path);
@@ -520,17 +688,10 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
       if (!lstatSync(path).isSymbolicLink()) throw bad();
       made.push(path);
     }
-    let realTop;
-    try {
-      realTop = realpathSync(topPath);
-    } catch {
-      throw bad();
-    }
-    if (realTop !== topPath) throw bad();
     for (const path of made) {
       let real;
       try {
-        real = realpathSync(path);
+        real = realpathSync.native(path);
       } catch {
         throw bad();
       }
@@ -551,6 +712,8 @@ export async function safeUnzip(zipPath, destDir, options = {}) {
     }
     throw error instanceof UnzipError ? error : bad();
   } finally {
+    // A stopped entry's read may still be running on the shared handle: it is waited for before the handle closes.
+    await reader.drain();
     closeSync(fd);
   }
 }

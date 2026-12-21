@@ -20,6 +20,8 @@ export type ZipEntryInfo = {
   readonly parts: readonly string[];
   readonly type: "dir" | "file" | "link";
   readonly mode: number;
+  /** General-purpose bit flags of the central directory entry. */
+  readonly flags: number;
   readonly method: number;
   readonly crc: number;
   readonly compressedSize: number;
@@ -39,6 +41,30 @@ export function readCentralDirectory(
   size: number,
   options?: { readonly top?: string; readonly limits?: Partial<UnzipLimits> },
 ): { readonly entries: readonly ZipEntryInfo[]; readonly declaredTotal: number; readonly dataLimit: number };
+export function dataStartOf(
+  fd: number,
+  entry: Pick<ZipEntryInfo, "flags" | "method" | "crc" | "compressedSize" | "size" | "localOffset"> & {
+    readonly nameBytes: Uint8Array;
+  },
+  dataLimit: number,
+): number;
+export function resolveRealTarget(realTop: string, fromDir: string, target: string, budget?: { links: number }): string;
+export type SharedFdReader = {
+  readonly fs: {
+    read: (
+      fd: number,
+      buffer: Buffer,
+      offset: number,
+      length: number,
+      position: number | null,
+      callback: (error: NodeJS.ErrnoException | null, bytesRead: number, buffer: Buffer) => void,
+    ) => void;
+    close: (fd: number, callback: (error: NodeJS.ErrnoException | null) => void) => void;
+  };
+  readonly pending: number;
+  drain(): Promise<void>;
+};
+export function sharedFdReader(): SharedFdReader;
 export function safeUnzip(
   zipPath: string,
   destDir: string,

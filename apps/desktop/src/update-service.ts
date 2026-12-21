@@ -18,12 +18,13 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
-  acquireLock,
+  acquireLease,
   assertSameDir,
   checkSigningUpgrade,
   type DirIdentity,
   dirIdentity,
   ensurePrivateUpdatesDir,
+  handoffLease,
   LOCK_FILE,
   type LockOwner,
   type ProcessIdentity,
@@ -32,7 +33,7 @@ import {
   readIdentityWith,
   readPrivateFile,
   readSigningInfo,
-  releaseLock,
+  releaseLease,
   splitIdentity,
   writeNewPrivateFile,
 } from "../scripts/mac-update-core.mjs";
@@ -52,8 +53,10 @@ import { safeUnzip, UNZIP_LIMITS } from "../scripts/safe-unzip.mjs";
 //   location), the unpacked files once more (every entry seen with `lstat`), the unpacked app (identity, version
 //   newer than the running one, intact signature, a signer never weaker than the running app's — Developer ID only
 //   when the system requirement check confirms it — anything unclear is refused) and the place it will replace.
-// - One update at a time across processes: `<data>/updates/.update.lock` (owner checked by process identity). The
-//   updates folder's (device, inode) is recorded once it is checked, and checked again before each important step.
+// - One update at a time across processes: the lease in `<data>/updates/.update.lock.sqlite` (one SQLite file that is
+//   never removed; taking it, taking over a lease whose holder has certainly exited, handing it to the helper and
+//   releasing it each happen inside one `BEGIN EXCLUSIVE` transaction). The updates folder's (device, inode) is
+//   recorded once it is checked, and checked again before each important step.
 // - The replacing helper (`scripts/apply-mac-update.mjs`, the new app in helper mode) checks the plan again on its own
 //   and acknowledges it with the plan's one-time random value (`nonce`) and its own process identity; this app quits
 //   only after that acknowledgement came from exactly the helper it started. Without it, this app keeps running.
@@ -95,7 +98,6 @@ const LEFTOVER_PATTERNS: readonly RegExp[] = [
   new RegExp(`^ready-${UUID}\\.json$`),
   /^backup-[A-Za-z0-9._-]{1,128}$/,
   /^update-result\.json\.[0-9a-f]{12}\.tmp$/,
-  /^\.update\.lock\.[0-9a-f]{12}\.tmp$/,
 ];
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -368,7 +370,7 @@ export function assertSafeStagingTree(
   const root = resolve(stageDir);
   let realRoot: string;
   try {
-    realRoot = realpathSync(root);
+    realRoot = realpathSync.native(root);
   } catch {
     throw new UpdateRefusedError("bad-package");
   }
@@ -389,7 +391,7 @@ export function assertSafeStagingTree(
         }
         let real: string;
         try {
-          real = realpathSync(full);
+          real = realpathSync.native(full);
         } catch {
           throw new UpdateRefusedError("bad-package");
         }
@@ -731,8 +733,8 @@ export class UpdateService {
     } catch {
       return { leftovers: 1, pending: false };
     }
-    const got = await acquireLock(lockPath, { owner: self, planId: null, readIdentity: this.#readIdentity, uid });
-    if (got !== "acquired") return { leftovers: 0, pending: true };
+    const lease = await acquireLease(lockPath, { owner: self, readIdentity: this.#readIdentity, uid });
+    if (lease.state !== "acquired") return { leftovers: 0, pending: true };
     let leftovers = 0;
     try {
       assertSameDir(updatesDir, folder);
@@ -757,7 +759,7 @@ export class UpdateService {
     } catch {
       leftovers += 1;
     } finally {
-      releaseLock(lockPath, self, { uid });
+      await releaseLease(lockPath, lease.token, { uid });
     }
     return { leftovers, pending: false };
   }
@@ -939,8 +941,8 @@ export class UpdateService {
     const id = randomUUID();
     const lockPath = join(updatesDir, LOCK_FILE);
     sameFolder();
-    const got = await acquireLock(lockPath, { owner: self, planId: id, readIdentity: this.#readIdentity, uid });
-    if (got !== "acquired") throw new UpdateRefusedError("busy");
+    const lease = await acquireLease(lockPath, { owner: self, readIdentity: this.#readIdentity, uid });
+    if (lease.state !== "acquired") throw new UpdateRefusedError("busy");
     const stageDir = join(updatesDir, `stage-${id}`);
     const planPath = join(updatesDir, `plan-${id}.json`);
     const ackPath = join(updatesDir, `ack-${id}.json`);
@@ -999,6 +1001,11 @@ export class UpdateService {
       sameFolder();
       // Created exclusively, without following a link, with mode exactly 0600.
       writeNewPrivateFile(planPath, JSON.stringify(plan));
+      // The lease is marked for exactly this plan's helper (state "handoff" + the plan's nonce) before it starts.
+      sameFolder();
+      if (!(await handoffLease(lockPath, { token: lease.token, nonce: plan.nonce, uid }))) {
+        throw new UpdateRefusedError("failed");
+      }
       const helperProgram = join(stagedApp, "Contents", "MacOS", info.executable);
       const helper = this.#d.launchHelper(helperProgram, planPath);
       // This app quits only once exactly the helper it started has checked the plan on its own and taken it over.
@@ -1014,7 +1021,8 @@ export class UpdateService {
         // A refused or failed update leaves nothing behind (a late helper finds no plan and stops).
         for (const p of [planPath, ackPath]) removeQuietly(p);
         removeQuietly(stageDir);
-        releaseLock(lockPath, self, { uid });
+        // Only this very lease (its token) is ended: once the helper took it over, nothing is released here.
+        await releaseLease(lockPath, lease.token, { uid });
       }
     }
   }
