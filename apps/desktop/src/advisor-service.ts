@@ -658,14 +658,14 @@ export class AdvisorHostService {
   }
 
   /** The local fixed-rule answer (read-only handle; never any outside service). */
-  answerOffline(question: string): Promise<QaAnswer> {
+  answerOffline(question: string, cutoff?: Instant): Promise<QaAnswer> {
     const engine = new QaEngine({
       db: this.#ro(),
       mode: this.#o.mode,
       timeZone: this.#o.timeZone,
       displayCurrency: this.#o.displayCurrency(),
     });
-    return engine.answer(question, this.#nowInstant());
+    return engine.answer(question, this.#nowInstant(), cutoff);
   }
 
   async saveQuestionReport(

@@ -4,6 +4,8 @@ import { HostCommandError, MAX_RESPONSE_FRAME_BYTES, requestSocket } from "@chao
 // writer `chaosland-host`. Main maps each renderer channel to exactly one command below (fixed allow-list).
 
 export const FEATURE_READER_COMMANDS = [
+  "chat.list",
+  "chat.get",
   "notes.list",
   "notes.get",
   "notes.ref",
@@ -19,6 +21,10 @@ export const FEATURE_READER_COMMANDS = [
 ] as const;
 
 export const FEATURE_WRITER_COMMANDS = [
+  "chat.create",
+  "chat.append",
+  "chat.updateAction",
+  "chat.delete",
   "notes.health",
   "notes.save",
   "notes.restore",
@@ -84,6 +90,7 @@ export const ASSISTANT_TURN_BUDGET_MS = Object.freeze({
 export const ASSISTANT_OUTER_MARGIN_MS = 15_000;
 
 export function hostTimeout(cmd: string): number {
+  if (cmd === "chat.updateAction") return hostTimeout("notes.suggest") + 5000;
   if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.file") return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;

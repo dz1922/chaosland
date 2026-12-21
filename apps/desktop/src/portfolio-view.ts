@@ -401,7 +401,7 @@ function instantToLocalHHMM(instant: string, timeZone: string, addMinutes = 0): 
   return `${hour}:${minute}`;
 }
 
-function localDateTimeToInstant(date: string, hhmm: string, timeZone: string, seconds = 59, ms = 999): Instant {
+export function localDateTimeToInstant(date: string, hhmm: string, timeZone: string, seconds = 59, ms = 999): Instant {
   const [yStr, mStr, dStr] = date.split("-");
   const [hStr, minStr] = hhmm.split(":");
   const year = Number(yStr);

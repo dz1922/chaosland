@@ -46,6 +46,7 @@ import {
   str,
   strList,
 } from "./feature-validation.js";
+import { localDateTimeToInstant } from "./portfolio-view.js";
 import {
   EDITABLE_FIELDS,
   type EditableField,
@@ -291,22 +292,40 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     "advisor.providers": async (params) => {
       const p = paramsObject(params, ["refresh"]);
       const s = await svc(p);
-      return { ledgerMode: s.mode, ...(await loadProviders(bool(p, "refresh", false))) };
+      const result = await loadProviders(bool(p, "refresh", false));
+      const ready = result.providers.filter((v) => v.status === "logged_in").map((v) => v.provider);
+      return { ledgerMode: s.mode, ...result, assistantReady: s.assistant?.available(ready) ?? false };
     },
     "advisor.ask": async (params, context): Promise<QaAnswer> => {
-      const p = paramsObject(params, ["question"]);
+      const p = paramsObject(params, ["question", "view"]);
       const s = await svc(p);
-      const question = str(p, "question", { max: 200, label: "问题" }).trim();
+      const question = str(p, "question", { max: 200, label: "问题", multiline: true }).trim();
+      const view = paramsObject(p.view, ["page", "symbol", "date"]);
+      const page = optOneOf(
+        view,
+        "page",
+        ["持仓与变化", "截图导入", "持仓逻辑", "投资顾问", "同步", "设置"] as const,
+        "当前页面",
+      );
+      const symbol = optStr(view, "symbol", { max: 60, label: "当前标的" });
+      const date = optDate(view, "date");
+      const cutoff = date ? localDateTimeToInstant(date, "23:59", options.timeZone) : undefined;
+      const hint = page
+        ? `当前页面：${page}${symbol ? `；当前选中标的：${symbol}` : ""}${date ? `；正在查看历史记录 ${date}（当地时间截止 ${cutoff}）` : ""}。`
+        : undefined;
+      const offlineQuestion = symbol
+        ? question.replace(/当前选中(?:的标的|标的)?|这只(?:股票|标的)?|这个标的/g, symbol)
+        : question;
       const assistant = await readyAssistant(s);
       if (assistant) {
         try {
-          return await withAssistantCancel("advisor.ask", context, options, (signal) => assistant.ask(question, signal));
+          return await withAssistantCancel("advisor.ask", context, options, (signal) => assistant.ask(question, signal, hint));
         } catch {
-          const offline = await s.advisor.answerOffline(question);
+          const offline = await s.advisor.answerOffline(offlineQuestion, cutoff);
           return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
         }
       }
-      return s.advisor.answerOffline(question);
+      return s.advisor.answerOffline(offlineQuestion, cutoff);
     },
     "notes.health": async (params) => (await svc(paramsObject(params, []))).cognition.health(),
     "notes.save": async (params) => {

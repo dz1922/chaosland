@@ -47,10 +47,12 @@ const api = Object.freeze({
   screenshot: guardNamespace(rawApi.screenshot),
   advisor: guardNamespace(rawApi.advisor),
   sources: guardNamespace(rawApi.sources),
+  chat: guardNamespace(rawApi.chat),
 });
 
 const state = {
   activeTab: "portfolio",
+  selectedHolding: null,
   ledgerMode: "live",
   /** Ledger-mode generation reported by the main process (changes on every switch). */
   modeEpoch: 0,
@@ -65,6 +67,7 @@ const state = {
   settingsGuard: null,
   toastTimer: null,
   overviewRequestSeq: 0,
+  requestedPortfolio: null,
   lineageRequestSeq: 0,
   syncHistoryRequestSeq: 0,
   settingsRequestSeq: 0,
@@ -134,6 +137,7 @@ function updateModeChrome(ledgerMode) {
   const isDemo = ledgerMode === "demo";
   const banner = el("demo-mode-banner");
   if (banner) banner.hidden = !isDemo;
+  el("ledger-current").textContent = isDemo ? "演示账本" : "正式账本";
 
   const modeToggleBtn = el("ledger-mode-toggle-btn");
   if (modeToggleBtn) {
@@ -171,6 +175,11 @@ function beginModeSwitch() {
   state.modeSwitching = true;
   // The settings form loaded for the previous ledger can no longer be saved (it is reloaded for the new one).
   state.settingsGuard = null;
+  state.selectedHolding = null;
+  state.requestedPortfolio = null;
+  state.syncHistory = null;
+  el("sidebar-sync").textContent = "正在读取上次同步…";
+  closeLineageDrawer({ wipe: true });
   const settingsFeedback = el("settings-feedback");
   if (settingsFeedback) settingsFeedback.textContent = "";
   state.overviewRequestSeq += 1;
@@ -179,6 +188,7 @@ function beginModeSwitch() {
   state.settingsRequestSeq += 1;
   const overlay = el("mode-switch-overlay");
   if (overlay) overlay.hidden = false;
+  el("workbench").inert = true;
   document.body.classList.add("is-mode-switching");
   document.dispatchEvent(new CustomEvent("chaosland:mode-switching"));
 }
@@ -187,6 +197,7 @@ function endModeSwitch() {
   state.modeSwitching = false;
   const overlay = el("mode-switch-overlay");
   if (overlay) overlay.hidden = true;
+  el("workbench").inert = false;
   document.body.classList.remove("is-mode-switching");
   updateModeChrome(state.ledgerMode);
 }
@@ -349,7 +360,10 @@ function createHoldingRowNode() {
   nameCell.className = "holding-name-cell";
   const nameWrap = document.createElement("div");
   nameWrap.className = "holding-name";
+  const selectBtn = create("button", "holding-select");
+  selectBtn.type = "button";
   const nameText = document.createTextNode("");
+  selectBtn.append(nameText);
   const splitEl = document.createElement("span");
   splitEl.className = "split-pill";
   splitEl.hidden = true;
@@ -357,7 +371,8 @@ function createHoldingRowNode() {
   staleEl.className = "stale-pill";
   staleEl.textContent = "行情偏旧";
   staleEl.hidden = true;
-  nameWrap.append(nameText, splitEl, staleEl);
+  const aiTag = create("span", "holding-ai-tag", "AI 正在查看");
+  nameWrap.append(selectBtn, splitEl, staleEl, aiTag);
   const symbolEl = document.createElement("div");
   symbolEl.className = "holding-symbol";
   const actionsEl = document.createElement("div");
@@ -468,6 +483,12 @@ function updateHoldingRowNode(node, row, ctx) {
   if (p.symLine !== symLine) {
     node.symbolEl.textContent = symLine;
     p.symLine = symLine;
+  }
+  if (p.holdingSymbol !== row.symbol || p.holdingName !== row.name) {
+    node.tr.dataset.holdingSymbol = row.symbol;
+    node.tr.dataset.holdingName = row.name;
+    p.holdingSymbol = row.symbol;
+    p.holdingName = row.name;
   }
   if (p.acc !== row.accountLabel) {
     node.accEl.textContent = row.accountLabel;
@@ -774,7 +795,7 @@ function renderDailyChanges(overview) {
 function renderPortfolio(overview) {
   state.overview = overview;
   state.selectedDate = overview.selectedDate;
-  if (!state.displayCurrency) state.displayCurrency = overview.displayCurrency;
+  state.displayCurrency = overview.displayCurrency;
   state.groupBy = overview.groupBy;
 
   updateModeChrome(overview.ledgerMode);
@@ -795,6 +816,7 @@ function renderPortfolio(overview) {
     if (gapsSection) gapsSection.hidden = true;
     emptySection.hidden = false;
     populated.hidden = true;
+    publishWorkbenchContext();
     return;
   }
   emptySection.hidden = true;
@@ -804,9 +826,15 @@ function renderPortfolio(overview) {
   renderGaps(overview);
   renderHoldingGroups(overview);
   renderDailyChanges(overview);
+  publishWorkbenchContext();
+}
+
+function publishWorkbenchContext() {
+  document.dispatchEvent(new Event("chaosland:view"));
 }
 
 async function openLineageByKey(lineageKey, rowContext) {
+  if (state.modeSwitching || (rowContext && rowContext.ledgerMode !== state.ledgerMode)) return;
   const seq = ++state.lineageRequestSeq;
   const ctx = rowContext ?? {
     date: state.selectedDate,
@@ -916,19 +944,66 @@ function openLineageDrawer(detail) {
     noteBox.hidden = true;
   }
 
-  el("lineage-backdrop").hidden = false;
+  if (state.modeSwitching) return;
+  state.lineageRequestSeq += 1;
+  if (el("source-panel").hidden) lineageOpener = document.activeElement;
   el("lineage-drawer").hidden = false;
+  el("source-empty").hidden = true;
+  setAiCollapsed(false);
+  setAiTab("source");
+  el("lineage-close").focus();
 }
 
-function closeLineageDrawer() {
-  el("lineage-backdrop").hidden = true;
+let lineageOpener = null;
+
+function closeLineageDrawer({ wipe = false } = {}) {
+  state.lineageRequestSeq += 1;
+  const wasOpen = !el("lineage-drawer").hidden && !el("source-panel").hidden;
   el("lineage-drawer").hidden = true;
+  el("source-empty").hidden = false;
+  if (wasOpen || wipe) setAiTab("chat");
+  if (wasOpen && !wipe && lineageOpener instanceof HTMLElement && lineageOpener.isConnected) lineageOpener.focus();
+  lineageOpener = null;
+  if (wipe) {
+    for (const id of [
+      "lineage-title",
+      "lineage-summary",
+      "lineage-ref",
+      "lineage-source",
+      "lineage-account",
+      "lineage-recorded",
+      "lineage-data-time",
+      "lineage-pricing",
+      "lineage-fx",
+      "lineage-accounts",
+      "lineage-breakdown",
+      "lineage-note",
+    ])
+      el(id).textContent = "";
+  }
+}
+
+function setAiTab(tab) {
+  const chat = tab === "chat";
+  el("chat-tab").setAttribute("aria-selected", String(chat));
+  el("source-tab").setAttribute("aria-selected", String(!chat));
+  el("chat-panel").hidden = !chat;
+  el("source-panel").hidden = chat;
+}
+
+function setAiCollapsed(collapsed) {
+  el("workbench").classList.toggle("ai-collapsed", collapsed);
+  el("ai-panel").hidden = collapsed;
+  el("chat-expand").hidden = !collapsed;
 }
 
 function renderSyncHistory(history) {
   state.syncHistory = history;
   updateModeChrome(history.ledgerMode);
   el("sync-last-summary").textContent = history.lastCompletedSummary;
+  el("sidebar-sync").textContent = history.runs.some((r) => r.endedTime)
+    ? `上次同步：${history.lastCompletedSummary}`
+    : "还没有同步记录";
 
   const list = el("sync-runs-list");
   clear(list);
@@ -1010,23 +1085,29 @@ function renderSettings(settings) {
 
 async function refreshPortfolio(overrides = {}) {
   const seq = ++state.overviewRequestSeq;
+  const params = {
+    ...(state.requestedPortfolio ?? { date: state.selectedDate, displayCurrency: state.displayCurrency, groupBy: state.groupBy }),
+    ...overrides,
+  };
+  state.requestedPortfolio = params;
   try {
     hideErrorBanner();
-    const params = {
-      date: overrides.date !== undefined ? overrides.date : state.selectedDate,
-      displayCurrency: overrides.displayCurrency !== undefined ? overrides.displayCurrency : state.displayCurrency,
-      groupBy: overrides.groupBy !== undefined ? overrides.groupBy : state.groupBy,
-    };
     const cleaned = {};
     if (params.date) cleaned.date = params.date;
     if (params.displayCurrency) cleaned.displayCurrency = params.displayCurrency;
     if (params.groupBy) cleaned.groupBy = params.groupBy;
     const overview = await api.getPortfolioOverview(cleaned);
-    if (seq !== state.overviewRequestSeq) return;
+    if (seq !== state.overviewRequestSeq || overview.ledgerMode !== state.ledgerMode) return false;
     renderPortfolio(overview);
+    return true;
   } catch (err) {
-    if (seq !== state.overviewRequestSeq) return;
-    showErrorBanner(extractFriendlyError(err));
+    if (seq === state.overviewRequestSeq) {
+      if (state.overview) renderTopControls(state.overview);
+      showErrorBanner(extractFriendlyError(err));
+    }
+    return false;
+  } finally {
+    if (seq === state.overviewRequestSeq) state.requestedPortfolio = null;
   }
 }
 
@@ -1112,9 +1193,8 @@ async function handleEnterDemo() {
     await resyncModeState();
     showErrorBanner(extractFriendlyError(err));
   }
-  state.selectedDate = null;
-  state.displayCurrency = null;
   closeLineageDrawer();
+  if (switched) hidePreviousPortfolio();
   // Clear everything shown for the previous ledger before any new data arrives, then unlock.
   endModeSwitch();
   if (onboardingBtn) {
@@ -1143,9 +1223,8 @@ async function handleExitDemo() {
     await resyncModeState();
     showErrorBanner(extractFriendlyError(err));
   }
-  state.selectedDate = null;
-  state.displayCurrency = null;
   closeLineageDrawer();
+  if (switched) hidePreviousPortfolio();
   endModeSwitch();
   if (exitBtn) exitBtn.disabled = false;
   if (toggleBtn) toggleBtn.disabled = false;
@@ -1153,6 +1232,18 @@ async function handleExitDemo() {
     await Promise.all([refreshPortfolio({ date: null, displayCurrency: null }), refreshSyncHistory(), refreshSettings()]);
     showToast("已返回您的正式账本");
   }
+}
+
+function hidePreviousPortfolio() {
+  state.overview = null;
+  state.selectedDate = null;
+  state.displayCurrency = null;
+  el("portfolio-populated").hidden = true;
+  el("empty-live-state").hidden = true;
+  const date = el("date-select");
+  date.replaceChildren();
+  date.disabled = true;
+  state.renderedDatesSig = "";
 }
 
 function switchTab(tab) {
@@ -1169,7 +1260,10 @@ function switchTab(tab) {
   }
   if (tab === "sync") void refreshSyncHistory();
   if (tab === "settings") void refreshSettings();
+  const label = document.querySelector(".nav-tab.is-active")?.textContent;
+  if (label) el("workspace-title").textContent = label;
   document.dispatchEvent(new CustomEvent("chaosland:tab", { detail: { tab } }));
+  publishWorkbenchContext();
 }
 
 function bindEvents() {
@@ -1180,20 +1274,17 @@ function bindEvents() {
   el("date-select").addEventListener("change", (event) => {
     const value = event.target.value;
     if (!value) return;
-    state.selectedDate = value;
     void refreshPortfolio({ date: value });
   });
 
   el("currency-select").addEventListener("change", (event) => {
     const value = event.target.value;
-    state.displayCurrency = value;
     void refreshPortfolio({ displayCurrency: value });
   });
 
   for (const btn of document.querySelectorAll(".seg-btn[data-group-by]")) {
     btn.addEventListener("click", () => {
       const next = btn.dataset.groupBy;
-      state.groupBy = next;
       void refreshPortfolio({ groupBy: next });
     });
   }
@@ -1222,7 +1313,17 @@ function bindEvents() {
   el("lineage-close").addEventListener("click", closeLineageDrawer);
   el("lineage-backdrop").addEventListener("click", closeLineageDrawer);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeLineageDrawer();
+    if (event.key === "Escape" && !el("source-panel").hidden) closeLineageDrawer();
+  });
+  el("chat-tab").addEventListener("click", () => setAiTab("chat"));
+  el("source-tab").addEventListener("click", () => setAiTab("source"));
+  el("chat-collapse").addEventListener("click", () => {
+    setAiCollapsed(true);
+    el("chat-expand").focus();
+  });
+  el("chat-expand").addEventListener("click", () => {
+    setAiCollapsed(false);
+    el(el("chat-panel").hidden ? "source-tab" : "chat-tab").focus();
   });
 
   // Delegated click handler for all holding & daily-change lineage buttons (avoids binding 1,000+ closures per date switch).
@@ -1240,7 +1341,14 @@ function bindEvents() {
     };
     void openLineageByKey(lineageKey, rowContext);
   };
-  el("holdings-groups").addEventListener("click", handleDelegatedLineageClick);
+  el("holdings-groups").addEventListener("click", (event) => {
+    const row = event.target instanceof Element ? event.target.closest("tr[data-holding-symbol]") : null;
+    if (row && !state.modeSwitching && state.overview?.ledgerMode === state.ledgerMode) {
+      state.selectedHolding = { symbol: row.dataset.holdingSymbol, name: row.dataset.holdingName };
+      publishWorkbenchContext();
+    }
+    handleDelegatedLineageClick(event);
+  });
   el("changes-list").addEventListener("click", handleDelegatedLineageClick);
 
   el("settings-use-recommended").addEventListener("click", () => {
@@ -1302,7 +1410,7 @@ async function boot() {
   await resyncModeState();
   updateModeChrome(state.ledgerMode);
   // Always load read-only views via independent chaosland-reader even if chaosland-host is unavailable!
-  await Promise.all([refreshPortfolio(), refreshSettings()]);
+  await Promise.all([refreshPortfolio(), refreshSettings(), refreshSyncHistory()]);
 }
 
 void boot();

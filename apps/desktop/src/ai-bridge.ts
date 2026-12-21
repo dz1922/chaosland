@@ -340,12 +340,13 @@ function knownTickersOf(runtime: ReadOnlyMcpRuntime): string[] {
   }
 }
 
-function questionPrompt(question: string, footer: string): string {
+function questionPrompt(question: string, footer: string, viewHint?: string): string {
   return [
     "你是用户本机的持仓问答助手，只能使用已提供的只读账本工具，不能修改任何数据，也不提供任何交易操作或买卖建议。",
     "回答要求：用简体中文、通俗易懂；回答里出现的每一个数字，都必须紧跟它在工具结果里的出处标记，写成 [fact:事实编号]；",
     "需要计算的比例或差值，先用 calc 工具算出来再引用它返回的事实编号；不要写任何没有出处的数字。",
     `本轮数据截止：${footer}。`,
+    ...(viewHint ? [`作为背景（用户明确指定时以问题为准）：${viewHint}`] : []),
     `用户的问题：${question}`,
   ].join("\n");
 }
@@ -609,10 +610,10 @@ export class AssistantBridge {
   }
 
   /** Answers a holdings question with the locked assistant; every number is checked against its ledger source. */
-  ask(question: string, signal?: AbortSignal): Promise<QaAnswer> {
+  ask(question: string, signal?: AbortSignal, viewHint?: string): Promise<QaAnswer> {
     return this.#serial("ask", signal, async (turn) => {
       const runtime = await this.#ensureRuntime();
-      const result = await this.#turn(runtime, turn, (footer) => questionPrompt(question, footer));
+      const result = await this.#turn(runtime, turn, (footer) => questionPrompt(question, footer, viewHint));
       const footer = `数据截止至 ${formatLocalTime(result.knownAt, this.#o.timeZone)}`;
       const usage = `本次由本机 AI 助手调用 ${result.toolCalls} 次只读账本查询`;
       const verdict = verifyNumericProvenance(result.text, runtime.registry, {

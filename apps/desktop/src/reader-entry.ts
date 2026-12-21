@@ -6,6 +6,7 @@ import { HostCommandError } from "@chaosland/host/protocol";
 import { startSocketServer } from "@chaosland/host/server";
 import type { Currency } from "@chaosland/kernel";
 import { openLedgerReader, warmupLedgerReader } from "@chaosland/ledger";
+import { createChatReaderHandlers } from "./chat-service.js";
 import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import type { LedgerMode, ReaderHealth } from "./desktop-protocol.js";
 import { createReaderFeatureHandlers, type ReaderModeContext } from "./feature-handlers.js";
@@ -168,6 +169,7 @@ await startSocketServer(
       return getReaderForMode(mode).getSettings();
     },
     ...createReaderFeatureHandlers({ getContext: featureContext }),
+    ...createChatReaderHandlers(dataDir),
   },
   {
     authToken: ipcAuthToken,
