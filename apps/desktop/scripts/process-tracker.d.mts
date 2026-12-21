@@ -13,7 +13,9 @@ export type ChildHandle = {
   kill(signal?: string): boolean;
 };
 
-export type TrackedEntry = { readonly lstart: string; readonly command: string } | { readonly child: ChildHandle };
+export type TrackedEntry =
+  | { readonly lstart: string; readonly command: string }
+  | { readonly child: ChildHandle; readonly lstart?: string; readonly command?: string };
 
 export type ProcessTrackerDeps = {
   readonly ps?: (pids?: number[]) => PsRow[] | null;

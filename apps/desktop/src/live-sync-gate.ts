@@ -1,5 +1,6 @@
 import { HostCommandError } from "@chaosland/host/protocol";
 import type { MissedSnapshotResult } from "./connector-service.js";
+import { safeErrorKind, type WakeResult } from "./system-service.js";
 
 /** Shown when a manual sync arrives while the wake catch-up of the daily snapshot is running. */
 export const CATCH_UP_BUSY_MESSAGE = "正在补跑每日快照，请稍后再试";
@@ -19,6 +20,15 @@ export type LiveSyncGateDeps<S> = {
   readonly onError?: (error: unknown) => void;
 };
 
+/** One fixed-format line: only the structured error kind, never the message (it may hold a key or a path). */
+export function catchUpErrorLine(error: unknown): string {
+  return `[chaosland] wake catch-up failed (${safeErrorKind(error)})`;
+}
+
+function reportCatchUpError(error: unknown): void {
+  console.error(catchUpErrorLine(error));
+}
+
 export type GateWakeResult =
   | { readonly kind: "ran"; readonly result: MissedSnapshotResult }
   | { readonly kind: "deferred" }
@@ -35,12 +45,7 @@ export function createLiveSyncGate<S>(deps: LiveSyncGateDeps<S>) {
   let catchUpRun: Promise<MissedSnapshotResult> | null = null;
   let pendingWake = false;
 
-  const reportError =
-    deps.onError ??
-    ((error: unknown) => {
-      const text = error instanceof Error ? `${error.name}: ${error.message}` : "unknown error";
-      console.error(`[chaosland] 补跑每日快照失败：${text.replace(/\s+/g, " ").slice(0, 200)}`);
-    });
+  const reportError = deps.onError ?? reportCatchUpError;
 
   async function runCatchUp(): Promise<MissedSnapshotResult> {
     const run = deps.catchUp();
@@ -102,4 +107,44 @@ export function createLiveSyncGate<S>(deps: LiveSyncGateDeps<S>) {
       return pendingWake;
     },
   };
+}
+
+const CATCH_UP_LABELS = { ok: "同步完成", partial: "部分完成", failed: "同步失败" } as const;
+
+export type WakeCheckDeps = {
+  readonly gate: { wake(): Promise<GateWakeResult> };
+  /** True when at least one data source can be synced (otherwise there is nothing to catch up). */
+  readonly hasSources: () => boolean;
+  /** Runs every scheduled analysis that is due; resolves with how many ran (must not reject). */
+  readonly runAdvisors: () => Promise<number>;
+};
+
+/**
+ * One wake / unlock: the gate decision is taken synchronously, before any scheduled analysis is awaited, so a wake
+ * that arrives during a manual sync is always recorded as `deferred` while that sync still runs (and caught up the
+ * moment it ends), even when an analysis task blocks for a long time. Analysis and catch-up then run side by side.
+ */
+export function runWakeCheck(deps: WakeCheckDeps): Promise<WakeResult> {
+  const gated: Promise<GateWakeResult> | null = deps.hasSources() ? deps.gate.wake() : null;
+  const advisors = deps.runAdvisors();
+  return Promise.all([advisors, gated]).then(([advisorRuns, gate]): WakeResult => {
+    const skipped = (reason: string): WakeResult => ({
+      advisorRuns,
+      catchUp: "skipped",
+      reason,
+      statusLabel: null,
+      summary: null,
+    });
+    if (gate === null) return skipped("no-sources");
+    if (gate.kind !== "ran") return skipped(gate.kind);
+    const result = gate.result;
+    if (!result.ran) return skipped(result.reason);
+    return {
+      advisorRuns,
+      catchUp: "ran",
+      reason: null,
+      statusLabel: CATCH_UP_LABELS[result.outcome.state],
+      summary: result.outcome.summary,
+    };
+  });
 }

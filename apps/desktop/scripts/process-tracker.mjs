@@ -1,7 +1,8 @@
 // Process hygiene for `verify-mac-readiness.mjs`: every tracked process is remembered with its identity (start time
-// `lstart` + full `command`), never as a bare process id. Before any signal is sent the identity is read again: only
-// an exact match counts as "still running". A process id that now belongs to another program (reused), or that `ps`
-// no longer lists, counts as exited and is dropped from the table, so an unrelated process never gets a signal.
+// `lstart` + full `command`), never as a bare process id. Right before each single signal the identity of that one id
+// is read again with its own `ps` call (never a snapshot shared with other ids, never skipped for direct children):
+// only an exact match gets the signal. A process id that now belongs to another program (reused), or that `ps` no
+// longer lists, counts as exited and is dropped from the table; when `ps` itself fails nothing is sent.
 
 import { execFileSync } from "node:child_process";
 
@@ -61,7 +62,10 @@ export function createProcessTracker(deps = {}) {
   const kill = deps.kill ?? realKill;
   const selfPid = deps.selfPid ?? process.pid;
   const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-  /** pid → { lstart, command } (identity read from `ps`) or { child } (a direct child handle of this script). */
+  /**
+   * pid → { lstart, command } (identity read from `ps`), or { child, lstart?, command? } for a direct child of this
+   * script (its identity is read when it is tracked, or at the first readable `ps` while its handle is still open).
+   */
   const tracked = new Map();
 
   function adoptRow(row) {
@@ -73,8 +77,37 @@ export function createProcessTracker(deps = {}) {
   function rowMatches(row) {
     const entry = tracked.get(row.pid);
     if (!entry) return false;
-    if (entry.child) return childAlive(entry.child) && !isZombie(row);
+    if (entry.child) return childAlive(entry.child) && !isZombie(row) && (entry.lstart === undefined || sameIdentity(row, entry));
     return sameIdentity(row, entry) && !isZombie(row);
+  }
+
+  /** Remembers a direct child's identity from a row read while its handle is still open (the id cannot be reused yet). */
+  function learnChildIdentity(pid, row) {
+    const entry = tracked.get(pid);
+    if (!entry?.child || entry.lstart !== undefined || !row || isZombie(row) || !childAlive(entry.child)) return;
+    tracked.set(pid, { child: entry.child, lstart: row.lstart, command: row.command });
+  }
+
+  /**
+   * Reads the identity of one id right now with its own `ps` call. "match": the remembered process still runs;
+   * "gone": exited, a zombie or reused (dropped from the table); "unknown": `ps` failed or a direct child whose handle
+   * is still open looks different (kept, never signalled).
+   */
+  function verifyOne(pid) {
+    const entry = tracked.get(pid);
+    if (!entry) return "gone";
+    if (entry.child && !childAlive(entry.child)) {
+      tracked.delete(pid);
+      return "gone";
+    }
+    const rows = ps([pid]);
+    if (!rows) return "unknown";
+    const row = rows.find((r) => r.pid === pid);
+    if (entry.child) learnChildIdentity(pid, row);
+    if (row && rowMatches(row)) return "match";
+    if (entry.child && childAlive(entry.child) && row && !isZombie(row)) return "unknown";
+    tracked.delete(pid);
+    return "gone";
   }
 
   /** Adds every live descendant of the given roots; a tracked root is walked only while its identity still matches. */
@@ -143,10 +176,14 @@ export function createProcessTracker(deps = {}) {
     return { alive, unknown };
   }
 
-  /** Sends `signal` only to ids whose identity matches right now; returns how many signals were sent. */
+  /**
+   * Sends `signal` to each id only right after its own fresh identity check matched (one `ps` call per id, read after
+   * the signals before it were sent); returns how many signals were sent. `ps` failing means 0 signals for that id.
+   */
   function signal(pids, sig) {
     let sent = 0;
-    for (const pid of check(pids).alive) {
+    for (const pid of new Set(pids)) {
+      if (verifyOne(pid) !== "match") continue;
       const entry = tracked.get(pid);
       if (!entry) continue;
       try {
@@ -175,7 +212,14 @@ export function createProcessTracker(deps = {}) {
     tracked,
     /** Tracks a direct child through its handle (its state comes from the handle, never from a process id). */
     trackChild(child) {
-      if (child?.pid) tracked.set(child.pid, { child });
+      if (!child?.pid) return;
+      const known = tracked.get(child.pid);
+      if (known?.child === child) return;
+      tracked.set(child.pid, { child });
+      learnChildIdentity(
+        child.pid,
+        (ps([child.pid]) ?? []).find((r) => r.pid === child.pid),
+      );
     },
     /** Tracks `rootPid` (when it is not tracked yet) and all of its live descendants. */
     trackTree(rootPid) {

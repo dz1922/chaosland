@@ -16,7 +16,7 @@ import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
-import { createLiveSyncGate } from "./live-sync-gate.js";
+import { createLiveSyncGate, runWakeCheck } from "./live-sync-gate.js";
 import {
   createPortfolioWriterService,
   ensureDemoLedgerSeeded,
@@ -304,34 +304,26 @@ const chatHandlers = createChatHostHandlers(dataDir, async (command, params, con
   return handler(params, context);
 });
 
-const CATCH_UP_LABELS = { ok: "同步完成", partial: "部分完成", failed: "同步失败" } as const;
-
 /**
  * Internal command sent by main (with the launch password) after the Mac wakes or is unlocked: runs any scheduled
  * analysis that is due (each planned run at most once, keeping its planned time), and catches up the formal daily
  * snapshot only when it was really missed. "Missed" is decided by the ledger's durable per-day slot records (so a
  * restart never re-runs a finished day and a partly successful day retries only its failed sources), never by
  * memory. Skipped when no source is set up or a catch-up already runs; during a manual sync it is deferred and runs
- * once right after it. Never runs during automated smoke runs.
+ * once right after it. The gate decision is taken before any analysis task is awaited (see `runWakeCheck`), so a
+ * slow analysis never makes the wake miss the end of a manual sync. Never runs during automated smoke runs.
  */
-async function handleWake(): Promise<WakeResult> {
-  if (isSmoke) return { advisorRuns: 0, catchUp: "skipped", reason: "smoke", statusLabel: null, summary: null };
-  let advisorRuns = await liveServices.advisor.runDueTasks().catch(() => 0);
-  if (demoServices) advisorRuns += await demoServices.advisor.runDueTasks().catch(() => 0);
-  const skipped = (reason: string): WakeResult => ({ advisorRuns, catchUp: "skipped", reason, statusLabel: null, summary: null });
-  if (liveServices.connectors.syncableSources().length === 0) return skipped("no-sources");
-  // During a manual sync the wake is kept and caught up right after that sync ends ("deferred").
-  const gated = await liveGate.wake();
-  if (gated.kind !== "ran") return skipped(gated.kind);
-  const result = gated.result;
-  if (!result.ran) return skipped(result.reason);
-  return {
-    advisorRuns,
-    catchUp: "ran",
-    reason: null,
-    statusLabel: CATCH_UP_LABELS[result.outcome.state],
-    summary: result.outcome.summary,
-  };
+function handleWake(): Promise<WakeResult> {
+  if (isSmoke) return Promise.resolve({ advisorRuns: 0, catchUp: "skipped", reason: "smoke", statusLabel: null, summary: null });
+  return runWakeCheck({
+    gate: liveGate,
+    hasSources: () => liveServices.connectors.syncableSources().length > 0,
+    runAdvisors: async () => {
+      let runs = await liveServices.advisor.runDueTasks().catch(() => 0);
+      if (demoServices) runs += await demoServices.advisor.runDueTasks().catch(() => 0);
+      return runs;
+    },
+  });
 }
 
 const socketPath = join(runtimeDir, "host.sock");

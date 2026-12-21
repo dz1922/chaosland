@@ -394,10 +394,26 @@ export type TimerApi = {
   readonly clear: (handle: unknown) => void;
 };
 
-/** One short line without stack, paths or environment: only the error kind and its first 200 characters. */
+// Letters only (plus `-` / `_` between words in a code): a key, a token or a path can never pass as a "kind".
+const SAFE_ERROR_NAME = /^[A-Z][A-Za-z]{0,47}$/;
+const SAFE_ERROR_CODE = /^[A-Za-z]{1,24}(?:[-_][A-Za-z]{1,24}){0,5}$/;
+
+/**
+ * Structured, leak-free label of an error for default logs: only its class name and (for errors that carry one, such
+ * as `HostCommandError` or Node's `ENOENT`) its short code, e.g. `HostCommandError:busy`. The message is never used:
+ * it may contain a key, an absolute path or a value. A name or code that is not a short letters-only word (no digits,
+ * no `/`, no spaces) is left out, so a secret or a path can never slip in through them either.
+ */
+export function safeErrorKind(error: unknown): string {
+  if (!(error instanceof Error)) return "Error";
+  const name = typeof error.name === "string" && SAFE_ERROR_NAME.test(error.name) ? error.name : "Error";
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && SAFE_ERROR_CODE.test(code) ? `${name}:${code}` : name;
+}
+
+/** One fixed-format line: only the structured error kind, never the message, stack, paths or environment. */
 export function wakeErrorLine(error: unknown): string {
-  const raw = error instanceof Error ? `${error.name}: ${error.message}` : typeof error === "string" ? error : "unknown error";
-  return `[chaosland] 唤醒后检查失败：${raw.replace(/\s+/g, " ").slice(0, 200)}`;
+  return `[chaosland] wake check failed (${safeErrorKind(error)})`;
 }
 
 function reportWakeError(error: unknown): void {

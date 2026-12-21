@@ -16,6 +16,11 @@
 // is left, and confirms every one of those processes has really exited before it removes the throw-away folder. A last
 // synchronous check on exit removes any folder still left once no tracked process is running. A folder that cannot be
 // removed is reported and makes the run fail (never silently ignored).
+//
+// Temporary files of Playwright itself (`playwright-artifacts-*`) land in a private short folder (`cl-pw-*`) made by
+// this script before Playwright is loaded (TMPDIR points there, and Playwright reads it when it loads), so normal exit
+// and SIGINT / SIGTERM / SIGHUP remove them together with the throw-away data folder and never touch anyone else's
+// folders. The app itself keeps the original TMPDIR and its data folder stays under the original short path.
 
 import { execFile, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -24,7 +29,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { buildAdapterLaunchConfig, DEFAULT_CHILD_ENV_ALLOWLIST } from "@chaosland/ai";
-import { _electron } from "playwright-core";
 import { createProcessTracker, takeOverSignals } from "./process-tracker.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -36,6 +40,9 @@ const CANARY_KEY = "CHAOSLAND_ENV_CANARY_TEST";
 // Added by macOS itself to every new process (text-encoding id, not user data); chaosland never hands it over.
 const OS_INJECTED_KEYS = new Set(["__CF_USER_TEXT_ENCODING"]);
 
+/** Original temp root (read before TMPDIR is pointed at this script's private folder). */
+const BASE_TMP = tmpdir();
+const ORIGINAL_TMPDIR = process.env.TMPDIR;
 const results = [];
 const tempDirs = [];
 let activeApp = null;
@@ -167,9 +174,17 @@ process.on("exit", () => {
   if (cleanup() > 0) process.exitCode = 1;
 });
 
+// Playwright's own temp folders go into a private folder that is removed with the others (handlers above are ready).
+const playwrightTmpDir = mkdtempSync(join(BASE_TMP, "cl-pw-"));
+tempDirs.push(playwrightTmpDir);
+process.env.TMPDIR = playwrightTmpDir;
+const { _electron } = await import("playwright-core");
+
 /** Environment for the real app: inherited as-is, minus the test switches; the data folder is the throw-away one. */
 function appEnv(dataDir) {
   const env = { ...process.env, CHAOSLAND_DATA_DIR: dataDir };
+  if (ORIGINAL_TMPDIR === undefined) delete env.TMPDIR;
+  else env.TMPDIR = ORIGINAL_TMPDIR;
   delete env.CHAOSLAND_SMOKE_TEST;
   delete env.CHAOSLAND_DEMO_MODE;
   delete env[CANARY_KEY];
@@ -219,7 +234,7 @@ async function launchOnce(dataDir) {
 }
 
 async function coldStartAndNetwork() {
-  const dataDir = mkdtempSync(join(tmpdir(), "chaosland-verify-mac-"));
+  const dataDir = mkdtempSync(join(BASE_TMP, "chaosland-verify-mac-"));
   tempDirs.push(dataDir);
   const times = [];
   let network = null;

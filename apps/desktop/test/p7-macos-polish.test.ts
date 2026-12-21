@@ -7,16 +7,17 @@ import type { DatabaseSync } from "node:sqlite";
 import { runInNewContext } from "node:vm";
 import { LOCKED_ADAPTER_VERSIONS, sanitizePathEnv } from "@chaosland/ai";
 import { type ReadOnlyConnector, SyncEngine } from "@chaosland/connectors";
+import { HostCommandError } from "@chaosland/host/protocol";
 import { type Currency, type Decimal, type Instant, parseInstant } from "@chaosland/kernel";
 import { openLedgerWriter } from "@chaosland/ledger";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createProcessTracker, type PsRow, parsePsRows, takeOverSignals } from "../scripts/process-tracker.mjs";
 import { hasSystemNodeFile, isPinnedAdapterInstalled, locateSystemNode } from "../src/ai-bridge.js";
-import { DAILY_SNAPSHOT_SCHEDULE_ID, reconcileMissedSnapshotSlot } from "../src/connector-service.js";
+import { DAILY_SNAPSHOT_SCHEDULE_ID, type MissedSnapshotResult, reconcileMissedSnapshotSlot } from "../src/connector-service.js";
 import { assertSafeDataLayout, systemPrefsPath } from "../src/data-layout.js";
 import { toFriendlyErrorMessage } from "../src/desktop-protocol.js";
 import { FEATURE_CHANNELS } from "../src/feature-protocol.js";
-import { CATCH_UP_BUSY_MESSAGE, createLiveSyncGate } from "../src/live-sync-gate.js";
+import { CATCH_UP_BUSY_MESSAGE, catchUpErrorLine, createLiveSyncGate, runWakeCheck } from "../src/live-sync-gate.js";
 import { readEffectiveSnapshotTime } from "../src/portfolio-view.js";
 import {
   ASSISTANT_LABELS,
@@ -641,11 +642,70 @@ describe("wake from sleep", () => {
     expect(errors).toHaveLength(2);
     d.dispose();
     sync.dispose();
-    // The default report is one short line: kind + message only, no stack.
+    // The default report is one fixed line with the structured error kind only: no message, no stack.
     const line = wakeErrorLine(new Error("a\nb\n    at secret (/Users/x/y.js:1:1)"));
-    expect(line.split("\n")).toHaveLength(1);
-    expect(line).toContain("Error: a b");
-    expect(wakeErrorLine({ token: "x" })).toBe("[chaosland] 唤醒后检查失败：unknown error");
+    expect(line).toBe("[chaosland] wake check failed (Error)");
+    expect(wakeErrorLine({ token: "x" })).toBe("[chaosland] wake check failed (Error)");
+    expect(wakeErrorLine(new HostCommandError("busy", "x"))).toBe("[chaosland] wake check failed (HostCommandError:busy)");
+  });
+
+  it("default error logs (wake check and deferred catch-up) never print a key or a path from the error", async () => {
+    const SECRET = "sk-test-secret-12345";
+    const PATH = "/Users/example/private/secret.db";
+    const logged: unknown[][] = [];
+    const spy = vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+      logged.push(args);
+    });
+    try {
+      // 1) The wake debouncer with its default reporter.
+      const timers = manualTimers();
+      const d = createWakeDebouncer(
+        async () => {
+          throw new Error(`could not open ${PATH} with key ${SECRET}`);
+        },
+        10,
+        timers.api,
+      );
+      d.notify();
+      timers.fireAll();
+      await vi.waitFor(() => expect(logged).toHaveLength(1));
+      d.dispose();
+      // 2) The sync gate with its default reporter: a deferred catch-up that fails after a manual sync.
+      let finish!: () => void;
+      const gate = createLiveSyncGate({
+        manualSync: () =>
+          new Promise<void>((r) => {
+            finish = r;
+          }),
+        catchUp: async () => {
+          throw new HostCommandError("failed", `key ${SECRET} rejected for ${PATH}`);
+        },
+        activeRunId: () => null,
+      });
+      const manual = gate.manual();
+      expect(await gate.wake()).toEqual({ kind: "deferred" });
+      finish();
+      await manual;
+      await vi.waitFor(() => expect(logged).toHaveLength(2));
+      expect(logged).toEqual([
+        ["[chaosland] wake check failed (Error)"],
+        ["[chaosland] wake catch-up failed (HostCommandError:failed)"],
+      ]);
+      const out = logged.flat().map(String).join("\n");
+      for (const leak of [SECRET, PATH, "/Users/", "secret.db", "private"]) expect(out).not.toContain(leak);
+      // Nor through the error's name or code: anything but a short letters-only word is left out.
+      const named = new Error("x");
+      named.name = `${SECRET} ${PATH}`;
+      expect(wakeErrorLine(named)).toBe("[chaosland] wake check failed (Error)");
+      expect(catchUpErrorLine(Object.assign(new Error("x"), { code: PATH }))).toBe("[chaosland] wake catch-up failed (Error)");
+      expect(catchUpErrorLine(Object.assign(new Error("x"), { code: SECRET }))).toBe("[chaosland] wake catch-up failed (Error)");
+      expect(catchUpErrorLine(Object.assign(new Error("x"), { code: "ENOENT" }))).toBe(
+        "[chaosland] wake catch-up failed (Error:ENOENT)",
+      );
+      expect(catchUpErrorLine(`${SECRET} ${PATH}`)).toBe("[chaosland] wake catch-up failed (Error)");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   // ------------------------------------------------------------------------------------------------------------
@@ -1000,21 +1060,88 @@ describe("wake from sleep", () => {
     expect(gate.inFlight).toBe(0);
   });
 
+  it("a wake while a scheduled analysis blocks and a manual sync runs is deferred at once and caught up as soon as the manual sync ends", async () => {
+    let finishManual!: () => void;
+    let releaseAdvisor!: (runs: number) => void;
+    let finishCatchUp!: () => void;
+    const catchUp = vi.fn(
+      () =>
+        new Promise<MissedSnapshotResult>((resolve) => {
+          finishCatchUp = () => resolve({ ran: false, reason: "already-done" });
+        }),
+    );
+    const deferred: unknown[] = [];
+    const gate = createLiveSyncGate({
+      manualSync: () =>
+        new Promise<string>((resolve) => {
+          finishManual = () => resolve("manual-done");
+        }),
+      catchUp,
+      activeRunId: () => null,
+      onDeferredCatchUp: (r) => deferred.push(r),
+      onError: (e) => {
+        throw e;
+      },
+    });
+    const manual = gate.manual();
+    const runAdvisors = vi.fn(
+      () =>
+        new Promise<number>((resolve) => {
+          releaseAdvisor = resolve;
+        }),
+    );
+    const wake = runWakeCheck({ gate, hasSources: () => true, runAdvisors });
+    let wakeSettled = false;
+    void wake.then(() => {
+      wakeSettled = true;
+    });
+    // Recorded synchronously, before the (blocked) analysis is awaited.
+    expect(runAdvisors).toHaveBeenCalledTimes(1);
+    expect(gate.wakePending).toBe(true);
+    expect(catchUp).not.toHaveBeenCalled();
+    // The manual sync ends while the analysis is still blocked: the catch-up starts right away, not after the analysis.
+    finishManual();
+    expect(await manual).toBe("manual-done");
+    expect(catchUp).toHaveBeenCalledTimes(1);
+    expect(gate.catchUpRunning).toBe(true);
+    expect(gate.wakePending).toBe(false);
+    finishCatchUp();
+    await vi.waitFor(() => expect(deferred).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(wakeSettled).toBe(false);
+    releaseAdvisor(2);
+    expect(await wake).toEqual({ advisorRuns: 2, catchUp: "skipped", reason: "deferred", statusLabel: null, summary: null });
+    expect(catchUp).toHaveBeenCalledTimes(1);
+    expect(gate.inFlight).toBe(0);
+    // Without any data source the gate is never touched; the analysis still runs.
+    const idleGate = { wake: vi.fn(async () => ({ kind: "in-flight" }) as const) };
+    expect(await runWakeCheck({ gate: idleGate, hasSources: () => false, runAdvisors: async () => 1 })).toEqual({
+      advisorRuns: 1,
+      catchUp: "skipped",
+      reason: "no-sources",
+      statusLabel: null,
+      summary: null,
+    });
+    expect(idleGate.wake).not.toHaveBeenCalled();
+  });
+
   it("the wake command is internal: host-only with the launch password, never a window channel, never during smoke runs", () => {
     expect(Object.values(FEATURE_CHANNELS).some((r) => (r as { cmd: string }).cmd === "system.wake")).toBe(false);
     expect(Object.keys(FEATURE_CHANNELS).some((c) => c.includes("wake"))).toBe(false);
     expect(src("src", "preload.cts")).not.toContain("wake");
     const host = src("src", "host-entry.ts");
     expect(host).toMatch(/"system\.wake": \(params\) => \{\s*validateEmptyParams\(params\);\s*return handleWake\(\);/);
-    expect(host).toMatch(/async function handleWake\(\): Promise<WakeResult> \{\s*if \(isSmoke\) return/);
+    expect(host).toMatch(/function handleWake\(\): Promise<WakeResult> \{\s*if \(isSmoke\) return/);
     // The catch-up goes through the durable per-day slot records, never an in-memory list or a manual sync.
     expect(host).not.toMatch(/wakeAttempted|new Set<string>\(\)/);
     expect(host).toMatch(/liveServices\.connectors\.reconcileMissedSnapshot\(\{/);
-    const wakeBody = host.slice(host.indexOf("async function handleWake()"), host.indexOf("const socketPath"));
+    const wakeBody = host.slice(host.indexOf("function handleWake()"), host.indexOf("const socketPath"));
     expect(wakeBody).not.toContain("triggerSync(");
-    expect(wakeBody).toContain("const gated = await liveGate.wake();");
-    expect(wakeBody).toContain('if (gated.kind !== "ran") return skipped(gated.kind);');
-    expect(wakeBody).toContain('if (liveServices.connectors.syncableSources().length === 0) return skipped("no-sources");');
+    // The gate decision is taken by `runWakeCheck` before any analysis task is awaited (behaviour tested above).
+    expect(wakeBody).toContain("return runWakeCheck({");
+    expect(wakeBody).toContain("gate: liveGate,");
+    expect(wakeBody).toContain("hasSources: () => liveServices.connectors.syncableSources().length > 0,");
+    expect(wakeBody).not.toMatch(/await liveServices\.advisor\.runDueTasks\(\)[\s\S]*liveGate\.wake\(\)/);
     // Every formal manual sync goes through the gate (refused with `busy` during a catch-up, never queued).
     expect(host).toContain("return liveGate.manual();");
     expect(host).not.toMatch(/while \(wakeCatchUp/);
@@ -1347,6 +1474,82 @@ describe("pre-release Mac check: process identity and signals (verify:mac)", () 
     expect(kills).toEqual([[4242, "SIGTERM"]]);
   });
 
+  it("a direct child gets a signal only after its own fresh ps identity check: ps failing sends 0 signals", () => {
+    const table: PsRow[] = [row(4242, 9000, "Mon Dec 21 10:00:01 2026", ELECTRON)];
+    let psWorks = true;
+    const psCalls: (number[] | undefined)[] = [];
+    const ps = (pids?: number[]) => {
+      psCalls.push(pids);
+      if (!psWorks) return null;
+      return pids ? table.filter((r) => pids.includes(r.pid)) : table;
+    };
+    const kills: [number, string][] = [];
+    const tracker = createProcessTracker({
+      ps,
+      kill: (pid, sig) => kills.push([pid, sig]),
+      selfPid: 9000,
+      sleep: async () => {},
+    });
+    const child = { pid: 4242, exitCode: null, signalCode: null, kill: vi.fn((_sig?: string) => true) };
+    tracker.trackChild(child);
+    // Its identity is read when it is tracked.
+    expect(tracker.tracked.get(4242)).toMatchObject({ lstart: "Mon Dec 21 10:00:01 2026", command: ELECTRON });
+    psWorks = false;
+    psCalls.length = 0;
+    expect(tracker.signal([4242], "SIGTERM")).toBe(0);
+    expect(tracker.signal([4242], "SIGKILL")).toBe(0);
+    expect(psCalls).toEqual([[4242], [4242]]);
+    expect(child.kill).not.toHaveBeenCalled();
+    expect(kills).toEqual([]);
+    // Kept (unknown, never counted as gone).
+    expect(tracker.tracked.has(4242)).toBe(true);
+    // A child tracked while ps fails is never signalled either, until ps reads its identity.
+    const late = { pid: 4250, exitCode: null, signalCode: null, kill: vi.fn((_sig?: string) => true) };
+    tracker.trackChild(late);
+    expect(tracker.signal([4250], "SIGTERM")).toBe(0);
+    expect(late.kill).not.toHaveBeenCalled();
+    // A zombie row (exited, not yet collected) gets nothing.
+    psWorks = true;
+    table.push(row(4250, 9000, "Mon Dec 21 10:00:05 2026", "/usr/bin/node -e probe", "Z"));
+    expect(tracker.signal([4250], "SIGTERM")).toBe(0);
+    expect(late.kill).not.toHaveBeenCalled();
+    // Once ps answers with the same identity, exactly one signal goes out.
+    expect(tracker.signal([4242], "SIGTERM")).toBe(1);
+    expect(child.kill).toHaveBeenCalledTimes(1);
+    expect(child.kill).toHaveBeenCalledWith("SIGTERM");
+  });
+
+  it("a batch re-reads each id right before its own signal: an id reused after the first signal gets 0 signals", () => {
+    let table: PsRow[] = [
+      row(4242, 9000, "Mon Dec 21 10:00:01 2026", ELECTRON),
+      row(4243, 4242, "Mon Dec 21 10:00:02 2026", HELPER),
+    ];
+    const psCalls: (number[] | undefined)[] = [];
+    const ps = (pids?: number[]) => {
+      psCalls.push(pids);
+      return pids ? table.filter((r) => pids.includes(r.pid)) : table;
+    };
+    const kills: [number, string][] = [];
+    const tracker = createProcessTracker({
+      ps,
+      kill: (pid, sig) => {
+        kills.push([pid, sig]);
+        // Right after the first signal, both exit and 4243 is handed to an unrelated program.
+        if (pid === 4242) table = [row(4243, 1, "Mon Dec 21 11:30:00 2026", "/usr/bin/vim notes.txt")];
+      },
+      selfPid: 9000,
+      sleep: async () => {},
+    });
+    tracker.trackTree(4242);
+    expect([...tracker.tracked.keys()].sort()).toEqual([4242, 4243]);
+    psCalls.length = 0;
+    expect(tracker.signal([4242, 4243], "SIGTERM")).toBe(1);
+    expect(kills).toEqual([[4242, "SIGTERM"]]);
+    // One fresh ps per id, the second read after the first signal (never a shared snapshot).
+    expect(psCalls).toEqual([[4242], [4243]]);
+    expect(tracker.tracked.has(4243)).toBe(false);
+  });
+
   it("this script is the only signal handler: a handler added later (Playwright's) is removed before a signal arrives", async () => {
     const proc = new EventEmitter();
     const ours = vi.fn();
@@ -1372,5 +1575,22 @@ describe("pre-release Mac check: process identity and signals (verify:mac)", () 
     expect(script).toMatch(/takeOverSignals\(process, \{\s*SIGINT: onSignal\(130\),/);
     expect(script).toContain('process.on("exit", () => {');
     expect(script).toContain("stripForeignSignalHandlers();");
+    // Playwright's own temp folders go into a private folder that is cleaned with the others: TMPDIR is set before
+    // Playwright is loaded (it reads the temp root when it loads), and the app keeps the original TMPDIR.
+    expect(script).not.toMatch(/^import .*from "playwright-core";$/m);
+    const made = script.indexOf('const playwrightTmpDir = mkdtempSync(join(BASE_TMP, "cl-pw-"));');
+    const pushed = script.indexOf("tempDirs.push(playwrightTmpDir);");
+    const pointed = script.indexOf("process.env.TMPDIR = playwrightTmpDir;");
+    const loaded = script.indexOf('const { _electron } = await import("playwright-core");');
+    const exitHook = script.indexOf('process.on("exit", () => {');
+    expect(Math.min(made, pushed, pointed, loaded, exitHook)).toBeGreaterThan(-1);
+    expect(exitHook).toBeLessThan(made);
+    expect(made).toBeLessThan(pushed);
+    expect(pushed).toBeLessThan(pointed);
+    expect(pointed).toBeLessThan(loaded);
+    expect(script.indexOf("const BASE_TMP = tmpdir();")).toBeLessThan(pointed);
+    expect(script).toContain('mkdtempSync(join(BASE_TMP, "chaosland-verify-mac-"))');
+    expect(script).not.toMatch(/mkdtempSync\(join\(tmpdir\(\)/);
+    expect(script).toMatch(/if \(ORIGINAL_TMPDIR === undefined\) delete env\.TMPDIR;\s*else env\.TMPDIR = ORIGINAL_TMPDIR;/);
   });
 });
