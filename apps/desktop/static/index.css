@@ -22,16 +22,16 @@
 
   --text: #1d1d1f;
   --text-secondary: #55555c;
-  --text-muted: #6c6c74;
+  --text-muted: #63636b;
 
   --accent: #0a66d6;
   --accent-hover: #0858ba;
   --accent-text: #0a5fc7;
   --accent-soft: rgba(10, 102, 214, 0.09);
   --on-accent: #ffffff;
-  --focus: rgba(10, 102, 214, 0.35);
+  --focus: rgba(10, 102, 214, 0.85);
 
-  --positive: #1b7a41;
+  --positive: #166f3a;
   --positive-soft: rgba(27, 122, 65, 0.09);
   --negative: #c9302c;
   --negative-soft: rgba(201, 48, 44, 0.08);
@@ -73,13 +73,13 @@
 
   --text: #ececee;
   --text-secondary: #b0b1b8;
-  --text-muted: #92939c;
+  --text-muted: #a0a2ab;
 
   --accent: #2b6fd8;
-  --accent-hover: #3a7de4;
+  --accent-hover: #2562c2;
   --accent-text: #7db0ff;
   --accent-soft: rgba(94, 156, 255, 0.14);
-  --focus: rgba(94, 156, 255, 0.45);
+  --focus: rgba(94, 156, 255, 0.85);
 
   --positive: #5cc98a;
   --positive-soft: rgba(92, 201, 138, 0.12);
@@ -1078,13 +1078,15 @@ textarea.form-control {
   font-weight: 600;
 }
 
-/* Floats over the page, so a short message never pushes the content down. */
+/* Floats at top-right of the workspace, so it never covers footer totals or holding rows. */
 .global-toast {
   position: absolute;
-  bottom: 24px;
-  left: 50%;
+  top: 14px;
+  right: 20px;
+  left: auto;
+  bottom: auto;
   z-index: 20;
-  max-width: calc(100% - 56px);
+  max-width: min(420px, calc(100% - 40px));
   padding: 8px 16px;
   border: 1px solid var(--border);
   border-radius: 999px;
@@ -1092,7 +1094,7 @@ textarea.form-control {
   color: var(--text);
   font-size: 12.5px;
   box-shadow: var(--shadow-float);
-  transform: translateX(-50%);
+  transform: none;
   pointer-events: none;
 }
 
@@ -1798,6 +1800,11 @@ body.is-mode-switching .app-shell {
 .shot-table td,
 .shot-table .status-pill {
   white-space: nowrap;
+}
+
+.shot-table th:first-child,
+.shot-table td:first-child {
+  min-width: 120px;
 }
 
 .shot-table td:first-child,
@@ -2648,7 +2655,7 @@ body.is-mode-switching .app-shell {
 .env-badges {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  justify-content: flex-start;
   gap: 2px 12px;
   min-width: 0;
   padding: 8px 0;
@@ -3220,12 +3227,70 @@ body.is-mode-switching .app-shell {
   }
 }
 
+.advisor-empty-callout {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.advisor-empty-text {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.gap-link {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--accent-text);
+  font: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.gap-link:hover {
+  opacity: 0.85;
+}
+
 @container workspace (max-width: 600px) {
   .notes-layout {
     grid-template-columns: 1fr;
   }
 
+  .notes-list {
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
   .change-row {
     grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .shot-table th,
+  .shot-table td {
+    padding: 8px 6px;
+  }
+
+  .shot-table tr > :first-child {
+    min-width: 112px;
+    padding-left: 10px;
+  }
+
+  .shot-table tr > :last-child {
+    padding-right: 10px;
+  }
+
+  .shot-table tr:not(.shot-finding-row) > :nth-child(3),
+  .shot-table tr:not(.shot-finding-row) > :nth-child(7) {
+    display: none;
   }
 }

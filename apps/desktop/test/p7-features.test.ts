@@ -35,6 +35,7 @@ import {
   roundDecimal,
   segmentize,
   thesisInputFromLedger,
+  toProviderViews,
 } from "../src/advisor-engine.js";
 import {
   type AdvisorHostOptions,
@@ -61,6 +62,7 @@ import {
 } from "../src/cognition-service.js";
 import {
   buildConnector,
+  CONNECTOR_KIND_INFO,
   ConnectorHostService,
   createSecretStoreForMode,
   demoProbeFactory,
@@ -1412,6 +1414,35 @@ describe("[P7-a review] regressions", () => {
     expectPlainLanguage({ ...answer, factDetails: Object.values(answer.factDetails) });
     expectPlainLanguage({ ...view, factDetails: Object.values(view.factDetails) });
   });
+
+  it("R2 regressions: Codex provider status alignment, empty-ledger QA guidance, and plain Futu connector copy", async () => {
+    const now = new Date("2026-06-18T12:00:00Z");
+    const codexOnly = toProviderViews(
+      [
+        { provider: "claude", executable: "claude", statusCode: "not_installed", statusLabel: "未安装" },
+        { provider: "codex", executable: "codex", statusCode: "logged_in", statusLabel: "已登录" },
+        { provider: "copilot", executable: "copilot", statusCode: "not_installed", statusLabel: "未安装" },
+      ],
+      now,
+      TZ,
+    );
+    const codexView = codexOnly.providers.find((p) => p.provider === "codex");
+    expect(codexView?.statusLabel).toBe("已安装 · 暂未开放");
+    expect(codexView?.guidance).toBe("v1 仅检测安装，暂未开放对话");
+    expect(codexOnly.anyReady).toBe(false);
+
+    const env = await liveEnv(demoProbeFactory);
+    const qa = new QaEngine({ db: env.reader, mode: "live", timeZone: TZ, displayCurrency: "USD" as never });
+    for (const question of ["我持有哪些股票？", "我现在一共有多少钱？", "我最大的持仓是什么？"]) {
+      const ans = await qa.answer(question, instantFromDate(now));
+      expect(ans.answered).toBe(true);
+      const joined = ans.paragraphs.flatMap((p) => p.map((s) => (s.type === "text" ? s.text : ""))).join("\n");
+      expect(joined).toContain("当前账本还没有");
+      expect(joined).not.toContain("$0.00");
+    }
+
+    expect(CONNECTOR_KIND_INFO["futu-opend"].description).not.toMatch(/OpenD/i);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1738,12 +1769,14 @@ describe("[P7-a review 2] regressions", () => {
     expect(page.el("sources-save-btn").disabled).toBe(false);
     expect(page.el("sources-save-btn").textContent).toBe("检查并保存");
     expect(page.el("sources-form").hidden).toBe(false);
-    expect(page.el("sources-feedback").textContent).toBe(`没有保存：连不上 127.0.0.1:${port}`);
+    expect(page.el("sources-feedback").textContent).toBe("未保存，请看下方详情");
     expect(page.el("sources-feedback").className).toContain("danger-text");
     expect(box.hidden).toBe(false);
     expect(box.dataset.failed).toBe("true");
-    expect(boxText()).toContain(`连不上 127.0.0.1:${port}`);
-    expect(boxText()).toContain("怎么解决：请确认已打开富途牛牛 / moomoo OpenD");
+    expect(boxText()).toContain(`连不上本机端口 ${port}`);
+    expect(boxText()).toContain("怎么解决：请确认已打开本机富途牛牛或 moomoo 行情程序");
+    expect(boxText()).not.toContain("OpenD");
+    expect(boxText()).not.toContain("127.0.0.1");
     expect(shown).toEqual([{ block: "nearest" }]);
     // The "permissions unknown" reminder would only hide the real reason.
     expect(page.el("sources-warning").hidden).toBe(true);

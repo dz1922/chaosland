@@ -48,7 +48,7 @@ export const CONNECTOR_KIND_INFO: Readonly<Record<ConnectorKind, ConnectorKindIn
   "futu-opend": {
     kind: "futu-opend",
     label: "富途 / moomoo 牛牛（本机行情程序）",
-    description: "港股、美股、A 股持仓。需先打开富途牛牛 / moomoo OpenD 并登录。",
+    description: "港股、美股、A 股持仓。需先打开本机富途牛牛或 moomoo 行情程序并登录。",
     fields: [],
     needsHost: true,
   },

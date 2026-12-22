@@ -103,19 +103,22 @@
     };
   }
 
+  const HOLDING_CONTEXT_TABS = new Set(["portfolio", "notes", "advisor"]);
+
   function updateContext() {
-    const holding = state.selectedHolding;
+    const contextHolding = HOLDING_CONTEXT_TABS.has(state.activeTab) ? state.selectedHolding : null;
     const page = WORKBENCH_PAGES[state.activeTab];
-    const date = !state.modeSwitching && state.overview?.isEmpty === false ? state.selectedDate : null;
-    el("chat-context").textContent = `当前：${page}${holding ? ` · ${holding.name}` : date ? ` · ${date}` : ""}`;
+    const date =
+      state.activeTab === "portfolio" && !state.modeSwitching && state.overview?.isEmpty === false ? state.selectedDate : null;
+    el("chat-context").textContent = `当前：${page}${contextHolding ? ` · ${contextHolding.name}` : date ? ` · ${date}` : ""}`;
     const referenced = (chat.preview?.reply ?? chat.thread?.turns.at(-1)?.reply)?.symbols ?? [];
     const rows = el("holdings-groups");
     for (const row of rows.querySelectorAll(".is-current-holding, .is-ai-referenced")) {
       row.classList.remove("is-current-holding", "is-ai-referenced");
       row.querySelector(".holding-select").setAttribute("aria-pressed", "false");
     }
-    if (holding?.symbol) {
-      for (const row of rows.querySelectorAll(`tr[data-holding-symbol="${CSS.escape(holding.symbol)}"]`)) {
+    if (state.selectedHolding?.symbol) {
+      for (const row of rows.querySelectorAll(`tr[data-holding-symbol="${CSS.escape(state.selectedHolding.symbol)}"]`)) {
         row.classList.add("is-current-holding");
         row.querySelector(".holding-select").setAttribute("aria-pressed", "true");
       }
@@ -124,7 +127,7 @@
       for (const row of rows.querySelectorAll(`tr[data-holding-symbol="${CSS.escape(symbol)}"]`))
         row.classList.add("is-ai-referenced");
     }
-    el("chat-current").disabled = !holding || !live(chat.guard) || chat.busy || Boolean(chat.pending);
+    el("chat-current").disabled = !contextHolding || !live(chat.guard) || chat.busy || Boolean(chat.pending);
   }
 
   function localDay(value) {
@@ -747,10 +750,28 @@
     showStatus(false);
     el("chat-ai-status").focus();
   });
-  el("chat-current").addEventListener("click", () => insertPrompt(state.selectedHolding?.name ?? ""));
+  el("chat-current").addEventListener("click", () => {
+    if (!HOLDING_CONTEXT_TABS.has(state.activeTab) || !state.selectedHolding?.name) return;
+    insertPrompt(state.selectedHolding.name);
+  });
   el("chat-lynch").addEventListener("click", () => insertPrompt("林奇评估", true));
-  el("chat-currency").addEventListener("click", () => insertPrompt("换成", true));
+  el("chat-currency").addEventListener("click", () => insertPrompt("换成人民币", true));
   el("chat-screenshot").addEventListener("click", () => switchTab("screenshot"));
+  const aiTabs = Array.from(document.querySelectorAll(".ai-tabs [role=tab]"));
+  for (const [index, tab] of aiTabs.entries()) {
+    tab.addEventListener("keydown", (event) => {
+      let next = -1;
+      if (event.key === "ArrowRight") next = (index + 1) % aiTabs.length;
+      else if (event.key === "ArrowLeft") next = (index - 1 + aiTabs.length) % aiTabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = aiTabs.length - 1;
+      if (next < 0) return;
+      event.preventDefault();
+      const target = aiTabs[next];
+      target.focus();
+      setAiTab(target.id === "source-tab" ? "source" : "chat");
+    });
+  }
   render();
   void load(captureFormGuard());
 })();

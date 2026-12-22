@@ -33,6 +33,8 @@ function fillInstruments(select, candidates) {
 /** Without a stock there is nothing to evaluate or schedule; a custom question can still be scheduled. */
 function updateAdvisorButtons() {
   const empty = el("lynch-instrument").disabled;
+  el("lynch-category").disabled = empty;
+  setHidden("advisor-empty-callout", !empty);
   const run = el("lynch-run-btn");
   run.disabled = empty;
   run.title = empty ? "还没有股票" : "";
@@ -101,6 +103,10 @@ async function loadCandidates() {
 function renderLynch(view) {
   advisor.lastView = view;
   advisor.lastViewGuard = captureFormGuard();
+  if (view?.symbol) {
+    state.selectedHolding = { symbol: view.symbol, name: view.displayName || view.symbol };
+    publishWorkbenchContext();
+  }
   setHidden("lynch-result", false);
   const scoreBtn = el("lynch-score");
   const verified = el("lynch-verified");
@@ -154,8 +160,11 @@ function renderLynch(view) {
       li.appendChild(create("span", "lynch-item-label", item.label));
       li.appendChild(create("span", `mark-pill mark-${item.mark}`, item.markLabel));
       li.appendChild(create("span", "lynch-item-reason", item.reason));
-      for (const id of item.factIds.slice(0, 3)) {
-        const chip = create("button", "source-chip", "出处");
+      const factSlice = item.factIds.slice(0, 3);
+      for (const [idx, id] of factSlice.entries()) {
+        const detail = view.factDetails?.[id];
+        const chipLabel = factSlice.length > 1 ? (detail?.title ? `${detail.title}出处` : `出处 ${idx + 1}`) : "出处";
+        const chip = create("button", "source-chip", chipLabel);
         chip.type = "button";
         chip.addEventListener("click", () => openFactSource(id, view.factDetails));
         li.appendChild(chip);
@@ -329,7 +338,22 @@ async function loadAdvisorPage() {
 }
 
 function bindAdvisorEvents() {
-  el("lynch-run-btn").addEventListener("click", () => void runLynch());
+  const syncAdvisorSelection = () => {
+    const select = el("lynch-instrument");
+    const opt = select.selectedOptions?.[0];
+    if (!opt?.value) return;
+    const rawName = (opt.textContent || "").replace(/（缺财报）$/, "").trim();
+    state.selectedHolding = { symbol: opt.dataset.symbol || rawName, name: rawName || opt.dataset.symbol || "" };
+    publishWorkbenchContext();
+  };
+  el("lynch-instrument").addEventListener("change", syncAdvisorSelection);
+  el("advisor-go-sync").addEventListener("click", () => switchTab("sync"));
+  el("advisor-go-screenshot").addEventListener("click", () => switchTab("screenshot"));
+  el("advisor-enter-demo").addEventListener("click", () => el("enter-demo-btn")?.click());
+  el("lynch-run-btn").addEventListener("click", () => {
+    syncAdvisorSelection();
+    void runLynch();
+  });
   el("lynch-save-btn").addEventListener("click", async () => {
     const view = advisor.lastView;
     const guard = advisor.lastViewGuard;

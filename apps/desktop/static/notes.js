@@ -67,6 +67,7 @@ function addFalsifierInput(value) {
   input.maxLength = 200;
   input.value = value ?? "";
   input.placeholder = "如：营收增速 < 5%";
+  input.setAttribute("aria-label", "证伪条件");
   const remove = create("button", "icon-btn", "删除");
   remove.type = "button";
   remove.addEventListener("click", () => li.remove());
@@ -77,6 +78,10 @@ function addFalsifierInput(value) {
 function fillNoteForm(detail) {
   // The form is bound to the ledger shown at the moment it is filled.
   notes.guard = captureFormGuard();
+  if (detail?.found && detail.instrument) {
+    state.selectedHolding = { symbol: detail.instrument, name: detail.displayName || detail.instrument };
+    publishWorkbenchContext();
+  }
   const form = detail?.form ?? null;
   el("note-instrument").value = detail?.instrument ?? "";
   el("note-instrument").readOnly = Boolean(detail?.found);

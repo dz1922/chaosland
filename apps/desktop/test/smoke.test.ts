@@ -707,6 +707,18 @@ describe("desktop shell", () => {
         expect(context).toEqual([]);
       };
 
+      // Cold-start live ledger: keyboard ArrowDown navigation, ARIA tab/tabpanel wiring, and Advisor empty callout.
+      await page.locator("#tab-portfolio").focus();
+      expect(await page.locator("#tab-portfolio").getAttribute("aria-controls")).toBe("page-portfolio");
+      expect(await page.locator("#page-portfolio").getAttribute("role")).toBe("tabpanel");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      await expect.poll(async () => await page.locator("#page-advisor").isVisible(), { timeout: 5_000 }).toBe(true);
+      expect(await page.locator("#advisor-empty-callout").isVisible()).toBe(true);
+      expect(await page.locator("#lynch-category").isDisabled()).toBe(true);
+      await page.locator("#tab-portfolio").click();
+
       // Enter the isolated demo ledger.
       await page.locator("#ledger-mode-toggle-btn").click();
       await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 20_000 }).toBe(true);
@@ -896,9 +908,13 @@ describe("desktop shell", () => {
       await expect
         .poll(async () => await page.locator("#sources-list .source-card").count(), { timeout: 10_000 })
         .toBeGreaterThanOrEqual(2);
+      // Non-holding tab clears stale holding from AI context bar & disables 选中项 shortcut.
+      expect(await page.locator("#chat-context").textContent()).toBe("当前：同步");
+      expect(await page.locator("#chat-current").isDisabled()).toBe(true);
       expect(await page.locator("#sources-list").textContent()).toContain("演示富途牛牛");
       expect(await page.locator("#sources-readonly-note").textContent()).toContain("不支持下单或转账");
       await page.locator("#sources-add-toggle").click();
+      expect(await page.locator("#sources-add-toggle").textContent()).toBe("收起");
       await page.locator("#sources-kind").selectOption("okx");
       for (const input of await page.locator("#sources-fields input[data-credential]").all())
         await input.fill("demo-trade-withdraw");
@@ -906,6 +922,7 @@ describe("desktop shell", () => {
       await expect
         .poll(async () => (await page.locator("#sources-warning").textContent()) ?? "", { timeout: 15_000 })
         .toContain("危险");
+      expect(await page.locator("#sources-feedback").textContent()).toBe("未保存，请看下方详情");
       expect(await page.locator("#sources-list .source-card").count()).toBe(2);
       await visibleTextIsPlain();
 

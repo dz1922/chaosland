@@ -1027,6 +1027,7 @@ export class QaEngine {
 
     const hasHoldings = holdingsPayload !== null && total?.usd !== undefined && holdings.length > 0;
     const smallTalk = isSmallTalk(q);
+    let emptyNotice = false;
 
     if (smallTalk) {
       lines.push("你好！我可以帮你查账本里的持仓。");
@@ -1085,18 +1086,37 @@ export class QaEngine {
         lines.push("没有价格，算不出市值。");
       }
     } else if (/多少钱|总资产|总市值|一共|合计|总共|身家/.test(q)) {
-      lines.push(`你的合并持仓总市值为 ${usd(total.usd.value, total.usd.factId)}。`);
-      lines.push(`一共 ${holdings.length} 个持仓标的（含现金）。`.replace(/\d+/, (n) => n));
-    } else if (/最大|最多|重仓|第一/.test(q) && sorted[0]?.usd) {
-      const top = sorted[0];
-      const name = top.name ?? top.symbol ?? "—";
-      lines.push(`市值最大的持仓是${name}，市值 ${usd(top.usd?.value ?? "0", top.usd?.factId ?? "")}。`);
-    } else if (/持有|持仓|哪些|列表|股票|组合/.test(q)) {
-      lines.push(`按市值从高到低，你的持仓有：`);
-      for (const h of sorted.slice(0, 12)) {
-        lines.push(`· ${h.name ?? h.symbol}：${quantity(h)}，市值 ${usd(h.usd?.value ?? "0", h.usd?.factId ?? "")}`);
+      if (holdings.length === 0) {
+        emptyNotice = true;
+        lines.push(
+          "当前账本还没有持仓记录。你可以在「同步」页面连接来源，或在「截图导入」页面导入持仓截图，也可以先试试演示账本。",
+        );
+      } else {
+        lines.push(`你的合并持仓总市值为 ${usd(total.usd.value, total.usd.factId)}。`);
+        lines.push(`一共 ${holdings.length} 个持仓标的（含现金）。`.replace(/\d+/, (n) => n));
       }
-      lines.push(`合计 ${usd(total.usd.value, total.usd.factId)}。`);
+    } else if (/最大|最多|重仓|第一/.test(q)) {
+      if (sorted[0]?.usd) {
+        const top = sorted[0];
+        const name = top.name ?? top.symbol ?? "—";
+        lines.push(`市值最大的持仓是${name}，市值 ${usd(top.usd?.value ?? "0", top.usd?.factId ?? "")}。`);
+      } else {
+        emptyNotice = true;
+        lines.push("当前账本还没有可比较市值的持仓。先在「同步」或「截图导入」页面添加持仓，或试试演示账本。");
+      }
+    } else if (/持有|持仓|哪些|列表|股票|组合/.test(q)) {
+      if (holdings.length === 0) {
+        emptyNotice = true;
+        lines.push(
+          "当前账本还没有持仓记录。你可以在「同步」页面连接来源，或在「截图导入」页面导入持仓截图，也可以先试试演示账本。",
+        );
+      } else {
+        lines.push(`按市值从高到低，你的持仓有：`);
+        for (const h of sorted.slice(0, 12)) {
+          lines.push(`· ${h.name ?? h.symbol}：${quantity(h)}，市值 ${usd(h.usd?.value ?? "0", h.usd?.factId ?? "")}`);
+        }
+        lines.push(`合计 ${usd(total.usd.value, total.usd.factId)}。`);
+      }
     } else {
       lines.push("暂不支持，试试：");
       for (const ex of QA_EXAMPLES) lines.push(`· ${ex}`);
@@ -1106,7 +1126,7 @@ export class QaEngine {
     const text = lines.filter((l) => !/^一共 \d+ 个持仓标的/.test(l)).join("\n");
     const knownTickers = holdings.map((h) => h.symbol).filter((s): s is string => typeof s === "string");
     const verdict = verifyNumericProvenance(text, registry, { sessionId, turn, knownTickers });
-    const answered = smallTalk || citedFactIds(text).length > 0;
+    const answered = smallTalk || emptyNotice || citedFactIds(text).length > 0;
     const footer = `数据截止至 ${formatLocalTime(knownAt, this.#timeZone)}`;
     const modeLabel = OFFLINE_QA_LABEL;
     if (!verdict.valid) {
@@ -1189,16 +1209,28 @@ const PROVIDER_GUIDANCE: Readonly<Record<string, string>> = {
 };
 
 export function toProviderViews(detections: readonly LocalProviderDetection[], now: Date, timeZone: string): ProvidersResult {
-  const providers = detections.map((d) => ({
-    provider: d.provider,
-    name: PROVIDER_NAMES[d.provider] ?? d.provider,
-    status: d.statusCode,
-    statusLabel: d.statusLabel,
-    guidance: d.statusCode === "probe_error" && d.detail ? d.detail : (PROVIDER_GUIDANCE[d.statusCode] ?? ""),
-  }));
+  const providers = detections.map((d) => {
+    if (d.provider === "codex") {
+      const installed = d.statusCode !== "not_installed";
+      return {
+        provider: d.provider,
+        name: PROVIDER_NAMES[d.provider] ?? d.provider,
+        status: installed ? ("not_supported" as const) : d.statusCode,
+        statusLabel: installed ? "已安装 · 暂未开放" : "未安装",
+        guidance: installed ? "v1 仅检测安装，暂未开放对话" : "v1 暂未开放对话",
+      };
+    }
+    return {
+      provider: d.provider,
+      name: PROVIDER_NAMES[d.provider] ?? d.provider,
+      status: d.statusCode,
+      statusLabel: d.statusLabel,
+      guidance: d.statusCode === "probe_error" && d.detail ? d.detail : (PROVIDER_GUIDANCE[d.statusCode] ?? ""),
+    };
+  });
   return {
     providers,
-    anyReady: detections.some((d) => d.statusCode === "logged_in"),
+    anyReady: detections.some((d) => d.statusCode === "logged_in" && d.provider !== "codex"),
     checkedTime: formatLocalTime(now.toISOString(), timeZone),
   };
 }

@@ -65,3 +65,13 @@ ts	id	event	commit	hash	note	result
 2026-12-22T08:53:10Z	desktop-host-services	mutate	be3c221	e74bce139949feb7	killed 26, survived 14, invalid 0. 40 planted of 6888 possible, seed 1. Report in verify/mutation/desktop-host-services.txt	killed 26 of 40
 2026-12-22T08:55:43Z	desktop-renderer-e2e	mutate	be3c221	da48d97262332ea1	killed 2, survived 8, invalid 0. 10 planted of 6796 possible, seed 1. Report in verify/mutation/desktop-renderer-e2e.txt	killed 2 of 10
 2026-12-22T08:58:57Z	desktop-renderer-e2e	mutate	be3c221	da48d97262332ea1	killed 5, survived 5, invalid 0. 10 planted of 6796 possible, seed 1. Report in verify/mutation/desktop-renderer-e2e.txt	killed 5 of 10
+2026-12-22T09:12:48Z	futu-protocol-boundary	run	f85c634	f12923fc020c4804	exit 0, 0.3 s	holds
+2026-12-22T09:12:48Z	futu-live-connector	run	f85c634	f8ef048046377626	exit 0, 2 s	holds
+2026-12-22T09:12:50Z	ai-numeric-provenance	run	f85c634	49712d67943ed0da	exit 0, 0.3 s	holds
+2026-12-22T09:12:51Z	ai-lockdown-discovery	run	f85c634	18749783036ae00c	exit 0, 10.2 s	holds
+2026-12-22T09:13:01Z	system-snapshot-provenance-seam	run	f85c634	c7f66b59f745d34b	exit 0, 0.3 s	holds
+2026-12-22T09:13:01Z	desktop-host-services	run	f85c634	3835dad817fc8cf7	exit 0, 9.9 s	holds
+2026-12-22T09:13:11Z	desktop-renderer-e2e	run	f85c634	1fc36b8610ed0458	exit 0, 10.1 s	holds
+2026-12-22T09:13:40Z	system-snapshot-provenance-seam	sync	f85c634	c7f66b59f745d34b	Read advisor-engine.ts F2/F4 changes (Codex status alignment and empty-ledger QaEngine); snapshot-to-provenance-to-advisor seam still holds and exhaustive checker exited 0	holds
+2026-12-22T09:13:41Z	desktop-host-services	sync	f85c634	3835dad817fc8cf7	Read advisor-engine.ts, portfolio-view.ts, connector-service.ts Round 2 UI/UX fixes (Codex state, empty-ledger QA, plain-Chinese copy); host handler tests expanded and passed	holds
+2026-12-22T09:13:41Z	desktop-renderer-e2e	sync	f85c634	1fc36b8610ed0458	Read workbench.js, notes.js, advisor.js, sources.js, renderer.js Round 2 fixes (context gating, ARIA keyboard tabs, non-duplicated probe feedback, plain copy); 8/8 real Electron smoke E2E passed	holds

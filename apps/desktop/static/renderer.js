@@ -307,8 +307,22 @@ function renderGaps(overview) {
     head.appendChild(create("span", "gap-tag", gap.tag));
     head.appendChild(create("strong", "gap-item-title", gap.title));
     item.appendChild(head);
-    // One short line: the fact, then what to do.
-    item.appendChild(create("p", "gap-reason", `${gap.reason} · ${gap.suggestion}`));
+    // One short line: the fact, then clickable remediation links when applicable.
+    const reasonEl = create("p", "gap-reason");
+    reasonEl.appendChild(document.createTextNode(`${gap.reason} · `));
+    const parts = String(gap.suggestion || "").split(/(同步|截图导入)/g);
+    for (const part of parts) {
+      if (part === "同步" || part === "截图导入") {
+        const targetTab = part === "同步" ? "sync" : "screenshot";
+        const link = create("button", "gap-link", part);
+        link.type = "button";
+        link.addEventListener("click", () => switchTab(targetTab));
+        reasonEl.appendChild(link);
+      } else if (part) {
+        reasonEl.appendChild(document.createTextNode(part));
+      }
+    }
+    item.appendChild(reasonEl);
     list.appendChild(item);
   }
 }
@@ -610,9 +624,11 @@ function renderHoldingGroups(overview) {
       card.titleEl.textContent = group.groupTitle;
       gp.title = group.groupTitle;
     }
-    const subText = group.unpricedNote
-      ? `${group.subtitle} · ${group.itemCount} 项 · ${group.unpricedNote}`
-      : `${group.subtitle} · ${group.itemCount} 项`;
+    const subParts = [];
+    if (group.subtitle) subParts.push(group.subtitle);
+    subParts.push(`${group.itemCount} 项`);
+    if (group.unpricedNote) subParts.push(group.unpricedNote);
+    const subText = subParts.join(" · ");
     if (gp.sub !== subText) {
       card.subEl.textContent = subText;
       gp.sub = subText;
@@ -1003,14 +1019,25 @@ function setAiCollapsed(collapsed) {
   el("chat-expand").hidden = !collapsed;
 }
 
+function formatSidebarSync(summary) {
+  const compact = String(summary || "")
+    .replace(/\b\d{4}-(\d{2}-\d{2})\b/, "$1")
+    .replace(/（演示部分成功）/g, "·部分成功")
+    .replace(/（部分成功）/g, "·部分成功")
+    .replace(/（演示完成）/g, "·完成")
+    .replace(/（完成）/g, "·完成");
+  return `上次同步 ${compact}`;
+}
+
 function renderSyncHistory(history) {
   state.syncHistory = history;
   updateModeChrome(history.ledgerMode);
   el("sync-last-summary").textContent = history.lastCompletedSummary;
+  const fullSync = history.runs.some((r) => r.endedTime) ? `上次同步：${history.lastCompletedSummary}` : "未同步过";
   el("sidebar-sync").textContent = history.runs.some((r) => r.endedTime)
-    ? `上次同步：${history.lastCompletedSummary}`
+    ? formatSidebarSync(history.lastCompletedSummary)
     : "未同步过";
-  el("sidebar-sync").title = el("sidebar-sync").textContent;
+  el("sidebar-sync").title = fullSync;
 
   const list = el("sync-runs-list");
   clear(list);
@@ -1267,8 +1294,21 @@ function switchTab(tab) {
 }
 
 function bindEvents() {
-  for (const btn of document.querySelectorAll(".nav-tab[data-tab]")) {
+  const navTabs = Array.from(document.querySelectorAll(".nav-tab[data-tab]"));
+  for (const [index, btn] of navTabs.entries()) {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    btn.addEventListener("keydown", (event) => {
+      let next = -1;
+      if (event.key === "ArrowDown") next = (index + 1) % navTabs.length;
+      else if (event.key === "ArrowUp") next = (index - 1 + navTabs.length) % navTabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = navTabs.length - 1;
+      if (next < 0) return;
+      event.preventDefault();
+      const target = navTabs[next];
+      target.focus();
+      switchTab(target.dataset.tab);
+    });
   }
 
   el("date-select").addEventListener("change", (event) => {

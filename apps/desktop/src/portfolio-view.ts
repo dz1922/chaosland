@@ -1971,7 +1971,7 @@ function buildDraftRows(
       if (groupBy === "market") {
         groupKey = `market-${mkt}`;
         groupTitle = MARKET_LABELS[mkt] ?? mkt;
-        groupSubtitle = `${mkt} 市场`;
+        groupSubtitle = "";
       } else if (groupBy === "assetClass") {
         groupKey = `class-${cls}`;
         groupTitle = ASSET_CLASS_LABELS[cls] ?? cls;

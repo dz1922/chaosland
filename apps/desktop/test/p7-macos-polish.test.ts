@@ -1416,7 +1416,8 @@ describe("plain, short interface text", () => {
     expect(html).not.toContain("即可按需查看");
     const renderer = src("static", "renderer.js");
     expect(renderer).toContain('s.displayFxNote ?? "美元汇总"');
-    expect(renderer).toContain(tpl("`#{gap.reason} · #{gap.suggestion}`"));
+    expect(renderer).toContain(tpl("`#{gap.reason} · `"));
+    expect(renderer).toContain("gap-link");
     const workbench = src("static", "workbench.js");
     expect(workbench).toContain(tpl("text: `已切到#{route.label}`"));
     expect(workbench).toContain('"数字出处核对未通过，未显示。"');

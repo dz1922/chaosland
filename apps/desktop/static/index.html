@@ -19,27 +19,27 @@
         </header>
         <div class="sidebar-navigation">
           <div class="nav-tabs" role="tablist" aria-label="工作区" aria-orientation="vertical">
-            <button type="button" role="tab" class="nav-tab is-active" data-tab="portfolio" aria-selected="true">
+            <button type="button" role="tab" id="tab-portfolio" class="nav-tab is-active" data-tab="portfolio" aria-selected="true" aria-controls="page-portfolio">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 12 6 8l2.5 2.2 5-5.7M10.3 4.5h3.2v3.2" /></svg>
               <span>持仓与变化</span>
             </button>
-            <button type="button" role="tab" class="nav-tab" data-tab="screenshot" aria-selected="false">
+            <button type="button" role="tab" id="tab-screenshot" class="nav-tab" data-tab="screenshot" aria-selected="false" aria-controls="page-screenshot">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="2" /><circle cx="5.8" cy="6.2" r="1" /><path d="m2.8 11.6 3-2.9 2 1.8 2.7-2.9 2.9 2.9" /></svg>
               <span>截图导入</span>
             </button>
-            <button type="button" role="tab" class="nav-tab" data-tab="notes" aria-selected="false">
+            <button type="button" role="tab" id="tab-notes" class="nav-tab" data-tab="notes" aria-selected="false" aria-controls="page-notes">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.8 2.5h4.4l3 3v6.7a1.3 1.3 0 0 1-1.3 1.3H4.8a1.3 1.3 0 0 1-1.3-1.3V3.8a1.3 1.3 0 0 1 1.3-1.3ZM6 8h4M6 10.6h2.6" /></svg>
               <span>持仓逻辑</span>
             </button>
-            <button type="button" role="tab" class="nav-tab" data-tab="advisor" aria-selected="false">
+            <button type="button" role="tab" id="tab-advisor" class="nav-tab" data-tab="advisor" aria-selected="false" aria-controls="page-advisor">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a4 4 0 0 0-2.4 7.2c.5.4.8.9.8 1.5h3.2c0-.6.3-1.1.8-1.5A4 4 0 0 0 8 2.2ZM6.7 13.4h2.6" /></svg>
               <span>投资顾问</span>
             </button>
-            <button type="button" role="tab" class="nav-tab" data-tab="sync" aria-selected="false">
+            <button type="button" role="tab" id="tab-sync" class="nav-tab" data-tab="sync" aria-selected="false" aria-controls="page-sync">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8.3a5 5 0 0 1-9 2.7M3 7.7A5 5 0 0 1 12 5M12.2 2.4V5H9.6M3.8 13.6V11h2.6" /></svg>
               <span>同步</span>
             </button>
-            <button type="button" role="tab" class="nav-tab" data-tab="settings" aria-selected="false">
+            <button type="button" role="tab" id="tab-settings" class="nav-tab" data-tab="settings" aria-selected="false" aria-controls="page-settings">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h5M10.9 5h2.6M2.5 11h2.6M8.5 11h5" /><circle cx="9.2" cy="5" r="1.7" /><circle cx="6.8" cy="11" r="1.7" /></svg>
               <span>设置</span>
             </button>
@@ -106,7 +106,7 @@
 
       <main class="main-content">
         <!-- 页面 1：持仓与变化 -->
-        <section id="page-portfolio" class="page-panel is-active" data-page="portfolio">
+        <section id="page-portfolio" class="page-panel is-active" data-page="portfolio" role="tabpanel" aria-labelledby="tab-portfolio">
           <section id="empty-live-state" class="card first-run" aria-labelledby="first-run-title" hidden>
             <div class="first-run-head">
               <div>
@@ -237,7 +237,7 @@
         </section>
 
         <!-- 页面：截图导入 -->
-        <section id="page-screenshot" class="page-panel" data-page="screenshot" hidden>
+        <section id="page-screenshot" class="page-panel" data-page="screenshot" role="tabpanel" aria-labelledby="tab-screenshot" hidden>
           <section class="card feature-hero">
             <div>
               <h2 class="section-title">截图导入持仓</h2>
@@ -334,7 +334,7 @@
               <h3 class="sub-heading">一句话修正</h3>
               <p class="hint-text">修改前会先显示对比</p>
               <div class="feature-form-row">
-                <input id="shot-correction-input" class="form-control grow" maxlength="200" placeholder="把小米集团数量改为 2000 股" />
+                <input id="shot-correction-input" class="form-control grow" maxlength="200" aria-label="一句话修改截图识别结果" placeholder="把小米集团数量改为 2000 股" />
                 <button type="button" id="shot-correction-preview-btn" class="secondary-btn">预览</button>
               </div>
               <div id="shot-correction-preview" class="correction-preview" hidden>
@@ -362,7 +362,7 @@
         </section>
 
         <!-- 页面：持仓逻辑 -->
-        <section id="page-notes" class="page-panel" data-page="notes" hidden>
+        <section id="page-notes" class="page-panel" data-page="notes" role="tabpanel" aria-labelledby="tab-notes" hidden>
           <div id="notes-due" class="due-banner" hidden></div>
           <div class="notes-layout">
             <aside class="card notes-sidebar">
@@ -443,13 +443,21 @@
         </section>
 
         <!-- 页面：投资顾问 -->
-        <section id="page-advisor" class="page-panel" data-page="advisor" hidden>
+        <section id="page-advisor" class="page-panel" data-page="advisor" role="tabpanel" aria-labelledby="tab-advisor" hidden>
           <section class="card">
             <h2 class="section-title">彼得·林奇评估</h2>
             <p class="section-desc">按林奇的方法打分，每个数字都有出处</p>
+            <div id="advisor-empty-callout" class="advisor-empty-callout" hidden>
+              <p class="advisor-empty-text">当前账本还没有可评估的持仓标的。先连接账户同步、导入持仓截图，或体验演示账本。</p>
+              <div class="form-actions">
+                <button type="button" id="advisor-go-sync" class="secondary-btn small-btn">前往同步</button>
+                <button type="button" id="advisor-go-screenshot" class="secondary-btn small-btn">截图导入</button>
+                <button type="button" id="advisor-enter-demo" class="primary-btn small-btn">试试演示账本</button>
+              </div>
+            </div>
             <div class="feature-form-row">
               <label class="control-field"><span class="control-label">标的</span><select id="lynch-instrument" class="form-control" disabled><option value="" disabled selected>暂无可选标的</option></select></label>
-              <label class="control-field"><span class="control-label">企业分类</span><select id="lynch-category" class="form-control"><option value="">自动判断</option></select></label>
+              <label class="control-field"><span class="control-label">企业分类</span><select id="lynch-category" class="form-control" disabled><option value="">自动判断</option></select></label>
               <button type="button" id="lynch-run-btn" class="primary-btn" disabled>开始评估</button>
               <button type="button" id="lynch-save-btn" class="secondary-btn" disabled>保存报告</button>
             </div>
@@ -511,7 +519,7 @@
         </section>
 
         <!-- 页面 2：同步 -->
-        <section id="page-sync" class="page-panel" data-page="sync" hidden>
+        <section id="page-sync" class="page-panel" data-page="sync" role="tabpanel" aria-labelledby="tab-sync" hidden>
           <section class="card sync-hero">
             <div>
               <h2 class="section-title">数据同步</h2>
@@ -561,7 +569,7 @@
         </section>
 
         <!-- 页面 3：设置 -->
-        <section id="page-settings" class="page-panel" data-page="settings" hidden>
+        <section id="page-settings" class="page-panel" data-page="settings" role="tabpanel" aria-labelledby="tab-settings" hidden>
           <div class="settings-grid">
             <div class="settings-column">
               <form id="settings-form" class="card settings-card">
@@ -700,7 +708,7 @@
         <div id="chat-messages" class="ai-messages" aria-live="polite"></div>
         <p id="chat-feedback" class="ai-feedback" role="status"></p>
         <form id="chat-form" class="ai-composer" aria-busy="false">
-          <textarea id="chat-input" rows="2" maxlength="200" aria-label="对话内容" placeholder="提问或下指令..."></textarea>
+          <textarea id="chat-input" rows="2" maxlength="500" aria-label="对话内容" placeholder="提问或下指令..."></textarea>
           <div class="ai-composer-footer">
             <div class="ai-shortcuts">
               <button type="button" id="chat-current" class="ghost-btn" title="填入选中的持仓" disabled>选中项</button>

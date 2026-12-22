@@ -7,6 +7,13 @@ const sources = {
   formGuard: null,
 };
 
+function setSourceToggleOpen(open) {
+  const btn = el("sources-add-toggle");
+  if (!btn) return;
+  btn.textContent = open ? "收起" : "添加来源";
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
 /** Empties and closes the add form (typed names and credentials never survive a ledger switch). */
 function wipeSourceForm() {
   sources.formGuard = null;
@@ -15,6 +22,7 @@ function wipeSourceForm() {
     form.reset();
     form.hidden = true;
   }
+  setSourceToggleOpen(false);
   for (const input of document.querySelectorAll("#sources-fields input")) input.value = "";
   const name = el("sources-name");
   if (name) name.value = "";
@@ -88,23 +96,34 @@ function hideCheckResult() {
   setHidden("sources-warning", true);
 }
 
+function formatFriendlySourceText(text) {
+  if (!text) return "";
+  return String(text)
+    .replace(/富途牛牛\s*\/\s*moomoo\s*OpenD\s*/gi, "本机富途牛牛或 moomoo 行情程序")
+    .replace(/OpenD/g, "本机行情程序")
+    .replace(/\s*127\.0\.0\.1:(\d+)/g, "本机端口 $1");
+}
+
 function renderProbe(probe, message, saved) {
   const failed = !probe.ok || probe.dangerous;
+  const cleanMessage = formatFriendlySourceText(message);
+  const cleanReason = formatFriendlySourceText(probe.reason);
+  const cleanRemediation = formatFriendlySourceText(probe.remediation);
   const details = [];
   if (probe.ok) details.push(`可读取：${probe.capabilitiesLabel} · 权限检查：${probe.permissionLabel}`);
-  if (probe.reason && !message.includes(probe.reason)) details.push(`原因：${probe.reason}`);
-  if (probe.remediation) details.push(`怎么解决：${probe.remediation}`);
+  if (cleanReason && !cleanMessage.includes(cleanReason)) details.push(`原因：${cleanReason}`);
+  if (cleanRemediation) details.push(`怎么解决：${cleanRemediation}`);
   const warn = el("sources-warning");
   clear(warn);
   // Without a connection nothing is known about permissions: that reminder would only hide the real reason.
   if (probe.warnings.length > 0 && (probe.ok || probe.dangerous)) {
-    for (const w of probe.warnings) warn.appendChild(create("p", "", w));
+    for (const w of probe.warnings) warn.appendChild(create("p", "", formatFriendlySourceText(w)));
     warn.hidden = false;
     warn.classList.toggle("is-danger", probe.dangerous);
   } else {
     warn.hidden = true;
   }
-  showCheckResult(message, details, { failed, saved });
+  showCheckResult(cleanMessage, details, { failed, saved });
 }
 
 /**
@@ -219,6 +238,7 @@ function bindSourceEvents() {
     sources.formGuard = guard;
     form.dataset.modeEpoch = String(guard.modeEpoch);
     form.hidden = false;
+    setSourceToggleOpen(true);
   });
   el("sources-kind").addEventListener("change", renderKindFields);
   el("sources-form").addEventListener("submit", async (event) => {
@@ -270,9 +290,13 @@ function bindSourceEvents() {
     if (r.saved) {
       el("sources-name").value = "";
       el("sources-form").hidden = true;
+      setSourceToggleOpen(false);
       showToast(r.message);
+      setSourceFeedback(r.message, false);
+    } else {
+      // Short pointer beside the button; full reason and remediation live in #sources-probe without word-for-word duplication.
+      setSourceFeedback("未保存，请看下方详情", true);
     }
-    setSourceFeedback(r.message, !r.saved);
     renderProbe(r.probe, r.message, r.saved);
   });
 }
