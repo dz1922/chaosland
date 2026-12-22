@@ -733,6 +733,58 @@ describe("desktop shell", () => {
       expect(await page.locator("#lynch-category").isDisabled()).toBe(true);
       await page.locator("#tab-portfolio").click();
 
+      // Cold-start R4 F2 check (empty live ledger, BEFORE opening the AI popover):
+      // First-run guide (#first-run-copilot, #first-run-claude) and Settings (#system-ai .health-badge)
+      // must reflect live advisor.providers (matched by p.provider, showing real login statusLabel).
+      await expect
+        .poll(
+          async () =>
+            await page.evaluate(async () => {
+              const api = (
+                window as unknown as {
+                  chaosland: {
+                    advisor: {
+                      providers: () => Promise<{ providers: Array<{ provider: string; status: string; statusLabel: string }> }>;
+                    };
+                  };
+                }
+              ).chaosland;
+              const { providers } = await api.advisor.providers();
+              const byProvider = new Map(providers.map((p) => [p.provider, p]));
+              const guideMatches = (["copilot", "claude"] as const).every((id) => {
+                const node = document.querySelector(`#first-run-${id}`);
+                const liveProvider = byProvider.get(id);
+                return Boolean(node && liveProvider && (node.textContent ?? "").trim() === liveProvider.statusLabel);
+              });
+              const badges = Array.from(document.querySelectorAll("#system-ai .health-badge")).map((n) => ({
+                text: (n.textContent ?? "").trim(),
+                tone: (n as HTMLElement).dataset.status ?? "",
+              }));
+              const expectedOrder = [
+                { id: "claude", name: "Claude" },
+                { id: "codex", name: "Codex" },
+                { id: "copilot", name: "Copilot" },
+              ] as const;
+              const systemMatches =
+                badges.length === 3 &&
+                expectedOrder.every((item, idx) => {
+                  const liveProvider = byProvider.get(item.id);
+                  const badge = badges[idx];
+                  if (!liveProvider || !badge) return false;
+                  const expectedTone =
+                    liveProvider.status === "logged_in"
+                      ? "ok"
+                      : liveProvider.status === "not_logged_in" || liveProvider.status === "probe_error"
+                        ? "degraded"
+                        : "offline";
+                  return badge.text === `${item.name} · ${liveProvider.statusLabel}` && badge.tone === expectedTone;
+                });
+              return guideMatches && systemMatches;
+            }),
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+
       // Enter the isolated demo ledger.
       await page.locator("#ledger-mode-toggle-btn").click();
       await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 20_000 }).toBe(true);

@@ -1936,6 +1936,38 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(futuItem?.kindLabel).toBe("富途 / moomoo");
     expect(JSON.stringify(history)).not.toContain("数据源 #100");
 
+    // R4 F3: same-day manual sync & screenshot import are complete (NOT permanently flagged 不完整 / 当日漏跑).
+    expect(overview.summary.completenessLabel).toBe("完整");
+    expect(overview.gaps.some((g) => g.tag === "当日漏跑")).toBe(false);
+
+    // Querying the NEXT day (2026-06-19) when no capture exists on 2026-06-19 still reports 当日漏跑 for connector account.
+    const nextDayReader = createPortfolioReaderService(db, {
+      ledgerMode: "live",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => inst("2026-06-19T05:00:00.000Z"),
+    });
+    const nextDayOverview = nextDayReader.getPortfolioOverview({ date: "2026-06-19", displayCurrency: "USD" });
+    expect(nextDayOverview.summary.completenessLabel).toBe("不完整");
+    expect(nextDayOverview.gaps.some((g) => g.tag === "当日漏跑")).toBe(true);
+
+    // A scheduled run that explicitly failed on 2026-06-18 must still report 当日漏跑 even if a manual capture also exists.
+    const failedScheduledRun = repo.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      triggerKind: "scheduled",
+      state: "running",
+      startedAt: inst("2026-06-17T23:00:00.000Z"),
+    });
+    repo.finishRun({
+      id: failedScheduledRun.id,
+      state: "failed",
+      endedAt: inst("2026-06-17T23:01:00.000Z"),
+      error: { code: "timeout", message: "scheduled run failed" },
+    });
+    const afterFailedSched = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterFailedSched.summary.completenessLabel).toBe("不完整");
+    expect(afterFailedSched.gaps.some((g) => g.tag === "当日漏跑")).toBe(true);
+
     db.close();
   });
 });

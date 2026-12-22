@@ -90,3 +90,11 @@ ts	id	event	commit	hash	note	result
 2026-12-22T10:00:00Z	desktop-host-services	sync	6141606	064027df15cb6153	R3 F1/F2/F5/F6: unified 500-char chat question limit, sanitized friendly source text & institution labels, changed disk-only assistant label to 已安装, included account.created_at in same-day cutoff; all 4 desktop service suites pass	holds
 2026-12-22T10:00:00Z	desktop-renderer-e2e	sync	6141606	c986962d377ebcc9	R3 F2/F3/F5/F6/F7: isolated activeContextHolding per tab, synced Settings/AI popover login status, removed narrow-viewport shot-table column hiding, sanitized source cards; all 8 real Electron smoke tests pass	holds
 2026-12-22T10:00:43Z	desktop-host-services	mutate	6141606	064027df15cb6153	killed 1, survived 2, invalid 0. 3 planted of 71 possible, seed 1. Report in verify/mutation/desktop-host-services.txt	killed 1 of 3
+2026-12-22T10:50:39Z	ai-numeric-provenance	run	95226b3	22419a0d0c3e2dee	exit 0, 0.4 s	holds
+2026-12-22T10:50:39Z	system-snapshot-provenance-seam	run	95226b3	f0e4f5538060d702	exit 0, 0.3 s	holds
+2026-12-22T10:50:39Z	desktop-renderer-e2e	run	95226b3	f6ebf1cd2f50af58	exit 0, 10.6 s	holds
+2026-12-22T10:50:50Z	bitemporal-account-visibility	run	95226b3	fd39d00e3fa8894f	exit 0, 5 s	holds
+2026-12-22T10:50:55Z	ai-numeric-provenance	sync	95226b3	22419a0d0c3e2dee	Added post-citation suffix parsing/conflict checks and Traditional/leading-magnitude/Unicode numeral guards; provenance-checker.mjs passes 240 exhaustive checkClaim cases and v8-numeric-provenance.test.ts passes.	holds
+2026-12-22T10:50:55Z	system-snapshot-provenance-seam	sync	95226b3	f0e4f5538060d702	Verified OpenD -> provenance -> desktop render seam after provenance-verifier R4 F1/F4 hardening; system-seam-checker.mjs passes exhaustively.	holds
+2026-12-22T10:50:56Z	desktop-renderer-e2e	sync	95226b3	f6ebf1cd2f50af58	Fixed system.js p.provider matching and workbench.js cold-start providers event; pnpm smoke 8/8 passes including cold-start First-Run Guide and Settings badge parity.	holds
+2026-12-22T10:50:56Z	bitemporal-account-visibility	sync	95226b3	fd39d00e3fa8894f	Added same-day manual capture completeness rule in holdings.ts while preserving missed-slot on prior-day stale captures and failed scheduled runs; v3-gaps-and-staleness and p3-ui-view pass.	holds

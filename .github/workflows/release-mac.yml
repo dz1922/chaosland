@@ -101,6 +101,8 @@ jobs:
           if [ -n "${CERT_P12_B64}" ] && [ -n "${CERT_PASSWORD}" ] && [ -n "${SIGNING_IDENTITY}" ]; then
             KEYCHAIN_PATH="${RUNNER_TEMP}/chaosland-signing.keychain-db"
             P12_PATH="${RUNNER_TEMP}/chaosland-signing.p12"
+            trap 'rm -f "${P12_PATH}"' EXIT
+            echo "keychain=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
             KEYCHAIN_PASS="$(openssl rand -hex 24)"
             umask 077
             printf '%s' "${CERT_P12_B64}" | base64 --decode > "${P12_PATH}"
@@ -112,7 +114,6 @@ jobs:
             security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
             rm -f "${P12_PATH}"
             echo "mode=developer-id" >> "${GITHUB_OUTPUT}"
-            echo "keychain=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
           else
             echo "mode=ad-hoc" >> "${GITHUB_OUTPUT}"
           fi
@@ -149,12 +150,15 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Clean up temporary signing keychain
-        if: always() && steps.signing.outputs.keychain != ''
+        if: always()
         env:
           KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain }}
         run: |
           rm -f "${RUNNER_TEMP}/chaosland-signing.p12"
-          security delete-keychain "${KEYCHAIN_PATH}" || true
+          TARGET_KEYCHAIN="${KEYCHAIN_PATH:-${RUNNER_TEMP}/chaosland-signing.keychain-db}"
+          if [ -f "${TARGET_KEYCHAIN}" ]; then
+            security delete-keychain "${TARGET_KEYCHAIN}" || true
+          fi
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
@@ -192,8 +196,18 @@ jobs:
           > 若为 \`ad-hoc\` 签名，首次从浏览器下载打开时可能触发 macOS Gatekeeper 提示，需在系统设置「隐私与安全性」中放行。
           EOF
 
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release edit "${TAG}" --draft --notes-file "${NOTES_FILE}"
+          EXISTING_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          RELEASE_STATE="$(printf '%s' "${EXISTING_JSON}" | TAG="${TAG}" node -e '
+            const fs = require("node:fs");
+            const releases = JSON.parse(fs.readFileSync(0, "utf8"));
+            const tag = process.env.TAG;
+            const published = releases.find((r) => r.tag_name === tag && !r.draft);
+            const drafts = releases.filter((r) => r.tag_name === tag && r.draft).map((r) => r.id);
+            console.log(JSON.stringify({ published: Boolean(published), drafts }));
+          ')"
+          IS_PUBLISHED="$(printf '%s' "${RELEASE_STATE}" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).published ? "true" : "false")')"
+
+          if [ "${IS_PUBLISHED}" = "true" ]; then
             gh release upload "${TAG}" \
               "release/chaosland-${VERSION}-arm64.dmg" \
               "release/${ARCHIVE}" \
@@ -201,6 +215,9 @@ jobs:
               release/SHA256SUMS.txt \
               --clobber
           else
+            for DRAFT_ID in $(printf '%s' "${RELEASE_STATE}" | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0, "utf8")).drafts.join("\n"))'); do
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${DRAFT_ID}"
+            done
             gh release create "${TAG}" \
               "release/chaosland-${VERSION}-arm64.dmg" \
               "release/${ARCHIVE}" \

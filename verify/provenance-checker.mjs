@@ -79,21 +79,39 @@ function checkClaim(state, kind) {
   if (state.done) throw new Error('session finished');
   if (state.checkedCount >= 2) throw new Error('check cap reached');
   const { reg, factId, cnyFactId, hkdFactId, eurFactId } = buildRegistry(state.registeredAmount);
+  const declaredMethodConstants = [
+    {
+      uri: 'method://lynch/peg_cheap',
+      value: (() => {
+        const d = parseDecimal('1');
+        if (!d.ok) throw new Error('bad dec');
+        return d.value;
+      })(),
+      precision: 1,
+      dimension: { kind: 'method_threshold' },
+      description: 'Lynch PEG threshold',
+    },
+  ];
   const claims = {
     'cited-usd': factId ? `比特币市值 ${state.registeredAmount}.00 USD [fact:${factId}]，港股 HK$8800 [fact:${hkdFactId}]，A股 1.25亿 人民币 [fact:${cnyFactId}]，欧元 500 EUR [fact:${eurFactId}]，属于十倍股观察。` : '比特币市值 34650.00 美元',
-    'safe-prose': '这家公司护城河十分明显，第一阶段布局需要耐心等待。',
+    'safe-prose': '这家公司护城河十分明显，组合配置趋于多元化，第一阶段布局需要耐心等待。',
     'unit-mismatch': factId ? `比特币市值 ${state.registeredAmount}.00 人民币 [fact:${factId}]` : '比特币市值 34650 人民币',
+    'post-citation-magnitude': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}] 万美元` : '比特币市值 34650 万美元',
+    'post-citation-currency': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}] 人民币` : '比特币市值 34650 人民币',
+    'post-citation-method': '总市值 1 [method://lynch/peg_cheap] 亿美元',
     'uncited-arabic': `比特币市值 ${state.registeredAmount || 34650} 美元`,
     'tampered-value': factId ? `比特币市值 99999 美元 [fact:${factId}]` : '比特币市值 99999 美元',
     'chinese-unit': '当前市值约五万美金，仓位高达九成',
     'chinese-magnitude': '大约一万五左右，市值约为三万四',
     'chinese-accounting': '当前市值壹拾万元，持仓约伍万美金，仓位高达玖成',
+    'traditional-leading-mag': '總資產約五萬美元，現金規模大約百萬元，佔比千分之五',
+    'unicode-styled': '總市值 𝟏𝟎𝟎 美元，漲幅 ²⁵%，佔比 ½',
     'circled-numeral': '比特币市值①②③美元',
     'english-spelled': 'Portfolio value is fifty thousand dollars today',
   };
   const text = claims[kind];
   if (!text) throw new Error('unknown claim kind');
-  const res = verifyNumericProvenance(text, reg, { sessionId: SESSION_ID });
+  const res = verifyNumericProvenance(text, reg, { sessionId: SESSION_ID, declaredMethodConstants });
   if (!res.valid) throw new Error(`provenance rejected ${kind}: ${res.violations.map((v) => v.code).join(',')}`);
   return { ...state, checkedCount: state.checkedCount + 1, lastAccepted: kind };
 }
@@ -130,11 +148,16 @@ const model = {
         'cited-usd',
         'safe-prose',
         'unit-mismatch',
+        'post-citation-magnitude',
+        'post-citation-currency',
+        'post-citation-method',
         'uncited-arabic',
         'tampered-value',
         'chinese-unit',
         'chinese-magnitude',
         'chinese-accounting',
+        'traditional-leading-mag',
+        'unicode-styled',
         'circled-numeral',
         'english-spelled',
       ],

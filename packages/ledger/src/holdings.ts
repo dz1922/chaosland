@@ -1723,8 +1723,20 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           }
         }
       } else {
-        // No capture for slot = D
-        if (acct.source_kind === "connector" && slotDRunOutcome.kind === "missed") {
+        // No scheduled capture for slot = D.
+        // If no scheduled run failed or was marked missed for targetSlot AND the account already has a fresh
+        // same-day manual capture (ok/partial) on targetSlot, treat today's data as present rather than emitting
+        // a false missed-slot gap.
+        const latestFallback = fallbackPool[0] ?? null;
+        const hasSameDayManualCapture =
+          latestFallback !== null &&
+          (latestFallback.status === "ok" || latestFallback.status === "partial") &&
+          cachedInstantToLocalDate(latestFallback.asOf, policy.dayTz) === targetSlot;
+        if (
+          acct.source_kind === "connector" &&
+          slotDRunOutcome.kind === "missed" &&
+          !(hasSameDayManualCapture && slotDRunOutcome.reason === "no-run")
+        ) {
           gaps.push({
             kind: "missed-slot",
             accountId: acct.id,
@@ -1736,7 +1748,6 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           viewIncomplete = true;
         }
 
-        const latestFallback = fallbackPool[0] ?? null;
         if (latestFallback === null) {
           gaps.push({ kind: "never-captured", accountId: acct.id });
           status = "never-captured";

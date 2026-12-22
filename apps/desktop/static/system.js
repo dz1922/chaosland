@@ -46,12 +46,13 @@
   }
 
   function resolveAssistantBadge(item) {
-    const live = Array.isArray(state.advisorProviders) ? state.advisorProviders.find((p) => p.id === item.id) : null;
+    const live = Array.isArray(state.advisorProviders) ? state.advisorProviders.find((p) => p.provider === item.id) : null;
     if (live) {
-      if (live.status === "logged_in") return { label: "已就绪", tone: "ok" };
-      if (live.status === "not_logged_in") return { label: "未登录", tone: "degraded" };
-      if (live.status === "error") return { label: "不可用", tone: "degraded" };
-      return { label: "未检测到", tone: "offline" };
+      if (live.status === "logged_in") return { label: live.statusLabel || "已登录", tone: "ok" };
+      if (live.status === "not_logged_in") return { label: live.statusLabel || "未登录", tone: "degraded" };
+      if (live.status === "not_supported") return { label: live.statusLabel || "暂未开放", tone: "offline" };
+      if (live.status === "probe_error") return { label: live.statusLabel || "检测失败", tone: "degraded" };
+      return { label: live.statusLabel || "未安装", tone: "offline" };
     }
     return {
       label: item.label,

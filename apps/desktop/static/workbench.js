@@ -325,10 +325,21 @@
     const ready = el("chat-ready");
     if (guard.expectedMode === "demo") {
       renderReady(null);
+      if (!Array.isArray(state.advisorProviders)) {
+        try {
+          const value = await api.advisor.providers({ ...guard });
+          state.advisorProviders = value.providers;
+          document.dispatchEvent(new Event("chaosland:providers"));
+        } catch {
+          // ignore; Settings card still renders fallback presence
+        }
+      }
       return;
     }
     try {
       const value = await api.advisor.providers({ ...guard });
+      state.advisorProviders = value.providers;
+      document.dispatchEvent(new Event("chaosland:providers"));
       if (!live(guard) || value.ledgerMode !== guard.expectedMode) return;
       renderReady(value);
     } catch {

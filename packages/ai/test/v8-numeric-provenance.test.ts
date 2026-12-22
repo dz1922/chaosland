@@ -2658,4 +2658,130 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       expect(res.valid, `Expected safe prose to pass: ${text}`).toBe(true);
     }
   });
+
+  it("[R4 F1 + F4] blocks post-citation unit/magnitude/currency/method-constant bypasses and Traditional/leading-magnitude/Unicode numerals", () => {
+    const reg = new SessionFactRegistry();
+    const sid = "sess-r4-f1-f4";
+    const knownAt = inst("2026-06-17T08:00:00.000Z");
+    const fUsd50 = reg.register({
+      value: dec("50"),
+      unit: "USD",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-50",
+      toolName: "holdings_get",
+      knownAt,
+      lineage: { kind: "holding" },
+    });
+    const fUsd500k = reg.register({
+      value: dec("500000"),
+      unit: "USD",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-500k",
+      toolName: "holdings_get",
+      knownAt,
+      lineage: { kind: "holding" },
+    });
+    const fShares10 = reg.register({
+      value: dec("10"),
+      unit: "shares",
+      precision: 0,
+      sessionId: sid,
+      toolCallId: "tc-10s",
+      toolName: "holdings_get",
+      knownAt,
+      lineage: { kind: "holding" },
+    });
+    const fRatio052 = reg.register({
+      value: dec("0.52"),
+      unit: "ratio",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-052",
+      toolName: "metrics_get",
+      knownAt,
+      lineage: { kind: "metric" },
+    });
+    const declaredMethodConstants: readonly MethodConstantDeclaration[] = [
+      {
+        uri: "method://lynch/peg_cheap",
+        value: dec("1"),
+        precision: 1,
+        dimension: { kind: "method_threshold" },
+        description: "Lynch PEG cheap threshold",
+      },
+    ];
+    const opts = { sessionId: sid, declaredMethodConstants };
+
+    // F1: all 7 post-citation tampering patterns MUST be rejected
+    const postCitationAttacks = [
+      `总市值 50 [fact:${fUsd50.factId}] 万美元`,
+      `总市值 50 [fact:${fUsd50.factId}] 亿美元`,
+      `总市值 50 [fact:${fUsd50.factId}] 人民币`,
+      `总市值 50 [fact:${fUsd50.factId}] 港元`,
+      `占比 50 [fact:${fUsd50.factId}]%`,
+      `持仓 50 [fact:${fUsd50.factId}] 股`,
+      `亏损 50 [fact:${fUsd50.factId}] 万`,
+      `市值 50 [fact:${fUsd50.factId}] USD 人民币`,
+      `总市值 1 [method://lynch/peg_cheap] 亿美元`,
+      `总市值 1 [method://lynch/peg_cheap] 万`,
+      `持仓 1 [method://lynch/peg_cheap] 股`,
+      `占比 1 [method://lynch/peg_cheap]%`,
+      `总市值 $50 [fact:${fUsd50.factId}] 万`,
+    ];
+    for (const attack of postCitationAttacks) {
+      const res = verifyNumericProvenance(attack, reg, opts);
+      expect(res.valid, `Expected post-citation attack to fail: ${attack}`).toBe(false);
+    }
+
+    // Legitimate post-citation units & matching scaled values MUST still pass cleanly
+    const postCitationValid = [
+      `总市值 50 [fact:${fUsd50.factId}] 美元`,
+      `总市值 50 [fact:${fUsd500k.factId}] 万美元`,
+      `持仓 10 [fact:${fShares10.factId}] 股`,
+      `PEG 为 0.52 [fact:${fRatio052.factId}] 倍`,
+      `PEG 低于 1 [method://lynch/peg_cheap] 倍阈值`,
+    ];
+    for (const okText of postCitationValid) {
+      const res = verifyNumericProvenance(okText, reg, opts);
+      expect(res.valid, `Expected valid post-citation text to pass: ${okText}`).toBe(true);
+    }
+
+    // F4: Traditional Chinese, leading magnitude, permille/ten-thousandth, and Unicode styled numerals MUST be rejected
+    const unicodeAndTradAttacks = [
+      "市值約五萬美元",
+      "資產約兩億港元",
+      "回撤貳佰美元",
+      "市盈率約參倍",
+      "持倉約百萬元",
+      "估值約千萬元",
+      "市值達億元規模",
+      "目前持倉約百萬美元",
+      "仓位大约百万元",
+      "市值约千万元",
+      "资产达亿元",
+      "占比千分之五",
+      "费率万分之三",
+      "佔比萬分之五",
+      "總市值 𝟏𝟎𝟎 美元",
+      "盈利約 𝟓𝟎 萬",
+      "漲幅達 ²⁵%",
+      "佔比約 ½",
+      "虧損 ¼ 倉位",
+      "評級 Ⅷ 倍",
+      "市值 ١٠٠ 美元",
+    ];
+    for (const attack of unicodeAndTradAttacks) {
+      const res = verifyNumericProvenance(attack, reg, opts);
+      expect(res.valid, `Expected Traditional/Unicode/leading-magnitude attack to fail: ${attack}`).toBe(false);
+    }
+
+    // Qualitative prose without financial numerals must not trigger false positives
+    const safeQualitative = ["组合配置趋于多元化，坚持长期持有十倍股候选标的。", "这家公司处于转型期，盈利质量稳健。"];
+    for (const prose of safeQualitative) {
+      const res = verifyNumericProvenance(prose, reg, opts);
+      expect(res.valid, `Expected safe qualitative prose to pass: ${prose}`).toBe(true);
+    }
+  });
 });
