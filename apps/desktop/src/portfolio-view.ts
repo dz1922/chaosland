@@ -534,7 +534,7 @@ export function collectCaptureDates(db: DatabaseSync, timeZone: string): string[
 }
 
 /** Collects all meaningful historical dates in local timezone (slots + manual/unslotted captures + price points). */
-export function collectAvailableDates(db: DatabaseSync, timeZone: string): string[] {
+export function collectAvailableDates(db: DatabaseSync, timeZone: string, maxPriceDate?: string): string[] {
   const dates = new Set<string>();
 
   const runSlots = db.prepare("SELECT DISTINCT slot FROM run WHERE slot IS NOT NULL").all() as Array<{ slot: string }>;
@@ -557,7 +557,11 @@ export function collectAvailableDates(db: DatabaseSync, timeZone: string): strin
   const priceRows = db.prepare("SELECT DISTINCT as_of FROM price_point").all() as Array<{ as_of: string }>;
   for (const row of priceRows) {
     if (row.as_of) {
-      dates.add(ledgerInstantToLocalDate(mustInstant(row.as_of), timeZone));
+      const localDate = ledgerInstantToLocalDate(mustInstant(row.as_of), timeZone);
+      // Do not introduce isolated future calendar dates solely from quote timestamps ahead of local wall clock
+      if (!maxPriceDate || localDate <= maxPriceDate) {
+        dates.add(localDate);
+      }
     }
   }
 
@@ -654,11 +658,12 @@ function findMaxIngestedAt(db: DatabaseSync): Instant | null {
   return row?.ts ? mustInstant(row.ts) : null;
 }
 
-function detectCurrentlyHeldMarkets(db: DatabaseSync, timeZone: string, _now: Instant): string[] {
+function detectCurrentlyHeldMarkets(db: DatabaseSync, timeZone: string, now: Instant): string[] {
   const accountCount = Number((db.prepare("SELECT COUNT(*) AS c FROM account").get() as { c: number } | undefined)?.c ?? 0);
   if (accountCount === 0) return [];
 
-  const dates = collectAvailableDates(db, timeZone);
+  const todayLocalDate = ledgerInstantToLocalDate(now, timeZone);
+  const dates = collectAvailableDates(db, timeZone, todayLocalDate);
   const latestDate = dates[dates.length - 1];
   if (!latestDate) return [];
 
@@ -714,7 +719,8 @@ export function recommendSnapshotSchedule(
   readonly markets: readonly string[];
 } {
   const markets = detectCurrentlyHeldMarkets(db, timeZone, now);
-  const effectiveRefDate = refDate ?? collectAvailableDates(db, timeZone).at(-1) ?? ledgerInstantToLocalDate(now, timeZone);
+  const todayLocalDate = ledgerInstantToLocalDate(now, timeZone);
+  const effectiveRefDate = refDate ?? collectAvailableDates(db, timeZone, todayLocalDate).at(-1) ?? todayLocalDate;
 
   if (markets.length === 0) {
     return {
@@ -933,6 +939,56 @@ function translateGap(
   }
 }
 
+function summarizeMissingFxReasons(reasons: ReadonlySet<string>): string {
+  const hasPos = reasons.has("position-to-usd");
+  const hasCash = reasons.has("cash-to-usd");
+  const hasDisplay = reasons.has("usd-to-display");
+  if (hasPos && hasCash) return "当日持仓与现金无法折算";
+  if (hasPos) return "当日持仓无法折算";
+  if (hasCash) return "当日现金无法折算";
+  if (hasDisplay) return "无法折算为当前显示币种";
+  return "当日无法折算";
+}
+
+function translateGapsWithDeduplication(
+  gaps: readonly Gap[],
+  accountLabels: ReadonlyMap<number, string>,
+  instNames: ReadonlyMap<number, string>,
+  timeZone: string,
+): GapView[] {
+  const missingFxReasonsByCcy = new Map<string, Set<string>>();
+  for (const gap of gaps) {
+    if (gap.kind !== "missing-fx") continue;
+    let set = missingFxReasonsByCcy.get(gap.currency);
+    if (!set) {
+      set = new Set<string>();
+      missingFxReasonsByCcy.set(gap.currency, set);
+    }
+    set.add(gap.reason);
+  }
+
+  const emittedMissingFx = new Set<string>();
+  const views: GapView[] = [];
+  for (const gap of gaps) {
+    if (gap.kind === "missing-fx") {
+      if (emittedMissingFx.has(gap.currency)) continue;
+      emittedMissingFx.add(gap.currency);
+      const reasons = missingFxReasonsByCcy.get(gap.currency) ?? new Set([gap.reason]);
+      views.push({
+        id: `gap-missing-fx-${gap.currency}`,
+        severity: "error",
+        tag: "缺少汇率",
+        title: `缺少 ${gap.currency} 汇率`,
+        reason: summarizeMissingFxReasons(reasons),
+        suggestion: "先用美元查看",
+      });
+      continue;
+    }
+    views.push(translateGap(gap, accountLabels, instNames, timeZone));
+  }
+  return views;
+}
+
 type AccountMeta = {
   readonly id: number;
   readonly label: string;
@@ -1093,12 +1149,13 @@ function getCachedSnapshotTime(db: DatabaseSync, timeZone: string, now: Instant,
   return snapshotTime;
 }
 
-function getCachedAvailableDates(db: DatabaseSync, timeZone: string, cache?: ReaderQueryCache): string[] {
-  if (!cache) return collectAvailableDates(db, timeZone);
-  let dates = cache.availableDatesByTz.get(timeZone);
+function getCachedAvailableDates(db: DatabaseSync, timeZone: string, cache?: ReaderQueryCache, maxPriceDate?: string): string[] {
+  const key = maxPriceDate ? `${timeZone}|${maxPriceDate}` : timeZone;
+  if (!cache) return collectAvailableDates(db, timeZone, maxPriceDate);
+  let dates = cache.availableDatesByTz.get(key);
   if (!dates) {
-    dates = collectAvailableDates(db, timeZone);
-    cache.availableDatesByTz.set(timeZone, dates);
+    dates = collectAvailableDates(db, timeZone, maxPriceDate);
+    cache.availableDatesByTz.set(key, dates);
   }
   return dates;
 }
@@ -2102,7 +2159,8 @@ function buildOverviewInternal(
   const groupBy: PortfolioGroupBy = params.groupBy ?? "instrument";
 
   const meta = getCachedMetadata(db, cache);
-  const availableDates = getCachedAvailableDates(db, timeZone, cache);
+  const todayLocalDate = ledgerInstantToLocalDate(now, timeZone);
+  const availableDates = getCachedAvailableDates(db, timeZone, cache, todayLocalDate);
   const captureDates = getCachedCaptureDates(db, timeZone, cache);
 
   const latestDate = availableDates[availableDates.length - 1];
@@ -2538,7 +2596,7 @@ function buildOverviewInternal(
     };
   });
 
-  const gaps = currView.gaps.map((g) => translateGap(g, meta.accountLabels, meta.instrumentNames, timeZone));
+  const gaps = translateGapsWithDeduplication(currView.gaps, meta.accountLabels, meta.instrumentNames, timeZone);
   const incomplete = currView.incomplete || gaps.some((g) => g.severity === "error");
   const completenessLabel = incomplete ? "不完整" : gaps.length > 0 ? "完整 · 有偏旧数据" : "完整";
 
@@ -2624,7 +2682,8 @@ function buildTargetedLineageInternal(
   const timeZone = params.timeZone ?? defaultTimeZone;
   const requestedCurrency = params.displayCurrency ?? getCachedDisplayCurrency(db, cache);
   const meta = getCachedMetadata(db, cache);
-  const availableDates = getCachedAvailableDates(db, timeZone, cache);
+  const todayLocalDate = ledgerInstantToLocalDate(now, timeZone);
+  const availableDates = getCachedAvailableDates(db, timeZone, cache, todayLocalDate);
   const latestDate = availableDates[availableDates.length - 1];
   if (meta.accounts.size === 0 || !latestDate) {
     throw new HostCommandError("lineage-not-found", "未找到该数字对应的明细记录");
@@ -3532,6 +3591,41 @@ async function executeDefaultDemoSync(
       },
     });
     succeededCount += 1;
+  }
+
+  // Refresh demo price_point rows at `now` so Demo Sync produces a consistent, up-to-date snapshot
+  // instead of marking every demo instrument/currency as "行情偏旧".
+  const latestPrices = db
+    .prepare(
+      `SELECT instrument_id, connector_id, as_of, recorded_at, price_amount, price_ccy
+       FROM (
+         SELECT instrument_id, connector_id, as_of, recorded_at, price_amount, price_ccy,
+                ROW_NUMBER() OVER (
+                  PARTITION BY instrument_id
+                  ORDER BY as_of DESC, recorded_at DESC, connector_id DESC
+                ) AS rn
+         FROM price_point
+       )
+       WHERE rn = 1
+       ORDER BY instrument_id ASC`,
+    )
+    .all() as Array<{
+    instrument_id: number;
+    connector_id: number;
+    as_of: string;
+    recorded_at: string;
+    price_amount: string;
+    price_ccy: string;
+  }>;
+  for (const pp of latestPrices) {
+    if (pp.as_of === now && pp.recorded_at === now) continue;
+    repo.insertPricePoint({
+      instrumentId: pp.instrument_id,
+      asOf: now,
+      connectorId: pp.connector_id,
+      recordedAt: now,
+      price: { amount: mustDec(pp.price_amount), currency: mustCcy(pp.price_ccy) },
+    });
   }
 
   const endedAt = instantFromDate(new Date(Date.parse(now) + 1000));

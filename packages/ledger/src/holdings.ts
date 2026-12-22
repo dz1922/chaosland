@@ -1716,8 +1716,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           hasSameDayManualCapture &&
           latestFallback !== null &&
           (compareStrings(latestFallback.recordedAt, latestSlotD.recordedAt) > 0 ||
-            (latestFallback.recordedAt === latestSlotD.recordedAt && latestFallback.id > latestSlotD.id) ||
-            compareStrings(latestFallback.asOf, latestSlotD.asOf) > 0);
+            (latestFallback.recordedAt === latestSlotD.recordedAt && latestFallback.id > latestSlotD.id));
         if (latestSlotD.status === "ok" || latestSlotD.status === "partial") {
           latestAttemptCapture = latestSlotD;
           dataCapture = latestSlotD;

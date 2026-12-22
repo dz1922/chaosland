@@ -238,6 +238,12 @@ function normalizeTextPreservingOffsets(text: string): string {
     const code = ch.charCodeAt(0);
     if (code >= 0xff10 && code <= 0xff19) {
       out[i] = String.fromCharCode(code - 0xff10 + 0x30);
+    } else if (code >= 0xff21 && code <= 0xff3a) {
+      // Full-width uppercase Latin letters (Ａ-Ｚ -> A-Z, e.g. ＨＫＤ -> HKD)
+      out[i] = String.fromCharCode(code - 0xff21 + 0x41);
+    } else if (code >= 0xff41 && code <= 0xff5a) {
+      // Full-width lowercase Latin letters (ａ-ｚ -> a-z, e.g. ｂｐｓ -> bps)
+      out[i] = String.fromCharCode(code - 0xff41 + 0x61);
     } else if (
       code === 0x00a0 ||
       code === 0x1680 ||
@@ -430,6 +436,9 @@ function collectDateTimeExemptions(normText: string, origText: string, exemption
   }
 }
 
+const NUMERIC_TICKER_AMOUNT_PREFIX_RE =
+  /(?:盈利|亏损|盈亏|收益|市值|总额|金额|单价|现价|报价|成本|价格|净值|上涨|下跌|增长|减少|变动|变化|约|共计|合计|总计|共)[ \t：:]*$/;
+
 function collectTickerExemptions(
   normText: string,
   origText: string,
@@ -443,6 +452,7 @@ function collectTickerExemptions(
 
   for (const ticker of unique) {
     if (!/\d/.test(ticker)) continue;
+    const isPureDigits = /^\d+$/.test(ticker);
     const re = new RegExp(`(?<![A-Za-z0-9.+-])${escapeRegExp(ticker)}(?![A-Za-z0-9.])`, "g");
     for (const match of normText.matchAll(re)) {
       const start = match.index ?? 0;
@@ -450,6 +460,13 @@ function collectTickerExemptions(
       // Standalone ticker only: never exempt if attached to currency prefix or unit suffix (e.g. $0700, 0700股, 0700美元)
       if (hasLeadingCurrencyOrAmountPrefix(normText, start) || hasTrailingNumericUnit(normText, end)) {
         continue;
+      }
+      if (isPureDigits) {
+        const before = normText.slice(Math.max(0, start - 10), start);
+        const after = normText.slice(end, end + 16);
+        if (NUMERIC_TICKER_AMOUNT_PREFIX_RE.test(before) || /^[ \t*_~`]*\[(?:fact|method):/.test(after)) {
+          continue;
+        }
       }
       addExemption(exemptions, spans, "ticker", origText.slice(start, end), start, end);
     }
@@ -495,12 +512,12 @@ function collectListOrdinalExemptions(
   exemptions: ProvenanceExemption[],
   spans: Span[],
 ): void {
-  const lineStartRe = /(^|\n)([ \t]*(?:[-*]\s+)?(?:\*\*)?)(\d{1,3})([.)、])/g;
+  const lineStartRe = /(^|\n)([ \t]*(?:[-*]\s+)?(?:\*\*)?)(\d{1,3})([.)）、])/g;
   for (const match of normText.matchAll(lineStartRe)) {
     const base = (match.index ?? 0) + (match[1]?.length ?? 0) + (match[2]?.length ?? 0);
     const len = (match[3]?.length ?? 0) + (match[4]?.length ?? 0);
     const end = base + len;
-    const requireWhitespace = match[4] !== "、";
+    const requireWhitespace = match[4] !== "、" && match[4] !== "）";
     if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace)) {
       continue;
     }
@@ -518,6 +535,23 @@ function collectListOrdinalExemptions(
     }
     const requireWhitespace = !(match[3]?.endsWith("）") ?? false);
     if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace)) {
+      continue;
+    }
+    addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
+  }
+
+  // Inline full-width Chinese parenthesized ordinals after clause punctuation (e.g. `主要包括：（1）苹果公司；（2）腾讯控股`)
+  // ASCII `(N)` is intentionally excluded inline so accounting negatives like `(100)` can never be exempted.
+  const inlineChineseParenListRe = /(^|[\n：:；;，,。!！?？\s])(（(\d{1,2})）)/g;
+  for (const match of normText.matchAll(inlineChineseParenListRe)) {
+    const base = (match.index ?? 0) + (match[1]?.length ?? 0);
+    const len = match[2]?.length ?? 0;
+    const end = base + len;
+    const ordinalValue = Number.parseInt(match[3] ?? "", 10);
+    if (!Number.isSafeInteger(ordinalValue) || ordinalValue < 1 || ordinalValue > MAX_PAREN_LIST_ORDINAL) {
+      continue;
+    }
+    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, false)) {
       continue;
     }
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
@@ -823,15 +857,16 @@ const POST_CITATION_MAG_PART =
   "(百[亿億]|十[亿億]|千[万萬]|百[万萬]|十[万萬]|[亿億]|[万萬](?!分之)|千(?!分之)|(?<![A-Za-z])(?:billion|million|thousand|[kKmMbB])(?![A-Za-z]))";
 const POST_CITATION_UNIT_PART =
   "(%|‰|个百分点|個百分點|百分点|百分點|个点|個點|基点|基點|成|折|倍(?!股)|(?<![A-Za-z])(?:percent|pct|bps|basis[ \\t]+points?|[xX])(?![A-Za-z])|股(?![价市权息东票本])|份|(?<![A-Za-z])shares?(?![A-Za-z])|US\\$|HK\\$|CN¥|[$¥￥€£]|美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:US[ \\t]+dollars?|HK[ \\t]+dollars?|dollars?|bucks?|yuan|euros?|pounds?|yen|USD|HKD|CNY|RMB|EUR|GBP|JPY)(?![A-Za-z]))";
-const POST_CITATION_APPROX_PREFIX = "(?:(?:多|余|餘|左右|以上|以下|大约|大約|约|約|近|超|超过|超過)[ \\t]*)?";
-const POST_CITATION_OPEN_BRACKET = "(?:[(（【「『/]|\\[(?!fact:|method:))";
-const POST_CITATION_CLOSE_BRACKET = "[)）】\\]」』]";
+const POST_CITATION_MODIFIER_PART = "(?:多|余|餘|左右|以上|以下|大约|大約|约|約|近|超|超过|超過|的)";
+const POST_CITATION_OPEN_BRACKET = "(?:[(（【「『“\"‘'《<:/：—–-]|\\[(?!fact:|method:))";
+const POST_CITATION_CLOSE_BRACKET = "[)）】\\]」』”\"’'》>]";
+const POST_CITATION_WRAP_PREFIX = `(?:(?:${POST_CITATION_OPEN_BRACKET}|${POST_CITATION_MODIFIER_PART})[ \\t*_~\`]*){0,5}`;
 const POST_CITATION_SUFFIX_RE = new RegExp(
-  `^[ \\t*_~\`]*(?:${POST_CITATION_CLOSE_BRACKET}[ \\t*_~\`]*)?(?:${POST_CITATION_OPEN_BRACKET}[ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET})?`,
+  `^[ \\t*_~\`]*(?:${POST_CITATION_CLOSE_BRACKET}[ \\t*_~\`]*){0,2}${POST_CITATION_WRAP_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET}){0,3}`,
   "i",
 );
 const POST_CITATION_NEXTLINE_SUFFIX_RE = new RegExp(
-  `^[ \\t]*\\r?\\n[ \\t*_~\`]*(?:${POST_CITATION_OPEN_BRACKET}[ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET})?(?=[ \\t，。、；：！？,.;:!?)）】\\]」』\\r\\n]|$)`,
+  `^[ \\t]*\\r?\\n[ \\t*_~\`]*${POST_CITATION_WRAP_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET}){0,3}(?=[ \\t，。、；：！？,.;:!?)）】\\]」』”"'》>\\r\\n]|$)`,
   "i",
 );
 
@@ -1659,13 +1694,13 @@ export function verifyNumericProvenance(
 }
 
 const SPELLED_CHINESE_UNIT_RE =
-  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億第])(?:(?:百|千|万|萬)分之[零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億点點]+|[零〇一二两兩三四五六七八九十壹贰貳叁參叄肆伍陆陸柒捌玖拾][零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]*(?:[点點][零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖]+)?\s*(?:美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|日元|日圓|英镑|英鎊|元|圆|圓|块|塊|股|份|成|折|个百分点|個百分點|百分点|百分點|个点|個點|千分点|千分點|万分点|萬分點|%|‰|倍(?!股)))/g;
+  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億])(?:(?:百|千|万|萬)分之[零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億点點]+|[零〇一二两兩三四五六七八九十壹贰貳叁參叄肆伍陆陸柒捌玖拾][零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]*(?:[点點][零〇一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖]+)?\s*(?:美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|日元|日圓|英镑|英鎊|元|圆|圓|块|塊|股|份|成|折|个百分点|個百分點|百分点|百分點|个点|個點|千分点|千分點|万分点|萬分點|%|‰|倍(?!股)))/g;
 
 const SPELLED_CHINESE_MAGNITUDE_RE =
   /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億第])(?:[一二两兩三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖][十百千万亿拾佰仟萬億][零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]*|[二三四五六七八九贰貳叁參叄肆伍陆陸柒捌玖][十拾]|[十拾][一二三四五六七八九壹贰貳叁參叄肆伍陆陸柒捌玖])(?!(?:年|月|日|天|周|小时|分钟|秒|倍股|字))/g;
 
 const SPELLED_CHINESE_LEADING_MAGNITUDE_RE =
-  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億第])[十百千万亿拾佰仟萬億]{1,3}(?:余|餘|多)?\s*(?:美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|日元|日圓|英镑|英鎊|元|圆|圓|块|塊|股|份|倍(?!股))/g;
+  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億])[十百千万亿拾佰仟萬億]{1,3}(?:余|餘|多)?\s*(?:美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|日元|日圓|英镑|英鎊|元|圆|圓|块|塊|股|份|倍(?!股))/g;
 
 const UNICODE_STYLED_NUMERAL_RE =
   /(?:[\u{1D7CE}-\u{1D7FF}]+|[⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]+|[\u00BC-\u00BE\u2150-\u215E]+|[\u2160-\u2188]+|[\u2460-\u249B\u24EA-\u24FF\u2776-\u2793\u3220-\u3229\u3248-\u324F\u3251-\u325F\u3280-\u3289\u32B1-\u32BF]+|[\u0660-\u0669\u06F0-\u06F9\u0966-\u096F\u09E6-\u09EF\u0A66-\u0A6F\u0AE6-\u0AEF\u0B66-\u0B6F\u0BE6-\u0BEF\u0C66-\u0C6F\u0CE6-\u0CEF\u0D66-\u0D6F\u0E50-\u0E59\u0ED0-\u0ED9\u0F20-\u0F29\u1040-\u1049\u17E0-\u17E9\u1810-\u1819]+)/gu;
@@ -1673,8 +1708,11 @@ const UNICODE_STYLED_NUMERAL_RE =
 const SPELLED_ENGLISH_AMOUNT_RE =
   /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)(?:[\s-]+(?:and\s+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion))*\s+(?:dollars?|usd|hkd|cny|rmb|yuan|bucks?|percent|shares?|basis\s+points?|bps|times|fold)\b/gi;
 
+const SPELLED_ENGLISH_FRACTION_RE =
+  /\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine))?[\s-]+(?:halves|half|thirds?(?!-party\b)|quarters?|fourths?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|hundredths?|thousandths?)\b/gi;
+
 const SPELLED_CHINESE_FRACTION_RE =
-  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億第])[一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]+分之[零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億点點]+/g;
+  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億])[一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]+分之[零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億点點]+/g;
 
 function scanSpelledNumericClaims(
   normText: string,
@@ -1690,6 +1728,7 @@ function scanSpelledNumericClaims(
     SPELLED_CHINESE_LEADING_MAGNITUDE_RE,
     UNICODE_STYLED_NUMERAL_RE,
     SPELLED_ENGLISH_AMOUNT_RE,
+    SPELLED_ENGLISH_FRACTION_RE,
   ];
   for (const baseRe of patterns) {
     const re = new RegExp(baseRe.source, baseRe.flags);

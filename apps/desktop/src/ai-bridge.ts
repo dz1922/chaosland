@@ -438,12 +438,39 @@ export type AssistantTurnResult = {
 };
 
 function knownTickersOf(runtime: ReadOnlyMcpRuntime): string[] {
+  const out = new Set<string>();
   try {
-    const rows = runtime.db.prepare("SELECT symbol FROM instrument").all() as { symbol: string }[];
-    return rows.map((r) => r.symbol);
+    const instRows = runtime.db.prepare("SELECT symbol FROM instrument").all() as { symbol: string }[];
+    for (const r of instRows) {
+      if (r.symbol) out.add(r.symbol);
+    }
   } catch {
-    return [];
+    // Ignore read failures; verifier falls back to empty knownTickers.
   }
+  try {
+    const accRows = runtime.db.prepare("SELECT label, masked_number FROM account").all() as {
+      label: string;
+      masked_number: string | null;
+    }[];
+    for (const r of accRows) {
+      const label = r.label?.trim();
+      if (label && /\d/.test(label)) {
+        out.add(label);
+        for (const m of label.matchAll(/(?<![A-Za-z0-9])(?:[A-Za-z]{1,4}\d{2,}|\d{3,})(?![A-Za-z0-9])/g)) {
+          if (m[0]) out.add(m[0]);
+        }
+      }
+      const masked = r.masked_number?.trim();
+      if (masked && /\d/.test(masked)) {
+        out.add(masked);
+        const digits = masked.replace(/^\*+/, "");
+        if (digits.length >= 3 && /^\d+$/.test(digits)) out.add(digits);
+      }
+    }
+  } catch {
+    // Ignore read failures if account table unavailable.
+  }
+  return [...out];
 }
 
 /** True when the ledger holds no position at all (nothing synced or imported yet). */

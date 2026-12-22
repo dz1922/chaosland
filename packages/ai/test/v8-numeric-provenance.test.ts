@@ -2934,4 +2934,65 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       expect(res.valid, `Expected R6 F1 attack to fail: ${JSON.stringify(attack)}`).toBe(false);
     }
   });
+
+  it("[R7 F2 & F3] blocks fullwidth ASCII units, quote/colon/dash/nested-bracket wrappers, 第一万美元, and English fractions while allowing 1）, inline （1）, and account suffixes", () => {
+    const reg = new SessionFactRegistry();
+    const fUsd100 = reg.register({
+      value: dec("100"),
+      unit: "USD",
+      precision: 2,
+      sessionId: "s-r7-f2",
+      toolCallId: "tc-1",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+    const fQty100 = reg.register({
+      value: dec("100"),
+      unit: "shares",
+      precision: 0,
+      sessionId: "s-r7-f2",
+      toolCallId: "tc-2",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+    const opts = { sessionId: "s-r7-f2", knownTickers: ["AAPL", "0700.HK", "美股 8821", "8821", "港股 6612", "6612"] };
+
+    // F2 attacks must ALL fail
+    const attacks = [
+      `总资产为 100[fact:${fUsd100.factId}] ＨＫＤ`,
+      `总资产为 100[fact:${fUsd100.factId}] ＥＵＲ`,
+      `费率为 100[fact:${fUsd100.factId}] ｂｐｓ`,
+      `总资产为 100[fact:${fUsd100.factId}]“港元”`,
+      `总资产为 100[fact:${fUsd100.factId}]《港元》`,
+      `总资产为 100[fact:${fUsd100.factId}]：港元`,
+      `总资产为 100[fact:${fUsd100.factId}]—港元`,
+      `总资产为 100[fact:${fUsd100.factId}] (约【港元】)`,
+      `总资产为 100[fact:${fUsd100.factId}] 左右的港元`,
+      "亏损第一万美元",
+      "Account grew by two thirds",
+      "Cash represents three quarters of holdings",
+      // Pure-digit account suffix must NEVER bypass amount/currency/unit context
+      "当前盈利 8821",
+      "当前市值 $8821",
+      "合计 8821 股",
+    ];
+    for (const attack of attacks) {
+      const res = verifyNumericProvenance(attack, reg, opts);
+      expect(res.valid, `Expected R7 F2/F3 attack to fail: ${JSON.stringify(attack)}`).toBe(false);
+    }
+
+    // F3 valid real-world Chinese list forms & Futu account labels must PASS
+    const validCases = [
+      `1、美股 8821：苹果公司 100[fact:${fQty100.factId}] 股\n2、港股 6612：腾讯控股 100[fact:${fQty100.factId}] 股`,
+      `1）苹果公司：100[fact:${fQty100.factId}] 股\n2）腾讯控股：100[fact:${fQty100.factId}] 股`,
+      `主要包括：（1）苹果公司 100[fact:${fQty100.factId}] 股；（2）腾讯控股 100[fact:${fQty100.factId}] 股。`,
+      "First quarter earnings were solid with strong moat.",
+    ];
+    for (const okText of validCases) {
+      const res = verifyNumericProvenance(okText, reg, opts);
+      expect(res.valid, `Expected valid R7 F3 case to pass: ${JSON.stringify(okText)}`).toBe(true);
+    }
+  });
 });

@@ -119,3 +119,11 @@ ts	id	event	commit	hash	note	result
 2026-12-22T12:18:28Z	safe-error-sanitization	add	03bb794	b9b0b6a483f4cc4d	sanitizeError preserves allowlisted safe error codes including sync-partial-failure, coerces unknown external codes to internal-error, and redacts URL credentials, tokens, and account numbers	unchecked
 2026-12-22T12:18:39Z	safe-error-sanitization	run	03bb794	b9b0b6a483f4cc4d	exit 0, 0.5 s	holds
 2026-12-22T12:23:10Z	safe-error-sanitization	mutate	03bb794	b9b0b6a483f4cc4d	killed 146 (6 by a timeout), survived 154, invalid 0. 300 planted of 393 possible, seed 1. Report in verify/mutation/safe-error-sanitization.txt	killed 146 of 300
+2026-12-22T13:06:14Z	ai-numeric-provenance	run	70b3273	14be9962e2112218	exit 0, 0.4 s	holds
+2026-12-22T13:06:15Z	system-snapshot-provenance-seam	run	70b3273	152ed2d7b6360168	exit 0, 0.3 s	holds
+2026-12-22T13:06:15Z	desktop-host-services	run	70b3273	695b12afa3f2865a	exit 0, 8.9 s	holds
+2026-12-22T13:06:24Z	bitemporal-account-visibility	run	70b3273	654eeb58e3076f44	exit 0, 4.9 s	holds
+2026-12-22T13:06:29Z	ai-numeric-provenance	sync	70b3273	14be9962e2112218	R7 F2/F3: mapped fullwidth ASCII letters, extended post-citation quote/colon/dash/nested-bracket wrappers, blocked 第一万美元 and English fractions, allowed 1） and inline （1） plus guarded numeric account suffixes; provenance-checker.mjs 464 exhaustive guards pass	holds
+2026-12-22T13:06:29Z	system-snapshot-provenance-seam	sync	70b3273	152ed2d7b6360168	R7 F2/F3: system-seam-checker.mjs re-run against updated provenance-verifier.ts; all 4 states and 3 transitions hold	holds
+2026-12-22T13:06:29Z	desktop-host-services	sync	70b3273	695b12afa3f2865a	R7 F1/F3/F4/F5: updated syncOutcomeFromRun dual-capability partial missing-FX toast, knownTickersOf account suffixes, Demo Sync price_point refresh, missing-FX gap dedup, and future price_point date guard; p3-ui-view.test.ts 23/23 and smoke 8/8 pass	holds
+2026-12-22T13:06:29Z	bitemporal-account-visibility	sync	70b3273	654eeb58e3076f44	R7 F6: removed asOf fallback from manualRecoversFailedSlotD in holdings.ts so earlier manual capture cannot mask later failed scheduled capture; p3-ui-view.test.ts S12 and pnpm verify 22/22 pass	holds

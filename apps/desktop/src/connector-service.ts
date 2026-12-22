@@ -1008,15 +1008,21 @@ export function syncOutcomeFromRun(
   if (state === "ok") {
     summary = `同步完成：${succeeded} 个来源已更新。`;
   } else if (state === "partial") {
-    if (failed === 0 && partial === 0 && succeeded > 0) {
-      const failedIds = result.priceResult?.failedInstrumentIds ?? [];
+    const captureCount = result.captures.length;
+    const okCaptureCount = result.captures.filter((c) => c.status === "ok").length;
+    const failedIds = result.priceResult?.failedInstrumentIds ?? [];
+    const allCapturesSucceededWithMissingQuotes =
+      captureCount > 0 && okCaptureCount === captureCount && failed === 0 && failedIds.length > 0;
+
+    if (allCapturesSucceededWithMissingQuotes || (failed === 0 && partial === 0 && succeeded > 0)) {
+      const okCount = okCaptureCount > 0 ? okCaptureCount : succeeded;
       const { fxCurrencies, hasNonFxMissing } = resolveMissingFxCurrenciesFromFailedIds(db, failedIds);
       if (fxCurrencies.length > 0 && !hasNonFxMissing) {
-        summary = `账户已同步（${succeeded} 个成功），但缺少 ${fxCurrencies.join("、")} 汇率，部分持仓暂按原币种展示。`;
+        summary = `账户已同步（${okCount} 项成功），但缺少 ${fxCurrencies.join("、")} 汇率，部分持仓暂按原币种展示。`;
       } else if (fxCurrencies.length > 0) {
-        summary = `账户已同步（${succeeded} 个成功），但缺少 ${fxCurrencies.join("、")} 汇率及部分行情，未折算持仓暂按原币种展示。`;
+        summary = `账户已同步（${okCount} 项成功），但缺少 ${fxCurrencies.join("、")} 汇率及部分行情，未折算持仓暂按原币种展示。`;
       } else {
-        summary = `账户已同步（${succeeded} 个成功），但缺少部分汇率或行情，未折算持仓暂按原币种展示。`;
+        summary = `账户已同步（${okCount} 项成功），但缺少部分汇率或行情，未折算持仓暂按原币种展示。`;
       }
     } else if (failed === 0 && partial > 0) {
       summary = `部分完成：${succeeded} 个成功，${partial} 个部分成功。`;

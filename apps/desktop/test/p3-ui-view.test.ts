@@ -18,6 +18,7 @@ import {
 } from "@chaosland/kernel";
 import { createLedgerRepository, openLedgerReader, openLedgerWriter, warmupLedgerReader } from "@chaosland/ledger";
 import { afterEach, describe, expect, it } from "vitest";
+import { syncOutcomeFromRun } from "../src/connector-service.js";
 import { requestDesktopWriter, toFriendlyErrorMessage } from "../src/desktop-protocol.js";
 import {
   collectAvailableDates,
@@ -2312,6 +2313,252 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(afterS11Recovery.summary.completenessLabel).toBe("完整");
     expect(afterS11Recovery.gaps.some((g) => g.tag === "同步失败" || g.tag === "当日漏跑")).toBe(false);
 
+    // S12 (R7 F6): Earlier manual capture (recordedAt=05:00, asOf=06:05) must NOT mask a later failed scheduled slotD (recordedAt=07:00, asOf=06:00)
+    const dirS12 = mkdtempSync(join(tmpdir(), "chaosland-r7-f6-"));
+    tempDirs.push(dirS12);
+    const { db: dbS12 } = await openLedgerWriter(join(dirS12, "ledger.sqlite"));
+    const repoS12 = createLedgerRepository(dbS12);
+    const accS12 = repoS12.insertAccount({
+      source: { kind: "connector", connectorId: 401, externalKey: "futu-s12" },
+      label: "富途美股 8821",
+      createdAt: inst("2026-06-10T00:00:00.000Z"),
+    });
+    const aaplS12 = repoS12.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      inst("2026-06-10T00:00:00.000Z"),
+    );
+    const aliasS12 = repoS12.insertAlias({
+      scope: { kind: "connector", ref: "401" },
+      rawKey: "AAPL",
+      rawName: asUntrusted("苹果公司"),
+    });
+    repoS12.insertAliasBinding({
+      aliasId: aliasS12.id,
+      recordedAt: inst("2026-06-10T00:00:00.000Z"),
+      instrumentId: aaplS12.id,
+      by: { kind: "connector", connectorId: 401 },
+    });
+    const earlyManual = repoS12.insertRun({
+      triggerKind: "manual",
+      state: "running",
+      startedAt: inst("2026-06-18T05:00:00.000Z"),
+    });
+    repoS12.insertCapture({
+      accountId: accS12.id,
+      asOf: inst("2026-06-18T06:05:00.000Z"),
+      sourceAsOf: inst("2026-06-18T06:05:00.000Z"),
+      recordedAt: inst("2026-06-18T05:00:01.000Z"),
+      origin: { kind: "run", runId: earlyManual.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: aliasS12.id, bucket: "main", qty: dec("10"), reportedValue: { amount: dec("2000"), currency: ccy("USD") } },
+        ],
+      },
+    });
+    repoS12.finishRun({ id: earlyManual.id, state: "succeeded", endedAt: inst("2026-06-18T05:00:02.000Z") });
+    const laterFailed = repoS12.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      attempt: 1,
+      triggerKind: "scheduled",
+      state: "running",
+      startedAt: inst("2026-06-18T07:00:00.000Z"),
+    });
+    repoS12.insertCapture({
+      accountId: accS12.id,
+      asOf: inst("2026-06-18T06:00:00.000Z"),
+      recordedAt: inst("2026-06-18T07:00:01.000Z"),
+      slot: "2026-06-18",
+      origin: { kind: "run", runId: laterFailed.id },
+      outcome: { status: "failed", error: { code: "timeout", message: "later scheduled sync failed" } },
+    });
+    repoS12.finishRun({
+      id: laterFailed.id,
+      state: "failed",
+      endedAt: inst("2026-06-18T07:00:02.000Z"),
+      error: { code: "timeout", message: "later scheduled sync failed" },
+    });
+    const readerS12 = createPortfolioReaderService(dbS12, {
+      ledgerMode: "live",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => inst("2026-06-18T08:00:00.000Z"),
+    });
+    const s12Overview = readerS12.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(s12Overview.summary.completenessLabel).toBe("不完整");
+    expect(s12Overview.gaps.some((g) => g.tag === "同步失败")).toBe(true);
+    dbS12.close();
+
     db.close();
+  });
+
+  it("[R7 F1/F4/F5] handles dual-capability Futu partial missing-FX toast, Demo Sync price refresh, missing-FX gap dedup, and future price_point date guard", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chaosland-r7-ui-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "ledger.sqlite");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+
+    const asOf = inst("2026-06-18T04:00:00.000Z");
+    const accUs = repo.insertAccount({
+      source: { kind: "connector", connectorId: 300, externalKey: "futu-us-8821" },
+      label: "美股 8821",
+      createdAt: asOf,
+    });
+    const accHk = repo.insertAccount({
+      source: { kind: "connector", connectorId: 300, externalKey: "futu-hk-6612" },
+      label: "港股 6612",
+      createdAt: asOf,
+    });
+    const aapl = repo.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      asOf,
+    );
+    const tencent = repo.insertInstrument(
+      { class: "equity", symbol: "0700.HK", venue: "HKEX", market: "HK", currency: ccy("HKD"), name: "腾讯控股" },
+      asOf,
+    );
+    const hkdCash = repo.insertInstrument(
+      { class: "cash", symbol: "HKD", market: "HK", currency: ccy("HKD"), name: "港元现金" },
+      asOf,
+    );
+    const aAapl = repo.insertAlias({
+      scope: { kind: "connector", ref: "300" },
+      rawKey: "AAPL",
+      rawName: asUntrusted("苹果公司"),
+    });
+    const aTencent = repo.insertAlias({
+      scope: { kind: "connector", ref: "300" },
+      rawKey: "0700.HK",
+      rawName: asUntrusted("腾讯控股"),
+    });
+    const aCash = repo.insertAlias({ scope: { kind: "connector", ref: "300" }, rawKey: "HKD", rawName: asUntrusted("港元现金") });
+    repo.insertAliasBinding({
+      aliasId: aAapl.id,
+      recordedAt: asOf,
+      instrumentId: aapl.id,
+      by: { kind: "connector", connectorId: 300 },
+    });
+    repo.insertAliasBinding({
+      aliasId: aTencent.id,
+      recordedAt: asOf,
+      instrumentId: tencent.id,
+      by: { kind: "connector", connectorId: 300 },
+    });
+    repo.insertAliasBinding({
+      aliasId: aCash.id,
+      recordedAt: asOf,
+      instrumentId: hkdCash.id,
+      by: { kind: "connector", connectorId: 300 },
+    });
+
+    const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: asOf });
+    const capUs = repo.insertCapture({
+      accountId: accUs.id,
+      asOf,
+      sourceAsOf: asOf,
+      recordedAt: asOf,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: aAapl.id, bucket: "main", qty: dec("10"), reportedValue: { amount: dec("2000"), currency: ccy("USD") } },
+        ],
+      },
+    });
+    const capHk = repo.insertCapture({
+      accountId: accHk.id,
+      asOf,
+      sourceAsOf: asOf,
+      recordedAt: asOf,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: aTencent.id,
+            bucket: "main",
+            qty: dec("100"),
+            reportedPrice: { amount: dec("420"), currency: ccy("HKD") },
+            reportedValue: { amount: dec("42000"), currency: ccy("HKD") },
+          },
+          { aliasId: aCash.id, bucket: "main", qty: dec("5000") },
+        ],
+      },
+    });
+    repo.finishRun({
+      id: run.id,
+      state: "failed",
+      endedAt: inst("2026-06-18T04:00:05.000Z"),
+      error: { code: "sync-partial-failure", message: "本次同步部分数据源失败或部分成功" },
+    });
+
+    // F1: Dual-capability connector (holdings ok + prices partial => notification { succeeded: 1, partial: 1, failed: 0 })
+    const outcome = syncOutcomeFromRun(
+      {
+        runId: run.id,
+        state: "partial",
+        captures: [
+          { accountId: accUs.id, captureId: capUs.id, status: "ok", lineCount: 1 },
+          { accountId: accHk.id, captureId: capHk.id, status: "ok", lineCount: 2 },
+        ],
+        priceResult: {
+          fetched: 2,
+          failedInstrumentIds: [hkdCash.id],
+          fetches: [],
+        },
+        notification: { kind: "sync-partial", title: "同步部分完成", succeeded: 1, partial: 1, failed: 0, message: "" },
+        error: null,
+      } as unknown as Parameters<typeof syncOutcomeFromRun>[0],
+      1,
+      asOf,
+      inst("2026-06-18T04:00:05.000Z"),
+      db,
+    );
+    expect(outcome.state).toBe("partial");
+    expect(outcome.summary).toBe("账户已同步（2 项成功），但缺少 HKD 汇率，部分持仓暂按原币种展示。");
+
+    // F5a: Insert an isolated future-date price_point (2026-06-19 Asia/Shanghai when now is 2026-06-18)
+    repo.insertPricePoint({
+      instrumentId: aapl.id,
+      asOf: inst("2026-06-18T18:00:00.000Z"), // 2026-06-19 02:00 Asia/Shanghai
+      connectorId: 300,
+      recordedAt: asOf,
+      price: { amount: dec("205"), currency: ccy("USD") },
+    });
+
+    const reader = createPortfolioReaderService(db, {
+      ledgerMode: "live",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => inst("2026-06-18T05:00:00.000Z"),
+    });
+    const overview = reader.getPortfolioOverview({ displayCurrency: "USD" });
+    // F5a: Future price_point local date (2026-06-19) must NOT become default selectedDate
+    expect(overview.selectedDate).toBe("2026-06-18");
+    // F5b: Equity + Cash both lacking HKD FX must deduplicate into ONE missing-FX gap row with clear reason
+    const hkdFxGaps = overview.gaps.filter((g) => g.tag === "缺少汇率" && g.title === "缺少 HKD 汇率");
+    expect(hkdFxGaps).toHaveLength(1);
+    expect(hkdFxGaps[0]?.reason).toBe("当日持仓与现金无法折算");
+    db.close();
+
+    // F4: Demo Sync must refresh demo price_point timestamps so no stale-price gaps appear on today
+    const demoDir = mkdtempSync(join(tmpdir(), "chaosland-r7-demo-"));
+    tempDirs.push(demoDir);
+    const { db: demoDb } = await openLedgerWriter(join(demoDir, "demo.sqlite"));
+    ensureDemoLedgerSeeded(demoDb);
+    const demoNow = inst("2026-12-22T06:00:00.000Z");
+    const demoWriter = createPortfolioWriterService(demoDb, { ledgerMode: "demo", now: () => demoNow });
+    const demoSync = await demoWriter.triggerSync();
+    expect(demoSync.status).toBe("ok");
+    const demoReader = createPortfolioReaderService(demoDb, {
+      ledgerMode: "demo",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => demoNow,
+    });
+    const demoOverview = demoReader.getPortfolioOverview({ displayCurrency: "USD" });
+    expect(demoOverview.selectedDate).toBe("2026-12-22");
+    expect(demoOverview.gaps.filter((g) => g.tag === "行情偏旧")).toHaveLength(0);
+    expect(demoOverview.summary.completenessLabel).toBe("完整");
+    demoDb.close();
   });
 });
