@@ -227,7 +227,7 @@ describe("OpenD binary protocol", () => {
   });
 
   it("strictly refuses every message outside the read-only list, in both directions", () => {
-    expect([...OPEND_READONLY_PROTO_IDS].sort()).toEqual([1001, 1004, 2001, 2101, 2102, 3004]);
+    expect([...OPEND_READONLY_PROTO_IDS].sort((a, b) => a - b)).toEqual([1001, 1004, 2001, 2101, 2102, 3004, 3203]);
     // Unlock, place order, modify order, order lists, pushes, subscribing, and nonsense.
     for (const protoId of [2005, 2008, 2202, 2205, 2201, 2221, 1003, 3001, 0, -1, 1001.5]) {
       expect(() => encodeOpenDFrame(protoId, 1, Buffer.alloc(0)), String(protoId)).toThrow(OpenDProtocolError);
@@ -500,23 +500,24 @@ describe("OpenD live connector", () => {
     expect(accounts[2]?.error?.message).toBe("OpenD 没有接受请求：无权限");
   });
 
-  it("reads basic quotes with their own time and leaves out what has no usable price", async () => {
-    const qot = (w: ProtoWriter, market: number, code: string, price: number, time: string, stamp?: number) =>
-      w.message(1, (q) => {
-        q.message(1, (s) => s.varint(1, market).string(2, code));
-        q.varint(2, false).string(3, "2004-06-16").double(4, 0.2).string(5, time);
-        q.double(6, 0).double(7, 0).double(8, 0).double(9, price).double(10, 0);
-        if (stamp !== undefined) q.double(18, stamp);
+  it("reads security snapshots (3203) with their own time without subscribing and leaves out what has no usable price", async () => {
+    const snap = (w: ProtoWriter, market: number, code: string, price: number, time: string, stamp?: number) =>
+      w.message(1, (snapshot) => {
+        snapshot.message(1, (basic) => {
+          basic.message(1, (s) => s.varint(1, market).string(2, code));
+          basic.varint(2, 3).varint(3, 0).string(4, "2004-06-16").varint(5, 1).double(6, 0.01).string(7, time).double(8, price);
+          if (stamp !== undefined) basic.double(17, stamp);
+        });
       });
     const openD = await startOpenD({
       1001: initOk,
-      3004: () =>
+      3203: () =>
         ok((w) => {
-          qot(w, 1, "00700", 388.6, "2026-01-05 16:00:00", 1767600000.5);
-          qot(w, 11, "AAPL", 200.1, "2026-07-06 16:00:00");
-          qot(w, 21, "600519", 1500, "2026-01-05 15:00:00");
-          qot(w, 11, "ZERO", 0, "2026-01-05 16:00:00", 1767600000);
-          qot(w, 11, "NOTIME", 9, "");
+          snap(w, 1, "00700", 388.6, "2026-01-05 16:00:00", 1767600000.5);
+          snap(w, 11, "AAPL", 200.1, "2026-07-06 16:00:00");
+          snap(w, 21, "600519", 1500, "2026-01-05 15:00:00");
+          snap(w, 11, "ZERO", 0, "2026-01-05 16:00:00", 1767600000);
+          snap(w, 11, "NOTIME", 9, "");
         }),
     });
     const { connector } = connect(openD.port);
@@ -536,7 +537,7 @@ describe("OpenD live connector", () => {
       [3, "2026-01-05T07:00:00.000Z", "1500", "CNY", false],
     ]);
     expect(result.missingInstrumentIds).toEqual([4, 5, 6, 7, 8]);
-    expect(openD.protoIds()).toEqual([1001, 3004]);
+    expect(openD.protoIds()).toEqual([1001, 3203]);
     const asked = openD.requests[1]?.c2s.messages(1).map((s) => [s.int32(1), s.string(2)]);
     expect(asked?.slice(0, 3)).toEqual([
       [1, "00700"],
@@ -551,16 +552,16 @@ describe("OpenD live connector", () => {
     expect(openD.requests.length).toBe(before);
   });
 
-  it("explains that quotes were refused (e.g. not subscribed) and points to another price source", async () => {
-    const openD = await startOpenD({ 1001: initOk, 3004: () => refuse("请先订阅 Basic 数据") });
+  it("explains that quotes were refused (e.g. no market permission) and points to another price source", async () => {
+    const openD = await startOpenD({ 1001: initOk, 3203: () => refuse("没有行情权限") });
     const failure = await connect(openD.port)
       .connector.fetchPrices([quoteRequest(1, "AAPL", "US", "USD")])
       .catch((e) => e.safeError);
     expect(failure.code).toBe("price-fetch-failed");
-    expect(describeConnectorError(failure).reason).toContain("OpenD 没有返回行情：请先订阅");
+    expect(describeConnectorError(failure).reason).toContain("OpenD 没有返回行情：没有行情权限");
     expect(describeConnectorError(failure).remediation).toContain("Twelve Data");
     // Subscribing is never attempted.
-    expect(openD.protoIds()).toEqual([1001, 3004]);
+    expect(openD.protoIds()).toEqual([1001, 3203]);
   });
 });
 

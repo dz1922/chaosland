@@ -227,6 +227,8 @@ export type AssistantProbeDeps = {
   readonly extraDirs: readonly string[];
   /** True when the pinned, locked Claude adapter and a clean runtime are available. */
   readonly claudeAdapterReady: () => boolean | Promise<boolean>;
+  /** True when the pinned, locked Copilot CLI binary is installed on this machine. */
+  readonly copilotAdapterReady?: () => boolean | Promise<boolean>;
   readonly isExecutable?: (path: string) => boolean;
 };
 
@@ -260,6 +262,16 @@ export async function detectAssistants(deps: AssistantProbeDeps): Promise<readon
         adapter = false;
       }
       presence = adapter ? "ready" : "missing";
+    } else if (id === "copilot") {
+      let copilotReady = false;
+      if (deps.copilotAdapterReady) {
+        try {
+          copilotReady = (await deps.copilotAdapterReady()) === true;
+        } catch {
+          copilotReady = false;
+        }
+      }
+      presence = copilotReady ? "ready" : found ? "installed" : "missing";
     } else {
       presence = found ? "installed" : "missing";
     }

@@ -399,6 +399,7 @@ async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
     searchPath: sanitizePathEnv(Object.hasOwn(process.env, "PATH") ? process.env.PATH : undefined),
     extraDirs: standardProgramDirs(),
     claudeAdapterReady: () => isPinnedAdapterInstalled("claude"),
+    copilotAdapterReady: () => isPinnedAdapterInstalled("copilot"),
   });
 }
 

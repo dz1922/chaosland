@@ -29,7 +29,7 @@
     return node;
   }
 
-  /** Shows which assistant answers; a name only when there is no doubt which one it is. */
+  /** Shows which assistant answers (Copilot first, then Claude when both are signed in). */
   function renderReady(result) {
     const ready = el("chat-ready");
     if (chat.guard?.expectedMode === "demo") {
@@ -39,8 +39,9 @@
     }
     const ok = result.assistantReady === true;
     const signedIn = result.providers.filter((p) => p.status === "logged_in");
+    const active = signedIn.find((p) => p.provider === "copilot") ?? signedIn.find((p) => p.provider === "claude") ?? signedIn[0];
     ready.dataset.status = ok ? "ok" : "offline";
-    ready.textContent = ok ? `${signedIn.length === 1 ? signedIn[0].name : "本机 AI"} 已就绪` : "本地问答";
+    ready.textContent = ok ? `${active ? active.name : "本机 AI"} 已就绪` : "本地问答";
   }
 
   function renderProviders(result) {
@@ -455,6 +456,33 @@
     };
   }
 
+  function replyPlainText(reply) {
+    if (!reply) return "";
+    if (reply.kind === "text") return typeof reply.text === "string" ? reply.text : "";
+    if (reply.kind === "answer" && Array.isArray(reply.paragraphs)) {
+      return reply.paragraphs
+        .map((segs) =>
+          (Array.isArray(segs) ? segs : [])
+            .map((seg) => (seg?.type === "text" ? seg.text : seg?.type === "fact" ? "[出处]" : ""))
+            .join(""),
+        )
+        .filter(Boolean)
+        .join("\n");
+    }
+    return "";
+  }
+
+  function recentHistory() {
+    const turns = chat.thread?.turns ?? [];
+    const out = [];
+    for (const turn of turns.slice(-6)) {
+      const q = typeof turn.question === "string" ? turn.question.trim().slice(0, 200) : "";
+      const a = replyPlainText(turn.reply).trim().slice(0, 4000);
+      if (q) out.push({ question: q, answer: a });
+    }
+    return out;
+  }
+
   async function ask(question, guard) {
     const selected = state.selectedHolding;
     const date = state.overview?.availableDates.at(-1) !== state.selectedDate ? state.selectedDate : null;
@@ -463,7 +491,8 @@
       ...(selected?.symbol ? { symbol: selected.symbol } : {}),
       ...(date && !state.overview?.isEmpty ? { date } : {}),
     };
-    const answer = await api.advisor.ask({ question, view, ...guard });
+    const history = recentHistory();
+    const answer = await api.advisor.ask({ question, view, ...(history.length > 0 ? { history } : {}), ...guard });
     if (!live(guard) || answer.ledgerMode !== guard.expectedMode) return null;
     if (!answer.verified) return text("数字出处核对未通过，未显示。");
     const symbols = [
@@ -473,12 +502,13 @@
           .filter(Boolean),
       ),
     ];
+    const footerParts = [answer.footer, answer.modeLabel, answer.usage].filter(Boolean);
     return {
       kind: "answer",
       symbols,
       paragraphs: answer.paragraphs,
       factDetails: answer.factDetails,
-      footer: `${answer.footer} · ${answer.modeLabel}`,
+      footer: footerParts.join(" · "),
     };
   }
 

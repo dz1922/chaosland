@@ -1236,13 +1236,24 @@ describe("read-only checks of this Mac", () => {
     // Never looks inside the assistant's own sign-in folder.
     expect(looked.some((p) => p.includes("/.claude/"))).toBe(false);
 
+    const withCopilot = await detectAssistants({
+      searchPath: "/usr/bin",
+      extraDirs: ["/opt/homebrew/bin"],
+      claudeAdapterReady: () => true,
+      copilotAdapterReady: () => true,
+      isExecutable,
+    });
+    expect(withCopilot[2]).toEqual({ id: "copilot", name: "Copilot", presence: "ready", label: "已就绪" });
+
     const noAdapter = await detectAssistants({
       searchPath: "/usr/bin",
       extraDirs: ["/opt/homebrew/bin"],
       claudeAdapterReady: () => false,
+      copilotAdapterReady: () => false,
       isExecutable,
     });
     expect(noAdapter[0]).toMatchObject({ id: "claude", presence: "missing", label: "未检测到" });
+    expect(noAdapter[2]).toMatchObject({ id: "copilot", presence: "missing", label: "未检测到" });
     const throwing = await detectAssistants({
       searchPath: "/usr/bin",
       extraDirs: ["/opt/homebrew/bin"],

@@ -11,6 +11,7 @@ export const OPEND_PROTO = {
   GetFunds: 2101,
   GetPositionList: 2102,
   GetBasicQot: 3004,
+  GetSecuritySnapshot: 3203,
 } as const;
 
 export type OpenDProtoId = (typeof OPEND_PROTO)[keyof typeof OPEND_PROTO];
@@ -335,6 +336,11 @@ export function encodeGetBasicQot(securities: readonly OpenDSecurity[]): Buffer 
   });
 }
 
+/** Qot_GetSecuritySnapshot.C2S: identical securityList = 1 layout; works without Qot_Sub (3001). */
+export function encodeGetSecuritySnapshot(securities: readonly OpenDSecurity[]): Buffer {
+  return encodeGetBasicQot(securities);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Responses: every response is `Response { retType = 1, retMsg = 2, errCode = 3, s2c = 4 }`
 
@@ -449,6 +455,21 @@ export function decodeBasicQot(s2c: ProtoMessage): OpenDQuote[] {
       price: required(q.double(9), "curPrice"),
       updateTime: required(q.string(5), "updateTime"),
       updateTimestamp: q.double(18),
+    };
+  });
+}
+
+/** Qot_GetSecuritySnapshot.S2C -> Snapshot.basic (SnapshotBasicData: security=1, updateTime=7, curPrice=8, updateTimestamp=17). */
+export function decodeSecuritySnapshot(s2c: ProtoMessage): OpenDQuote[] {
+  return s2c.messages(1).map((snap) => {
+    const basic = required(snap.message(1), "snapshot.basic");
+    const security = required(basic.message(1), "security");
+    return {
+      market: required(security.int32(1), "security.market"),
+      code: required(security.string(2), "security.code"),
+      price: required(basic.double(8), "curPrice"),
+      updateTime: required(basic.string(7), "updateTime"),
+      updateTimestamp: basic.double(17),
     };
   });
 }

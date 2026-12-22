@@ -20,14 +20,14 @@ import { OpenDSession } from "./futu-opend-connection.js";
 import { createOpenDErrorFactory, OpenDError } from "./futu-opend-errors.js";
 import {
   decodeAccList,
-  decodeBasicQot,
   decodeFunds,
   decodePositionList,
+  decodeSecuritySnapshot,
   doubleToDecimalText,
   encodeGetAccList,
-  encodeGetBasicQot,
   encodeGetFunds,
   encodeGetPositionList,
+  encodeGetSecuritySnapshot,
   OPEND_PROTO,
   type OpenDAccount,
   type OpenDFunds,
@@ -417,8 +417,8 @@ export function createFutuOpenDLiveConnector(config: FutuOpenDLiveConfig): ReadO
     },
 
     /**
-     * Latest unadjusted prices. OpenD answers this only for securities subscribed to beforehand, and subscribing is not
-     * one of the allowed messages: a refusal is reported as such, so another price source takes over.
+     * Latest unadjusted prices via read-only Qot_GetSecuritySnapshot (3203), which requires no subscription (Qot_Sub 3001
+     * is never sent). Requests are batched at OpenD's 400-security snapshot limit.
      */
     async fetchPrices(requests: readonly PriceQuoteRequest[], signal?: AbortSignal): Promise<PricesFetchResult> {
       const asOf = clock.now();
@@ -429,12 +429,20 @@ export function createFutuOpenDLiveConnector(config: FutuOpenDLiveConfig): ReadO
       }
       const answers = new Map<string, OpenDQuote>();
       if (wanted.size > 0) {
-        const received = await inSession(signal, async (session) =>
-          session.read(
-            await session.request(OPEND_PROTO.GetBasicQot, encodeGetBasicQot([...wanted.values()]), "quotes-rejected"),
-            decodeBasicQot,
-          ),
-        );
+        const list = [...wanted.values()];
+        const SNAPSHOT_BATCH_SIZE = 400;
+        const received = await inSession(signal, async (session) => {
+          const all: OpenDQuote[] = [];
+          for (let offset = 0; offset < list.length; offset += SNAPSHOT_BATCH_SIZE) {
+            const batch = list.slice(offset, offset + SNAPSHOT_BATCH_SIZE);
+            const quotes = session.read(
+              await session.request(OPEND_PROTO.GetSecuritySnapshot, encodeGetSecuritySnapshot(batch), "quotes-rejected"),
+              decodeSecuritySnapshot,
+            );
+            all.push(...quotes);
+          }
+          return all;
+        });
         for (const quote of received) answers.set(securityKey(quote), quote);
       }
 
