@@ -418,12 +418,29 @@ describe("desktop shell", () => {
       const attribute = (selector: string, name: string) => page.locator(selector).getAttribute(name);
       await page.locator('#health[data-status="ok"]').waitFor();
       expect(await page.locator(".workbench-sidebar").evaluate((node) => node.clientWidth)).toBe(243);
-      expect(await page.locator("#ai-panel").evaluate((node) => node.clientWidth)).toBe(409);
+      expect(await page.locator("#ai-panel").evaluate((node) => node.clientWidth)).toBe(359);
       expect(await page.locator(".workbench-workspace").isVisible()).toBe(true);
       await page.locator("#chat-collapse").click();
       expect(await page.locator("#ai-panel").isVisible()).toBe(false);
       await page.locator("#chat-expand").click();
       expect(await page.locator("#ai-panel").isVisible()).toBe(true);
+
+      // Without holdings, no list on the 投资顾问 page collapses into an empty control.
+      await page.locator('button[data-tab="advisor"]').click();
+      for (const id of ["lynch-instrument", "task-instrument"]) {
+        const list = page.locator(`#${id}`);
+        await expect.poll(async () => ((await list.textContent()) ?? "").trim()).toBe("暂无可选标的");
+        expect(await list.isDisabled()).toBe(true);
+        const box = await list.boundingBox();
+        expect(box?.width).toBeGreaterThanOrEqual(160);
+        expect(box?.height).toBe(32);
+      }
+      expect(await page.locator("#task-add-btn").isDisabled()).toBe(true);
+      await page.locator("#task-kind").selectOption("question");
+      expect(await page.locator("#task-instrument").isVisible()).toBe(false);
+      expect(await page.locator("#task-question").isVisible()).toBe(true);
+      expect(await page.locator("#task-add-btn").isEnabled()).toBe(true);
+      await page.locator("#task-kind").selectOption("lynch");
 
       await page.locator("#sidebar-theme").selectOption("dark");
       expect(await theme()).toBe("dark");
@@ -814,9 +831,15 @@ describe("desktop shell", () => {
       await expect.poll(async () => await page.locator("#note-proposals").isVisible(), { timeout: 10_000 }).toBe(true);
       await visibleTextIsPlain();
 
-      // ---- 投资顾问：林奇评估、出处、笔记跳转、问答 ----
-      await page.locator('.nav-tab[data-tab="advisor"]').click();
+      // ---- 本机 AI 状态（对话面板右上角）----
+      await page.locator("#chat-ai-status").click();
       await expect.poll(async () => await page.locator("#advisor-providers li").count(), { timeout: 20_000 }).toBe(3);
+      expect(await page.locator("#ai-status-popover").isVisible()).toBe(true);
+      await page.keyboard.press("Escape");
+      expect(await page.locator("#ai-status-popover").isVisible()).toBe(false);
+
+      // ---- 投资顾问：林奇评估、出处、笔记跳转 ----
+      await page.locator('.nav-tab[data-tab="advisor"]').click();
       await expect
         .poll(async () => (await page.locator("#lynch-instrument").textContent()) ?? "", { timeout: 10_000 })
         .toContain("AAPL");
@@ -840,14 +863,13 @@ describe("desktop shell", () => {
         .poll(async () => await page.locator("#note-version-lines .note-line.is-highlight").count(), { timeout: 10_000 })
         .toBe(1);
 
-      await page.locator('.nav-tab[data-tab="advisor"]').click();
-      await page.locator("#qa-input").fill("我现在一共有多少钱？");
-      await page.locator("#qa-ask-btn").click();
-      await expect
-        .poll(async () => (await page.locator("#qa-answer").textContent()) ?? "", { timeout: 15_000 })
-        .toContain("数据截止至");
-      expect(await page.locator("#qa-answer .source-chip").count()).toBeGreaterThan(0);
-      expect(await page.locator("#qa-mode-label").textContent()).toContain("本地问答（只读）");
+      // ---- 持仓问答：点快捷提问直接发送，答案带出处 ----
+      const chat = page.locator("#chat-messages");
+      expect(await chat.locator(".suggestion-btn").count()).toBe(3);
+      await chat.getByRole("button", { name: "我一共有多少钱？" }).click();
+      await expect.poll(async () => (await chat.textContent()) ?? "", { timeout: 15_000 }).toContain("数据截止至");
+      expect(await chat.locator(".source-chip").count()).toBeGreaterThan(0);
+      expect(await chat.textContent()).toContain("本地问答（只读）");
       await visibleTextIsPlain();
 
       // ---- 数据来源 ----

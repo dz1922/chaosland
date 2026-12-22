@@ -1,23 +1,51 @@
-// 投资顾问 page: local AI assistant status, Peter Lynch evaluation, read-only 持仓问答, scheduled tasks, saved reports.
+// 投资顾问 page: Peter Lynch evaluation, scheduled tasks, saved reports. Questions are asked in the AI panel (workbench.js).
 
 const advisor = {
   lastView: null,
   /** `{ expectedMode, modeEpoch }` the shown evaluation was produced for (saving it is bound to that ledger). */
   lastViewGuard: null,
   candidatesLoadedFor: null,
-  /** `{ expectedMode, modeEpoch }` the question / task forms were loaded for. */
+  /** `{ expectedMode, modeEpoch }` the task form was loaded for. */
   formGuard: null,
 };
 
-/** The question and task forms (and the evaluation shown) never survive a ledger switch. */
+/** Fills a 标的 list; an empty one says so instead of collapsing into a blank control. */
+function fillInstruments(select, candidates) {
+  const prev = select.value;
+  clear(select);
+  if (candidates.length === 0) {
+    const none = create("option", "", "暂无可选标的");
+    none.value = "";
+    none.disabled = true;
+    select.appendChild(none);
+    none.selected = true;
+  }
+  for (const c of candidates) {
+    const opt = create("option", "", c.hasFundamentals ? c.displayName : `${c.displayName}（缺财报）`);
+    opt.value = String(c.instrumentId);
+    opt.dataset.symbol = c.symbol;
+    select.appendChild(opt);
+  }
+  select.disabled = candidates.length === 0;
+  if (prev && Array.from(select.options).some((o) => o.value === prev)) select.value = prev;
+}
+
+/** Without a stock there is nothing to evaluate or schedule; a custom question can still be scheduled. */
+function updateAdvisorButtons() {
+  const empty = el("lynch-instrument").disabled;
+  const run = el("lynch-run-btn");
+  run.disabled = empty;
+  run.title = empty ? "还没有股票" : "";
+  const add = el("task-add-btn");
+  add.disabled = empty && el("task-kind").value === "lynch";
+  add.title = add.disabled ? "还没有股票" : "";
+}
+
+/** The task form (and the evaluation shown) never survives a ledger switch. */
 function wipeAdvisorDrafts() {
   advisor.formGuard = null;
   advisor.lastView = null;
   advisor.lastViewGuard = null;
-  for (const id of ["qa-input", "task-question"]) {
-    const input = el(id);
-    if (input) input.value = "";
-  }
   const taskKind = el("task-kind");
   if (taskKind) taskKind.value = "lynch";
   const taskTime = el("task-time");
@@ -27,12 +55,13 @@ function wipeAdvisorDrafts() {
   const taskInstrument = el("task-instrument");
   if (taskInstrument) taskInstrument.hidden = false;
   const taskQuestion = el("task-question");
-  if (taskQuestion) taskQuestion.hidden = true;
-  for (const id of ["lynch-instrument", "task-instrument"]) {
-    const select = el(id);
-    if (select) clear(select);
+  if (taskQuestion) {
+    taskQuestion.value = "";
+    taskQuestion.hidden = true;
   }
-  for (const id of ["lynch-result", "qa-answer", "report-view"]) {
+  for (const id of ["lynch-instrument", "task-instrument"]) fillInstruments(el(id), []);
+  updateAdvisorButtons();
+  for (const id of ["lynch-result", "report-view"]) {
     const panel = el(id);
     if (panel) panel.hidden = true;
   }
@@ -49,53 +78,14 @@ function advisorGuardOrRefuse() {
   return null;
 }
 
-const OFFLINE_QA_LABEL = "本地问答（只读）";
-const ASSISTANT_QA_LABEL = "本机 AI（只读）";
-
-async function loadProviders(refresh) {
-  const epoch = currentEpoch();
-  const result = await api.advisor.providers({ refresh: Boolean(refresh) });
-  if (!stillCurrent(epoch)) return;
-  const list = el("advisor-providers");
-  clear(list);
-  for (const p of result.providers) {
-    const li = create("li", `provider-item provider-${p.status}`);
-    li.dataset.provider = p.provider;
-    li.appendChild(create("strong", "", p.name));
-    li.appendChild(create("span", `status-pill provider-status-${p.status}`, p.statusLabel));
-    li.appendChild(create("span", "hint-text", p.guidance));
-    list.appendChild(li);
-  }
-  // The label only says which engine answers; each answer shows the engine that actually produced it.
-  const assistantPossible = result.anyReady && features.mode === "live";
-  el("qa-mode-label").textContent = assistantPossible
-    ? `${ASSISTANT_QA_LABEL} · 不可用时改用本地问答 · 数字均核对出处`
-    : `${OFFLINE_QA_LABEL} · 数字均附出处`;
-}
-
 async function loadCandidates() {
   const epoch = currentEpoch();
   const result = await api.advisor.candidates();
   if (!stillCurrent(epoch)) return;
-  const fill = (select, withAuto) => {
-    const prev = select.value;
-    clear(select);
-    for (const c of result.candidates) {
-      const opt = create("option", "", c.hasFundamentals ? c.displayName : `${c.displayName}（缺财报）`);
-      opt.value = String(c.instrumentId);
-      opt.dataset.symbol = c.symbol;
-      select.appendChild(opt);
-    }
-    if (prev && Array.from(select.options).some((o) => o.value === prev)) select.value = prev;
-    if (withAuto) return;
-  };
-  fill(el("lynch-instrument"), true);
-  fill(el("task-instrument"), false);
+  for (const id of ["lynch-instrument", "task-instrument"]) fillInstruments(el(id), result.candidates);
   const cat = el("lynch-category");
-  if (cat.options.length === 0) {
-    const auto = create("option", "", "自动判断");
-    auto.value = "";
-    cat.appendChild(auto);
+  // 「自动判断」 is always there; the categories are added once.
+  if (cat.options.length <= 1) {
     for (const c of result.categories) {
       const opt = create("option", "", c.label);
       opt.value = c.value;
@@ -103,15 +93,9 @@ async function loadCandidates() {
     }
   }
   advisor.candidatesLoadedFor = features.mode;
-  // The question and task forms are bound to the ledger this list was loaded for.
+  // The task form is bound to the ledger this list was loaded for.
   advisor.formGuard = captureFormGuard();
-  if (result.candidates.length === 0) {
-    el("lynch-run-btn").disabled = true;
-    el("lynch-run-btn").title = "还没有股票";
-  } else {
-    el("lynch-run-btn").disabled = false;
-    el("lynch-run-btn").title = "";
-  }
+  updateAdvisorButtons();
 }
 
 function renderLynch(view) {
@@ -313,7 +297,10 @@ async function loadReports() {
     const btn = create("button", "report-item-btn");
     btn.type = "button";
     btn.dataset.reportId = r.id;
-    btn.textContent = `${r.title} · ${r.headline} · ${r.savedTime}${r.fromTask ? " · 定时" : ""}`;
+    btn.append(
+      create("span", "report-item-title", r.title),
+      create("span", "report-item-meta", `${r.headline} · ${r.savedTime}${r.fromTask ? " · 定时" : ""}`),
+    );
     btn.addEventListener("click", async () => {
       const res = await runAction(btn, () => api.advisor.report({ id: r.id }));
       if (!res) return;
@@ -335,7 +322,6 @@ async function loadReports() {
 
 async function loadAdvisorPage() {
   await Promise.all([
-    loadProviders(false).catch((err) => showErrorBanner(extractFriendlyError(err))),
     loadCandidates().catch((err) => showErrorBanner(extractFriendlyError(err))),
     loadTasks().catch(() => {}),
     loadReports().catch(() => {}),
@@ -343,10 +329,6 @@ async function loadAdvisorPage() {
 }
 
 function bindAdvisorEvents() {
-  el("advisor-providers-refresh").addEventListener(
-    "click",
-    () => void runAction(el("advisor-providers-refresh"), () => loadProviders(true), "正在检查…"),
-  );
   el("lynch-run-btn").addEventListener("click", () => void runLynch());
   el("lynch-save-btn").addEventListener("click", async () => {
     const view = advisor.lastView;
@@ -369,19 +351,11 @@ function bindAdvisorEvents() {
     showToast(r.message);
     await loadReports();
   });
-  el("qa-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const question = el("qa-input").value.trim();
-    if (!question) return;
-    const guard = advisorGuardOrRefuse();
-    if (!guard) return;
-    const answer = await runAction(el("qa-ask-btn"), () => api.advisor.ask({ ...guard, question }), "正在核对…");
-    if (answer) renderAnswer(el("qa-answer"), answer);
-  });
   el("task-kind").addEventListener("change", () => {
     const isLynch = el("task-kind").value === "lynch";
     el("task-instrument").hidden = !isLynch;
     el("task-question").hidden = isLynch;
+    updateAdvisorButtons();
   });
   el("task-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -425,20 +399,10 @@ document.addEventListener("chaosland:mode-changed", () => {
   // Nothing from the previous ledger stays on screen.
   wipeAdvisorDrafts();
   advisor.candidatesLoadedFor = null;
-  for (const id of [
-    "lynch-blocks",
-    "lynch-falsifiers",
-    "lynch-sections",
-    "qa-answer",
-    "report-view",
-    "task-list",
-    "report-list",
-  ]) {
+  for (const id of ["lynch-blocks", "lynch-falsifiers", "lynch-sections", "report-view", "task-list", "report-list"]) {
     clear(el(id));
   }
-  for (const id of ["lynch-instrument", "task-instrument"]) clear(el(id));
   setHidden("lynch-result", true);
-  setHidden("qa-answer", true);
   setHidden("report-view", true);
   el("lynch-save-btn").disabled = true;
   if (isTabActive("advisor")) void loadAdvisorPage();
