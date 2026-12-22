@@ -42,6 +42,7 @@ export const SAFE_ERROR_CODES = [
   "migration-error",
   "price-fetch-failed",
   "capture-failed",
+  "sync-partial-failure",
 ] as const;
 
 export type SafeErrorCode = (typeof SAFE_ERROR_CODES)[number] | `${"connector-" | ""}http-${4 | 5}${number}`;

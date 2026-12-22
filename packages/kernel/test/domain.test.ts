@@ -34,6 +34,7 @@ describe("domain primitives (Usd, Untrusted, SafeError)", () => {
   it("enforces controlled SafeError.code allowlist and rejects arbitrary external strings", () => {
     expect(sanitizeError("connector-http-401", "unauthorized").code).toBe("connector-http-401");
     expect(sanitizeError("http-503", "service unavailable").code).toBe("http-503");
+    expect(sanitizeError("sync-partial-failure", "partial sync").code).toBe("sync-partial-failure");
     expect(sanitizeError("  AUTH-ERROR  ", "bad token").code).toBe("auth-error");
     expect(sanitizeError("   ", "blank code").code).toBe("unknown-error");
 

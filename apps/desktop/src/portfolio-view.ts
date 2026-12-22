@@ -2889,6 +2889,7 @@ function translateSyncError(errorJson: string | null, scope: "run" | "source", h
     case "enotfound":
       return scope === "source" ? `网络不稳定，${retentionPhrase}，检查网络后重试。` : "网络不稳定，检查网络后重试。";
     case "partial":
+    case "sync-partial-failure":
       return scope === "source"
         ? hasPriorValidCapture
           ? "仅部分持仓，缺失部分沿用上次记录。"
@@ -2934,6 +2935,24 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
        AND status IN ('ok', 'partial')
        AND (recorded_at < ? OR (recorded_at = ? AND id < ?))
      LIMIT 1`,
+  );
+  const missingFxForRunStmt = db.prepare(
+    `SELECT DISTINCT i.currency AS currency
+     FROM capture c
+     JOIN position_line pl ON pl.capture_id = c.id
+     JOIN alias_binding ab ON ab.alias_id = pl.alias_id
+     JOIN instrument i ON i.id = ab.instrument_id
+     WHERE c.run_id = ?
+       AND i.currency != 'USD'
+       AND NOT EXISTS (
+         SELECT 1
+         FROM instrument fx
+         JOIN price_point pp ON pp.instrument_id = fx.id
+         WHERE fx.class = 'cash'
+           AND fx.currency = i.currency
+           AND pp.price_ccy = 'USD'
+       )
+     ORDER BY i.currency ASC`,
   );
 
   const runs: SyncRunView[] = runRows.map((run) => {
@@ -2993,11 +3012,31 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
       };
     });
 
+    let runErrorCode = "";
+    let runErrorMessage = "";
+    if (run.error_json) {
+      try {
+        const parsed = JSON.parse(run.error_json) as { code?: unknown; message?: unknown };
+        if (typeof parsed.code === "string") runErrorCode = parsed.code.trim().toLowerCase();
+        if (typeof parsed.message === "string") runErrorMessage = parsed.message.trim();
+      } catch {
+        // Malformed error_json falls through to generic failed status.
+      }
+    }
+    const isSyncPartialFailure =
+      run.state === "failed" &&
+      (runErrorCode === "sync-partial-failure" ||
+        (runErrorCode === "internal-error" && runErrorMessage.startsWith("本次同步部分数据源失败或部分成功")));
+    const allAccountsSucceededMissingQuote =
+      isSyncPartialFailure && succeededCount > 0 && failedCount === 0 && partialCount === 0;
+
     let status: SyncRunView["status"];
     if (run.state === "running") {
       status = "running";
     } else if (run.state === "succeeded") {
       status = failedCount > 0 || partialCount > 0 ? "partial" : "ok";
+    } else if (isSyncPartialFailure && (succeededCount > 0 || partialCount > 0)) {
+      status = "partial";
     } else {
       status = "failed";
     }
@@ -3017,14 +3056,21 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
 
     const runErrorMsg = translateSyncError(run.error_json, "run", anyUnhealthyHasPriorValid);
 
-    const summary =
-      runErrorMsg !== null
-        ? runErrorMsg
-        : status === "running"
-          ? isDemo
-            ? "演示同步中…"
-            : "同步中…"
-          : `成功 ${succeededCount} 项${partialCount > 0 ? `，部分成功 ${partialCount} 项` : ""}${failedCount > 0 ? `，失败 ${failedCount} 项` : ""}`;
+    let summary: string;
+    if (allAccountsSucceededMissingQuote) {
+      const missingFxRows = missingFxForRunStmt.all(run.id) as Array<{ currency: string }>;
+      const missingFxCurrencies = missingFxRows.map((r) => r.currency);
+      summary =
+        missingFxCurrencies.length > 0
+          ? `账户已同步（${succeededCount} 项成功），但缺少 ${missingFxCurrencies.join("、")} 汇率，部分持仓暂按原币种展示。`
+          : `账户已同步（${succeededCount} 项成功），但缺少部分汇率或行情，未折算持仓暂按原币种展示。`;
+    } else if (runErrorMsg !== null) {
+      summary = runErrorMsg;
+    } else if (status === "running") {
+      summary = isDemo ? "演示同步中…" : "同步中…";
+    } else {
+      summary = `成功 ${succeededCount} 项${partialCount > 0 ? `，部分成功 ${partialCount} 项` : ""}${failedCount > 0 ? `，失败 ${failedCount} 项` : ""}`;
+    }
 
     return {
       runId: run.id,

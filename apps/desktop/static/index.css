@@ -1078,15 +1078,15 @@ textarea.form-control {
   font-weight: 600;
 }
 
-/* Floats below the 52px page header at top-right so it never covers header controls, footer totals, or holding rows. */
+/* Floats at bottom-right of .main so transient feedback never covers header controls, demo banner actions, or top KPI cards. */
 .global-toast {
   position: absolute;
-  top: 62px;
+  top: auto;
+  bottom: 18px;
   right: 20px;
   left: auto;
-  bottom: auto;
   z-index: 20;
-  max-width: min(420px, calc(100% - 40px));
+  max-width: min(440px, calc(100% - 40px));
   padding: 8px 16px;
   border: 1px solid var(--border);
   border-radius: 999px;

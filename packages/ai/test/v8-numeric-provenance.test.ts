@@ -2887,4 +2887,51 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       expect(res.valid, `Expected valid text to pass: ${JSON.stringify(okText)}`).toBe(true);
     }
   });
+
+  it("[R6 F1] accepts standard Chinese numbered lists (1、 / （1）) while blocking NBSP/full-width-space/bracket currency swaps, BiDi amounts, and Chinese fractions", () => {
+    const reg = new SessionFactRegistry();
+    const fUsd50 = reg.register({
+      value: dec("50"),
+      unit: "USD",
+      precision: 2,
+      sessionId: "s-r6-f1",
+      toolCallId: "tc-1",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+    const opts = { sessionId: "s-r6-f1" };
+
+    // Normal Simplified Chinese numbered lists without ASCII spaces must NOT be falsely rejected
+    const validChineseLists = [
+      "1、检查富途连接状态\n2、补充港币汇率",
+      "（1）检查富途连接状态\n（2）补充港币汇率",
+      `1、苹果现价 50 [fact:${fUsd50.factId}] 美元\n2、建议关注长期基本面`,
+      `（1）当前报价 50 [fact:${fUsd50.factId}] USD\n（2）港股部分暂缺汇率`,
+    ];
+    for (const okText of validChineseLists) {
+      const res = verifyNumericProvenance(okText, reg, opts);
+      expect(res.valid, `Expected standard Chinese numbered list to pass: ${JSON.stringify(okText)}`).toBe(true);
+    }
+
+    // Unicode-space / CJK-bracket currency swaps, BiDi stealth amounts, and Chinese fractions must be blocked
+    const attacks = [
+      `单价为 50 [fact:${fUsd50.factId}]\u00a0港元`,
+      `单价为 50 [fact:${fUsd50.factId}]\u3000港元`,
+      `单价为 50 [fact:${fUsd50.factId}]\u2009港元`,
+      `单价为 50 [fact:${fUsd50.factId}] 【港元】`,
+      `单价为 50 [fact:${fUsd50.factId}] [港元]`,
+      `单价为 50 [fact:${fUsd50.factId}]「港元」`,
+      `亏损两\u202e万\u202c美元`,
+      `亏损两\u2066万\u2069美元`,
+      `亏损两\u061c万美元`,
+      "科技股约占总资产的三分之二",
+      "现金仓位不到四分之一",
+      "持仓集中度高达五分之四",
+    ];
+    for (const attack of attacks) {
+      const res = verifyNumericProvenance(attack, reg, opts);
+      expect(res.valid, `Expected R6 F1 attack to fail: ${JSON.stringify(attack)}`).toBe(false);
+    }
+  });
 });

@@ -182,7 +182,9 @@ function renderSources(result) {
     card.dataset.sourceId = String(s.id);
     const head = create("div", "source-head");
     head.appendChild(create("strong", "", s.name));
-    head.appendChild(create("span", "hint-text", s.kindLabel));
+    if (s.kindLabel && s.kindLabel !== s.name) {
+      head.appendChild(create("span", "hint-text", s.kindLabel));
+    }
     card.appendChild(head);
     card.appendChild(create("p", "", `可读取：${s.capabilitiesLabel}`));
     card.appendChild(

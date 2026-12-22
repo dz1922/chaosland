@@ -1273,6 +1273,7 @@ function hidePreviousPortfolio() {
 }
 
 function switchTab(tab) {
+  hideErrorBanner();
   state.activeTab = tab;
   for (const btn of document.querySelectorAll(".nav-tab[data-tab]")) {
     const active = btn.dataset.tab === tab;

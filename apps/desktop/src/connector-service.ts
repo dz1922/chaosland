@@ -942,7 +942,7 @@ export class ConnectorHostService {
       const engine = new SyncEngine({ db, repo, sources });
       const handle = engine.runManualSync();
       const result = await handle.completion;
-      return syncOutcomeFromRun(result, sources.length, started, instantFromDate(this.#now()));
+      return syncOutcomeFromRun(result, sources.length, started, instantFromDate(this.#now()), db);
     };
   }
 
@@ -968,18 +968,65 @@ export class ConnectorHostService {
   }
 }
 
+function resolveMissingFxCurrenciesFromFailedIds(
+  db: DatabaseSync | undefined,
+  failedInstrumentIds: readonly number[],
+): { readonly fxCurrencies: readonly string[]; readonly hasNonFxMissing: boolean } {
+  if (!db || failedInstrumentIds.length === 0) {
+    return { fxCurrencies: [], hasNonFxMissing: failedInstrumentIds.length > 0 };
+  }
+  const stmt = db.prepare("SELECT class, currency FROM instrument WHERE id = ?");
+  const fxSet = new Set<string>();
+  let hasNonFxMissing = false;
+  for (const id of failedInstrumentIds) {
+    const row = stmt.get(id) as { class?: string; currency?: string } | undefined;
+    if (row?.class === "cash" && typeof row.currency === "string" && row.currency !== "USD") {
+      fxSet.add(row.currency);
+    } else {
+      hasNonFxMissing = true;
+    }
+  }
+  return { fxCurrencies: [...fxSet].sort(), hasNonFxMissing };
+}
+
 /** Maps one finished engine run onto the outcome shown in the sync screen and the system notification. */
 export function syncOutcomeFromRun(
   result: SyncRunResult,
   sourceCount: number,
   startedAt: Instant,
   endedAt: Instant,
+  db?: DatabaseSync,
 ): SyncExecutionOutcome {
   const n = result.notification;
   const succeeded = n?.succeeded ?? result.captures.length;
+  const partial = n?.partial ?? 0;
   const failed = n?.failed ?? (result.state === "failed" ? sourceCount : 0);
   const state: SyncExecutionOutcome["state"] =
     result.state === "succeeded" ? "ok" : result.state === "partial" ? "partial" : "failed";
+
+  let summary: string;
+  if (state === "ok") {
+    summary = `同步完成：${succeeded} 个来源已更新。`;
+  } else if (state === "partial") {
+    if (failed === 0 && partial === 0 && succeeded > 0) {
+      const failedIds = result.priceResult?.failedInstrumentIds ?? [];
+      const { fxCurrencies, hasNonFxMissing } = resolveMissingFxCurrenciesFromFailedIds(db, failedIds);
+      if (fxCurrencies.length > 0 && !hasNonFxMissing) {
+        summary = `账户已同步（${succeeded} 个成功），但缺少 ${fxCurrencies.join("、")} 汇率，部分持仓暂按原币种展示。`;
+      } else if (fxCurrencies.length > 0) {
+        summary = `账户已同步（${succeeded} 个成功），但缺少 ${fxCurrencies.join("、")} 汇率及部分行情，未折算持仓暂按原币种展示。`;
+      } else {
+        summary = `账户已同步（${succeeded} 个成功），但缺少部分汇率或行情，未折算持仓暂按原币种展示。`;
+      }
+    } else if (failed === 0 && partial > 0) {
+      summary = `部分完成：${succeeded} 个成功，${partial} 个部分成功。`;
+    } else {
+      summary = `部分完成：${succeeded} 个成功，${failed} 个失败。`;
+    }
+  } else {
+    summary = "同步失败，请检查来源连接。";
+  }
+
   return {
     runId: Number(result.runId),
     state,
@@ -987,12 +1034,7 @@ export function syncOutcomeFromRun(
     failedCount: failed,
     startedAt,
     endedAt,
-    summary:
-      state === "ok"
-        ? `同步完成：${succeeded} 个来源已更新。`
-        : state === "partial"
-          ? `部分完成：${succeeded} 个成功，${failed} 个失败。`
-          : "同步失败，请检查来源连接。",
+    summary,
   };
 }
 
@@ -1053,7 +1095,7 @@ export async function reconcileMissedSnapshotSlot(input: ReconcileMissedSnapshot
     return {
       ran: true,
       slot: run.slot ?? "",
-      outcome: syncOutcomeFromRun(run, input.sources.length, startedAt, endedAt),
+      outcome: syncOutcomeFromRun(run, input.sources.length, startedAt, endedAt, input.db),
     };
   } finally {
     engine.dispose();

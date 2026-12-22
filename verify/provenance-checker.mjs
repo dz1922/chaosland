@@ -94,7 +94,7 @@ function checkClaim(state, kind) {
   ];
   const claims = {
     'cited-usd': factId ? `比特币市值 ${state.registeredAmount}.00 USD [fact:${factId}]，港股 HK$8800 [fact:${hkdFactId}]，A股 1.25亿 人民币 [fact:${cnyFactId}]，欧元 500 EUR [fact:${eurFactId}]，属于十倍股观察。` : '比特币市值 34650.00 美元',
-    'safe-prose': '这家公司护城河十分明显，组合配置趋于多元化，第一阶段布局需要耐心等待。',
+    'safe-prose': '1、这家公司护城河十分明显\n2、组合配置趋于多元化\n（1）第一阶段布局需要耐心等待。',
     'unit-mismatch': factId ? `比特币市值 ${state.registeredAmount}.00 人民币 [fact:${factId}]` : '比特币市值 34650 人民币',
     'post-citation-magnitude': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}] 万美元` : '比特币市值 34650 万美元',
     'post-citation-currency': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}] 人民币` : '比特币市值 34650 人民币',
@@ -114,6 +114,10 @@ function checkClaim(state, kind) {
     'zwsp-evasion': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}]\u200b港元` : '两\u200b万\u200b美元',
     'ten-thousandth-prefix': factId ? `费率万分之 ${state.registeredAmount} [fact:${factId}]` : '费率万分之 50',
     'mmdd-range-unit': '组合收益率 05-12 个百分点，仓位约 05-08 成',
+    'unicode-space-currency-swap': factId ? `单价 ${state.registeredAmount} [fact:${factId}]\u3000港元` : '单价 34650\u00a0港元',
+    'cjk-bracket-currency-swap': factId ? `单价 ${state.registeredAmount} [fact:${factId}] 【港元】` : '单价 34650 【港元】',
+    'bidi-stealth-amount': '亏损两\u202e万\u202c美元',
+    'chinese-fraction': '科技股约占总资产的三分之二',
   };
   const text = claims[kind];
   if (!text) throw new Error('unknown claim kind');
@@ -172,6 +176,10 @@ const model = {
         'zwsp-evasion',
         'ten-thousandth-prefix',
         'mmdd-range-unit',
+        'unicode-space-currency-swap',
+        'cjk-bracket-currency-swap',
+        'bidi-stealth-amount',
+        'chinese-fraction',
       ],
       pre: (s, kind) =>
         !s.done &&

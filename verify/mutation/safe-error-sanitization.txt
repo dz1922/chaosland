@@ -1,0 +1,473 @@
+$ node verify/run-workspace.mjs pnpm exec vitest run packages/kernel/test/domain.test.ts
+mutate safe-error-sanitization
+files packages/kernel/src/domain.ts
+planted 300 of 393 possible edits (sampled, seed 1, at most 300).
+killed    146 (6 by a timeout). The check failed on a planted defect.
+survived  154. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     146 of 300 caught of the defects that ran, 48.7%. Without the 6 that only ran out of time: 140 of 300, 46.7%.
+
+survivors. Each is a defect the check did not notice.
+  packages/kernel/src/domain.ts:7  boolean: true becomes false
+  packages/kernel/src/domain.ts:14  boolean: true becomes false
+  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "unknown-error"
+  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "validation-error"
+  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "network-error"
+  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "rate-limited"
+  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "unknown-error"
+  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "timeout"
+  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "network-error"
+  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "rate-limited"
+  packages/kernel/src/domain.ts:25  word: "timeout" becomes "unknown-error"
+  packages/kernel/src/domain.ts:25  word: "timeout" becomes "internal-error"
+  packages/kernel/src/domain.ts:25  word: "timeout" becomes "invalid-input"
+  packages/kernel/src/domain.ts:25  word: "timeout" becomes "rate-limited"
+  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "unknown-error"
+  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "internal-error"
+  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "invalid-input"
+  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "validation-error"
+  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "internal-error"
+  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "invalid-input"
+  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "validation-error"
+  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "timeout"
+  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "network-error"
+  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "unknown-error"
+  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "internal-error"
+  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "invalid-input"
+  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "validation-error"
+  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "timeout"
+  packages/kernel/src/domain.ts:31  word: "not-found" becomes "unknown-error"
+  packages/kernel/src/domain.ts:31  word: "not-found" becomes "invalid-input"
+  packages/kernel/src/domain.ts:31  word: "not-found" becomes "validation-error"
+  packages/kernel/src/domain.ts:31  word: "not-found" becomes "timeout"
+  packages/kernel/src/domain.ts:32  word: "conflict" becomes "unknown-error"
+  packages/kernel/src/domain.ts:32  word: "conflict" becomes "internal-error"
+  packages/kernel/src/domain.ts:32  word: "conflict" becomes "invalid-input"
+  packages/kernel/src/domain.ts:32  word: "conflict" becomes "validation-error"
+  packages/kernel/src/domain.ts:32  word: "conflict" becomes "timeout"
+  packages/kernel/src/domain.ts:33  word: "parse-error" becomes "unknown-error"
+  packages/kernel/src/domain.ts:33  word: "parse-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:33  word: "parse-error" becomes "timeout"
+  packages/kernel/src/domain.ts:34  word: "unsupported" becomes "unknown-error"
+  packages/kernel/src/domain.ts:34  word: "unsupported" becomes "internal-error"
+  packages/kernel/src/domain.ts:34  word: "unsupported" becomes "invalid-input"
+  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "unknown-error"
+  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "internal-error"
+  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "validation-error"
+  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "timeout"
+  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "network-error"
+  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "unknown-error"
+  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "validation-error"
+  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "timeout"
+  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "network-error"
+  packages/kernel/src/domain.ts:37  word: "connector-timeout" becomes "internal-error"
+  packages/kernel/src/domain.ts:37  word: "connector-timeout" becomes "timeout"
+  packages/kernel/src/domain.ts:37  word: "connector-timeout" becomes "network-error"
+  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "unknown-error"
+  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "internal-error"
+  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "validation-error"
+  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "timeout"
+  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "network-error"
+  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "unknown-error"
+  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "internal-error"
+  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "invalid-input"
+  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "validation-error"
+  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "timeout"
+  packages/kernel/src/domain.ts:40  word: "http-error" becomes "unknown-error"
+  packages/kernel/src/domain.ts:40  word: "http-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:40  word: "http-error" becomes "validation-error"
+  packages/kernel/src/domain.ts:40  word: "http-error" becomes "timeout"
+  packages/kernel/src/domain.ts:40  word: "http-error" becomes "network-error"
+  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "unknown-error"
+  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "validation-error"
+  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "timeout"
+  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "network-error"
+  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "validation-error"
+  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "timeout"
+  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "network-error"
+  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "unknown-error"
+  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "internal-error"
+  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "invalid-input"
+  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "timeout"
+  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "unknown-error"
+  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "internal-error"
+  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "invalid-input"
+  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "validation-error"
+  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "timeout"
+  packages/kernel/src/domain.ts:65  number: 4 becomes 5
+  packages/kernel/src/domain.ts:99  compare: < becomes <=
+  packages/kernel/src/domain.ts:101  condition: code === 9 || code === 10 || code === 13 becomes false
+  packages/kernel/src/domain.ts:101  operand: delete code === 9 ||
+  packages/kernel/src/domain.ts:101  operand: delete || code === 10
+  packages/kernel/src/domain.ts:101  number: 10 becomes 11
+  packages/kernel/src/domain.ts:101  number: 13 becomes 14
+  packages/kernel/src/domain.ts:103  condition: code >= 32 && code !== 127 becomes true
+  packages/kernel/src/domain.ts:103  operand: delete code >= 32 &&
+  packages/kernel/src/domain.ts:103  operand: delete && code !== 127
+  packages/kernel/src/domain.ts:103  logic: && becomes ||
+  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "validation-error"
+  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "network-error"
+  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "rate-limited"
+  packages/kernel/src/domain.ts:133  number: 8 becomes 9
+  packages/kernel/src/domain.ts:142  condition: cut > 0 becomes true
+  packages/kernel/src/domain.ts:142  compare: > becomes >=
+  packages/kernel/src/domain.ts:142  number: 0 becomes 1
+  packages/kernel/src/domain.ts:143  arithmetic: - becomes +
+  packages/kernel/src/domain.ts:144  condition: prevCode >= 0xd800 && prevCode <= 0xdbff becomes true
+  packages/kernel/src/domain.ts:144  operand: delete prevCode >= 0xd800 &&
+  packages/kernel/src/domain.ts:144  operand: delete && prevCode <= 0xdbff
+  packages/kernel/src/domain.ts:144  logic: && becomes ||
+  packages/kernel/src/domain.ts:144  compare: <= becomes <
+  packages/kernel/src/domain.ts:145  number: 1 becomes 0
+  packages/kernel/src/domain.ts:150  number: 0 becomes 1
+  packages/kernel/src/domain.ts:152  condition: markerStart !== -1 && markerStart < cut && markerStart + REDACTED_MARKER.length > cut becomes false
+  packages/kernel/src/domain.ts:152  operand: delete markerStart !== -1 &&
+  packages/kernel/src/domain.ts:152  operand: delete && markerStart + REDACTED_MARKER.length > cut
+  packages/kernel/src/domain.ts:152  number: 1 becomes 0
+  packages/kernel/src/domain.ts:152  arithmetic: + becomes -
+  packages/kernel/src/domain.ts:152  compare: > becomes >=
+  packages/kernel/src/domain.ts:162  arithmetic: - becomes +
+  packages/kernel/src/domain.ts:163  condition: cut > 0 becomes false
+  packages/kernel/src/domain.ts:163  compare: > becomes >=
+  packages/kernel/src/domain.ts:163  number: 0 becomes 1
+  packages/kernel/src/domain.ts:165  compare: <= becomes <
+  packages/kernel/src/domain.ts:169  compare: > becomes >=
+  packages/kernel/src/domain.ts:169  number: 1 becomes 0
+  packages/kernel/src/domain.ts:180  operand: delete || depth >= MAX_CAUSE_DEPTH
+  packages/kernel/src/domain.ts:180  compare: >= becomes >
+  packages/kernel/src/domain.ts:183  condition: typeof value === "object" becomes true
+  packages/kernel/src/domain.ts:187  arithmetic: + becomes -
+  packages/kernel/src/domain.ts:200  operand: delete typeof input === "object" &&
+  packages/kernel/src/domain.ts:200  operand: delete && input !== null
+  packages/kernel/src/domain.ts:200  logic: && becomes ||
+  packages/kernel/src/domain.ts:208  condition: typeof input === "string" becomes false
+  packages/kernel/src/domain.ts:208  compare: === becomes !==
+  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "validation-error"
+  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "timeout"
+  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "network-error"
+  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "rate-limited"
+  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "internal-error"
+  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "invalid-input"
+  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "network-error"
+  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "rate-limited"
+  packages/kernel/src/domain.ts:224  number: 0 becomes 1
+  packages/kernel/src/domain.ts:230  number: 0 becomes 1
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  survived  packages/kernel/src/domain.ts:7  boolean: true becomes false
+  killed    packages/kernel/src/domain.ts:14  compare: > becomes >=. exit 2
+  survived  packages/kernel/src/domain.ts:14  boolean: true becomes false
+  killed    packages/kernel/src/domain.ts:16  compare: < becomes <=. exit 2
+  killed    packages/kernel/src/domain.ts:16  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:16  compare: < becomes <=. exit 2
+  killed    packages/kernel/src/domain.ts:16  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:17  compare: < becomes <=. exit 2
+  killed    packages/kernel/src/domain.ts:17  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:21  word: "unknown-error" becomes "internal-error". exit 2
+  killed    packages/kernel/src/domain.ts:21  word: "unknown-error" becomes "invalid-input". exit 2
+  killed    packages/kernel/src/domain.ts:21  word: "unknown-error" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:21  word: "unknown-error" becomes "network-error". exit 2
+  killed    packages/kernel/src/domain.ts:22  word: "internal-error" becomes "invalid-input". exit 2
+  killed    packages/kernel/src/domain.ts:22  word: "internal-error" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:22  word: "internal-error" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:22  word: "internal-error" becomes "network-error". exit 2
+  killed    packages/kernel/src/domain.ts:22  word: "internal-error" becomes "rate-limited". exit 2
+  survived  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:23  word: "invalid-input" becomes "rate-limited"
+  survived  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:24  word: "validation-error" becomes "rate-limited"
+  survived  packages/kernel/src/domain.ts:25  word: "timeout" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:25  word: "timeout" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:25  word: "timeout" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:25  word: "timeout" becomes "rate-limited"
+  killed    packages/kernel/src/domain.ts:26  word: "network-error" becomes "unknown-error". exit 1
+  killed    packages/kernel/src/domain.ts:26  word: "network-error" becomes "internal-error". exit 1
+  killed    packages/kernel/src/domain.ts:26  word: "network-error" becomes "rate-limited". exit 1
+  survived  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:27  word: "rate-limited" becomes "validation-error"
+  killed    packages/kernel/src/domain.ts:28  word: "auth-error" becomes "validation-error". exit 1
+  killed    packages/kernel/src/domain.ts:28  word: "auth-error" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:28  word: "auth-error" becomes "network-error". exit 1
+  survived  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:29  word: "auth-expired" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:30  word: "permission-denied" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:31  word: "not-found" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:31  word: "not-found" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:31  word: "not-found" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:31  word: "not-found" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:32  word: "conflict" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:32  word: "conflict" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:32  word: "conflict" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:32  word: "conflict" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:32  word: "conflict" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:33  word: "parse-error" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:33  word: "parse-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:33  word: "parse-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:34  word: "unsupported" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:34  word: "unsupported" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:34  word: "unsupported" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:35  word: "account-mismatch" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:36  word: "connector-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:37  word: "connector-timeout" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:37  word: "connector-timeout" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:37  word: "connector-timeout" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:38  word: "connector-rate-limited" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:39  word: "connector-auth-failed" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:40  word: "http-error" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:40  word: "http-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:40  word: "http-error" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:40  word: "http-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:40  word: "http-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:41  word: "storage-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:42  word: "migration-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:43  word: "price-fetch-failed" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "unknown-error"
+  survived  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:44  word: "capture-failed" becomes "timeout"
+  killed    packages/kernel/src/domain.ts:45  word: "sync-partial-failure" becomes "unknown-error". exit 1
+  killed    packages/kernel/src/domain.ts:45  word: "sync-partial-failure" becomes "internal-error". exit 1
+  killed    packages/kernel/src/domain.ts:45  word: "sync-partial-failure" becomes "invalid-input". exit 1
+  killed    packages/kernel/src/domain.ts:45  word: "sync-partial-failure" becomes "validation-error". exit 1
+  killed    packages/kernel/src/domain.ts:45  word: "sync-partial-failure" becomes "network-error". exit 1
+  killed    packages/kernel/src/domain.ts:50  compare: < becomes <=. exit 2
+  killed    packages/kernel/src/domain.ts:50  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:54  logic: || becomes &&. exit 1
+  survived  packages/kernel/src/domain.ts:65  number: 4 becomes 5
+  killed    packages/kernel/src/domain.ts:87  word: "gi" becomes "invalid-input". exit 1
+  killed    packages/kernel/src/domain.ts:87  word: "gi" becomes "validation-error". exit 1
+  killed    packages/kernel/src/domain.ts:87  word: "gi" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:87  word: "gi" becomes "network-error". exit 1
+  killed    packages/kernel/src/domain.ts:91  word: "gi" becomes "unknown-error". exit 1
+  killed    packages/kernel/src/domain.ts:91  word: "gi" becomes "internal-error". exit 1
+  killed    packages/kernel/src/domain.ts:91  word: "gi" becomes "invalid-input". exit 1
+  killed    packages/kernel/src/domain.ts:91  word: "gi" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:91  word: "gi" becomes "network-error". exit 1
+  killed    packages/kernel/src/domain.ts:99  number: 0 becomes 1. exit 1
+  survived  packages/kernel/src/domain.ts:99  compare: < becomes <=
+  killed    packages/kernel/src/domain.ts:99  number: 1 becomes 0. exit 1
+  killed    packages/kernel/src/domain.ts:101  condition: code === 9 || code === 10 || code === 13 becomes true. exit 1
+  survived  packages/kernel/src/domain.ts:101  condition: code === 9 || code === 10 || code === 13 becomes false
+  survived  packages/kernel/src/domain.ts:101  operand: delete code === 9 ||
+  survived  packages/kernel/src/domain.ts:101  operand: delete || code === 10
+  killed    packages/kernel/src/domain.ts:101  compare: === becomes !==. exit 2
+  killed    packages/kernel/src/domain.ts:101  logic: || becomes &&. exit 2
+  killed    packages/kernel/src/domain.ts:101  compare: === becomes !==. exit 2
+  survived  packages/kernel/src/domain.ts:101  number: 10 becomes 11
+  killed    packages/kernel/src/domain.ts:101  logic: || becomes &&. exit 2
+  killed    packages/kernel/src/domain.ts:101  compare: === becomes !==. exit 2
+  survived  packages/kernel/src/domain.ts:101  number: 13 becomes 14
+  survived  packages/kernel/src/domain.ts:103  condition: code >= 32 && code !== 127 becomes true
+  killed    packages/kernel/src/domain.ts:103  condition: code >= 32 && code !== 127 becomes false. exit 1
+  survived  packages/kernel/src/domain.ts:103  operand: delete code >= 32 &&
+  survived  packages/kernel/src/domain.ts:103  operand: delete && code !== 127
+  survived  packages/kernel/src/domain.ts:103  logic: && becomes ||
+  killed    packages/kernel/src/domain.ts:103  compare: !== becomes ===. exit 1
+  killed    packages/kernel/src/domain.ts:111  condition: typeof rawCode !== "string" becomes true. exit 2
+  killed    packages/kernel/src/domain.ts:111  condition: typeof rawCode !== "string" becomes false. exit 2
+  killed    packages/kernel/src/domain.ts:111  compare: !== becomes ===. exit 2
+  killed    packages/kernel/src/domain.ts:111  word: "string" becomes "invalid-input". exit 2
+  killed    packages/kernel/src/domain.ts:111  word: "string" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:111  word: "string" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:111  word: "string" becomes "network-error". exit 2
+  survived  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:111  word: "unknown-error" becomes "rate-limited"
+  killed    packages/kernel/src/domain.ts:113  condition: normalized.length === 0 becomes false. exit 1
+  killed    packages/kernel/src/domain.ts:113  compare: === becomes !==. exit 1
+  killed    packages/kernel/src/domain.ts:113  number: 0 becomes 1. exit 1
+  killed    packages/kernel/src/domain.ts:113  word: "unknown-error" becomes "internal-error". exit 1
+  killed    packages/kernel/src/domain.ts:113  word: "unknown-error" becomes "invalid-input". exit 1
+  killed    packages/kernel/src/domain.ts:113  word: "unknown-error" becomes "validation-error". exit 1
+  killed    packages/kernel/src/domain.ts:113  word: "unknown-error" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:113  word: "unknown-error" becomes "network-error". exit 1
+  killed    packages/kernel/src/domain.ts:113  word: "unknown-error" becomes "rate-limited". exit 1
+  killed    packages/kernel/src/domain.ts:114  word: "internal-error" becomes "unknown-error". exit 1
+  killed    packages/kernel/src/domain.ts:114  word: "internal-error" becomes "validation-error". exit 1
+  killed    packages/kernel/src/domain.ts:114  word: "internal-error" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:114  word: "internal-error" becomes "network-error". exit 1
+  killed    packages/kernel/src/domain.ts:131  condition: ISO_DATE_ONLY.test(match) becomes true. exit 1
+  killed    packages/kernel/src/domain.ts:131  condition: ISO_DATE_ONLY.test(match) becomes false. exit 1
+  killed    packages/kernel/src/domain.ts:133  condition: digits.length < 8 becomes true. exit 1
+  killed    packages/kernel/src/domain.ts:133  condition: digits.length < 8 becomes false. exit 1
+  survived  packages/kernel/src/domain.ts:133  number: 8 becomes 9
+  survived  packages/kernel/src/domain.ts:142  condition: cut > 0 becomes true
+  survived  packages/kernel/src/domain.ts:142  compare: > becomes >=
+  survived  packages/kernel/src/domain.ts:142  number: 0 becomes 1
+  survived  packages/kernel/src/domain.ts:143  arithmetic: - becomes +
+  survived  packages/kernel/src/domain.ts:144  condition: prevCode >= 0xd800 && prevCode <= 0xdbff becomes true
+  survived  packages/kernel/src/domain.ts:144  operand: delete prevCode >= 0xd800 &&
+  survived  packages/kernel/src/domain.ts:144  operand: delete && prevCode <= 0xdbff
+  survived  packages/kernel/src/domain.ts:144  logic: && becomes ||
+  survived  packages/kernel/src/domain.ts:144  compare: <= becomes <
+  survived  packages/kernel/src/domain.ts:145  number: 1 becomes 0
+  survived  packages/kernel/src/domain.ts:150  number: 0 becomes 1
+  killed    packages/kernel/src/domain.ts:152  condition: markerStart !== -1 && markerStart < cut && markerStart + REDACTED_MARKER.length > cut becomes true. timed out after 15 s
+  survived  packages/kernel/src/domain.ts:152  condition: markerStart !== -1 && markerStart < cut && markerStart + REDACTED_MARKER.length > cut becomes false
+  survived  packages/kernel/src/domain.ts:152  operand: delete markerStart !== -1 &&
+  killed    packages/kernel/src/domain.ts:152  operand: delete && markerStart < cut. timed out after 15 s
+  survived  packages/kernel/src/domain.ts:152  operand: delete && markerStart + REDACTED_MARKER.length > cut
+  survived  packages/kernel/src/domain.ts:152  number: 1 becomes 0
+  killed    packages/kernel/src/domain.ts:152  logic: && becomes ||. timed out after 15 s
+  killed    packages/kernel/src/domain.ts:152  logic: && becomes ||. timed out after 15 s
+  survived  packages/kernel/src/domain.ts:152  arithmetic: + becomes -
+  survived  packages/kernel/src/domain.ts:152  compare: > becomes >=
+  killed    packages/kernel/src/domain.ts:160  condition: message.length <= MAX_MESSAGE_LENGTH becomes true. exit 1
+  killed    packages/kernel/src/domain.ts:160  condition: message.length <= MAX_MESSAGE_LENGTH becomes false. exit 1
+  survived  packages/kernel/src/domain.ts:162  arithmetic: - becomes +
+  survived  packages/kernel/src/domain.ts:163  condition: cut > 0 becomes false
+  survived  packages/kernel/src/domain.ts:163  compare: > becomes >=
+  survived  packages/kernel/src/domain.ts:163  number: 0 becomes 1
+  survived  packages/kernel/src/domain.ts:165  compare: <= becomes <
+  killed    packages/kernel/src/domain.ts:165  logic: && becomes ||. exit 1
+  killed    packages/kernel/src/domain.ts:165  compare: === becomes !==. exit 1
+  killed    packages/kernel/src/domain.ts:168  arithmetic: - becomes +. timed out after 15 s
+  killed    packages/kernel/src/domain.ts:168  number: 1 becomes 0. timed out after 15 s
+  survived  packages/kernel/src/domain.ts:169  compare: > becomes >=
+  survived  packages/kernel/src/domain.ts:169  number: 1 becomes 0
+  killed    packages/kernel/src/domain.ts:175  condition: typeof rawMessage !== "string" becomes false. exit 2
+  killed    packages/kernel/src/domain.ts:175  compare: !== becomes ===. exit 2
+  killed    packages/kernel/src/domain.ts:175  word: "string" becomes "unknown-error". exit 2
+  killed    packages/kernel/src/domain.ts:175  word: "string" becomes "internal-error". exit 2
+  killed    packages/kernel/src/domain.ts:175  word: "string" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:175  word: "string" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:175  word: "string" becomes "network-error". exit 2
+  killed    packages/kernel/src/domain.ts:179  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:180  condition: value === undefined || value === null || depth >= MAX_CAUSE_DEPTH becomes true. exit 2
+  killed    packages/kernel/src/domain.ts:180  condition: value === undefined || value === null || depth >= MAX_CAUSE_DEPTH becomes false. exit 2
+  killed    packages/kernel/src/domain.ts:180  operand: delete value === undefined ||. exit 1
+  killed    packages/kernel/src/domain.ts:180  operand: delete || value === null. exit 2
+  survived  packages/kernel/src/domain.ts:180  operand: delete || depth >= MAX_CAUSE_DEPTH
+  killed    packages/kernel/src/domain.ts:180  logic: || becomes &&. exit 2
+  killed    packages/kernel/src/domain.ts:180  logic: || becomes &&. exit 2
+  survived  packages/kernel/src/domain.ts:180  compare: >= becomes >
+  survived  packages/kernel/src/domain.ts:183  condition: typeof value === "object" becomes true
+  killed    packages/kernel/src/domain.ts:183  word: "object" becomes "unknown-error". exit 2
+  killed    packages/kernel/src/domain.ts:183  word: "object" becomes "internal-error". exit 2
+  killed    packages/kernel/src/domain.ts:183  word: "object" becomes "invalid-input". exit 2
+  killed    packages/kernel/src/domain.ts:183  word: "object" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:183  word: "object" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:183  word: "object" becomes "network-error". exit 2
+  killed    packages/kernel/src/domain.ts:184  condition: seen.has(value) becomes true. exit 2
+  killed    packages/kernel/src/domain.ts:184  condition: seen.has(value) becomes false. exit 1
+  survived  packages/kernel/src/domain.ts:187  arithmetic: + becomes -
+  killed    packages/kernel/src/domain.ts:190  compare: < becomes <=. exit 2
+  killed    packages/kernel/src/domain.ts:190  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:191  condition: input instanceof Error becomes false. exit 2
+  killed    packages/kernel/src/domain.ts:192  word: "code" becomes "unknown-error". exit 1
+  killed    packages/kernel/src/domain.ts:192  word: "code" becomes "internal-error". exit 1
+  killed    packages/kernel/src/domain.ts:192  word: "code" becomes "invalid-input". exit 1
+  killed    packages/kernel/src/domain.ts:192  word: "code" becomes "validation-error". exit 1
+  killed    packages/kernel/src/domain.ts:192  word: "code" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:192  word: "code" becomes "network-error". exit 1
+  killed    packages/kernel/src/domain.ts:193  word: "cause" becomes "unknown-error". exit 1
+  killed    packages/kernel/src/domain.ts:193  word: "cause" becomes "internal-error". exit 1
+  killed    packages/kernel/src/domain.ts:193  word: "cause" becomes "invalid-input". exit 1
+  killed    packages/kernel/src/domain.ts:193  word: "cause" becomes "timeout". exit 1
+  killed    packages/kernel/src/domain.ts:200  condition: typeof input === "object" && input !== null becomes false. exit 2
+  survived  packages/kernel/src/domain.ts:200  operand: delete typeof input === "object" &&
+  survived  packages/kernel/src/domain.ts:200  operand: delete && input !== null
+  killed    packages/kernel/src/domain.ts:200  compare: === becomes !==. exit 1
+  killed    packages/kernel/src/domain.ts:200  word: "object" becomes "unknown-error". exit 2
+  killed    packages/kernel/src/domain.ts:200  word: "object" becomes "internal-error". exit 2
+  killed    packages/kernel/src/domain.ts:200  word: "object" becomes "invalid-input". exit 2
+  killed    packages/kernel/src/domain.ts:200  word: "object" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:200  word: "object" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:200  word: "object" becomes "network-error". exit 2
+  survived  packages/kernel/src/domain.ts:200  logic: && becomes ||
+  survived  packages/kernel/src/domain.ts:208  condition: typeof input === "string" becomes false
+  survived  packages/kernel/src/domain.ts:208  compare: === becomes !==
+  killed    packages/kernel/src/domain.ts:208  word: "string" becomes "unknown-error". exit 2
+  killed    packages/kernel/src/domain.ts:208  word: "string" becomes "internal-error". exit 2
+  killed    packages/kernel/src/domain.ts:208  word: "string" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:208  word: "string" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:208  word: "string" becomes "network-error". exit 2
+  survived  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "validation-error"
+  survived  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "timeout"
+  survived  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:209  word: "unknown-error" becomes "rate-limited"
+  survived  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "internal-error"
+  survived  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "invalid-input"
+  survived  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "network-error"
+  survived  packages/kernel/src/domain.ts:212  word: "unknown-error" becomes "rate-limited"
+  killed    packages/kernel/src/domain.ts:218  compare: < becomes <=. exit 2
+  killed    packages/kernel/src/domain.ts:218  compare: > becomes >=. exit 2
+  killed    packages/kernel/src/domain.ts:219  condition: args.length === 1 becomes true. exit 2
+  killed    packages/kernel/src/domain.ts:219  condition: args.length === 1 becomes false. exit 2
+  killed    packages/kernel/src/domain.ts:219  number: 1 becomes 0. exit 2
+  killed    packages/kernel/src/domain.ts:221  condition: typeof error === "object" && error !== null becomes true. exit 2
+  killed    packages/kernel/src/domain.ts:221  condition: typeof error === "object" && error !== null becomes false. exit 2
+  killed    packages/kernel/src/domain.ts:221  operand: delete typeof error === "object" &&. exit 2
+  killed    packages/kernel/src/domain.ts:221  operand: delete && error !== null. exit 2
+  killed    packages/kernel/src/domain.ts:221  word: "object" becomes "unknown-error". exit 2
+  killed    packages/kernel/src/domain.ts:221  word: "object" becomes "invalid-input". exit 2
+  killed    packages/kernel/src/domain.ts:221  word: "object" becomes "validation-error". exit 2
+  killed    packages/kernel/src/domain.ts:221  word: "object" becomes "timeout". exit 2
+  killed    packages/kernel/src/domain.ts:221  word: "object" becomes "network-error". exit 2
+  killed    packages/kernel/src/domain.ts:221  compare: !== becomes ===. exit 2
+  survived  packages/kernel/src/domain.ts:224  number: 0 becomes 1
+  survived  packages/kernel/src/domain.ts:230  number: 0 becomes 1

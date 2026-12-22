@@ -1522,25 +1522,30 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       if (startDiff !== 0) return startDiff;
       return b.id - a.id;
     });
-    const states = sortedSlotRuns.map((r) => ({ run: r, state: effectiveRunState(r) }));
-    const missedRun = states.find((s) => s.state === "missed");
-    const failedRun = states.find((s) => s.state === "failed" || s.state === "abandoned");
+    const states = sortedSlotRuns.map((r) => ({
+      run: r,
+      state: effectiveRunState(r),
+      effectiveTime: r.ended_at ?? r.started_at,
+    }));
+    const unresolvedRuns = states
+      .filter((s) => s.state === "missed" || s.state === "failed" || s.state === "abandoned")
+      .sort((a, b) => {
+        const effDiff = compareStrings(b.effectiveTime, a.effectiveTime);
+        if (effDiff !== 0) return effDiff;
+        const startDiff = compareStrings(b.run.started_at, a.run.started_at);
+        if (startDiff !== 0) return startDiff;
+        return b.run.id - a.run.id;
+      });
+    const latestUnresolved = unresolvedRuns[0];
     const runningRun = states.find((s) => s.state === "running");
     const succeededRun = states.find((s) => s.state === "succeeded");
 
-    if (missedRun) {
+    if (latestUnresolved) {
       slotDRunOutcome = {
         kind: "missed",
-        runId: missedRun.run.id,
-        reason: "run-missed",
-        runTimestamp: missedRun.run.ended_at ?? missedRun.run.started_at,
-      };
-    } else if (failedRun) {
-      slotDRunOutcome = {
-        kind: "missed",
-        runId: failedRun.run.id,
-        reason: "run-failed",
-        runTimestamp: failedRun.run.ended_at ?? failedRun.run.started_at,
+        runId: latestUnresolved.run.id,
+        reason: latestUnresolved.state === "missed" ? "run-missed" : "run-failed",
+        runTimestamp: latestUnresolved.effectiveTime,
       };
     } else if (runningRun) {
       slotDRunOutcome = { kind: "in-progress" };
@@ -1549,7 +1554,7 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         kind: "missed",
         runId: succeededRun.run.id,
         reason: "missing-account-capture",
-        runTimestamp: succeededRun.run.ended_at ?? succeededRun.run.started_at,
+        runTimestamp: succeededRun.effectiveTime,
       };
     } else {
       slotDRunOutcome = { kind: "missed", runId: null, reason: "no-run", runTimestamp: null };
@@ -1707,11 +1712,17 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         cachedInstantToLocalDate(latestFallback.asOf, policy.dayTz) === targetSlot;
 
       if (latestSlotD !== null) {
+        const manualRecoversFailedSlotD =
+          hasSameDayManualCapture &&
+          latestFallback !== null &&
+          (compareStrings(latestFallback.recordedAt, latestSlotD.recordedAt) > 0 ||
+            (latestFallback.recordedAt === latestSlotD.recordedAt && latestFallback.id > latestSlotD.id) ||
+            compareStrings(latestFallback.asOf, latestSlotD.asOf) > 0);
         if (latestSlotD.status === "ok" || latestSlotD.status === "partial") {
           latestAttemptCapture = latestSlotD;
           dataCapture = latestSlotD;
           status = latestSlotD.status;
-        } else if (hasSameDayManualCapture && latestFallback !== null && compareCapturesDesc(latestFallback, latestSlotD) < 0) {
+        } else if (manualRecoversFailedSlotD && latestFallback !== null) {
           // A newer same-day successful manual sync recovers an earlier failed scheduled capture for targetSlot.
           latestAttemptCapture = latestFallback;
           dataCapture = latestFallback;

@@ -238,6 +238,16 @@ function normalizeTextPreservingOffsets(text: string): string {
     const code = ch.charCodeAt(0);
     if (code >= 0xff10 && code <= 0xff19) {
       out[i] = String.fromCharCode(code - 0xff10 + 0x30);
+    } else if (
+      code === 0x00a0 ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200a) ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000
+    ) {
+      // Unicode horizontal spaces (NBSP, ideographic full-width space, thin/hair/en/em spaces) -> ASCII space
+      out[i] = " ";
     } else if (code === 0xff0e) {
       // Full-width period -> ASCII dot
       out[i] = ".";
@@ -302,7 +312,14 @@ function escapeRegExp(literal: string): string {
 }
 
 function isInvisibleFormatCharCode(code: number): boolean {
-  return code === 0x00ad || (code >= 0x200b && code <= 0x200f) || (code >= 0x2060 && code <= 0x206f) || code === 0xfeff;
+  return (
+    code === 0x00ad ||
+    code === 0x061c ||
+    (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x206f) ||
+    code === 0xfeff
+  );
 }
 
 /**
@@ -445,12 +462,15 @@ function stripLeadingMarkdownEmphasis(text: string): string {
   return text.replace(/^[ \t*_~`]+/, "");
 }
 
-function hasValidListItemBodyAfterOrdinal(normText: string, end: number): boolean {
+function hasValidListItemBodyAfterOrdinal(normText: string, end: number, requireWhitespace = true): boolean {
   const lineEndIdx = normText.indexOf("\n", end);
   const restOfLine = lineEndIdx === -1 ? normText.slice(end) : normText.slice(end, lineEndIdx);
-  // Must have horizontal whitespace (or closing Markdown emphasis + whitespace) followed by non-empty list-item prose.
-  const trimmed = restOfLine.replace(/^(?:[*_~`]+)?[ \t]+/, "");
-  if (trimmed.length === 0 || trimmed === restOfLine) {
+  // ASCII ordinals (`1.`, `1)`, `(1)`) require horizontal whitespace after punctuation;
+  // full-width Chinese ordinals (`1、`, `（1）`) allow direct continuation without ASCII spaces.
+  const trimmed = requireWhitespace
+    ? restOfLine.replace(/^(?:[*_~`]+)?[ \t]+/, "")
+    : restOfLine.replace(/^(?:[*_~`]+)?[ \t]*/, "");
+  if (trimmed.length === 0 || (requireWhitespace && trimmed === restOfLine)) {
     return false;
   }
   const stripped = stripLeadingMarkdownEmphasis(trimmed);
@@ -459,7 +479,7 @@ function hasValidListItemBodyAfterOrdinal(normText: string, end: number): boolea
   }
   // Never exempt if immediately followed by a provenance citation, even when wrapped in Markdown emphasis
   // (e.g. `(100) **[fact:f_missing]**`, `(1) _[fact:f_missing]_`, `(1) `[method://lynch/peg]``)
-  if (/^(?:[（(][ \t*_~`]*)?\[(?:fact|method):/.test(stripped)) {
+  if (/^(?:[（(【[「『][ \t*_~`]*)?\[(?:fact|method):/.test(stripped)) {
     return false;
   }
   // Never exempt if followed by a currency/amount/unit context (e.g. `(100) USD`, `(100) 美元`, `(100) %`)
@@ -480,7 +500,8 @@ function collectListOrdinalExemptions(
     const base = (match.index ?? 0) + (match[1]?.length ?? 0) + (match[2]?.length ?? 0);
     const len = (match[3]?.length ?? 0) + (match[4]?.length ?? 0);
     const end = base + len;
-    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end)) {
+    const requireWhitespace = match[4] !== "、";
+    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace)) {
       continue;
     }
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
@@ -495,7 +516,8 @@ function collectListOrdinalExemptions(
     if (!Number.isSafeInteger(ordinalValue) || ordinalValue < 1 || ordinalValue > MAX_PAREN_LIST_ORDINAL) {
       continue;
     }
-    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end)) {
+    const requireWhitespace = !(match[3]?.endsWith("）") ?? false);
+    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace)) {
       continue;
     }
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
@@ -802,12 +824,14 @@ const POST_CITATION_MAG_PART =
 const POST_CITATION_UNIT_PART =
   "(%|‰|个百分点|個百分點|百分点|百分點|个点|個點|基点|基點|成|折|倍(?!股)|(?<![A-Za-z])(?:percent|pct|bps|basis[ \\t]+points?|[xX])(?![A-Za-z])|股(?![价市权息东票本])|份|(?<![A-Za-z])shares?(?![A-Za-z])|US\\$|HK\\$|CN¥|[$¥￥€£]|美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:US[ \\t]+dollars?|HK[ \\t]+dollars?|dollars?|bucks?|yuan|euros?|pounds?|yen|USD|HKD|CNY|RMB|EUR|GBP|JPY)(?![A-Za-z]))";
 const POST_CITATION_APPROX_PREFIX = "(?:(?:多|余|餘|左右|以上|以下|大约|大約|约|約|近|超|超过|超過)[ \\t]*)?";
+const POST_CITATION_OPEN_BRACKET = "(?:[(（【「『/]|\\[(?!fact:|method:))";
+const POST_CITATION_CLOSE_BRACKET = "[)）】\\]」』]";
 const POST_CITATION_SUFFIX_RE = new RegExp(
-  `^[ \\t*_~\`]*(?:[)）][ \\t*_~\`]*)?(?:[(（/][ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*[)）])?`,
+  `^[ \\t*_~\`]*(?:${POST_CITATION_CLOSE_BRACKET}[ \\t*_~\`]*)?(?:${POST_CITATION_OPEN_BRACKET}[ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET})?`,
   "i",
 );
 const POST_CITATION_NEXTLINE_SUFFIX_RE = new RegExp(
-  `^[ \\t]*\\r?\\n[ \\t*_~\`]*(?:[(（/][ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*[)）])?(?=[ \\t，。、；：！？,.;:!?)）\\r\\n]|$)`,
+  `^[ \\t]*\\r?\\n[ \\t*_~\`]*(?:${POST_CITATION_OPEN_BRACKET}[ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET})?(?=[ \\t，。、；：！？,.;:!?)）】\\]」』\\r\\n]|$)`,
   "i",
 );
 
@@ -1649,6 +1673,9 @@ const UNICODE_STYLED_NUMERAL_RE =
 const SPELLED_ENGLISH_AMOUNT_RE =
   /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)(?:[\s-]+(?:and\s+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion))*\s+(?:dollars?|usd|hkd|cny|rmb|yuan|bucks?|percent|shares?|basis\s+points?|bps|times|fold)\b/gi;
 
+const SPELLED_CHINESE_FRACTION_RE =
+  /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億第])[一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]+分之[零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億点點]+/g;
+
 function scanSpelledNumericClaims(
   normText: string,
   rawText: string,
@@ -1658,6 +1685,7 @@ function scanSpelledNumericClaims(
   const hits: Array<{ readonly tokenText: string; readonly start: number; readonly end: number }> = [];
   const patterns = [
     SPELLED_CHINESE_UNIT_RE,
+    SPELLED_CHINESE_FRACTION_RE,
     SPELLED_CHINESE_MAGNITUDE_RE,
     SPELLED_CHINESE_LEADING_MAGNITUDE_RE,
     UNICODE_STYLED_NUMERAL_RE,

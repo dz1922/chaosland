@@ -106,3 +106,16 @@ ts	id	event	commit	hash	note	result
 2026-12-22T11:28:20Z	desktop-host-services	sync	3fd11f0	9dcce2fcb1272ca9	Updated portfolio-view.ts computeRowUnitPriceDisplay for R5 F3 missing-fx native unit price display and index.css toast offset; full desktop host/UI service tests pass.	holds
 2026-12-22T11:28:21Z	bitemporal-account-visibility	run	3fd11f0	a2b43b2cd1be6eed	exit 0, 4.9 s	holds
 2026-12-22T11:28:26Z	bitemporal-account-visibility	sync	3fd11f0	a2b43b2cd1be6eed	Updated holdings.ts same-day manual sync recovery (R5 F2 S1-S6) and attached localUnitPrice/localValue on no-fx valuation results (R5 F3); bitemporal visibility and recovery tests pass.	holds
+2026-12-22T12:17:17Z	ai-numeric-provenance	run	03bb794	512b6df877e21409	exit 0, 0.4 s	holds
+2026-12-22T12:17:18Z	ai-numeric-provenance	sync	03bb794	512b6df877e21409	Reviewed R6 F1 changes: normalized Unicode horizontal spaces, stripped BiDi controls, expanded CJK brackets and Chinese fractions, and exempted standard 1、/（1） Chinese list ordinals; exhaustive provenance checker passes.	holds
+2026-12-22T12:17:18Z	system-snapshot-provenance-seam	run	03bb794	16a1a79e9e70f2c9	exit 0, 0.3 s	holds
+2026-12-22T12:17:18Z	system-snapshot-provenance-seam	sync	03bb794	16a1a79e9e70f2c9	Reviewed R6 F1 provenance verifier updates in the OpenD-to-advisor seam; exhaustive seam checker passes.	holds
+2026-12-22T12:17:18Z	desktop-host-services	run	03bb794	ade5c02637ff6aa8	exit 0, 9.6 s	holds
+2026-12-22T12:17:28Z	desktop-host-services	sync	03bb794	ade5c02637ff6aa8	Reviewed R6 F5 missing-FX partial sync summary and history presentation in connector-service.ts and portfolio-view.ts; desktop host tests pass.	holds
+2026-12-22T12:17:28Z	desktop-renderer-e2e	run	03bb794	7ad64e4ba0ee896a	exit 0, 10.6 s	holds
+2026-12-22T12:17:39Z	desktop-renderer-e2e	sync	03bb794	7ad64e4ba0ee896a	Reviewed R6 F4 tab-switch error banner clearing in renderer.js and R6 F6 duplicate kindLabel suppression in sources.js; Electron smoke suite passes.	holds
+2026-12-22T12:17:39Z	bitemporal-account-visibility	run	03bb794	2006052be3b78110	exit 0, 6.2 s	holds
+2026-12-22T12:17:45Z	bitemporal-account-visibility	sync	03bb794	2006052be3b78110	Reviewed R6 F2 S10 unresolved-run ordering and S11 failed slotD recordedAt recovery in holdings.ts; bitemporal and UI tests pass.	holds
+2026-12-22T12:18:28Z	safe-error-sanitization	add	03bb794	b9b0b6a483f4cc4d	sanitizeError preserves allowlisted safe error codes including sync-partial-failure, coerces unknown external codes to internal-error, and redacts URL credentials, tokens, and account numbers	unchecked
+2026-12-22T12:18:39Z	safe-error-sanitization	run	03bb794	b9b0b6a483f4cc4d	exit 0, 0.5 s	holds
+2026-12-22T12:23:10Z	safe-error-sanitization	mutate	03bb794	b9b0b6a483f4cc4d	killed 146 (6 by a timeout), survived 154, invalid 0. 300 planted of 393 possible, seed 1. Report in verify/mutation/safe-error-sanitization.txt	killed 146 of 300

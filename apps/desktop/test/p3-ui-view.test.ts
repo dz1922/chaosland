@@ -2159,10 +2159,158 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(cashRow?.unitPrice).toBe("HK$1.00");
     expect(cashRow?.priceSourceLabel).toBe("缺汇率（未折算）");
 
-    // Verify .global-toast sits below the 52px page header so it never occludes top-right controls
+    // Verify .global-toast sits at bottom-right so it never occludes topbar, demo exit button, or KPI headings (R6 F3)
     const css = readFileSync(new URL("../static/index.css", import.meta.url), "utf8");
     const toastBlock = /\.global-toast\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
-    expect(toastBlock).toMatch(/top:\s*6[0-9]px/);
+    expect(toastBlock).toMatch(/top:\s*auto/);
+    expect(toastBlock).toMatch(/bottom:\s*18px/);
+
+    // Verify sync-partial-failure where all accounts succeeded renders clear missing-FX copy instead of red 未完成 (R6 F5)
+    const partialFxRun = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-06-18T04:10:00.000Z") });
+    repo.insertCapture({
+      accountId: acct.id,
+      asOf: inst("2026-06-18T04:10:00.000Z"),
+      sourceAsOf: inst("2026-06-18T04:10:00.000Z"),
+      recordedAt: inst("2026-06-18T04:10:02.000Z"),
+      origin: { kind: "run", runId: partialFxRun.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: aTencent.id,
+            bucket: "main",
+            qty: dec("100"),
+            reportedPrice: { amount: dec("420"), currency: ccy("HKD") },
+            reportedValue: { amount: dec("42000"), currency: ccy("HKD") },
+          },
+        ],
+      },
+    });
+    repo.finishRun({
+      id: partialFxRun.id,
+      state: "failed",
+      endedAt: inst("2026-06-18T04:10:05.000Z"),
+      error: { code: "sync-partial-failure", message: "本次同步部分数据源失败或部分成功" },
+    });
+    const history = reader.getSyncHistory();
+    const latestRun = history.runs[0];
+    expect(latestRun?.status).toBe("partial");
+    expect(latestRun?.statusLabel).toBe("部分完成");
+    expect(latestRun?.summary).toContain("账户已同步");
+    expect(latestRun?.summary).toContain("缺少 HKD 汇率");
+    expect(latestRun?.summary).not.toContain("同步未完成");
+
+    db.close();
+  });
+
+  it("[R6 F2] S10: later failed scheduled backfill after earlier missed+manual still reports incomplete; S11: newer recordedAt manual capture recovers failed slotD with later asOf", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chaosland-r6-f2-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "ledger.sqlite");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+
+    const acc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 400, externalKey: "futu-s10" },
+      label: "富途综合账户",
+      institution: "富途 / moomoo",
+      createdAt: inst("2026-06-17T00:00:00.000Z"),
+    });
+    const aapl = repo.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      inst("2026-06-17T00:00:00.000Z"),
+    );
+    const alias = repo.insertAlias({ scope: { kind: "connector", ref: "400" }, rawKey: "AAPL", rawName: asUntrusted("Apple") });
+    repo.insertAliasBinding({
+      aliasId: alias.id,
+      recordedAt: inst("2026-06-17T00:00:00.000Z"),
+      instrumentId: aapl.id,
+      by: { kind: "connector", connectorId: 400 },
+    });
+
+    // S10: 01:00 missed run, 06:00 manual ok sync, then 07:01 failed scheduled backfill -> MUST remain incomplete!
+    repo.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      attempt: 1,
+      triggerKind: "scheduled",
+      state: "missed",
+      startedAt: inst("2026-06-18T01:00:00.000Z"),
+      endedAt: inst("2026-06-18T01:00:01.000Z"),
+    });
+
+    const manualRun = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-06-18T06:00:00.000Z") });
+    repo.insertCapture({
+      accountId: acc.id,
+      asOf: inst("2026-06-18T05:30:00.000Z"),
+      sourceAsOf: inst("2026-06-18T05:30:00.000Z"),
+      recordedAt: inst("2026-06-18T06:00:05.000Z"),
+      origin: { kind: "run", runId: manualRun.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: alias.id, bucket: "main", qty: dec("10"), reportedValue: { amount: dec("2000"), currency: ccy("USD") } },
+        ],
+      },
+    });
+    repo.finishRun({ id: manualRun.id, state: "succeeded", endedAt: inst("2026-06-18T06:00:05.000Z") });
+
+    const reader = createPortfolioReaderService(db, {
+      ledgerMode: "live",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => inst("2026-06-18T08:00:00.000Z"),
+    });
+    // Before the 07:01 failed backfill, 06:00 manual sync recovers the 01:00 missed run
+    const beforeBackfillFail = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(beforeBackfillFail.summary.completenessLabel).toBe("完整");
+
+    // Now add the 07:01 failed scheduled backfill -> later failure MUST supersede earlier missed+manual!
+    const failedBackfill = repo.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      attempt: 2,
+      triggerKind: "catch-up",
+      state: "running",
+      startedAt: inst("2026-06-18T07:00:00.000Z"),
+    });
+    repo.finishRun({
+      id: failedBackfill.id,
+      state: "failed",
+      endedAt: inst("2026-06-18T07:01:00.000Z"),
+      error: { code: "timeout", message: "backfill timed out" },
+    });
+    const afterBackfillFail = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterBackfillFail.summary.completenessLabel).toBe("不完整");
+    expect(afterBackfillFail.gaps.some((g) => g.tag === "当日漏跑")).toBe(true);
+
+    // S11: Failed slotD capture recorded at 05:00 with asOf=06:00, recovered by manual capture recorded at 07:10 with broker asOf=05:30
+    repo.insertCapture({
+      accountId: acc.id,
+      asOf: inst("2026-06-18T06:00:00.000Z"),
+      recordedAt: inst("2026-06-18T05:00:00.000Z"),
+      slot: "2026-06-18",
+      origin: { kind: "run", runId: failedBackfill.id },
+      outcome: { status: "failed", error: { code: "timeout", message: "slot capture failed" } },
+    });
+    const recoveryRun = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-06-18T07:10:00.000Z") });
+    repo.insertCapture({
+      accountId: acc.id,
+      asOf: inst("2026-06-18T05:30:00.000Z"),
+      sourceAsOf: inst("2026-06-18T05:30:00.000Z"),
+      recordedAt: inst("2026-06-18T07:10:05.000Z"),
+      origin: { kind: "run", runId: recoveryRun.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          { aliasId: alias.id, bucket: "main", qty: dec("10"), reportedValue: { amount: dec("2000"), currency: ccy("USD") } },
+        ],
+      },
+    });
+    repo.finishRun({ id: recoveryRun.id, state: "succeeded", endedAt: inst("2026-06-18T07:10:05.000Z") });
+
+    const afterS11Recovery = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterS11Recovery.summary.completenessLabel).toBe("完整");
+    expect(afterS11Recovery.gaps.some((g) => g.tag === "同步失败" || g.tag === "当日漏跑")).toBe(false);
 
     db.close();
   });

@@ -1,0 +1,14 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run packages/kernel/test/domain.test.ts
+# defect: packages/kernel/src/domain.ts:14 compare: > becomes >=
+# exit: 2
+# digest: 749a7b6b3de13e99
+FAIL  safe-error-sanitization. a planted defect made the check fail at packages/kernel/src/domain.ts:14: compare: > becomes >= (exit 2)
+packages/kernel/src/domain.ts(14,27): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
+packages/kernel/dist/domain.d.ts(9,28): error TS1110: Type expected.
