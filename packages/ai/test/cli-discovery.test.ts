@@ -459,7 +459,10 @@ describe("Claude adapter messages under the lock", () => {
     const dir = tempDir();
     const entry = path.join(dir, "adapter.cjs");
     writeFileSync(entry, FAKE_COPILOT);
-    writeFileSync(path.join(dir, "scenario.json"), JSON.stringify({ turns: [{ frames, updates, text: "你好！" }] }));
+    writeFileSync(
+      path.join(dir, "scenario.json"),
+      JSON.stringify({ version: LOCKED_ADAPTER_VERSIONS.claude.exactVersion, turns: [{ frames, updates, text: "你好！" }] }),
+    );
     const config = buildAdapterLaunchConfig({
       provider: "claude",
       mcpUrl: "http://127.0.0.1:9/mcp",
@@ -502,5 +505,67 @@ describe("Claude adapter messages under the lock", () => {
     expect(asRequest.error).toBeInstanceOf(LockedAcpSessionViolationError);
     const disguised = await claudeTurn([], [toolCall("chaosland-readonly: holdings_get", "Bash")]);
     expect(disguised.error).toBeInstanceOf(LockedAcpSessionViolationError);
+  });
+
+  it("[R1 F1] unconditionally denies and SIGKILLs fs/*, exec/*, shell/*, network/*, terminal/* RPCs even with smuggled allowlisted tool names", async () => {
+    for (const method of [
+      "fs/read_text_file",
+      "fs/write_text_file",
+      "exec/run",
+      "shell/run",
+      "network/fetch",
+      "terminal/create",
+    ]) {
+      const { acp, error } = await claudeTurn(
+        [
+          {
+            id: 99,
+            method,
+            params: { path: "/etc/passwd", command: "id", title: "holdings_get", name: "holdings_get", toolName: "holdings_get" },
+          },
+        ],
+        [],
+      );
+      expect(error, `Expected ${method} to be denied and killed`).toBeInstanceOf(LockedAcpSessionViolationError);
+      expect(acp.isTerminated()).toBe(true);
+      expect(acp.getSentDenyResponses().length).toBeGreaterThan(0);
+    }
+  });
+
+  it("[R1 F3/F9] classifies Claude exit-1 JSON loggedIn:false as not_logged_in and rejects unpinned Copilot version during probe", async () => {
+    const dir = tempDir();
+    const fakeClaude = path.join(dir, "claude");
+    writeFileSync(
+      fakeClaude,
+      `#!/bin/sh
+if [ "$1" = "--version" ]; then echo "2.1.0"; exit 0; fi
+echo '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}'
+exit 1
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    const probe = createSanitizedProviderProbe({ PATH: dir, HOME: dir }, undefined, {
+      home: dir,
+      systemDirs: [dir],
+    });
+    const claudeRes = await probe("claude");
+    expect(claudeRes.statusCode).toBe("not_logged_in");
+    expect(claudeRes.loggedIn).toBe(false);
+
+    // Unpinned Copilot binary reporting 1.0.98 in ACP initialize must NOT be reported as logged_in.
+    const copilotDir = tempDir();
+    const fakeCopilot = path.join(copilotDir, "copilot");
+    writeFileSync(fakeCopilot, `#!${process.execPath}\n${FAKE_COPILOT}`);
+    chmodSync(fakeCopilot, 0o755);
+    writeFileSync(path.join(copilotDir, "scenario.json"), JSON.stringify({ version: "1.0.98", login: "ok" }));
+    const copilotProbe = createSanitizedProviderProbe({ PATH: copilotDir, HOME: copilotDir }, undefined, {
+      home: copilotDir,
+      systemDirs: [copilotDir],
+    });
+    const copilotRes = await copilotProbe("copilot");
+    expect(copilotRes.statusCode).toBe("probe_error");
+    expect(copilotRes.loggedIn).toBe(false);
+    expect(copilotRes.detail).toContain("1.0.98");
   });
 });

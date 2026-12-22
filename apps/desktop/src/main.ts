@@ -391,15 +391,17 @@ function maybeNotifySyncResult(result: SyncTriggerResult): void {
  * are read; no program is started here (the runtime version is checked right before a real conversation).
  */
 async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
-  const [{ sanitizePathEnv }, { isPinnedAdapterInstalled }] = await Promise.all([
+  const [{ cliDiscoveryOptions, cliProgramDirs, sanitizePathEnv }, { isPinnedAdapterInstalled }] = await Promise.all([
     import("@chaosland/ai"),
     import("./ai-bridge.js"),
   ]);
+  const discovery = cliDiscoveryOptions(process.env);
   return detectAssistants({
     searchPath: sanitizePathEnv(Object.hasOwn(process.env, "PATH") ? process.env.PATH : undefined),
     extraDirs: standardProgramDirs(),
+    extraDirsFor: (id) => cliProgramDirs(id, discovery),
     claudeAdapterReady: () => isPinnedAdapterInstalled("claude"),
-    copilotAdapterReady: () => isPinnedAdapterInstalled("copilot"),
+    copilotAdapterReady: () => isPinnedAdapterInstalled("copilot", { discovery }),
   });
 }
 

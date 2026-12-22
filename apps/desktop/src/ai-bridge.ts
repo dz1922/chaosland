@@ -159,10 +159,19 @@ function systemNodeCandidates(sourceEnv: Readonly<Record<string, string | undefi
  * really started, never from a status check (see `isPinnedAdapterInstalled`).
  */
 export function locateSystemNode(sourceEnv: Readonly<Record<string, string | undefined>> = process.env): string | null {
+  const nodeEnv: Record<string, string> = { PATH: "/usr/bin:/bin" };
+  if (
+    typeof sourceEnv.HOME === "string" &&
+    isAbsolute(sourceEnv.HOME) &&
+    !sourceEnv.HOME.includes("\0") &&
+    !sourceEnv.HOME.includes("..")
+  ) {
+    nodeEnv.HOME = sourceEnv.HOME;
+  }
   for (const real of systemNodeCandidates(sourceEnv)) {
     try {
       const out = execFileSync(real, ["--version"], {
-        env: { PATH: "/usr/bin:/bin" },
+        env: nodeEnv,
         timeout: 5_000,
         encoding: "utf8",
         stdio: ["ignore", "pipe", "ignore"],
@@ -699,7 +708,10 @@ export class AssistantBridge {
     // The lookup may start a short version check: remember the answer for a minute.
     const known = this.#locations.get(provider);
     if (known && Date.now() - known.at < 60_000) return known.value;
-    const value = locatePinnedAdapter(provider);
+    const value = locatePinnedAdapter(provider, {
+      discovery: cliDiscoveryOptions(this.#o.sourceEnv),
+      findNode: () => locateSystemNode(this.#o.sourceEnv),
+    });
     this.#locations.set(provider, { at: Date.now(), value });
     return value;
   }

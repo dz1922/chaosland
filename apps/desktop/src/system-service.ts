@@ -225,6 +225,8 @@ export type AssistantProbeDeps = {
   /** Cleaned search path (canonical absolute folders only). */
   readonly searchPath: string;
   readonly extraDirs: readonly string[];
+  /** Optional provider-specific extra directories (checked with 0 child processes). */
+  readonly extraDirsFor?: (id: AssistantId) => readonly string[];
   /** True when the pinned, locked Claude adapter and a clean runtime are available. */
   readonly claudeAdapterReady: () => boolean | Promise<boolean>;
   /** True when the pinned, locked Copilot CLI binary is installed on this machine. */
@@ -252,7 +254,8 @@ export async function detectAssistants(deps: AssistantProbeDeps): Promise<readon
   const exists = deps.isExecutable ?? isExecutable;
   const out: AssistantStatus[] = [];
   for (const id of ["claude", "codex", "copilot"] as const) {
-    const found = findProgram(ASSISTANT_PROGRAMS[id], deps.searchPath, deps.extraDirs, exists) !== null;
+    const dirs = deps.extraDirsFor ? [...deps.extraDirs, ...deps.extraDirsFor(id)] : deps.extraDirs;
+    const found = findProgram(ASSISTANT_PROGRAMS[id], deps.searchPath, dirs, exists) !== null;
     let presence: AssistantPresence;
     if (id === "claude") {
       let adapter = false;

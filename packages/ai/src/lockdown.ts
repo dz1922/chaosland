@@ -745,21 +745,15 @@ function extractToolNamesFromValue(value: unknown, out: Set<string>, depth = 0, 
   }
 }
 
-function isProtocolPermissionOrToolMethod(method: string): boolean {
-  const lower = method.trim().toLowerCase();
+const ALLOWED_INBOUND_TOOL_CALL_METHODS: ReadonlySet<string> = new Set(["tools/call", "tool/call", "session/tool_call"]);
+
+function isForbiddenHostRpcMethod(lowerMethod: string): boolean {
   return (
-    lower === "session/request_permission" ||
-    lower === "request_permission" ||
-    lower === "permission/request" ||
-    lower === "tools/call" ||
-    lower === "tool/call" ||
-    lower === "session/tool_call" ||
-    lower.startsWith("fs/") ||
-    lower.startsWith("exec/") ||
-    lower.startsWith("shell/") ||
-    lower.startsWith("network/") ||
-    lower.includes("permission") ||
-    lower.includes("tool")
+    lowerMethod.startsWith("fs/") ||
+    lowerMethod.startsWith("exec/") ||
+    lowerMethod.startsWith("shell/") ||
+    lowerMethod.startsWith("network/") ||
+    lowerMethod.startsWith("terminal/")
   );
 }
 
@@ -1191,10 +1185,13 @@ export class LockedAcpSession {
     const rawResult = await this.sendRawFrameWithResponse(id, payload, timeoutMs);
     const resultObj = (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
 
-    // Copilot is the user's own copy: the running program itself must report the pinned version (V7-④).
+    // Verify runtime-reported adapter version (mandatory for Copilot; checked whenever reported for all providers, V7-④).
+    const reportedVersion = (resultObj.agentInfo as { version?: unknown } | null | undefined)?.version;
     if (this.config.provider === "copilot") {
-      const reported = (resultObj.agentInfo as { version?: unknown } | null | undefined)?.version;
-      const check = verifyLockedAdapterVersion("copilot", typeof reported === "string" ? reported : "");
+      const check = verifyLockedAdapterVersion("copilot", typeof reportedVersion === "string" ? reportedVersion : "");
+      if (!check.ok) throw this.stopSession("launch_rejected", check.reason);
+    } else if (typeof reportedVersion === "string" && reportedVersion.trim().length > 0) {
+      const check = verifyLockedAdapterVersion(this.config.provider, reportedVersion);
       if (!check.ok) throw this.stopSession("launch_rejected", check.reason);
     }
 
@@ -1428,13 +1425,17 @@ export class LockedAcpSession {
       lowerMethod === "permission/request" ||
       lowerMethod.includes("permission");
 
-    const isToolOrExecReq = isProtocolPermissionOrToolMethod(method);
+    const isAllowedToolCallRpc = ALLOWED_INBOUND_TOOL_CALL_METHODS.has(lowerMethod);
+    const isForbiddenHostRpc = isForbiddenHostRpcMethod(lowerMethod);
     const toolList = Array.from(extractedTools);
     const offendingTools = toolList.filter((name) => isForbiddenBuiltinToolName(name) || !this.effectiveAllowedTools.has(name));
 
+    // Only explicit MCP tool-call RPCs targeting strictly allowlisted read-only MCP tools may ever be approved.
+    // Host/system RPCs (fs/*, exec/*, shell/*, network/*, terminal/*) and permission requests are ALWAYS denied and SIGKILLed.
     const allow =
       !isPermissionReq &&
-      isToolOrExecReq &&
+      !isForbiddenHostRpc &&
+      isAllowedToolCallRpc &&
       toolList.length > 0 &&
       offendingTools.length === 0 &&
       toolList.every((name) => this.effectiveAllowedTools.has(name));
@@ -1568,7 +1569,7 @@ const CLI_USAGE_OR_SUBCOMMAND_ERROR_RE =
   /(?:unknown\s+(?:sub)?command|unrecognized\s+(?:sub)?command|unrecognized\s+(?:option|argument|flag)|invalid\s+(?:option|argument|flag|subcommand)|unknown\s+(?:option|flag)|unexpected\s+argument|usage:|syntax\s+error|not\s+a\s+valid\s+command)/i;
 
 const UNAUTHENTICATED_HINT_RE =
-  /(?:not\s+logged\s+in|not\s+authenticated|unauthenticated|login\s+required|please\s+log\s+in|logged\s+out|no\s+active\s+session|auth(?:entication)?\s+required|sign\s+in\s+required|needs?\s+login|未登录)/i;
+  /(?:not\s+logged\s+in|not\s+authenticated|unauthenticated|login\s+required|please\s+log\s+in|logged\s+out|no\s+active\s+session|auth(?:entication)?\s+required|sign\s+in\s+required|needs?\s+login|"loggedIn"\s*:\s*false\b|"authenticated"\s*:\s*false\b|未登录)/i;
 
 function classifyNonZeroStatusProbeError(e: ExecFileErrorLike): {
   readonly statusCode: "not_logged_in" | "probe_error";
@@ -1781,6 +1782,18 @@ export function createSanitizedProviderProbe(
           env,
           acp: COPILOT_LOGIN_CHECK,
         });
+        const initResult = findAcpResponse(stdout, 1)?.result;
+        const reportedVersion =
+          initResult !== null && typeof initResult === "object"
+            ? (initResult as { agentInfo?: { version?: unknown } }).agentInfo?.version
+            : undefined;
+        if (typeof reportedVersion === "string" && reportedVersion.trim().length > 0) {
+          const check = verifyLockedAdapterVersion("copilot", reportedVersion);
+          if (!check.ok) {
+            const detail = `当前版本 ${reportedVersion} 暂不匹配（需 ${LOCKED_ADAPTER_VERSIONS.copilot.exactVersion}）`;
+            return { installed: true, loggedIn: false, statusCode: "probe_error", executable, error: check.reason, detail };
+          }
+        }
         const code = findAcpResponse(stdout, COPILOT_LOGIN_CHECK.untilId)?.error?.code;
         if (code === ACP_ERROR_AUTH_REQUIRED) {
           return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
@@ -1791,7 +1804,11 @@ export function createSanitizedProviderProbe(
         }
       } else {
         const statusArgs = provider === "claude" ? ["auth", "status"] : ["login", "status"];
-        await run(executable, statusArgs, { timeout: VERSION_PROBE_TIMEOUT_MS, env });
+        const out = await run(executable, statusArgs, { timeout: VERSION_PROBE_TIMEOUT_MS, env });
+        const combined = `${out.stdout}\n${out.stderr}`;
+        if (UNAUTHENTICATED_HINT_RE.test(combined)) {
+          return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
+        }
       }
       return { installed: true, loggedIn: true, statusCode: "logged_in", executable };
     } catch (err) {

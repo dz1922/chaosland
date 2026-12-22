@@ -494,7 +494,16 @@
     const history = recentHistory();
     const answer = await api.advisor.ask({ question, view, ...(history.length > 0 ? { history } : {}), ...guard });
     if (!live(guard) || answer.ledgerMode !== guard.expectedMode) return null;
-    if (!answer.verified) return text("数字出处核对未通过，未显示。");
+    if (!answer.verified) {
+      const reason = Array.isArray(answer.paragraphs)
+        ? answer.paragraphs
+            .map((p) => (Array.isArray(p) ? p.map((s) => (s && typeof s.text === "string" ? s.text : "")).join("") : ""))
+            .filter(Boolean)
+            .join("\n")
+            .trim()
+        : "";
+      return text(reason || "数字出处核对未通过，未显示。");
+    }
     const symbols = [
       ...new Set(
         Object.values(answer.factDetails)

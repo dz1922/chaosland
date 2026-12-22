@@ -834,6 +834,8 @@ describe("[V11] canary secret leak prevention, Keychain boundary & dangerous key
         repo: ledger.repo,
         sources: [{ connector: http503Connector }],
         redactor,
+        bootId: "test-boot-deterministic",
+        ownerPid: 42000,
         clock: { now: () => "2026-03-20T00:00:01.000Z" as Instant },
         onProgress: (ev) => progressEvents.push(ev),
         onComplete: (n) => notifications.push(n),

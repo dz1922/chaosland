@@ -2606,4 +2606,49 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
     expect(scaledPct.value).toBe("12.5");
     expect(scaledPct.unit).toBe("percent");
   });
+
+  it("[R1 F4] rejects spelled-out Chinese/English numerals and circled numerals directly in verifyNumericProvenance without false positives", () => {
+    const reg = new SessionFactRegistry();
+    const sid = "sess-r1-f4";
+    const fact = reg.register({
+      value: dec("34650"),
+      unit: "USD",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-f4",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+
+    const bypasses = [
+      "当前市值约五美元",
+      "共持有三股苹果",
+      "仓位占比高达九成",
+      "估值已涨了两倍",
+      "大约一万五左右",
+      "市值约为三万四",
+      "今年回报二十五",
+      "预计亏损五万美金",
+      "单日回撤两千刀",
+      "占比百分之三十",
+      "比特币市值①②③美元",
+      "Portfolio value is fifty thousand dollars today",
+      "Allocation is twenty percent of total assets",
+    ];
+    for (const text of bypasses) {
+      const res = verifyNumericProvenance(text, reg, { sessionId: sid });
+      expect(res.valid, `Expected spelled/circled numeric claim to fail: ${text}`).toBe(false);
+    }
+
+    // Legitimate qualitative prose & cited Arabic numbers with 万/亿 suffixes must still pass cleanly.
+    const safeProse = [
+      `比特币市值为 34650.00 美元 [fact:${fact.factId}]，属于十倍股观察名单。`,
+      "这家公司护城河十分明显，第一阶段布局需要耐心等待一年以上。",
+    ];
+    for (const text of safeProse) {
+      const res = verifyNumericProvenance(text, reg, { sessionId: sid });
+      expect(res.valid, `Expected safe prose to pass: ${text}`).toBe(true);
+    }
+  });
 });

@@ -7,6 +7,7 @@ import {
   encodeInitConnect,
   encodeKeepAlive,
   encodeOpenDFrame,
+  OPEND_INBOUND_NOTIFY_PROTO_ID,
   OPEND_PROTO,
   OpenDFrameDecoder,
   OpenDProtocolError,
@@ -157,6 +158,8 @@ export class OpenDSession {
     if (this.#ended) return;
     try {
       for (const frame of this.#decoder.push(chunk)) {
+        // Safely ignore unsolicited server-initiated Notify (1003, serialNo === 0) frames without aborting the session.
+        if (frame.protoId === OPEND_INBOUND_NOTIFY_PROTO_ID && frame.serialNo === 0) continue;
         const waiting = this.#pending.get(frame.serialNo);
         if (!waiting || waiting.protoId !== frame.protoId) throw new OpenDProtocolError("回应和请求对不上");
         this.#pending.delete(frame.serialNo);

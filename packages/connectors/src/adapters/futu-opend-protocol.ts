@@ -16,7 +16,10 @@ export const OPEND_PROTO = {
 
 export type OpenDProtoId = (typeof OPEND_PROTO)[keyof typeof OPEND_PROTO];
 
-/** The complete list of messages that may be sent or accepted. Unlocking, ordering and transfers are not on it. */
+/** Unsolicited server-initiated Notify push (serialNo === 0); strictly inbound-only and never sent outbound. */
+export const OPEND_INBOUND_NOTIFY_PROTO_ID = 1003 as const;
+
+/** The complete list of messages that may be sent or matched to requests. Unlocking, ordering and transfers are not on it. */
 export const OPEND_READONLY_PROTO_IDS: ReadonlySet<number> = new Set(Object.values(OPEND_PROTO));
 
 export const OPEND_HEADER_BYTES = 44;
@@ -40,7 +43,9 @@ function assertReadOnlyProtoId(protoId: number): asserts protoId is OpenDProtoId
 // ---------------------------------------------------------------------------------------------------------------------
 // Frames
 
-export type OpenDFrame = { readonly protoId: OpenDProtoId; readonly serialNo: number; readonly body: Buffer };
+export type OpenDInboundProtoId = OpenDProtoId | typeof OPEND_INBOUND_NOTIFY_PROTO_ID;
+
+export type OpenDFrame = { readonly protoId: OpenDInboundProtoId; readonly serialNo: number; readonly body: Buffer };
 
 function sha1(body: Uint8Array): Buffer {
   return createHash("sha1").update(body).digest();
@@ -69,8 +74,12 @@ export function encodeOpenDFrame(protoId: number, serialNo: number, body: Uint8A
 export class OpenDFrameDecoder {
   #chunks: Buffer[] = [];
   #size = 0;
-  #header: { readonly protoId: OpenDProtoId; readonly serialNo: number; readonly length: number; readonly sha: Buffer } | null =
-    null;
+  #header: {
+    readonly protoId: OpenDInboundProtoId;
+    readonly serialNo: number;
+    readonly length: number;
+    readonly sha: Buffer;
+  } | null = null;
 
   push(chunk: Buffer): OpenDFrame[] {
     this.#chunks.push(chunk);
@@ -101,13 +110,20 @@ export class OpenDFrameDecoder {
 
 function parseHeader(header: Buffer) {
   if (header.toString("latin1", 0, 2) !== "FT") throw new OpenDProtocolError("不是 OpenD 的数据头");
-  const protoId = header.readUInt32LE(2);
-  assertReadOnlyProtoId(protoId);
+  const rawProtoId = header.readUInt32LE(2);
+  const serialNo = header.readUInt32LE(8);
+  let protoId: OpenDInboundProtoId;
+  if (rawProtoId === OPEND_INBOUND_NOTIFY_PROTO_ID && serialNo === 0) {
+    protoId = OPEND_INBOUND_NOTIFY_PROTO_ID;
+  } else {
+    assertReadOnlyProtoId(rawProtoId);
+    protoId = rawProtoId;
+  }
   if (header.readUInt8(6) !== FORMAT_PROTOBUF) throw new OpenDProtocolError("不支持的数据格式");
   if (header.readUInt8(7) !== PROTOCOL_VERSION) throw new OpenDProtocolError("不支持的协议版本");
   const length = header.readUInt32LE(12);
   if (length > OPEND_MAX_BODY_BYTES) throw new OpenDProtocolError("返回内容过大");
-  return { protoId, serialNo: header.readUInt32LE(8), length, sha: Buffer.from(header.subarray(16, 36)) };
+  return { protoId, serialNo, length, sha: Buffer.from(header.subarray(16, 36)) };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -299,13 +315,13 @@ function writeHeader(w: ProtoWriter, h: OpenDTrdHeader): void {
 }
 
 export function encodeInitConnect(input: { readonly clientId: string; readonly token?: string }): Buffer {
+  // Official InitConnect.C2S only defines fields 1..6; unused token is intentionally not emitted on the wire.
   return request((w) => {
     w.varint(1, 100) // clientVer 1.0
       .string(2, input.clientId)
       .varint(3, false) // recvNotify: this connection takes no pushes
       .varint(4, -1) // packetEncAlgo: none
       .varint(5, FORMAT_PROTOBUF);
-    if (input.token) w.string(8, input.token);
   });
 }
 
@@ -459,7 +475,10 @@ export function decodeBasicQot(s2c: ProtoMessage): OpenDQuote[] {
   });
 }
 
-/** Qot_GetSecuritySnapshot.S2C -> Snapshot.basic (SnapshotBasicData: security=1, updateTime=7, curPrice=8, updateTimestamp=17). */
+/**
+ * Qot_GetSecuritySnapshot.S2C -> Snapshot.basic (SnapshotBasicData:
+ * security=1, updateTime=7, highPrice=8, openPrice=9, lowPrice=10, lastClosePrice=11, curPrice=12, updateTimestamp=17).
+ */
 export function decodeSecuritySnapshot(s2c: ProtoMessage): OpenDQuote[] {
   return s2c.messages(1).map((snap) => {
     const basic = required(snap.message(1), "snapshot.basic");
@@ -467,7 +486,7 @@ export function decodeSecuritySnapshot(s2c: ProtoMessage): OpenDQuote[] {
     return {
       market: required(security.int32(1), "security.market"),
       code: required(security.string(2), "security.code"),
-      price: required(basic.double(8), "curPrice"),
+      price: required(basic.double(12), "curPrice"),
       updateTime: required(basic.string(7), "updateTime"),
       updateTimestamp: basic.double(17),
     };

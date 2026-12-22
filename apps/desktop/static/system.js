@@ -82,6 +82,11 @@
     el("first-run-dismiss").hidden = !show;
     el("first-run-plain").hidden = show;
     if (!show || !status) return;
+    const copilot = status.assistants.find((a) => a.id === "copilot");
+    const copilotBadge = el("first-run-copilot");
+    if (copilotBadge) {
+      setBadge(copilotBadge, copilot?.label ?? "未检测到", copilot?.presence === "ready" ? "ok" : "offline");
+    }
     const claude = status.assistants.find((a) => a.id === "claude");
     setBadge(el("first-run-claude"), claude?.label ?? "未检测到", claude?.presence === "ready" ? "ok" : "offline");
     setBadge(

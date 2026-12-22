@@ -1182,12 +1182,73 @@ export function verifyNumericProvenance(
     }
   }
 
+  const tokenSpans: Span[] = tokens.map((t) => ({ start: t.start, end: t.end }));
+  const spelledClaims = scanSpelledNumericClaims(normText, answerText, [...exemptSpans, ...tokenSpans]);
+  for (const spelled of spelledClaims) {
+    checkedNumbers.push({
+      tokenText: spelled.tokenText,
+      claimedValue: "0" as Decimal,
+      claimedDecimals: 0,
+      unitHint: "other",
+      currencyHint: null,
+      magnitudeHint: null,
+      citationKind: "none",
+      citationRef: null,
+      valid: false,
+      start: spelled.start,
+      end: spelled.end,
+    });
+    errors.push({
+      code: "unbound_number",
+      tokenText: spelled.tokenText,
+      claimedValue: "0" as Decimal,
+      citation: null,
+      start: spelled.start,
+      end: spelled.end,
+      message: `Spelled-out or symbolic numeric claim '${spelled.tokenText}' must be written as Arabic digits with a provenance citation`,
+    });
+  }
+
   return {
     valid: errors.length === 0,
     checkedNumbers,
     exemptions,
     errors,
   };
+}
+
+const SPELLED_CHINESE_UNIT_RE =
+  /(?<![\d.零〇一二两三四五六七八九十百千万亿第])(?:百分之[零〇一二两三四五六七八九十百千万亿点]+|[零〇一二两三四五六七八九十][零〇一二两三四五六七八九十百千万亿]*(?:点[零〇一二两三四五六七八九]+)?\s*(?:美元|美金|刀|港元|港币|港纸|人民币|欧元|日元|英镑|元|块|股|份|成|折|个百分点|百分点|个点|%|倍(?!股)))/g;
+
+const SPELLED_CHINESE_MAGNITUDE_RE =
+  /(?<![\d.零〇一二两三四五六七八九十百千万亿第])(?:[一二两三四五六七八九][十百千万亿][零〇一二两三四五六七八九十百千万亿]*|[二三四五六七八九]十|十[一二三四五六七八九])(?!(?:年|月|日|天|周|小时|分钟|秒|倍股|字))/g;
+
+const CIRCLED_NUMERAL_RE = /[\u2460-\u2473\u24ea\u24f5-\u24fe\u2776-\u2793\u3220-\u3229\u3280-\u3289]+/g;
+
+const SPELLED_ENGLISH_AMOUNT_RE =
+  /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)(?:[\s-]+(?:and\s+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion))*\s+(?:dollars?|usd|hkd|cny|rmb|yuan|bucks?|percent|shares?|basis\s+points?|bps|times|fold)\b/gi;
+
+function scanSpelledNumericClaims(
+  normText: string,
+  rawText: string,
+  exemptSpans: readonly Span[],
+): Array<{ readonly tokenText: string; readonly start: number; readonly end: number }> {
+  const seen: Span[] = [];
+  const hits: Array<{ readonly tokenText: string; readonly start: number; readonly end: number }> = [];
+  const patterns = [SPELLED_CHINESE_UNIT_RE, SPELLED_CHINESE_MAGNITUDE_RE, CIRCLED_NUMERAL_RE, SPELLED_ENGLISH_AMOUNT_RE];
+  for (const baseRe of patterns) {
+    const re = new RegExp(baseRe.source, baseRe.flags);
+    for (;;) {
+      const m = re.exec(normText);
+      if (m === null) break;
+      const start = m.index;
+      const end = start + m[0].length;
+      if (overlapsAny(start, end, exemptSpans) || overlapsAny(start, end, seen)) continue;
+      seen.push({ start, end });
+      hits.push({ tokenText: rawText.slice(start, end), start, end });
+    }
+  }
+  return hits;
 }
 
 function normalizeTokenForExactMatch(tokenText: string): string {

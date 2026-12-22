@@ -341,9 +341,35 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
           return await withAssistantCancel("advisor.ask", context, options, (signal) =>
             assistant.ask(question, signal, hint, history),
           );
-        } catch {
+        } catch (err) {
+          if (err instanceof HostCommandError) throw err;
+          if (context?.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+            throw new HostCommandError("notice", "已取消本次提问");
+          }
+          // Invalidate cached provider probe so logout/auth failures refresh on the next check.
+          providers = null;
           const offline = await s.advisor.answerOffline(offlineQuestion, cutoff);
-          return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
+          if (offline.answered) {
+            return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
+          }
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          const isTimeout = /timeout|timed?\s*out|deadline|超时/i.test(msg);
+          const isAuth = /auth|login|unauthenticated|not\s+logged\s+in|401|登录/i.test(msg);
+          const failureReason = isTimeout
+            ? "本机 AI 助手响应超时，本次未能完成回答，请稍后再试。"
+            : isAuth
+              ? "本机 AI 助手登录状态已失效，请在官方应用中重新登录后点击「重新检查」。"
+              : "本机 AI 助手暂时无法完成这次回答，请点击右上角助手状态「重新检查」后再试。";
+          return {
+            ...offline,
+            answered: false,
+            verified: true,
+            paragraphs: [[{ type: "text", text: failureReason }]],
+            factDetails: {},
+            footer: "本机 AI 助手未能完成回答",
+            modeLabel: s.mode === "demo" ? "演示账本" : "正式账本",
+            usage: "本地状态提示",
+          };
         }
       }
       return s.advisor.answerOffline(offlineQuestion, cutoff);
@@ -587,6 +613,9 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       }
       const name = optStr(p, "name", { max: 40, label: "名称" })?.trim() || info.label;
       const host = info.needsHost ? optStr(p, "host", { max: 64, label: "地址" })?.trim() || "127.0.0.1" : null;
+      if (info.needsHost && Object.hasOwn(p, "port") && p.port === null) {
+        throw new HostCommandError("notice", "端口不正确：请填写 1 到 65535 之间的数字");
+      }
       const port = info.needsHost ? (optInt(p, "port", { min: 1, max: 65535, label: "端口" }) ?? 11111) : null;
       const result = await s.connectors.add({ kind, name, host, port, credentials });
       if (result.saved) options.onSourcesChanged(s.mode);

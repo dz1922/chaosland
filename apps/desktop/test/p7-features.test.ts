@@ -2860,4 +2860,91 @@ describe("[P7-a review 3] regressions", () => {
     expect(blockedSpoof.view.blocks).toEqual([]);
     expect(blockedSpoof.view.factDetails).toEqual({});
   });
+
+  it("[R1 F6/F7] rejects null port on sources.add, invalidates provider cache on AI error, surfaces honest AI failure, and rethrows cancel", async () => {
+    const env = await liveEnv(demoProbeFactory);
+    let detectCalls = 0;
+    let shouldAbort = false;
+    const fakeAssistant = {
+      available: () => true,
+      ask: async (_q: string, signal?: AbortSignal) => {
+        if (shouldAbort || signal?.aborted) {
+          const e = new Error("aborted");
+          e.name = "AbortError";
+          throw e;
+        }
+        throw new Error("request timeout");
+      },
+      transcribe: async () => {
+        throw new Error("unused");
+      },
+      close: async () => {},
+    } as unknown as AssistantBridge;
+
+    const handlers = createHostFeatureHandlers({
+      getServices: async () => ({ ...env.services, assistant: fakeAssistant }),
+      onSourcesChanged: () => {},
+      timeZone: TZ,
+      stubProviders: false,
+      detect: async () => {
+        detectCalls += 1;
+        return [
+          {
+            provider: "copilot",
+            installed: true,
+            loggedIn: true,
+            executable: "/usr/local/bin/copilot",
+            statusCode: "logged_in",
+            statusLabel: "已登录",
+          },
+          {
+            provider: "claude",
+            installed: false,
+            loggedIn: false,
+            executable: "claude",
+            statusCode: "not_installed",
+            statusLabel: "未安装",
+          },
+          {
+            provider: "codex",
+            installed: false,
+            loggedIn: false,
+            executable: "codex",
+            statusCode: "not_installed",
+            statusLabel: "未安装",
+          },
+        ];
+      },
+    });
+
+    // F6: explicit port: null (e.g. from Number("abc") -> NaN -> JSON null) must fail instead of defaulting to 11111.
+    await expect(
+      handlers["sources.add"]?.({
+        mode: "live",
+        kind: "futu-opend",
+        name: "富途",
+        host: "127.0.0.1",
+        port: null,
+        credentials: {},
+      }),
+    ).rejects.toThrow(/端口不正确/);
+
+    // F7a: runtime timeout on an open-ended question returns honest Chinese error (not "暂不支持") and clears provider cache.
+    const ans = (await handlers["advisor.ask"]?.({ mode: "live", question: "用一句话聊聊价值投资的护城河" })) as QaAnswer;
+    const replyText = ans.paragraphs
+      .flat()
+      .map((s) => (s.type === "text" ? s.text : ""))
+      .join("");
+    expect(replyText).toContain("超时");
+    expect(replyText).not.toContain("暂不支持");
+    expect(detectCalls).toBe(1);
+
+    // Because cache was invalidated on failure, next advisor.providers call re-runs detect().
+    await handlers["advisor.providers"]?.({ mode: "live", refresh: false });
+    expect(detectCalls).toBe(2);
+
+    // F7b: caller cancellation is rethrown, never swallowed into offline fallback.
+    shouldAbort = true;
+    await expect(handlers["advisor.ask"]?.({ mode: "live", question: "你好" })).rejects.toThrow(/已取消/);
+  });
 });

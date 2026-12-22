@@ -236,13 +236,26 @@ function bindSourceEvents() {
       showErrorBanner("账本模式刚刚切换，请刷新后再操作");
       return;
     }
+    let parsedPort;
+    if (portInput) {
+      const rawPort = portInput.value.trim();
+      if (!/^\d+$/.test(rawPort)) {
+        setSourceFeedback("端口不正确：请填写 1 到 65535 之间的数字", true);
+        return;
+      }
+      parsedPort = Number(rawPort);
+      if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+        setSourceFeedback("端口不正确：请填写 1 到 65535 之间的数字", true);
+        return;
+      }
+    }
     const params = {
       ...guard,
       kind: el("sources-kind").value,
       name: el("sources-name").value.trim(),
       credentials,
       ...(hostInput ? { host: hostInput.value.trim() } : {}),
-      ...(portInput ? { port: Number(portInput.value) } : {}),
+      ...(portInput ? { port: parsedPort } : {}),
     };
     setSourceFeedback("");
     const r = await runSourceCheck(

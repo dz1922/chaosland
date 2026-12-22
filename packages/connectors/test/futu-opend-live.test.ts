@@ -340,7 +340,7 @@ describe("OpenD live connector", () => {
     expect(init.string(2)).toBe("chaosland");
     expect(init.int32(3)).toBe(0); // no pushes
     expect(init.int32(4)).toBe(-1); // no encryption
-    expect(init.string(8)).toBe("made-up-credential");
+    expect(init.string(8)).toBeUndefined(); // InitConnect.C2S only defines fields 1..6
     expect(guard.getLogs()).toMatchObject([{ method: "TCP", origin: `tcp://127.0.0.1:${openD.port}`, allowed: true }]);
     await waitFor(() => openD.sockets.size === 0);
   });
@@ -505,7 +505,19 @@ describe("OpenD live connector", () => {
       w.message(1, (snapshot) => {
         snapshot.message(1, (basic) => {
           basic.message(1, (s) => s.varint(1, market).string(2, code));
-          basic.varint(2, 3).varint(3, 0).string(4, "2004-06-16").varint(5, 1).double(6, 0.01).string(7, time).double(8, price);
+          // Distinct high(8)/open(9)/low(10)/lastClose(11)/curPrice(12) so any protobuf tag swap fails loudly.
+          basic
+            .varint(2, 3)
+            .varint(3, 0)
+            .string(4, "2004-06-16")
+            .varint(5, 1)
+            .double(6, 0.01)
+            .string(7, time)
+            .double(8, price + 15.5)
+            .double(9, price - 3.2)
+            .double(10, Math.max(0, price - 7.1))
+            .double(11, price - 1.4)
+            .double(12, price);
           if (stamp !== undefined) basic.double(17, stamp);
         });
       });
@@ -550,6 +562,55 @@ describe("OpenD live connector", () => {
     const none = await connector.fetchPrices([quoteRequest(7, "HKD", "HK", "HKD", { instrumentClass: "cash" })]);
     expect(none.missingInstrumentIds).toEqual([7]);
     expect(openD.requests.length).toBe(before);
+  });
+
+  it("[R1 F5] preserves cashInfoList on multi-market GetFunds with omitted Funds.currency and isolates single-position conversion errors", async () => {
+    const openD = await startOpenD({
+      1001: initOk,
+      2001: accList([{ id: 2001n, markets: [1, 2, 4] }]),
+      2102: () =>
+        ok((w) => {
+          position(w, { code: "AAPL", name: "Apple", qty: 5, price: 200, val: 1000, sec: 2 });
+          // Bad position with unknown secMarket (999) and unknown currency (999)
+          position(w, { code: "EXOTIC", name: "Exotic", qty: 1, price: 10, val: 10, sec: 999, ccy: 999 });
+        }),
+      // Multi-market GetFunds with omitted top-level currency, but valid cashInfoList rows
+      2101: () =>
+        funds({
+          total: 8000,
+          cash: 0,
+          list: [
+            [1, 5000],
+            [2, 1000],
+          ],
+        }),
+    });
+    const { accounts } = await connect(openD.port).connector.fetchHoldings();
+    expect(accounts).toHaveLength(1);
+    const acc = accounts[0];
+    if (!acc) throw new Error("missing account");
+    expect(acc.status).toBe("partial");
+    expect(acc.reportedTotal).toBeNull();
+    expect(acc.lines.map((l) => [l.symbol, l.qty, l.currency])).toEqual([
+      ["AAPL", "5", "USD"],
+      ["HKD", "5000", "HKD"],
+      ["USD", "1000", "USD"],
+    ]);
+    expect(acc.missing?.map((m) => m.bucket)).toEqual(["securities"]);
+  });
+
+  it("[R1 F8] ignores unsolicited inbound Notify (1003, serialNo=0) frames without aborting probe, while keeping outbound 1003 forbidden", async () => {
+    const openD = await startOpenD({ 1001: initOk, 2001: REAL_ACCOUNT }, (frame) => {
+      // Prepend a server-initiated Notify (1003, serialNo = 0) frame before the normal response.
+      const notify = rawFrame({ protoId: 1003, serial: 0, body: Buffer.from("0801", "hex") });
+      return [notify, frame];
+    });
+    const probe = await connect(openD.port).connector.probe();
+    expect(probe.ok).toBe(true);
+    expect(openD.protoIds()).toEqual([1001, 2001]);
+    // Outbound 1003 and inbound 1003 with non-zero serialNo remain strictly rejected.
+    expect(() => encodeOpenDFrame(1003, 0, Buffer.alloc(0))).toThrow(OpenDProtocolError);
+    expect(() => new OpenDFrameDecoder().push(rawFrame({ protoId: 1003, serial: 1, body: Buffer.alloc(0) }))).toThrow(/白名单/);
   });
 
   it("explains that quotes were refused (e.g. no market permission) and points to another price source", async () => {

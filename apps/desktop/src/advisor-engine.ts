@@ -1194,7 +1194,7 @@ export function toProviderViews(detections: readonly LocalProviderDetection[], n
     name: PROVIDER_NAMES[d.provider] ?? d.provider,
     status: d.statusCode,
     statusLabel: d.statusLabel,
-    guidance: PROVIDER_GUIDANCE[d.statusCode] ?? "",
+    guidance: d.statusCode === "probe_error" && d.detail ? d.detail : (PROVIDER_GUIDANCE[d.statusCode] ?? ""),
   }));
   return {
     providers,

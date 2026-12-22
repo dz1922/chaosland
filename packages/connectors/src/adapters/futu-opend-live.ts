@@ -347,15 +347,39 @@ export function createFutuOpenDLiveConnector(config: FutuOpenDLiveConfig): ReadO
     // OpenD wants one market the account may use in every request, but answers for the whole account (like its own SDK).
     const [trdMarket] = account.markets;
     const header: OpenDTrdHeader = { trdEnv: TRD_ENV_REAL, accId: account.accId, trdMarket: trdMarket ?? 0 };
-    const positions = await part<ConnectorPositionLine[]>([], async () =>
-      session
-        .read(await session.request(OPEND_PROTO.GetPositionList, encodeGetPositionList(header)), decodePositionList)
-        .flatMap((p) => toPositionLine(p, account) ?? []),
+    const positions = await part<{ lines: ConnectorPositionLine[]; partialError: SafeError | null }>(
+      { lines: [], partialError: null },
+      async () => {
+        const rawPositions = session.read(
+          await session.request(OPEND_PROTO.GetPositionList, encodeGetPositionList(header)),
+          decodePositionList,
+        );
+        const lines: ConnectorPositionLine[] = [];
+        let partialError: SafeError | null = null;
+        for (const p of rawPositions) {
+          try {
+            const line = toPositionLine(p, account);
+            if (line) lines.push(line);
+          } catch (error) {
+            if (!partialError) partialError = toOpenDError(error).safeError;
+          }
+        }
+        return { lines, partialError };
+      },
     );
     const cash = await part<{ lines: ConnectorPositionLine[]; total: Money | null }>({ lines: [], total: null }, async () => {
       const s2c = await session.request(OPEND_PROTO.GetFunds, encodeGetFunds(header, CURRENCY_USD));
       const funds = session.read(s2c, decodeFunds);
-      return { lines: toCashLines(funds, account), total: totalOf(funds, account) };
+      const lines = toCashLines(funds, account);
+      let total: Money | null = null;
+      try {
+        total = totalOf(funds, account);
+      } catch {
+        // Multi-market GetFunds may omit top-level Funds.currency while returning valid cashInfoList rows:
+        // preserve cash lines and degrade reportedTotal to null instead of dropping the whole cash bucket.
+        total = null;
+      }
+      return { lines, total };
     });
 
     const digits = (account.cardNum ?? String(account.accId)).slice(-4);
@@ -367,14 +391,15 @@ export function createFutuOpenDLiveConnector(config: FutuOpenDLiveConfig): ReadO
       maskedNumber: `****${digits}`,
       asOf,
     };
+    const securitiesError = positions.error ?? positions.value.partialError;
     const missing = [
-      ...(positions.error ? [{ bucket: SECURITIES_BUCKET, error: positions.error }] : []),
+      ...(securitiesError ? [{ bucket: SECURITIES_BUCKET, error: securitiesError }] : []),
       ...(cash.error ? [{ bucket: CASH_BUCKET, error: cash.error }] : []),
     ];
     if (positions.error && cash.error) {
       return { ...base, sourceAsOf: null, status: "failed", lines: [], error: positions.error };
     }
-    const lines = [...positions.value, ...cash.value.lines];
+    const lines = [...positions.value.lines, ...cash.value.lines];
     const reportedTotal = cash.value.total;
     if (missing.length > 0) return { ...base, sourceAsOf: asOf, status: "partial", lines, reportedTotal, missing };
     return { ...base, sourceAsOf: asOf, status: "ok", lines, reportedTotal };
