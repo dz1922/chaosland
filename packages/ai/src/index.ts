@@ -15,6 +15,20 @@ export {
   MAX_CALC_TOKEN_COUNT,
 } from "./calc.js";
 export {
+  type CliDiscoveryOptions,
+  type CliProgram,
+  cliProgramDirs,
+  isAppBinary,
+  isCleanAbsolutePath,
+  type LocatedCopilot,
+  type LocatedProgram,
+  locateCliPrograms,
+  locateCopilotPrograms,
+  resolveProgramFile,
+  SYSTEM_PROGRAM_DIRS,
+  sortVersionDirsDescending,
+} from "./cli-discovery.js";
+export {
   type DerivedConstantRef,
   type FactDimension,
   type FactKind,
@@ -29,6 +43,7 @@ export {
 } from "./fact-registry.js";
 export {
   type AcpDenyResponseFrame,
+  type AcpExchange,
   type AcpInitializePayload,
   type AcpMcpHeader,
   type AcpMcpServerBinding,
@@ -42,6 +57,8 @@ export {
   type BuildAdapterLaunchConfigInput,
   buildAdapterLaunchConfig,
   buildSanitizedChildEnv,
+  cliDiscoveryOptions,
+  copilotLockArgs,
   createSanitizedProviderProbe,
   DEFAULT_CHILD_ENV_ALLOWLIST,
   detectLocalProviders,
@@ -51,6 +68,7 @@ export {
   intersectReadOnlyAllowedTools,
   isExactSemver,
   LOCKED_ADAPTER_VERSIONS,
+  LOCKED_MCP_SERVER_NAME,
   type LocalProviderDetection,
   type LockdownAuditEvent,
   LockedAcpSession,

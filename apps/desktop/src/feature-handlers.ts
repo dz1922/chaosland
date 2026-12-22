@@ -14,7 +14,7 @@ import {
   toProviderViews,
 } from "./advisor-engine.js";
 import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
-import type { AssistantBridge } from "./ai-bridge.js";
+import type { AssistantBridge, AssistantHistoryTurn } from "./ai-bridge.js";
 import {
   type CognitionHostService,
   getNote,
@@ -210,9 +210,27 @@ function imageBytesParam(p: Obj): Uint8Array {
   return new Uint8Array(Buffer.from(raw, "base64"));
 }
 
-const ASSISTANT_NOT_READY_PICTURE = "本机 AI 不可用（需安装并登录 Claude），未自动识别。";
-const ASSISTANT_NOT_READY_SUGGEST = "本机 AI 不可用（需安装并登录 Claude）。";
+const ASSISTANT_NOT_READY_PICTURE = "本机 AI 不可用（需安装并登录 Copilot 或 Claude），未自动识别。";
+const ASSISTANT_NOT_READY_SUGGEST = "本机 AI 不可用（需安装并登录 Copilot 或 Claude）。";
 const ASSISTANT_FALLBACK_NOTE = "本机 AI 未响应，已改用本地问答";
+
+/**
+ * Optional earlier exchanges of the same conversation, oldest first: `[{ question, answer }]`. They only give the
+ * assistant context; the bridge keeps the last few and shortens them. Left out by older callers.
+ */
+function historyParam(p: Obj): AssistantHistoryTurn[] {
+  const raw = p.history;
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 50) throw new HostCommandError("bad-request", "对话记录格式不正确");
+  return raw.map((item: unknown) => {
+    if (item === undefined || item === null) throw new HostCommandError("bad-request", "对话记录格式不正确");
+    const turn = paramsObject(item, ["question", "answer"]);
+    return {
+      question: str(turn, "question", { max: 200, multiline: true, label: "对话记录" }),
+      answer: optStr(turn, "answer", { max: 20_000, multiline: true, label: "对话记录" }) ?? "",
+    };
+  });
+}
 
 function noteForm(p: Obj) {
   return {
@@ -297,9 +315,10 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       return { ledgerMode: s.mode, ...result, assistantReady: s.assistant?.available(ready) ?? false };
     },
     "advisor.ask": async (params, context): Promise<QaAnswer> => {
-      const p = paramsObject(params, ["question", "view"]);
+      const p = paramsObject(params, ["question", "view", "history"]);
       const s = await svc(p);
       const question = str(p, "question", { max: 200, label: "问题", multiline: true }).trim();
+      const history = historyParam(p);
       const view = paramsObject(p.view, ["page", "symbol", "date"]);
       const page = optOneOf(
         view,
@@ -319,7 +338,9 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       const assistant = await readyAssistant(s);
       if (assistant) {
         try {
-          return await withAssistantCancel("advisor.ask", context, options, (signal) => assistant.ask(question, signal, hint));
+          return await withAssistantCancel("advisor.ask", context, options, (signal) =>
+            assistant.ask(question, signal, hint, history),
+          );
         } catch {
           const offline = await s.advisor.answerOffline(offlineQuestion, cutoff);
           return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };

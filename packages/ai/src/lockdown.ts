@@ -1,7 +1,9 @@
 import type { ChildProcess } from "node:child_process";
 import { execFile, spawn } from "node:child_process";
+import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { type CliDiscoveryOptions, isCleanAbsolutePath, locateCliPrograms, locateCopilotPrograms } from "./cli-discovery.js";
 import { READ_ONLY_MCP_TOOL_NAMES } from "./mcp-tools.js";
 
 const execFileAsync = promisify(execFile);
@@ -39,7 +41,7 @@ export const LOCKED_ADAPTER_VERSIONS: Readonly<Record<AiProviderId, LockedAdapte
   copilot: Object.freeze({
     provider: "copilot",
     packageOrBinary: "github-copilot-cli",
-    exactVersion: "1.0.128",
+    exactVersion: "1.0.129",
     runtimeKind: "native-binary",
   }),
 });
@@ -258,6 +260,42 @@ export function intersectReadOnlyAllowedTools(customAllowedTools?: readonly stri
   return Array.from(unique);
 }
 
+/** Name of the one data service every assistant gets; tool names carry it as a prefix. */
+export const LOCKED_MCP_SERVER_NAME = "chaosland-readonly";
+
+/** Stands for "no tool at all": Copilot offers only the tools named in its list, and no tool has this name. */
+const COPILOT_NO_TOOLS = "chaosland-none";
+
+const COPILOT_DENIED_TOOL_KINDS: readonly string[] = ["shell", "write", "read", "url", "memory"];
+
+/**
+ * The complete, fixed command line for `copilot --acp` (checked against Copilot 1.0.129):
+ * - only the given read-only tools of our own data service exist for the model (`--available-tools`), so no built-in
+ *   tool, no built-in service and no service the user configured can be seen or called;
+ * - exactly those tools may run without asking (`--allow-tool`); every other request would have to ask, and the session
+ *   guard answers any such question with a refusal and stops the program;
+ * - commands, file access, web access and memory are denied on top (deny rules win over every allow rule);
+ * - the started version stays the started version (`--no-auto-update`), and conversations are not copied to the
+ *   account's online history (`--sync-session=off`).
+ */
+export function copilotLockArgs(allowedMcpTools: readonly string[]): readonly string[] {
+  const tools = intersectReadOnlyAllowedTools(allowedMcpTools);
+  const visible = tools.length > 0 ? tools.map((t) => `${LOCKED_MCP_SERVER_NAME}-${t}`) : [COPILOT_NO_TOOLS];
+  return [
+    "--acp",
+    "--no-auto-update",
+    `--available-tools=${visible.join(",")}`,
+    ...tools.map((t) => `--allow-tool=${LOCKED_MCP_SERVER_NAME}(${t})`),
+    ...COPILOT_DENIED_TOOL_KINDS.map((kind) => `--deny-tool=${kind}`),
+    "--disable-builtin-mcps",
+    "--disallow-temp-dir",
+    "--no-custom-instructions",
+    "--no-ask-user",
+    "--sync-session=off",
+    "--disable-client-telemetry",
+  ];
+}
+
 export type AdapterMcpConfig = {
   readonly transport: "http";
   readonly url: string;
@@ -358,7 +396,7 @@ export function buildAdapterLaunchConfig(input: BuildAdapterLaunchConfigInput): 
     args = ["--acp", "--disable-builtin-tools", ...extraArgs];
   } else {
     executable = input.binaryPath ?? "copilot";
-    args = ["--acp", "--disable-builtin-tools", ...extraArgs];
+    args = [...copilotLockArgs(allowedMcpTools), ...extraArgs];
   }
 
   const config: AdapterLaunchConfig = {
@@ -454,6 +492,23 @@ export class AdapterLockdownGuard {
         const reason = "Decision 7 violation: --hide-claude-auth is strictly prohibited";
         this.record("launch_rejected", reason);
         throw new AdapterLockdownError("decision7_violation", reason);
+      }
+    }
+    // Copilot has no single "no built-in tools" switch: the whole command line is the lock, so it must match exactly
+    // (nothing missing, nothing added such as --allow-all or --additional-mcp-config).
+    if (config.provider === "copilot") {
+      const expected = copilotLockArgs(config.allowedMcpTools);
+      const missing = expected.filter((arg) => !config.args.includes(arg));
+      const extra = config.args.filter((arg) => !expected.includes(arg));
+      if (missing.length > 0) {
+        const reason = `Copilot launch args must keep every lock switch, missing: ${missing.join(" ")}`;
+        this.record("launch_rejected", reason, { missing });
+        throw new AdapterLockdownError("missing_builtin_tools_lock", reason);
+      }
+      if (extra.length > 0) {
+        const reason = `Copilot launch args contain switches outside the lock: ${extra.join(" ")}`;
+        this.record("launch_rejected", reason, { extra });
+        throw new AdapterLockdownError("forbidden_builtin_tool", reason);
       }
     }
     if (Object.hasOwn(config.env, "ELECTRON_RUN_AS_NODE")) {
@@ -554,7 +609,7 @@ export type AcpMcpHeader = {
 };
 
 export type AcpMcpServerBinding = {
-  readonly name: "chaosland-readonly";
+  readonly name: typeof LOCKED_MCP_SERVER_NAME;
   readonly type: "http";
   readonly url: string;
   readonly headers: readonly AcpMcpHeader[];
@@ -714,12 +769,63 @@ const SAFE_SESSION_UPDATE_KINDS: ReadonlySet<string> = new Set([
   "user_message_chunk",
   "plan",
   "current_mode_update",
+  "config_option_update",
   "available_commands_update",
   "session_info_update",
   "usage_update",
   "text",
   "thought",
 ]);
+
+/**
+ * Account and quota notices the pinned Claude adapter sends on its own. They ask for nothing and are dropped unread
+ * (they may carry account details). Only as notifications: a request with one of these names is still refused.
+ */
+const IGNORED_NOTIFICATIONS: Readonly<Partial<Record<AiProviderId, ReadonlySet<string>>>> = {
+  claude: new Set(["_auth/status_update", "auth/status_update", "quota/status_update"]),
+};
+
+/** ACP tool kinds that act on the computer or the network: refused whatever the tool calls itself. */
+const FORBIDDEN_TOOL_KINDS: ReadonlySet<string> = new Set(["execute", "edit", "delete", "move", "fetch", "switch_mode"]);
+
+/**
+ * Assistants show a tool of our data service under a prefixed name. Only the exact forms of the pinned versions, for a
+ * known read-only tool, are mapped back; every other name stays as it is (and is refused).
+ */
+function plainToolName(provider: AiProviderId, name: string): string {
+  const prefixes =
+    provider === "copilot"
+      ? [`${LOCKED_MCP_SERVER_NAME}-`]
+      : provider === "claude"
+        ? [`mcp__${LOCKED_MCP_SERVER_NAME}__`, `${LOCKED_MCP_SERVER_NAME}: `]
+        : [];
+  for (const prefix of prefixes) {
+    const rest = name.startsWith(prefix) ? name.slice(prefix.length) : "";
+    if (FIXED_READ_ONLY_TOOL_SET.has(rest)) return rest;
+  }
+  return name;
+}
+
+/** The tool name the Claude adapter puts next to a tool update (`_meta` is otherwise ignored). */
+function claudeMetaToolName(update: Record<string, unknown>): string | null {
+  const meta = update._meta as { claudeCode?: { toolName?: unknown } } | null | undefined;
+  const name = meta?.claudeCode?.toolName;
+  return typeof name === "string" ? name : null;
+}
+
+/** Copilot reports its permission mode as session options; anything but "ask, act on request" is refused. */
+function unsafeCopilotOption(configOptions: unknown): string | null {
+  if (!Array.isArray(configOptions)) return null;
+  for (const item of configOptions as unknown[]) {
+    if (typeof item !== "object" || item === null) continue;
+    const { id, currentValue } = item as { id?: unknown; currentValue?: unknown };
+    if (id === "allow_all" && currentValue !== "off") return `allow_all=${String(currentValue)}`;
+    if (id === "mode" && !(typeof currentValue === "string" && /(?:^|#)agent$/.test(currentValue))) {
+      return `mode=${String(currentValue)}`;
+    }
+  }
+  return null;
+}
 
 function findRejectOptionId(params: unknown): string | null {
   if (typeof params !== "object" || params === null) return null;
@@ -802,6 +908,7 @@ export class LockedAcpSession {
   private violationError: LockedAcpSessionViolationError | null = null;
   private exitInfo: { readonly code: number | null; readonly signal: NodeJS.Signals | null } | null = null;
   private readonly exitPromise: Promise<{ readonly code: number | null; readonly signal: NodeJS.Signals | null }>;
+  private readonly admittedToolCallIds = new Set<string>();
 
   private constructor(
     config: AdapterLaunchConfig,
@@ -818,18 +925,26 @@ export class LockedAcpSession {
     }
 
     this.exitPromise = new Promise((resolve) => {
-      child.once("exit", (code, signal) => {
+      const ended = (code: number | null, signal: NodeJS.Signals | null, error: Error) => {
+        if (this.exitInfo) return;
         this.exitInfo = { code, signal };
         this.terminated = true;
-        const rejectErr =
-          this.violationError ?? new Error(`ACP child process exited (code=${String(code)}, signal=${String(signal)})`);
         for (const entry of this.pending.values()) {
-          entry.reject(rejectErr);
+          entry.reject(this.violationError ?? error);
         }
         this.pending.clear();
         resolve(this.exitInfo);
+      };
+      child.once("exit", (code, signal) =>
+        ended(code, signal, new Error(`ACP child process exited (code=${String(code)}, signal=${String(signal)})`)),
+      );
+      // The program could not be started at all: there is no "exit" event then.
+      child.on("error", (error) => {
+        if (child.pid === undefined) ended(null, null, error);
       });
     });
+    // Writing to a program that just stopped must not take the whole host down; the exit above settles every request.
+    child.stdin?.on("error", () => undefined);
 
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
@@ -857,6 +972,8 @@ export class LockedAcpSession {
       readonly allowedMcpTools?: readonly string[];
       readonly now?: () => number;
       readonly onSessionUpdate?: (event: AcpSessionUpdateEvent) => void;
+      /** Working folder of the program itself (the app's own folder is `/` when opened from Finder). */
+      readonly cwd?: string;
     },
   ): LockedAcpSession {
     const effectiveAllowed = intersectReadOnlyAllowedTools(options?.allowedMcpTools ?? config.allowedMcpTools);
@@ -870,6 +987,7 @@ export class LockedAcpSession {
     const child = spawn(config.executable, [...config.args], {
       env: { ...config.env },
       stdio: ["pipe", "pipe", "pipe"],
+      ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
     });
     return new LockedAcpSession(config, guard, child, options?.onSessionUpdate);
   }
@@ -962,7 +1080,7 @@ export class LockedAcpSession {
 
   private buildControlledMcpServers(contextName: string): readonly [AcpMcpServerBinding] {
     const binding: AcpMcpServerBinding = {
-      name: "chaosland-readonly",
+      name: LOCKED_MCP_SERVER_NAME,
       type: "http",
       url: this.config.mcp.url,
       headers: [
@@ -1073,6 +1191,13 @@ export class LockedAcpSession {
     const rawResult = await this.sendRawFrameWithResponse(id, payload, timeoutMs);
     const resultObj = (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
 
+    // Copilot is the user's own copy: the running program itself must report the pinned version (V7-④).
+    if (this.config.provider === "copilot") {
+      const reported = (resultObj.agentInfo as { version?: unknown } | null | undefined)?.version;
+      const check = verifyLockedAdapterVersion("copilot", typeof reported === "string" ? reported : "");
+      if (!check.ok) throw this.stopSession("launch_rejected", check.reason);
+    }
+
     // Extract advertised tools from initialize result and enforce V7-①
     const advertised: string[] = [];
     const candidates = [
@@ -1124,7 +1249,12 @@ export class LockedAcpSession {
     const payload = this.buildAndValidateSessionNewPayload(id, cwd);
     this.sentSessionNewPayload = payload;
     const rawResult = await this.sendRawFrameWithResponse(id, payload, options?.timeoutMs ?? 5000);
-    return (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
+    const result = (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
+    if (this.config.provider === "copilot") {
+      const unsafe = unsafeCopilotOption(result.configOptions);
+      if (unsafe !== null) throw this.stopSession("launch_rejected", `Copilot session is not in the locked mode: ${unsafe}`);
+    }
+    return result;
   }
 
   /**
@@ -1161,6 +1291,18 @@ export class LockedAcpSession {
       this.child.kill("SIGTERM");
     }
     return this.exitPromise;
+  }
+
+  /** Force-stops the program for a broken lock, records why, and fails everything still waiting. */
+  private stopSession(kind: LockdownAuditEvent["kind"], reason: string): LockedAcpSessionViolationError {
+    const killed = this.child.killed ? false : this.child.kill("SIGKILL");
+    this.terminated = true;
+    const event = this.guard.recordExternalEvent(kind, reason, { killed, signal: "SIGKILL", pid: this.child.pid ?? null });
+    const violation = new LockedAcpSessionViolationError(reason, event, killed, null);
+    this.violationError = violation;
+    for (const waiter of this.pending.values()) waiter.reject(violation);
+    this.pending.clear();
+    return violation;
   }
 
   private sendRawFrameWithResponse(id: number, frame: unknown, timeoutMs: number): Promise<unknown> {
@@ -1222,10 +1364,20 @@ export class LockedAcpSession {
     const method = frame.method ?? "";
     const lowerMethod = method.trim().toLowerCase();
 
+    if (frame.id === undefined && IGNORED_NOTIFICATIONS[this.config.provider]?.has(method)) return;
+
     // Standard ACP streaming notification: pass through normal text/thought/plan/mode updates without killing child!
     if (lowerMethod === "session/update" && frame.id === undefined) {
       const parsed = parseSessionUpdateFrame(frame.params);
       if (parsed && SAFE_SESSION_UPDATE_KINDS.has(parsed.kind)) {
+        const unsafe =
+          this.config.provider === "copilot" && parsed.kind === "config_option_update"
+            ? unsafeCopilotOption(parsed.raw.configOptions)
+            : null;
+        if (unsafe !== null) {
+          this.stopSession("runtime_request_denied", `Copilot session left the locked mode: ${unsafe}`);
+          return;
+        }
         const updateEvent: AcpSessionUpdateEvent = {
           ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
           sessionUpdate: parsed.kind,
@@ -1240,9 +1392,19 @@ export class LockedAcpSession {
       if (parsed && (parsed.kind === "tool_call" || parsed.kind === "tool_call_update")) {
         const updateTools = new Set<string>();
         extractToolNamesFromValue(parsed.raw, updateTools);
-        const toolNames = Array.from(updateTools);
+        const metaName = this.config.provider === "claude" ? claudeMetaToolName(parsed.raw) : null;
+        if (metaName !== null) updateTools.add(metaName);
+        const toolNames = Array.from(updateTools, (name) => plainToolName(this.config.provider, name));
         const offending = toolNames.filter((name) => isForbiddenBuiltinToolName(name) || !this.effectiveAllowedTools.has(name));
+        const toolKind = parsed.raw.kind;
+        if (typeof toolKind === "string" && FORBIDDEN_TOOL_KINDS.has(toolKind)) offending.push(`kind:${toolKind}`);
+        // A nameless update is fine only for a call that was let through under its name before.
+        const callId = parsed.raw.toolCallId;
+        if (toolNames.length === 0 && !(typeof callId === "string" && this.admittedToolCallIds.has(callId))) {
+          offending.push("<unnamed>");
+        }
         if (offending.length === 0) {
+          if (typeof callId === "string") this.admittedToolCallIds.add(callId);
           const updateEvent: AcpSessionUpdateEvent = {
             ...(parsed.sessionId !== undefined ? { sessionId: parsed.sessionId } : {}),
             sessionUpdate: parsed.kind,
@@ -1443,49 +1605,198 @@ function classifyNonZeroStatusProbeError(e: ExecFileErrorLike): {
   };
 }
 
+/** A short ACP exchange: `lines` are written, and the program is stopped once the answer to `untilId` arrived. */
+export type AcpExchange = { readonly lines: readonly string[]; readonly untilId: number };
+
 export type ExecFileLike = (
   file: string,
   args: readonly string[],
-  options: { readonly timeout: number; readonly env: Record<string, string> },
+  options: { readonly timeout: number; readonly env: Record<string, string>; readonly acp?: AcpExchange },
 ) => Promise<{ readonly stdout: string; readonly stderr: string }>;
 
+const VERSION_PROBE_TIMEOUT_MS = 8_000;
+const COPILOT_PROBE_TIMEOUT_MS = 12_000;
+const MAX_PROBE_OUTPUT = 4 * 1024 * 1024;
+
+/** The answer to request `id` in newline-separated ACP output, or null. */
+function findAcpResponse(stdout: string, id: number): JsonRpcFrame | null {
+  for (const line of stdout.split("\n")) {
+    try {
+      const frame = JSON.parse(line) as JsonRpcFrame | null;
+      if (frame !== null && typeof frame === "object" && frame.method === undefined && frame.id === id) return frame;
+    } catch {
+      // not a complete message
+    }
+  }
+  return null;
+}
+
+/** Runs one short ACP exchange (the program would quit without answering if its input were closed early). */
+function runAcpExchange(
+  file: string,
+  args: readonly string[],
+  options: { readonly timeout: number; readonly env: Record<string, string> },
+  exchange: AcpExchange,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, [...args], { env: options.env, cwd: "/", stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (error: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdin.destroy();
+      child.kill("SIGKILL");
+      if (error) reject(Object.assign(error, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    };
+    const timer = setTimeout(
+      () => finish(Object.assign(new Error("login check timed out"), { code: "ETIMEDOUT", killed: true })),
+      options.timeout,
+    );
+    child.once("error", (error) => finish(error));
+    child.once("close", (code) => finish(code === 0 ? null : Object.assign(new Error("login check failed"), { code })));
+    child.stdin.on("error", () => undefined);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < MAX_PROBE_OUTPUT) stderr += chunk;
+    });
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+      if (stdout.length > MAX_PROBE_OUTPUT) finish(new Error("login check sent too much output"));
+      else if (chunk.includes("\n") && findAcpResponse(stdout, exchange.untilId)) finish(null);
+    });
+    child.stdin.write(exchange.lines.map((line) => `${line}\n`).join(""));
+  });
+}
+
+const defaultExecFn: ExecFileLike = async (file, args, { acp, ...options }) => {
+  if (acp) return runAcpExchange(file, args, options, acp);
+  const res = await execFileAsync(file, [...args], options);
+  return { stdout: String(res.stdout), stderr: String(res.stderr) };
+};
+
+const ACP_ERROR_AUTH_REQUIRED = -32000;
+const ACP_ERROR_NOT_FOUND = -32002;
+
+/**
+ * Copilot has no login status command. Its ACP mode checks the login before anything else, so asking it to open a
+ * session that cannot exist tells both cases apart: "authentication required" or "not found". No session is created, no
+ * question is sent to a model, and no sign-in data is read here (decision 7).
+ */
+const COPILOT_LOGIN_CHECK: AcpExchange = {
+  lines: [
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } },
+    }),
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "session/load",
+      params: { sessionId: "00000000-0000-4000-8000-000000000000", cwd: "/", mcpServers: [] },
+    }),
+  ],
+  untilId: 2,
+};
+
+/** Where to look for programs, given the environment the app was started with. */
+export function cliDiscoveryOptions(sourceEnv: Readonly<Record<string, string | undefined>>): CliDiscoveryOptions {
+  const home = Object.hasOwn(sourceEnv, "HOME") ? sourceEnv.HOME : undefined;
+  return { home: home !== undefined && isCleanAbsolutePath(home) ? home : homedir() };
+}
+
+/** The program used for the status check: a Copilot copy of the pinned version first, else the first one found. */
+function locateForProbe(provider: AiProviderId, discovery: CliDiscoveryOptions): string | null {
+  if (provider === "copilot") {
+    const programs = locateCopilotPrograms(discovery);
+    const pinned = programs.find((p) => p.version === LOCKED_ADAPTER_VERSIONS.copilot.exactVersion);
+    const program = pinned ?? programs[0];
+    if (program) return program.binaryPath;
+  }
+  return locateCliPrograms(provider, discovery)[0]?.path ?? null;
+}
+
+/** Adds the program's own folder and the one holding `node`: programs installed with npm start through `node`. */
+function withProgramDirs(
+  env: Record<string, string>,
+  executable: string,
+  discovery: CliDiscoveryOptions,
+): Record<string, string> {
+  const node = locateCliPrograms("node", discovery)[0]?.path;
+  const dirs = [path.posix.dirname(executable), ...(node ? [path.posix.dirname(node)] : []), ...(env.PATH ?? "").split(":")];
+  return { ...env, PATH: sanitizePathEnv([...new Set(dirs)].filter((d) => d.length > 0).join(":")) };
+}
+
+/**
+ * Status check for the three assistants. By default programs are looked up in the known install folders (see
+ * `cli-discovery.ts`) and started by absolute path. A test that replaces `execFn` gets the plain program names, unless
+ * it also says where to look.
+ */
 export function createSanitizedProviderProbe(
   sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
-  execFn: ExecFileLike = async (file, args, opts) => {
-    const res = await execFileAsync(file, [...args], opts);
-    return { stdout: String(res.stdout), stderr: String(res.stderr) };
-  },
+  execFn?: ExecFileLike,
+  discovery: CliDiscoveryOptions | null = execFn ? null : cliDiscoveryOptions(sourceEnv),
 ): ProviderProbeFn {
+  const run = execFn ?? defaultExecFn;
   return async (provider: AiProviderId): Promise<ProviderProbeResult> => {
-    const executable = DEFAULT_PROVIDER_EXECUTABLES[provider];
+    const located = discovery ? locateForProbe(provider, discovery) : DEFAULT_PROVIDER_EXECUTABLES[provider];
+    if (located === null) {
+      const executable = DEFAULT_PROVIDER_EXECUTABLES[provider];
+      return { installed: false, loggedIn: false, statusCode: "not_installed", executable };
+    }
+    const executable = located;
     const sanitizedEnv = buildSanitizedChildEnv(sourceEnv);
+    const env = discovery ? withProgramDirs(sanitizedEnv, executable, discovery) : sanitizedEnv;
+    const notInstalled = { installed: false, loggedIn: false, statusCode: "not_installed", executable } as const;
 
-    try {
-      await execFn(executable, ["--version"], { timeout: 3000, env: sanitizedEnv });
-    } catch (err) {
-      const e = err as ExecFileErrorLike;
-      if (e?.code === "ENOENT") {
-        return { installed: false, loggedIn: false, statusCode: "not_installed", executable };
+    if (provider !== "copilot") {
+      try {
+        await run(executable, ["--version"], { timeout: VERSION_PROBE_TIMEOUT_MS, env });
+      } catch (err) {
+        const e = err as ExecFileErrorLike;
+        if (e?.code === "ENOENT") return notInstalled;
+        return {
+          installed: false,
+          loggedIn: false,
+          statusCode: "probe_error",
+          executable,
+          error: e?.message ?? String(err),
+          detail: e?.killed || e?.signal || e?.code === "ETIMEDOUT" ? "探测超时" : (e?.message ?? "执行异常"),
+        };
       }
-      return {
-        installed: false,
-        loggedIn: false,
-        statusCode: "probe_error",
-        executable,
-        error: e?.message ?? String(err),
-        detail: e?.killed || e?.signal || e?.code === "ETIMEDOUT" ? "探测超时" : (e?.message ?? "执行异常"),
-      };
     }
 
     // Never read, parse, or inspect credential files or env tokens (Decision 7).
-    // Only invoke provider's own read-only status subcommand with sanitized env.
+    // Only invoke the provider's own read-only status check with sanitized env.
     try {
-      const statusArgs =
-        provider === "claude" ? ["auth", "status"] : provider === "codex" ? ["login", "status"] : ["auth", "status"];
-      await execFn(executable, statusArgs, { timeout: 3000, env: sanitizedEnv });
+      if (provider === "copilot") {
+        const { stdout } = await run(executable, copilotLockArgs([]), {
+          timeout: COPILOT_PROBE_TIMEOUT_MS,
+          env,
+          acp: COPILOT_LOGIN_CHECK,
+        });
+        const code = findAcpResponse(stdout, COPILOT_LOGIN_CHECK.untilId)?.error?.code;
+        if (code === ACP_ERROR_AUTH_REQUIRED) {
+          return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
+        }
+        if (code !== ACP_ERROR_NOT_FOUND) {
+          const detail = "登录状态答复无法识别";
+          return { installed: true, loggedIn: false, statusCode: "probe_error", executable, error: detail, detail };
+        }
+      } else {
+        const statusArgs = provider === "claude" ? ["auth", "status"] : ["login", "status"];
+        await run(executable, statusArgs, { timeout: VERSION_PROBE_TIMEOUT_MS, env });
+      }
       return { installed: true, loggedIn: true, statusCode: "logged_in", executable };
     } catch (err) {
       const e = err as ExecFileErrorLike;
+      if (provider === "copilot" && e?.code === "ENOENT") return notInstalled;
       const classified = classifyNonZeroStatusProbeError(e);
       return {
         installed: true,
@@ -1508,43 +1819,40 @@ export async function detectLocalProviders(options?: {
   readonly probe?: ProviderProbeFn;
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
   readonly execFn?: ExecFileLike;
+  readonly discovery?: CliDiscoveryOptions;
 }): Promise<readonly LocalProviderDetection[]> {
-  const probe = options?.probe ?? createSanitizedProviderProbe(options?.sourceEnv ?? process.env, options?.execFn);
+  const probe =
+    options?.probe ?? createSanitizedProviderProbe(options?.sourceEnv ?? process.env, options?.execFn, options?.discovery);
   const providers: readonly AiProviderId[] = ["claude", "codex", "copilot"];
-  const results: LocalProviderDetection[] = [];
 
-  for (const provider of providers) {
-    let probed: ProviderProbeResult;
-    try {
-      probed = await probe(provider);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      probed = {
-        installed: false,
-        loggedIn: false,
-        statusCode: "probe_error",
-        detail: message,
+  // Checked side by side: each one starts its own program, and the window only waits a limited time.
+  return Promise.all(
+    providers.map(async (provider): Promise<LocalProviderDetection> => {
+      let probed: ProviderProbeResult;
+      try {
+        probed = await probe(provider);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        probed = { installed: false, loggedIn: false, statusCode: "probe_error", detail: message };
+      }
+
+      const statusCode: ProviderStatusCode =
+        probed.statusCode ??
+        (probed.error !== undefined
+          ? "probe_error"
+          : !probed.installed
+            ? "not_installed"
+            : probed.loggedIn
+              ? "logged_in"
+              : "not_logged_in");
+
+      return {
+        provider,
+        statusCode,
+        statusLabel: STATUS_LABELS[statusCode],
+        executable: probed.executable ?? DEFAULT_PROVIDER_EXECUTABLES[provider],
+        ...(probed.detail !== undefined ? { detail: probed.detail } : {}),
       };
-    }
-
-    const statusCode: ProviderStatusCode =
-      probed.statusCode ??
-      (probed.error !== undefined
-        ? "probe_error"
-        : !probed.installed
-          ? "not_installed"
-          : probed.loggedIn
-            ? "logged_in"
-            : "not_logged_in");
-
-    results.push({
-      provider,
-      statusCode,
-      statusLabel: STATUS_LABELS[statusCode],
-      executable: probed.executable ?? DEFAULT_PROVIDER_EXECUTABLES[provider],
-      ...(probed.detail !== undefined ? { detail: probed.detail } : {}),
-    });
-  }
-
-  return results;
+    }),
+  );
 }
