@@ -51,7 +51,7 @@ chaosland/
 
 ## 运行环境要求
 
-- **操作系统**：macOS（Apple Silicon `arm64` / Intel `x64`；CI 同步在 Linux 下跑核心与 xvfb 桌面冒烟）。
+- **操作系统**：macOS（桌面打包面向 Apple Silicon `arm64`；CI 同步在 Linux 下跑核心与 xvfb 桌面冒烟）。
 - **Node.js**：`>=22.18`（内置 `node:sqlite` 及 `backup()`，Electron 45 内置 Node 24；详见 [docs/decisions/0001-sqlite-library.md](docs/decisions/0001-sqlite-library.md)）。
 - **包管理器**：`pnpm`（`packageManager: pnpm@12.15.0`）。
 
@@ -87,9 +87,23 @@ pnpm probe:sqlite
 # 9. 本地启动桌面应用
 pnpm start
 
-# 10. 本地打包 macOS .dmg / .zip 安装包（输出至 apps/desktop/release/）
-pnpm --filter @chaosland/desktop package:mac
+# 10. 真 Mac 专项检查（冷启动 p95、子进程环境变量隔离、MCP 回环与打包签名核验）
+pnpm verify:mac
+
+# 11. 本地打包 macOS Apple Silicon 安装包（输出至 release/：.app、.zip、.dmg、latest-mac.json）
+pnpm release:mac
+
+# 12. 仅生成 .app 与更新 .zip（跳过 .dmg）
+pnpm package:mac
 ```
+
+### 私有 GitHub Actions 打包（macOS arm64）
+
+仓库提供 [.github/workflows/release-mac.yml](.github/workflows/release-mac.yml)，在 Apple Silicon runner（`macos-15`）上先跑完整校验（`lint`、`typecheck`、`test`、`verify`、`smoke`），再构建 `.dmg`、`.zip`、`latest-mac.json` 与 `SHA256SUMS.txt`：
+
+- **手动触发（`workflow_dispatch`）**：在 Actions 页面手动运行，默认上传为 30 天保留的 Workflow Artifact；勾选 `create_release` 时额外写入私有 **Draft** GitHub Release。
+- **标签触发（`vX.Y.Z`）**：推送 `v1.0.0` 等语义化标签时自动构建并写入私有 **Draft** GitHub Release（不会自动公开发布）。
+- **签名**：默认使用本地 `ad-hoc` 签名并做 `codesign --verify --deep --strict` 校验；如配置 `APPLE_CERT_P12_BASE64`、`APPLE_CERT_PASSWORD`、`APPLE_SIGNING_IDENTITY` 三个私有 Secrets，则自动切换为 Developer ID 签名。
 
 ---
 

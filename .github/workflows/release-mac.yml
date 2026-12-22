@@ -1,0 +1,213 @@
+name: Release macOS (arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (x.y.z; leave blank to use apps/desktop/package.json)"
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "Create or update a private Draft GitHub Release"
+        required: false
+        default: false
+        type: boolean
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  package-mac:
+    name: Verify & Package macOS arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner
+        run: |
+          arch="$(uname -m)"
+          echo "Runner architecture: ${arch}"
+          test "${arch}" = "arm64"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Resolve release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ]; then
+            VERSION="${REF_NAME#v}"
+          elif [ -n "${INPUT_VERSION}" ]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('apps/desktop/package.json', 'utf8')).version")"
+          fi
+          if ! [[ "${VERSION}" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]; then
+            echo "Invalid semver version: ${VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "tag=v${VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      - name: Verification table (V1-V17)
+        run: pnpm verify
+
+      - name: Electron smoke tests (macOS)
+        env:
+          ELECTRON_DISABLE_SECURITY_WARNINGS: "true"
+        run: pnpm smoke
+
+      - name: Import Apple Developer ID certificate (optional)
+        id: signing
+        env:
+          CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${CERT_P12_B64}" ] && [ -n "${CERT_PASSWORD}" ] && [ -n "${SIGNING_IDENTITY}" ]; then
+            KEYCHAIN_PATH="${RUNNER_TEMP}/chaosland-signing.keychain-db"
+            P12_PATH="${RUNNER_TEMP}/chaosland-signing.p12"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            umask 077
+            printf '%s' "${CERT_P12_B64}" | base64 --decode > "${P12_PATH}"
+            security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+            security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security import "${P12_PATH}" -P "${CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+            security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+            rm -f "${P12_PATH}"
+            echo "mode=developer-id" >> "${GITHUB_OUTPUT}"
+            echo "keychain=${KEYCHAIN_PATH}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "mode=ad-hoc" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Build and package macOS app (.app, .zip, .dmg, latest-mac.json)
+        id: package
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ "${SIGNING_MODE}" != "developer-id" ]; then
+            unset APPLE_SIGNING_IDENTITY
+          fi
+          pnpm build
+          node apps/desktop/scripts/package-mac.mjs --version "${VERSION}"
+          ARCHIVE="$(node -p "JSON.parse(require('node:fs').readFileSync('release/latest-mac.json', 'utf8')).archive")"
+          test -f "release/${ARCHIVE}"
+          test -f "release/chaosland-${VERSION}-arm64.dmg"
+          echo "archive=${ARCHIVE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify packaged app signature
+        run: node apps/desktop/scripts/verify-mac-readiness.mjs --signing-only
+
+      - name: Generate SHA-256 checksums
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: |
+          set -euo pipefail
+          cd release
+          shasum -a 256 "chaosland-${VERSION}-arm64.dmg" "${ARCHIVE}" latest-mac.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Clean up temporary signing keychain
+        if: always() && steps.signing.outputs.keychain != ''
+        env:
+          KEYCHAIN_PATH: ${{ steps.signing.outputs.keychain }}
+        run: |
+          rm -f "${RUNNER_TEMP}/chaosland-signing.p12"
+          security delete-keychain "${KEYCHAIN_PATH}" || true
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaosland-${{ steps.meta.outputs.version }}-macos-arm64
+          path: |
+            release/chaosland-${{ steps.meta.outputs.version }}-arm64.dmg
+            release/${{ steps.package.outputs.archive }}
+            release/latest-mac.json
+            release/SHA256SUMS.txt
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Create or update private Draft GitHub Release
+        if: github.event_name == 'push' || inputs.create_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          SIGNING_MODE: ${{ steps.signing.outputs.mode }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat <<EOF > "${NOTES_FILE}"
+          ## chaosland ${VERSION} (macOS Apple Silicon arm64)
+
+          - 构建状态：已通过 CI（lint、typecheck、单元测试、V1–V17、macOS Electron 冒烟测试）与打包签名完整性校验。
+          - 签名模式：\`${SIGNING_MODE}\`（私有内测 Draft Release；v1 不对外公开）。
+          - 产物清单：
+            - \`chaosland-${VERSION}-arm64.dmg\`（拖动至 Applications 安装）
+            - \`${ARCHIVE}\` + \`latest-mac.json\`（应用内离线更新包与清单）
+            - \`SHA256SUMS.txt\`（SHA-256 校验值）
+
+          > 若为 \`ad-hoc\` 签名，首次从浏览器下载打开时可能触发 macOS Gatekeeper 提示，需在系统设置「隐私与安全性」中放行。
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --draft --notes-file "${NOTES_FILE}"
+            gh release upload "${TAG}" \
+              "release/chaosland-${VERSION}-arm64.dmg" \
+              "release/${ARCHIVE}" \
+              release/latest-mac.json \
+              release/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "release/chaosland-${VERSION}-arm64.dmg" \
+              "release/${ARCHIVE}" \
+              release/latest-mac.json \
+              release/SHA256SUMS.txt \
+              --draft \
+              --target "${GITHUB_SHA}" \
+              --title "chaosland ${VERSION} (macOS arm64)" \
+              --notes-file "${NOTES_FILE}"
+          fi
