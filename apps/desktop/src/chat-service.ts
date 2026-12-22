@@ -5,6 +5,7 @@ import { LYNCH_CATEGORIES } from "@chaosland/lynch";
 import type { FactDrawerDetail, ReportSegment } from "./advisor-engine.js";
 import { ledgerLayout, readStructuredFileInside, writeStructuredFileInside } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import { MAX_CHAT_QUESTION_LENGTH } from "./feature-protocol.js";
 import {
   hhmm,
   instantParam,
@@ -235,7 +236,7 @@ function readId(p: Record<string, unknown>): string | null {
 }
 
 function readQuestion(p: Record<string, unknown>): string {
-  return str(p, "question", { max: 200, multiline: true, label: "问题" });
+  return str(p, "question", { max: MAX_CHAT_QUESTION_LENGTH, multiline: true, label: "问题" });
 }
 
 export function createChatReaderHandlers(root: string) {

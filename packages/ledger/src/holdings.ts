@@ -1389,19 +1389,39 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     return computed;
   };
 
-  // 1. Visible accounts: created_at <= cutoff AND (when knownAt !== null) created_at <= knownAt, excluding policy.hidden
+  // 1. Visible accounts: created_at <= cutoff OR has a capture as_of <= cutoff (and when knownAt !== null,
+  //    account.created_at <= knownAt and any qualifying capture has recorded_at <= knownAt), excluding policy.hidden.
+  //    This preserves V4 bitemporal determinism while ensuring newly synced accounts (where created_at can trail
+  //    capture.as_of by milliseconds) and backdated screenshot imports are immediately visible on their capture dates.
   const rawAccounts = (
     knownAt !== null
       ? db
           .prepare(
-            "SELECT id, source_kind, connector_id, external_key, label, created_at FROM account WHERE created_at <= ? AND created_at <= ? ORDER BY id ASC",
+            `SELECT id, source_kind, connector_id, external_key, label, created_at
+             FROM account
+             WHERE created_at <= ?
+               AND (
+                 created_at <= ?
+                 OR EXISTS (
+                   SELECT 1 FROM capture c
+                   WHERE c.account_id = account.id AND c.as_of <= ? AND c.recorded_at <= ?
+                 )
+               )
+             ORDER BY id ASC`,
           )
-          .all(cutoff, knownAt)
+          .all(knownAt, cutoff, cutoff, knownAt)
       : db
           .prepare(
-            "SELECT id, source_kind, connector_id, external_key, label, created_at FROM account WHERE created_at <= ? ORDER BY id ASC",
+            `SELECT id, source_kind, connector_id, external_key, label, created_at
+             FROM account
+             WHERE created_at <= ?
+                OR EXISTS (
+                  SELECT 1 FROM capture c
+                  WHERE c.account_id = account.id AND c.as_of <= ?
+                )
+             ORDER BY id ASC`,
           )
-          .all(cutoff)
+          .all(cutoff, cutoff)
   ) as AccountRow[];
   const visibleAccounts = rawAccounts.filter((acct) => !hiddenSet.has(acct.id));
 

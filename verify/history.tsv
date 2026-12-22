@@ -75,3 +75,18 @@ ts	id	event	commit	hash	note	result
 2026-12-22T09:13:40Z	system-snapshot-provenance-seam	sync	f85c634	c7f66b59f745d34b	Read advisor-engine.ts F2/F4 changes (Codex status alignment and empty-ledger QaEngine); snapshot-to-provenance-to-advisor seam still holds and exhaustive checker exited 0	holds
 2026-12-22T09:13:41Z	desktop-host-services	sync	f85c634	3835dad817fc8cf7	Read advisor-engine.ts, portfolio-view.ts, connector-service.ts Round 2 UI/UX fixes (Codex state, empty-ledger QA, plain-Chinese copy); host handler tests expanded and passed	holds
 2026-12-22T09:13:41Z	desktop-renderer-e2e	sync	f85c634	1fc36b8610ed0458	Read workbench.js, notes.js, advisor.js, sources.js, renderer.js Round 2 fixes (context gating, ARIA keyboard tabs, non-duplicated probe feedback, plain copy); 8/8 real Electron smoke E2E passed	holds
+2026-12-22T09:58:51Z	bitemporal-account-visibility	add	6141606	81ff82be4f1d18c4	Backdated captures and first-sync accounts with capture.as_of <= cutoff remain visible in holdingsAt while preserving V4 knownAt determinism	unchecked
+2026-12-22T09:58:51Z	futu-protocol-boundary	run	6141606	f12923fc020c4804	exit 0, 0.4 s	holds
+2026-12-22T09:58:51Z	futu-live-connector	run	6141606	f8ef048046377626	exit 0, 2 s	holds
+2026-12-22T09:58:53Z	ai-numeric-provenance	run	6141606	90562e31539f7fce	exit 0, 0.4 s	holds
+2026-12-22T09:58:54Z	ai-lockdown-discovery	run	6141606	18749783036ae00c	exit 0, 8.3 s	holds
+2026-12-22T09:59:02Z	system-snapshot-provenance-seam	run	6141606	9347b7b96b826af3	exit 0, 0.4 s	holds
+2026-12-22T09:59:02Z	desktop-host-services	run	6141606	064027df15cb6153	exit 0, 6.7 s	holds
+2026-12-22T09:59:09Z	desktop-renderer-e2e	run	6141606	c986962d377ebcc9	exit 0, 10.6 s	holds
+2026-12-22T09:59:20Z	bitemporal-account-visibility	run	6141606	81ff82be4f1d18c4	exit 0, 4.7 s	holds
+2026-12-22T09:59:46Z	bitemporal-account-visibility	mutate	6141606	81ff82be4f1d18c4	killed 4, survived 1, invalid 0. 5 planted of 10 possible, seed 1. Report in verify/mutation/bitemporal-account-visibility.txt	killed 4 of 5
+2026-12-22T09:59:59Z	ai-numeric-provenance	sync	6141606	90562e31539f7fce	R3 F4: extended SPELLED_CHINESE_UNIT_RE and SPELLED_CHINESE_MAGNITUDE_RE to reject accounting numerals 壹贰叁肆伍陆陸柒捌玖拾佰仟萬億; exhaustive provenance-checker passes with chinese-accounting case	holds
+2026-12-22T09:59:59Z	system-snapshot-provenance-seam	sync	6141606	9347b7b96b826af3	R3 F4: verified cross-block seam with expanded Chinese accounting numeral provenance verifier; exhaustive seam checker passes	holds
+2026-12-22T10:00:00Z	desktop-host-services	sync	6141606	064027df15cb6153	R3 F1/F2/F5/F6: unified 500-char chat question limit, sanitized friendly source text & institution labels, changed disk-only assistant label to 已安装, included account.created_at in same-day cutoff; all 4 desktop service suites pass	holds
+2026-12-22T10:00:00Z	desktop-renderer-e2e	sync	6141606	c986962d377ebcc9	R3 F2/F3/F5/F6/F7: isolated activeContextHolding per tab, synced Settings/AI popover login status, removed narrow-viewport shot-table column hiding, sanitized source cards; all 8 real Electron smoke tests pass	holds
+2026-12-22T10:00:43Z	desktop-host-services	mutate	6141606	064027df15cb6153	killed 1, survived 2, invalid 0. 3 planted of 71 possible, seed 1. Report in verify/mutation/desktop-host-services.txt	killed 1 of 3

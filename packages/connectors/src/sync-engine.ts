@@ -2324,7 +2324,8 @@ export class SyncEngine {
             const accExtHash = hashExternalAccountKey(connector.id, acc.externalKey);
             try {
               const recordedAt = this.#clock.now();
-              accountId = this.#ensureAccount(connector.id, acc, recordedAt);
+              const accountCreatedAt = acc.asOf.localeCompare(recordedAt) < 0 ? acc.asOf : recordedAt;
+              accountId = this.#ensureAccount(connector.id, acc, accountCreatedAt);
               if (!knownAccountIdsBeforeFetch.has(accountId)) {
                 knownAccountIdsBeforeFetch.add(accountId);
                 newlyPersistedAccountCount += 1;

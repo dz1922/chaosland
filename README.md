@@ -1,24 +1,22 @@
 # chaosland
 
-**chaosland** 是一款面向普通人的纯本机 macOS 投资组合与持仓分析应用。
+**chaosland** 是一款面向普通人的纯本机 macOS 投资组合与持仓分析应用。所有账本、快照、截图、持仓逻辑和对话记录都只保存在用户自己的 Mac 本机，没有服务端，也不提供任何交易或转账功能。
 
-## 当前交付状态（P0）与 v1 目标区分
+## 当前交付状态（v1，P0–P7 已合入）
 
-- **当前 P0 已交付（本分支）**：
-  - 纯本机 Electron 45 桌面外壳占位界面（菜单栏常驻托盘、最小状态窗口）、`chaosland-host` 与 `chaosland-mcp` 双 `utilityProcess` 进程骨架；
-  - `node:sqlite` 双层只读 / WAL / 触发器 / FTS5 / 备份能力核验与选型 ADR；
-  - 核心不可变值类型（`Decimal`、`Instant`、`Currency`、`Result`）、结构化检查报告器（`pnpm verify`）、脱敏示例数据与只读模拟连接器、以及跨平台 Electron 冒烟测试（`pnpm smoke`）。
-  - 尚未包含真实账本表结构、数据源连接器、持仓视图界面、截图补录或 AI 顾问对话。
-- **v1 目标能力（按 P1–P7 推进）**：
-  - **纯本机运行，无服务器**：账本、快照、截图与持仓逻辑全部保存在用户自己的 Mac 上。
-  - **只读不交易**：任何模块均不提供下单、转账或修改外部账户的能力。
-  - **自带订阅与只读密钥**：使用用户本机已登录的 AI 订阅（Claude / Codex / Copilot）与数据源只读密钥（SnapTrade、OKX / Binance 只读、富途 OpenD、Twelve Data，FMP 可选）；密钥仅存于 macOS Keychain，不进数据库与日志。
-  - **为非技术用户设计**：界面隐藏 git、命令行、Markdown 等技术概念，所有数字均可追溯出处。
+- **核心账本与双时态快照（`packages/ledger`）**：基于 `node:sqlite` 的单写多读 WAL 账本，支持双时态历史查询（`as_of` / `known_at`）、不可变账户标识与公司行动复权、基准币种 `USD` 与多显示币种换算。
+- **只读连接器与每日定时同步（`packages/connectors`）**：支持 OKX、Binance、SnapTrade、富途 / moomoo 本机行情程序与 Twelve Data（FMP 可选）；接入前强制只读权限审计，检测到交易/转账权限即拒绝保存或停用；支持手工与每日快照同步。
+- **截图识别与补录（`packages/screenshot`）**：支持上传券商持仓截图、人工逐行核对与单次整单覆盖入账，自动纳入持仓总览与净值曲线。
+- **持仓逻辑与历史版本（`packages/cognition`）**：为每只标的保存买入理由、核心假设、证伪条件、卖出条件与复看提醒，支持全文检索、修订历史对比/恢复及 AI 修订建议（需用户确认）。
+- **本机 AI 顾问与数字出处校验（`packages/ai`、`packages/mcp`）**：调用用户本机已登录的 Claude / Copilot 订阅，经只读 MCP 读取账本数据；提供林奇（Lynch）个股评估、定时分析任务与侧栏问答，并执行严格的数字出处校验（含阿拉伯数字、中文大小写数字、百分比与量词）。
+- **macOS 桌面端工作台（`apps/desktop`、`packages/host`）**：Electron 45 菜单栏托盘常驻、正式/演示账本完全隔离、可折叠三栏 AI 协作工作台、密钥仅存 macOS Keychain、支持开机自启/托盘隐藏、离线备份与恢复。
+- **非公开 v1 边界**：v1 仅用于本机与受控内测，不对外公开发布。
 
 ## 本机安全边界说明
 
-- **应用级会话令牌授权**：`chaosland-mcp` 仅监听 `127.0.0.1:<随机端口>`，且仅接受由 Electron 主进程通过受控 `parentPort` 向 `chaosland-host` 申请签发的 Bearer 会话令牌（带默认 30 分钟 TTL 过期、常量时间摘要校验与即时撤销，公开 `host.sock` 不提供会话签发命令）。该机制用于约束各 AI 会话的最小调用范围与生命周期。
-- **操作系统级文件权限隔离**：数据目录与私有运行目录（`0700`，启动前校验非符号链接与当前用户所有）及 `host.sock`（`0600`）依赖 macOS 本机用户权限隔离其他系统用户；它不能防御已获得同一 macOS 登录用户完整权限的恶意进程。数据源密钥与敏感凭证须存于受系统授权保护的 macOS Keychain，正式打包阶段（P7）再辅以 Hardened Runtime 签名与公证。
+- **应用级会话令牌授权**：`chaosland-mcp` 仅监听 `127.0.0.1:<随机端口>`，且仅接受由 Electron 主进程通过受控 `parentPort` 向 `chaosland-host` 申请签发的 Bearer 会话令牌（带默认 30 分钟 TTL 过期、常量时间摘要校验与即时撤销，公开 `host.sock` 不提供会话签发命令）。
+- **密钥与只读边界**：数据源密钥仅保存在 macOS Keychain，不进数据库与日志；任何模块均不包含下单、撤单或资金划转接口。
+- **操作系统级文件权限隔离**：数据目录与私有运行目录（`0700`，启动前校验非符号链接与当前用户所有）及 `host.sock`（`0600`）依赖 macOS 本机用户权限隔离其他系统用户。
 
 ---
 
@@ -27,14 +25,20 @@
 ```text
 chaosland/
 ├── apps/
-│   └── desktop/          # Electron 45 主进程（菜单栏 Tray、窗口、preload 与跨平台冒烟测试）
+│   └── desktop/          # Electron 45 桌面主进程、preload、静态工作台界面、服务编排与打包脚本
 ├── packages/
-│   ├── host/             # 账本宿主进程（utilityProcess，唯一可写 SQLite 连接与 Unix socket 服务）
-│   ├── mcp/              # 本机只读 MCP 服务（utilityProcess，127.0.0.1 HTTP + 会话令牌鉴权）
-│   ├── kernel/           # 核心不可变值类型（Decimal、Instant、Currency、Result）
-│   └── testkit/          # 检查报告器（pnpm verify）、脱敏示例数据、只读模拟连接器与 V1/V2 空壳
+│   ├── kernel/           # 不可变值类型（Decimal、Instant、Currency、Result）与通用工具
+│   ├── ledger/           # 双时态 SQLite 账本、快照、汇率、公司行动、备份与恢复
+│   ├── connectors/       # 只读券商/交易所/行情连接器、权限审计与定时同步引擎
+│   ├── screenshot/       # 券商截图识别、草稿校验与入账转换
+│   ├── cognition/        # 持仓逻辑文档存储、全文检索、版本历史与修订建议
+│   ├── ai/               # 本机 AI 适配器、林奇专家引擎、数字出处校验与定时研究任务
+│   ├── host/             # 账本宿主进程（utilityProcess，唯一可写 SQLite 连接与 Unix socket）
+│   ├── mcp/              # 本机只读 MCP HTTP 服务（127.0.0.1 + 会话令牌鉴权）
+│   └── testkit/          # 结构化检查报告器（V1–V17）、脱敏示例数据与只读模拟连接器
+├── verify/               # 形式化属性检查脚本与验证台账（ledger.tsv）
 ├── docs/
-│   ├── decisions/        # 架构与选型决策记录（如 0001-sqlite-library.md）
+│   ├── decisions/        # 架构与选型决策记录（ADR）
 │   ├── handoff/          # 会话交接与当前进度
 │   ├── product/          # v1 规格、领域模型、验证框架、开发计划与已批准架构图
 │   ├── research/         # 前期研究与对抗审查复现记录
@@ -47,18 +51,19 @@ chaosland/
 
 ## 运行环境要求
 
-- **Node.js**：`>=22.18`（Node 22.18 起默认开启 `.ts` 类型剥离且内置 `node:sqlite` 的 `backup()`；当前本机 macOS 实测 `v22.22.2`，Electron 45 内置 Node `v24.23.0`，CI 运行 Node 24；详见 [docs/decisions/0001-sqlite-library.md](docs/decisions/0001-sqlite-library.md)）。
+- **操作系统**：macOS（Apple Silicon `arm64` / Intel `x64`；CI 同步在 Linux 下跑核心与 xvfb 桌面冒烟）。
+- **Node.js**：`>=22.18`（内置 `node:sqlite` 及 `backup()`，Electron 45 内置 Node 24；详见 [docs/decisions/0001-sqlite-library.md](docs/decisions/0001-sqlite-library.md)）。
 - **包管理器**：`pnpm`（`packageManager: pnpm@12.15.0`）。
 
 ---
 
-## 本地开发与验证命令
+## 本地开发、验证与打包命令
 
 ```bash
 # 1. 安装依赖
 pnpm install
 
-# 2. 编译 TypeScript 项目引用
+# 2. 编译全部工作区包
 pnpm build
 
 # 3. 代码格式与静态检查（Biome）
@@ -67,22 +72,23 @@ pnpm lint
 # 4. 严格类型检查
 pnpm typecheck
 
-# 5. 运行全部单元测试（核心类型、SQLite 能力、Host 协议、MCP 会话、检查框架）
+# 5. 运行全部单元测试（kernel / ledger / connectors / screenshot / cognition / ai / host / mcp / desktop）
 pnpm test
 
-# 6. 输出结构化检查报告表格（含 P0 检查项与 V1/V2 占位状态；缺跑或跳过非空壳用例会判 FAIL）
+# 6. 输出结构化检查报告（V1–V17）
 pnpm verify
 
-# 7. 运行 Electron 桌面外壳冒烟测试
-#    - macOS：原生运行，校验菜单栏 Tray、双 utilityProcess、socket health（WAL）、host.sock 拒绝 session.open 与 MCP 令牌隔离/撤销/TTL
-#    - Linux：自动通过 xvfb-run + dbus-run-session（使用文件系统 socket 配置 apps/desktop/test/dbus-session.conf）运行
+# 7. 运行真实 Electron 桌面端冒烟测试（含界面交互、账本隔离与安全边界）
 pnpm smoke
 
-# 8. 一键复跑 Electron 45 双 utilityProcess SQLite 7 项选型探针（ADR 0001 证据复现）
+# 8. 复跑 Electron 45 双 utilityProcess SQLite 选型探针
 pnpm probe:sqlite
 
-# 9. 本地启动桌面应用占位窗口
+# 9. 本地启动桌面应用
 pnpm start
+
+# 10. 本地打包 macOS .dmg / .zip 安装包（输出至 apps/desktop/release/）
+pnpm --filter @chaosland/desktop package:mac
 ```
 
 ---

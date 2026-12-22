@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run packages/ledger/test/v4-bitemporal-reproducibility.test.ts packages/connectors/test/v10-scheduler-sync.test.ts apps/desktop/test/p3-ui-view.test.ts
+# defect: packages/ledger/src/holdings.ts:1429 compare: < becomes <=
+# exit: 2
+# digest: de93e5a6ec071837
+FAIL  bitemporal-account-visibility. a planted defect made the check fail at packages/ledger/src/holdings.ts:1429: compare: < becomes <= (exit 2)
+packages/ledger/src/holdings.ts(1429,59): error TS1005: ',' expected.
+packages/ledger/src/holdings.ts(1429,61): error TS1109: Expression expected.

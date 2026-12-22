@@ -337,10 +337,19 @@ describe("asking through the app", () => {
       question: "它呢？",
       history: [{ question: "最大的持仓？", answer: "测试科技" }, { question: "谢谢" }],
     });
+    await ask({
+      mode: "live",
+      question: "问".repeat(400),
+      history: [{ question: "长".repeat(400), answer: "测试科技" }, { question: "谢谢" }],
+    });
     expect(seen).toEqual([
       [],
       [
         { question: "最大的持仓？", answer: "测试科技" },
+        { question: "谢谢", answer: "" },
+      ],
+      [
+        { question: "长".repeat(400), answer: "测试科技" },
         { question: "谢谢", answer: "" },
       ],
     ]);
@@ -351,12 +360,13 @@ describe("asking through the app", () => {
       [{ answer: "缺少问题" }],
       [{ question: "问", answer: 1 }],
       [{ question: "问", role: "system" }],
-      [{ question: "长".repeat(201) }],
+      [{ question: "长".repeat(501) }],
       Array.from({ length: 51 }, () => ({ question: "问" })),
     ]) {
       await expect(ask({ mode: "live", question: "你好", history }), JSON.stringify(history).slice(0, 60)).rejects.toThrow();
     }
-    expect(seen).toHaveLength(2);
+    await expect(ask({ mode: "live", question: "长".repeat(501) })).rejects.toThrow();
+    expect(seen).toHaveLength(3);
   });
 });
 

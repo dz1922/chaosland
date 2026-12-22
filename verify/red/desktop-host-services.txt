@@ -1,24 +1,39 @@
 # made by 100x verify mutate
-# command: node verify/run-workspace.mjs pnpm exec vitest run apps/desktop/test/p7-features.test.ts apps/desktop/test/ai-chat.test.ts apps/desktop/test/p7-macos-polish.test.ts
-# defect: apps/desktop/src/advisor-engine.ts:266 compare: < becomes <=
-# exit: 2
-# digest: 5a5893278140175f
-FAIL  desktop-host-services. a planted defect made the check fail at apps/desktop/src/advisor-engine.ts:266: compare: < becomes <= (exit 2)
-apps/desktop/src/advisor-engine.ts(266,37): error TS1005: '>' expected.
-apps/desktop/src/advisor-engine.ts(266,56): error TS1109: Expression expected.
-apps/desktop/src/advisor-engine.ts(267,3): error TS1128: Declaration or statement expected.
-apps/desktop/src/advisor-engine.ts(268,12): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(269,8): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(270,8): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(271,8): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(272,4): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(273,13): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(274,22): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(275,8): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(276,19): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(277,21): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(278,22): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(279,14): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(280,6): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(281,21): error TS1005: ';' expected.
-apps/desktop/src/advisor-engine.ts(282,1): error TS1109: Expression expected.
+# command: node verify/run-workspace.mjs pnpm exec vitest run apps/desktop/test/p7-features.test.ts apps/desktop/test/ai-chat.test.ts apps/desktop/test/p7-macos-polish.test.ts apps/desktop/test/p3-ui-view.test.ts
+# defect: apps/desktop/src/feature-protocol.ts:99 arithmetic: + becomes -
+# exit: 1
+# digest: 655244bb9117e2c0
+FAIL  desktop-host-services. a planted defect made the check fail at apps/desktop/src/feature-protocol.ts:99: arithmetic: + becomes - (exit 1)
+RUN  v5.1.2 <project>
+
+(node:28118) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:28119) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:28116) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:28120) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ❯ apps/desktop/test/p7-features.test.ts (36 tests | 1 failed) 4024ms
+   ❯ [P7-a review 2] regressions (9)
+     × P1-5: the pinned adapter is found and checked; picture turns need picture support, see no tools, and stop on time 21ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  apps/desktop/test/p7-features.test.ts > [P7-a review 2] regressions > P1-5: the pinned adapter is found and checked; picture turns need picture support, see no tools, and stop on time
+AssertionError: expected 75000 to be greater than 90000
+ ❯ apps/desktop/test/p7-features.test.ts:2010:44
+    2008|
+    2009|     // The window waits longer than the assistant's own budget (the as…
+    2010|     expect(hostTimeout("screenshot.file")).toBeGreaterThan(ASSISTANT_T…
+       |                                            ^
+    2011|     expect(hostTimeout("advisor.ask")).toBeGreaterThan(ASSISTANT_TURN_…
+    2012|     expect(hostTimeout("notes.suggest")).toBeGreaterThan(ASSISTANT_TUR…
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 3 passed (4)
+      Tests  1 failed | 112 passed (113)
+   Start at  18:00:30
+   Duration  6.27s (tests 95%, import 3%, transform 1%)

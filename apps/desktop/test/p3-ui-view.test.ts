@@ -1824,4 +1824,118 @@ describe("P3-a desktop portfolio reader/writer services", () => {
 
     db.close();
   });
+
+  it("[R3 F1 + F5] backdated screenshot import and connector sync after daily snapshot time stay visible and hide raw connector IDs", async () => {
+    const dbPath = makeTempDbPath("r3-f1-f5.db");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+
+    // Scenario A: backdated screenshot import where capture.as_of (11:50 +08:00) < account.created_at (12:00 +08:00),
+    // both after the 07:00 Asia/Shanghai daily snapshot time.
+    const asOfShot = inst("2026-06-18T03:50:00.000Z");
+    const createdShot = inst("2026-06-18T04:00:00.000Z");
+    const shotAcc = repo.insertAccount({
+      source: { kind: "manual" },
+      label: "招商证券截图账户",
+      institution: "招商证券",
+      createdAt: createdShot,
+    });
+    const aapl = repo.insertInstrument(
+      { class: "equity", symbol: "AAPL", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "苹果公司" },
+      asOfShot,
+    );
+    const shotAlias = repo.insertAlias({
+      scope: { kind: "account", ref: String(shotAcc.id) },
+      rawKey: "AAPL",
+      rawName: asUntrusted("Apple"),
+    });
+    repo.insertAliasBinding({ aliasId: shotAlias.id, recordedAt: createdShot, instrumentId: aapl.id, by: { kind: "user" } });
+    repo.insertCapture({
+      accountId: shotAcc.id,
+      asOf: asOfShot,
+      sourceAsOf: asOfShot,
+      recordedAt: createdShot,
+      origin: { kind: "import", draftId: "shot-r3-f1" },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: shotAlias.id,
+            bucket: "main",
+            qty: dec("10"),
+            reportedValue: { amount: dec("2500"), currency: ccy("USD") },
+          },
+        ],
+      },
+    });
+
+    // Scenario B: first live sync with custom connectorId=100 where account.created_at is 3ms after capture.as_of.
+    const asOfSync = inst("2026-06-18T04:05:00.000Z");
+    const createdSync = inst("2026-06-18T04:05:00.003Z");
+    const syncAcc = repo.insertAccount({
+      source: { kind: "connector", connectorId: 100, externalKey: "futu-cash-1" },
+      label: "富途证券账户",
+      institution: "富途 / moomoo",
+      createdAt: createdSync,
+    });
+    const msft = repo.insertInstrument(
+      { class: "equity", symbol: "MSFT", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "微软" },
+      asOfSync,
+    );
+    const syncAlias = repo.insertAlias({
+      scope: { kind: "connector", ref: "100" },
+      rawKey: "MSFT",
+      rawName: asUntrusted("Microsoft"),
+    });
+    repo.insertAliasBinding({
+      aliasId: syncAlias.id,
+      recordedAt: createdSync,
+      instrumentId: msft.id,
+      by: { kind: "connector", connectorId: 100 },
+    });
+    const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: asOfSync });
+    repo.insertCapture({
+      accountId: syncAcc.id,
+      asOf: asOfSync,
+      sourceAsOf: asOfSync,
+      recordedAt: createdSync,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: syncAlias.id,
+            bucket: "main",
+            qty: dec("5"),
+            reportedValue: { amount: dec("2000"), currency: ccy("USD") },
+          },
+        ],
+      },
+    });
+    repo.finishRun({ id: run.id, state: "succeeded", endedAt: createdSync });
+
+    const reader = createPortfolioReaderService(db, {
+      ledgerMode: "live",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => inst("2026-06-18T05:00:00.000Z"),
+    });
+    const overview = reader.getPortfolioOverview({ displayCurrency: "USD" });
+    expect(overview.isEmpty).toBe(false);
+    expect(overview.summary.accountCount).toBe(2);
+    expect(overview.summary.totalUsd).toBe("$4,500.00");
+    expect(
+      overview.groups
+        .flatMap((g) => g.rows)
+        .map((r) => r.symbol)
+        .sort(),
+    ).toEqual(["AAPL", "MSFT"]);
+
+    // F5: sync history displays human institution label instead of raw "数据源 #100".
+    const history = reader.getSyncHistory();
+    const futuItem = history.runs[0]?.sources.find((s) => s.sourceName === "富途证券账户");
+    expect(futuItem?.kindLabel).toBe("富途 / moomoo");
+    expect(JSON.stringify(history)).not.toContain("数据源 #100");
+
+    db.close();
+  });
 });

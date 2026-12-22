@@ -100,8 +100,9 @@ function formatFriendlySourceText(text) {
   if (!text) return "";
   return String(text)
     .replace(/富途牛牛\s*\/\s*moomoo\s*OpenD\s*/gi, "本机富途牛牛或 moomoo 行情程序")
-    .replace(/OpenD/g, "本机行情程序")
-    .replace(/\s*127\.0\.0\.1:(\d+)/g, "本机端口 $1");
+    .replace(/\s*OpenD\s*/g, "本机行情程序")
+    .replace(/\s*127\.0\.0\.1:(\d+)/g, "本机端口 $1")
+    .trim();
 }
 
 function renderProbe(probe, message, saved) {
@@ -184,11 +185,13 @@ function renderSources(result) {
     head.appendChild(create("span", "hint-text", s.kindLabel));
     card.appendChild(head);
     card.appendChild(create("p", "", `可读取：${s.capabilitiesLabel}`));
-    card.appendChild(create("p", "", `状态：${s.statusLabel}${s.lastCheckTime ? `（${s.lastCheckTime}）` : ""}`));
+    card.appendChild(
+      create("p", "", `状态：${formatFriendlySourceText(s.statusLabel)}${s.lastCheckTime ? `（${s.lastCheckTime}）` : ""}`),
+    );
     card.appendChild(create("p", "hint-text", `${s.secretLabel} · ${s.permissionLabel}`));
     if (s.dangerWarning) {
       // A re-check found trading or withdrawal permission: the source is turned off and never synced.
-      const danger = create("p", "source-danger", s.dangerWarning);
+      const danger = create("p", "source-danger", formatFriendlySourceText(s.dangerWarning));
       danger.setAttribute("role", "alert");
       card.appendChild(danger);
       card.classList.add("is-dangerous");

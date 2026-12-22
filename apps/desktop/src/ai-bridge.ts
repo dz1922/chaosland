@@ -75,7 +75,7 @@ const ASSISTANT_NAMES: Readonly<Record<BridgedProvider, string>> = { copilot: "C
 export type AssistantHistoryTurn = { readonly question: string; readonly answer: string };
 
 export const MAX_HISTORY_TURNS = 6;
-const MAX_HISTORY_QUESTION = 200;
+const MAX_HISTORY_QUESTION = 500;
 const MAX_HISTORY_ANSWER = 800;
 
 const WITHHELD_TEXT = "数字出处核对未通过，未显示。";

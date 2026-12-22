@@ -1229,7 +1229,7 @@ describe("read-only checks of this Mac", () => {
       isExecutable,
     });
     expect(statuses).toEqual([
-      { id: "claude", name: "Claude", presence: "ready", label: "已就绪" },
+      { id: "claude", name: "Claude", presence: "ready", label: "已安装" },
       { id: "codex", name: "Codex", presence: "installed", label: "已安装 · 暂未开放" },
       { id: "copilot", name: "Copilot", presence: "missing", label: "未检测到" },
     ] satisfies AssistantStatus[]);
@@ -1243,7 +1243,7 @@ describe("read-only checks of this Mac", () => {
       copilotAdapterReady: () => true,
       isExecutable,
     });
-    expect(withCopilot[2]).toEqual({ id: "copilot", name: "Copilot", presence: "ready", label: "已就绪" });
+    expect(withCopilot[2]).toEqual({ id: "copilot", name: "Copilot", presence: "ready", label: "已安装" });
 
     const noAdapter = await detectAssistants({
       searchPath: "/usr/bin",

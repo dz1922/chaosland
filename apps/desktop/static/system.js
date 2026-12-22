@@ -45,6 +45,20 @@
     return run;
   }
 
+  function resolveAssistantBadge(item) {
+    const live = Array.isArray(state.advisorProviders) ? state.advisorProviders.find((p) => p.id === item.id) : null;
+    if (live) {
+      if (live.status === "logged_in") return { label: "已就绪", tone: "ok" };
+      if (live.status === "not_logged_in") return { label: "未登录", tone: "degraded" };
+      if (live.status === "error") return { label: "不可用", tone: "degraded" };
+      return { label: "未检测到", tone: "offline" };
+    }
+    return {
+      label: item.label,
+      tone: item.presence === "ready" ? "degraded" : (BADGE[item.presence] ?? "offline"),
+    };
+  }
+
   function renderSettingsCard(status) {
     const login = el("system-login-item");
     const note = el("system-login-note");
@@ -61,8 +75,9 @@
     const ai = el("system-ai");
     clear(ai);
     for (const item of status.assistants) {
-      const badge = create("span", "health-badge", `${item.name} · ${item.label}`);
-      badge.dataset.status = BADGE[item.presence] ?? "offline";
+      const resolved = resolveAssistantBadge(item);
+      const badge = create("span", "health-badge", `${item.name} · ${resolved.label}`);
+      badge.dataset.status = resolved.tone;
       ai.appendChild(badge);
     }
   }
@@ -85,10 +100,12 @@
     const copilot = status.assistants.find((a) => a.id === "copilot");
     const copilotBadge = el("first-run-copilot");
     if (copilotBadge) {
-      setBadge(copilotBadge, copilot?.label ?? "未检测到", copilot?.presence === "ready" ? "ok" : "offline");
+      const resolved = copilot ? resolveAssistantBadge(copilot) : { label: "未检测到", tone: "offline" };
+      setBadge(copilotBadge, resolved.label, resolved.tone);
     }
     const claude = status.assistants.find((a) => a.id === "claude");
-    setBadge(el("first-run-claude"), claude?.label ?? "未检测到", claude?.presence === "ready" ? "ok" : "offline");
+    const claudeResolved = claude ? resolveAssistantBadge(claude) : { label: "未检测到", tone: "offline" };
+    setBadge(el("first-run-claude"), claudeResolved.label, claudeResolved.tone);
     setBadge(
       el("first-run-disk"),
       status.diskEncryption === "on" ? "已开启" : status.diskEncryption === "off" ? "未开启" : "未知",
@@ -157,7 +174,9 @@
   el("system-refresh").addEventListener("click", () => {
     feedback("");
     void loadStatus(true);
+    document.dispatchEvent(new Event("chaosland:providers-refresh"));
   });
+  document.addEventListener("chaosland:providers", () => render());
   el("system-show-guide").addEventListener("click", async () => {
     await setDismissed(false);
     switchTab("portfolio");

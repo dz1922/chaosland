@@ -592,6 +592,19 @@ function resolveCutoffForDate(db: DatabaseSync, date: string, timeZone: string, 
     if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
   }
 
+  const sameDayCapturedAccount = db
+    .prepare(
+      `SELECT MAX(a.created_at) AS max_created_at
+       FROM account a
+       JOIN capture c ON c.account_id = a.id
+       WHERE c.as_of >= ? AND c.as_of <= ? AND a.created_at <= ?`,
+    )
+    .get(startOfLocalDay, endOfLocalDay, endOfLocalDay) as { max_created_at: string | null } | undefined;
+  if (sameDayCapturedAccount?.max_created_at) {
+    const ms = Date.parse(sameDayCapturedAccount.max_created_at);
+    if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
+  }
+
   const sameDayPrice = db
     .prepare("SELECT MAX(as_of) AS max_as_of FROM price_point WHERE as_of >= ? AND as_of <= ?")
     .get(startOfLocalDay, endOfLocalDay) as { max_as_of: string | null } | undefined;
@@ -790,12 +803,13 @@ export function recommendSnapshotSchedule(
   };
 }
 
-function connectorLabel(connectorId: number | null): string {
+function connectorLabel(connectorId: number | null, fallbackName?: string | null): string {
   if (connectorId === null) return "手动记账";
   if (connectorId === DEMO_CONNECTOR_BROKER) return "演示券商数据";
   if (connectorId === DEMO_CONNECTOR_EXCHANGE) return "演示数字资产数据";
   if (connectorId === DEMO_CONNECTOR_MARKET) return "演示行情数据";
-  return `数据源 #${connectorId}`;
+  const clean = fallbackName?.trim();
+  return clean || "已连接来源";
 }
 
 function translateGap(
@@ -924,6 +938,7 @@ type AccountMeta = {
   readonly label: string;
   readonly sourceKind: "connector" | "manual";
   readonly connectorId: number | null;
+  readonly institution: string | null;
 };
 
 type InstrumentMeta = {
@@ -955,7 +970,7 @@ type OverviewMetadata = {
 
 function loadOverviewMetadata(db: DatabaseSync): OverviewMetadata {
   const accountRows = db
-    .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId FROM account ORDER BY id ASC")
+    .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId, institution FROM account ORDER BY id ASC")
     .all() as AccountMeta[];
   const accounts = new Map<number, AccountMeta>();
   const accountLabels = new Map<number, string>();
@@ -1260,7 +1275,7 @@ function buildAccountLineageEntry(
         : cap?.originKind === "correction"
           ? `更正快照 #${line.captureId}`
           : `快照 #${line.captureId}`;
-  const srcLabel = connectorLabel(accMeta?.connectorId ?? null);
+  const srcLabel = connectorLabel(accMeta?.connectorId ?? null, accMeta?.institution);
   const recordedTime = formatLocalDateTime(line.captureRecordedAt, timeZone);
 
   const hasSplit = line.corporateActionAdjustments.length > 0;
@@ -2872,7 +2887,7 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
   const isDemo = ledgerMode === "demo";
   const accountMap = new Map<number, AccountMeta>();
   for (const row of db
-    .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId FROM account")
+    .prepare("SELECT id, label, source_kind AS sourceKind, connector_id AS connectorId, institution FROM account")
     .all() as AccountMeta[]) {
     accountMap.set(row.id, row);
   }
@@ -2940,7 +2955,7 @@ function buildSyncHistoryInternal(db: DatabaseSync, ledgerMode: LedgerMode, time
       return {
         id: `run-${run.id}-cap-${cap.id}`,
         sourceName: acc?.label ?? `账户 #${cap.account_id}`,
-        kindLabel: connectorLabel(acc?.connectorId ?? null),
+        kindLabel: connectorLabel(acc?.connectorId ?? null, acc?.institution),
         status,
         statusLabel,
         itemSummary: status === "failed" ? "未获取到持仓" : `已记录 ${cap.line_count} 笔持仓`,

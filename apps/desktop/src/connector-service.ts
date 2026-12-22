@@ -319,6 +319,15 @@ export function isLockedDangerous(s: StoredSource): boolean {
   return s.auditStatus === "dangerous";
 }
 
+function sanitizeFriendlySourceText(text: string | null | undefined): string {
+  if (!text) return "";
+  return text
+    .replace(/富途牛牛\s*\/\s*moomoo\s*OpenD\s*/gi, "本机富途牛牛或 moomoo 行情程序")
+    .replace(/\s*OpenD\s*/g, "本机行情程序")
+    .replace(/\s*127\.0\.0\.1:(\d+)/g, "本机端口 $1")
+    .trim();
+}
+
 function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): SourceView {
   const enabled = s.enabled !== false;
   if (!enabled) {
@@ -328,7 +337,7 @@ function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): Sour
       kindLabel: CONNECTOR_KIND_INFO[s.kind].label,
       name: s.name,
       capabilitiesLabel: s.capabilities.map((c) => CAPABILITY_LABELS[c]).join("、") || "—",
-      statusLabel: `已停用：${s.disabledReason ?? "检测到交易或转账权限"}`,
+      statusLabel: `已停用：${sanitizeFriendlySourceText(s.disabledReason) || "检测到交易或转账权限"}`,
       statusTone: "error",
       secretLabel:
         Object.keys(s.secretRefs).length === 0
@@ -343,6 +352,7 @@ function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): Sour
       dangerWarning: s.auditStatus === "dangerous" ? DANGEROUS_SOURCE_WARNING : null,
     };
   }
+  const friendlyLastMessage = sanitizeFriendlySourceText(s.lastMessage);
   return {
     id: s.id,
     kind: s.kind,
@@ -350,7 +360,11 @@ function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): Sour
     name: s.name,
     capabilitiesLabel: s.capabilities.map((c) => CAPABILITY_LABELS[c]).join("、") || "—",
     statusLabel:
-      s.lastCheckOk === null ? "尚未检查" : s.lastCheckOk ? "连接正常" : `连接失败${s.lastMessage ? `：${s.lastMessage}` : ""}`,
+      s.lastCheckOk === null
+        ? "尚未检查"
+        : s.lastCheckOk
+          ? "连接正常"
+          : `连接失败${friendlyLastMessage ? `：${friendlyLastMessage}` : ""}`,
     statusTone:
       s.lastCheckOk === null ? "idle" : s.lastCheckOk ? (s.auditStatus === "verified_readonly" ? "ok" : "warn") : "error",
     secretLabel:
@@ -388,10 +402,17 @@ export function toProbeView(probe: ConnectorProbeResult): ProbeView {
     permissionLabel: permissionLabel(audit.status),
     dangerous,
     warnings: dangerous
-      ? ["危险：这把密钥有交易或转账权限，未保存。请换一把只读密钥。", ...audit.warnings.map((w) => w.message)]
-      : audit.warnings.map((w) => w.message),
-    reason: described?.reason ?? null,
-    remediation: probe.remediation ?? described?.remediation ?? null,
+      ? [
+          "危险：这把密钥有交易或转账权限，未保存。请换一把只读密钥。",
+          ...audit.warnings.map((w) => sanitizeFriendlySourceText(w.message)),
+        ]
+      : audit.warnings.map((w) => sanitizeFriendlySourceText(w.message)),
+    reason: described?.reason ? sanitizeFriendlySourceText(described.reason) : null,
+    remediation: probe.remediation
+      ? sanitizeFriendlySourceText(probe.remediation)
+      : described?.remediation
+        ? sanitizeFriendlySourceText(described.remediation)
+        : null,
   };
 }
 

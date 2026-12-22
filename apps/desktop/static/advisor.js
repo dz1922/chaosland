@@ -98,15 +98,13 @@ async function loadCandidates() {
   // The task form is bound to the ledger this list was loaded for.
   advisor.formGuard = captureFormGuard();
   updateAdvisorButtons();
+  publishWorkbenchContext();
 }
 
 function renderLynch(view) {
   advisor.lastView = view;
   advisor.lastViewGuard = captureFormGuard();
-  if (view?.symbol) {
-    state.selectedHolding = { symbol: view.symbol, name: view.displayName || view.symbol };
-    publishWorkbenchContext();
-  }
+  publishWorkbenchContext();
   setHidden("lynch-result", false);
   const scoreBtn = el("lynch-score");
   const verified = el("lynch-verified");
@@ -338,20 +336,12 @@ async function loadAdvisorPage() {
 }
 
 function bindAdvisorEvents() {
-  const syncAdvisorSelection = () => {
-    const select = el("lynch-instrument");
-    const opt = select.selectedOptions?.[0];
-    if (!opt?.value) return;
-    const rawName = (opt.textContent || "").replace(/（缺财报）$/, "").trim();
-    state.selectedHolding = { symbol: opt.dataset.symbol || rawName, name: rawName || opt.dataset.symbol || "" };
-    publishWorkbenchContext();
-  };
-  el("lynch-instrument").addEventListener("change", syncAdvisorSelection);
+  el("lynch-instrument").addEventListener("change", () => publishWorkbenchContext());
   el("advisor-go-sync").addEventListener("click", () => switchTab("sync"));
   el("advisor-go-screenshot").addEventListener("click", () => switchTab("screenshot"));
   el("advisor-enter-demo").addEventListener("click", () => el("enter-demo-btn")?.click());
   el("lynch-run-btn").addEventListener("click", () => {
-    syncAdvisorSelection();
+    publishWorkbenchContext();
     void runLynch();
   });
   el("lynch-save-btn").addEventListener("click", async () => {

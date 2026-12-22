@@ -1734,8 +1734,10 @@ describe("[P7-a review 2] regressions", () => {
       port,
       credentials: {},
     });
-    expect(refused).toMatchObject({ saved: false, message: `没有保存：连不上 127.0.0.1:${port}` });
-    expect(refused.probe.remediation).toContain("请确认已打开富途牛牛 / moomoo OpenD 并在软件里完成登录");
+    expect(refused).toMatchObject({ saved: false, message: `没有保存：连不上本机端口 ${port}` });
+    expect(refused.probe.remediation).toContain("请确认已打开本机富途牛牛或 moomoo 行情程序并在软件里完成登录");
+    expect(refused.probe.remediation).not.toContain("OpenD");
+    expect(refused.message).not.toContain("127.0.0.1");
     expect(refused.sources.sources).toEqual([]);
 
     let answer: () => Promise<unknown> = async () => refused;

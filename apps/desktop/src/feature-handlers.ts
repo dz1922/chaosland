@@ -27,7 +27,7 @@ import {
 import { CONNECTOR_KIND_INFO, CONNECTOR_KINDS, type ConnectorHostService, listSources } from "./connector-service.js";
 import type { LedgerLayout } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
-import { hostTimeout } from "./feature-protocol.js";
+import { hostTimeout, MAX_CHAT_QUESTION_LENGTH } from "./feature-protocol.js";
 import {
   bool,
   hhmm,
@@ -226,7 +226,7 @@ function historyParam(p: Obj): AssistantHistoryTurn[] {
     if (item === undefined || item === null) throw new HostCommandError("bad-request", "对话记录格式不正确");
     const turn = paramsObject(item, ["question", "answer"]);
     return {
-      question: str(turn, "question", { max: 200, multiline: true, label: "对话记录" }),
+      question: str(turn, "question", { max: MAX_CHAT_QUESTION_LENGTH, multiline: true, label: "对话记录" }),
       answer: optStr(turn, "answer", { max: 20_000, multiline: true, label: "对话记录" }) ?? "",
     };
   });
@@ -317,7 +317,7 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     "advisor.ask": async (params, context): Promise<QaAnswer> => {
       const p = paramsObject(params, ["question", "view", "history"]);
       const s = await svc(p);
-      const question = str(p, "question", { max: 200, label: "问题", multiline: true }).trim();
+      const question = str(p, "question", { max: MAX_CHAT_QUESTION_LENGTH, label: "问题", multiline: true }).trim();
       const history = historyParam(p);
       const view = paramsObject(p.view, ["page", "symbol", "date"]);
       const page = optOneOf(

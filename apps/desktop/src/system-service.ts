@@ -189,7 +189,7 @@ export type AssistantStatus = {
 };
 
 export const ASSISTANT_LABELS: Readonly<Record<AssistantPresence, string>> = Object.freeze({
-  ready: "已就绪",
+  ready: "已安装",
   missing: "未检测到",
   installed: "已安装 · 暂未开放",
 });

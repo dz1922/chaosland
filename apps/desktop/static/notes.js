@@ -2,6 +2,7 @@
 
 const notes = {
   instrument: null,
+  displayName: null,
   archived: false,
   latestRevision: 0,
   viewRevision: null,
@@ -22,6 +23,7 @@ function noteGuardOrRefuse() {
 function wipeNoteDraft() {
   notes.guard = null;
   notes.instrument = null;
+  notes.displayName = null;
   notes.archived = false;
   notes.latestRevision = 0;
   notes.viewRevision = null;
@@ -42,6 +44,7 @@ function wipeNoteDraft() {
   setHidden("note-history", true);
   setHidden("note-proposals", true);
   setHidden("note-empty", false);
+  publishWorkbenchContext();
 }
 
 registerDraftWiper(wipeNoteDraft);
@@ -78,10 +81,9 @@ function addFalsifierInput(value) {
 function fillNoteForm(detail) {
   // The form is bound to the ledger shown at the moment it is filled.
   notes.guard = captureFormGuard();
-  if (detail?.found && detail.instrument) {
-    state.selectedHolding = { symbol: detail.instrument, name: detail.displayName || detail.instrument };
-    publishWorkbenchContext();
-  }
+  notes.instrument = detail?.found && detail.instrument ? detail.instrument : null;
+  notes.displayName = detail?.found && detail.instrument ? detail.displayName || detail.instrument : null;
+  publishWorkbenchContext();
   const form = detail?.form ?? null;
   el("note-instrument").value = detail?.instrument ?? "";
   el("note-instrument").readOnly = Boolean(detail?.found);

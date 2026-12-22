@@ -87,6 +87,7 @@ function checkClaim(state, kind) {
     'tampered-value': factId ? `比特币市值 99999 美元 [fact:${factId}]` : '比特币市值 99999 美元',
     'chinese-unit': '当前市值约五万美金，仓位高达九成',
     'chinese-magnitude': '大约一万五左右，市值约为三万四',
+    'chinese-accounting': '当前市值壹拾万元，持仓约伍万美金，仓位高达玖成',
     'circled-numeral': '比特币市值①②③美元',
     'english-spelled': 'Portfolio value is fifty thousand dollars today',
   };
@@ -133,6 +134,7 @@ const model = {
         'tampered-value',
         'chinese-unit',
         'chinese-magnitude',
+        'chinese-accounting',
         'circled-numeral',
         'english-spelled',
       ],

@@ -3275,22 +3275,21 @@ body.is-mode-switching .app-shell {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
+  .shot-table {
+    min-width: 680px;
+  }
+
   .shot-table th,
   .shot-table td {
     padding: 8px 6px;
   }
 
   .shot-table tr > :first-child {
-    min-width: 112px;
+    min-width: 120px;
     padding-left: 10px;
   }
 
   .shot-table tr > :last-child {
     padding-right: 10px;
-  }
-
-  .shot-table tr:not(.shot-finding-row) > :nth-child(3),
-  .shot-table tr:not(.shot-finding-row) > :nth-child(7) {
-    display: none;
   }
 }

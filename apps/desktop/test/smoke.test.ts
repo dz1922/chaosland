@@ -512,6 +512,20 @@ describe("desktop shell", () => {
       const holding = page.locator('tr[data-holding-symbol="AAPL"]');
       await holding.locator(".holding-select").click();
       expect(await page.locator("#chat-context").textContent()).toContain("苹果");
+      // R3 F3: switching to non-holding tabs or notes with no open thesis never leaks Portfolio's selected holding.
+      await page.locator('button[data-tab="sync"]').click();
+      expect(await page.locator("#chat-context").textContent()).toBe("当前：同步");
+      expect(await page.locator("#chat-current").isDisabled()).toBe(true);
+      await page.locator('button[data-tab="notes"]').click();
+      expect(await page.locator("#chat-context").textContent()).toBe("当前：持仓逻辑");
+      expect(await page.locator("#chat-current").isDisabled()).toBe(true);
+      await page.locator('button[data-tab="advisor"]').click();
+      await expect
+        .poll(async () => (await page.locator("#lynch-instrument").inputValue()) ?? "", { timeout: 5_000 })
+        .toBeTruthy();
+      expect(await page.locator("#chat-context").textContent()).toContain("当前：投资顾问 · ");
+      await page.locator('button[data-tab="portfolio"]').click();
+      expect(await page.locator("#chat-context").textContent()).toContain("苹果");
       await send("评估当前选中标的的林奇分数");
       await chat.locator("button[data-fact-id]").first().waitFor();
       await holding.locator(".holding-ai-tag").waitFor();

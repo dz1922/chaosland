@@ -70,8 +70,10 @@
     try {
       const result = await api.advisor.providers({ refresh, ...guard });
       if (!live(guard) || result.ledgerMode !== guard.expectedMode) return;
+      state.advisorProviders = result.providers;
       renderProviders(result);
       renderReady(result);
+      document.dispatchEvent(new Event("chaosland:providers"));
     } catch (err) {
       if (!live(guard)) return;
       note.textContent = extractFriendlyError(err);
@@ -103,10 +105,27 @@
     };
   }
 
-  const HOLDING_CONTEXT_TABS = new Set(["portfolio", "notes", "advisor"]);
+  function activeContextHolding() {
+    if (state.activeTab === "portfolio") {
+      return !state.modeSwitching && state.overview?.isEmpty === false ? state.selectedHolding : null;
+    }
+    if (state.activeTab === "notes") {
+      if (typeof notes === "undefined" || !notes.instrument) return null;
+      return { symbol: notes.instrument, name: notes.displayName || notes.instrument };
+    }
+    if (state.activeTab === "advisor") {
+      const select = el("lynch-instrument");
+      const opt = select && !select.disabled ? select.selectedOptions?.[0] : null;
+      if (!opt?.value) return null;
+      const rawName = (opt.textContent || "").replace(/（缺财报）$/, "").trim();
+      const symbol = opt.dataset.symbol || rawName;
+      return symbol ? { symbol, name: rawName || symbol } : null;
+    }
+    return null;
+  }
 
   function updateContext() {
-    const contextHolding = HOLDING_CONTEXT_TABS.has(state.activeTab) ? state.selectedHolding : null;
+    const contextHolding = activeContextHolding();
     const page = WORKBENCH_PAGES[state.activeTab];
     const date =
       state.activeTab === "portfolio" && !state.modeSwitching && state.overview?.isEmpty === false ? state.selectedDate : null;
@@ -408,7 +427,7 @@
   }
 
   async function targetFor(raw, guard, allowOtherHoldings = false) {
-    const selection = state.selectedHolding;
+    const selection = activeContextHolding();
     const requested = raw?.trim() ?? "";
     const key =
       !requested || /^(?:当前|目前)?选中(?:的标的|标的)?$|^这只(?:股票|标的)?$/.test(requested) ? selection?.symbol : requested;
@@ -479,7 +498,7 @@
     const turns = chat.thread?.turns ?? [];
     const out = [];
     for (const turn of turns.slice(-6)) {
-      const q = typeof turn.question === "string" ? turn.question.trim().slice(0, 200) : "";
+      const q = typeof turn.question === "string" ? turn.question.trim().slice(0, 500) : "";
       const a = replyPlainText(turn.reply).trim().slice(0, 4000);
       if (q) out.push({ question: q, answer: a });
     }
@@ -487,8 +506,9 @@
   }
 
   async function ask(question, guard) {
-    const selected = state.selectedHolding;
-    const date = state.overview?.availableDates.at(-1) !== state.selectedDate ? state.selectedDate : null;
+    const selected = activeContextHolding();
+    const date =
+      state.activeTab === "portfolio" && state.overview?.availableDates.at(-1) !== state.selectedDate ? state.selectedDate : null;
     const view = {
       page: WORKBENCH_PAGES[state.activeTab],
       ...(selected?.symbol ? { symbol: selected.symbol } : {}),
@@ -725,6 +745,7 @@
   registerDraftWiper(reset);
   document.addEventListener("chaosland:mode", () => void load(captureFormGuard()));
   document.addEventListener("chaosland:view", updateContext);
+  document.addEventListener("chaosland:providers-refresh", () => void checkProviders(true));
   el("chat-new").addEventListener("click", () => void add());
   el("chat-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -751,8 +772,9 @@
     el("chat-ai-status").focus();
   });
   el("chat-current").addEventListener("click", () => {
-    if (!HOLDING_CONTEXT_TABS.has(state.activeTab) || !state.selectedHolding?.name) return;
-    insertPrompt(state.selectedHolding.name);
+    const current = activeContextHolding();
+    if (!current?.name) return;
+    insertPrompt(current.name);
   });
   el("chat-lynch").addEventListener("click", () => insertPrompt("林奇评估", true));
   el("chat-currency").addEventListener("click", () => insertPrompt("换成人民币", true));
