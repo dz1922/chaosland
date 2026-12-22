@@ -2134,33 +2134,30 @@ describe("[P7-a review 2] regressions", () => {
     }
   }, 60_000);
 
-  it.skipIf(locatePinnedAdapter("claude") === null)(
-    "P1-5: the real pinned adapter starts through the lock and declares picture support (handshake only, no login data)",
-    async () => {
-      const { buildAdapterLaunchConfig, LockedAcpSession } = await import("@chaosland/ai");
-      const located = locatePinnedAdapter("claude");
-      if (!located) return;
-      const config = buildAdapterLaunchConfig({
-        provider: "claude",
-        mcpUrl: "http://127.0.0.1:9/mcp",
-        sessionToken: "x".repeat(32),
-        sourceEnv: { PATH: "/usr/bin:/bin", HOME: tempDir() },
-        adapterEntryPath: located.adapterEntryPath,
-        ...(located.bundledNodePath ? { bundledNodePath: located.bundledNodePath } : {}),
-        allowedMcpTools: [],
-      });
-      expect(config.args).not.toContain("--hide-claude-auth");
-      const acp = LockedAcpSession.spawn(config, { allowedMcpTools: [] });
-      try {
-        const init = await acp.initialize(20_000);
-        const caps = init.agentCapabilities as { promptCapabilities?: { image?: unknown } } | undefined;
-        expect(caps?.promptCapabilities?.image).toBe(true);
-      } finally {
-        await acp.close();
-      }
-    },
-    30_000,
-  );
+  it("P1-5: the real pinned adapter starts through the lock and declares picture support (handshake only, no login data)", async () => {
+    const { buildAdapterLaunchConfig, LockedAcpSession } = await import("@chaosland/ai");
+    // The adapter is a fixed dependency of the app and the tests need a current runtime: it must always be there.
+    const located = locatePinnedAdapter("claude");
+    if (!located) throw new Error("pinned adapter not installed");
+    const config = buildAdapterLaunchConfig({
+      provider: "claude",
+      mcpUrl: "http://127.0.0.1:9/mcp",
+      sessionToken: "x".repeat(32),
+      sourceEnv: { PATH: "/usr/bin:/bin", HOME: tempDir() },
+      adapterEntryPath: located.adapterEntryPath,
+      ...(located.bundledNodePath ? { bundledNodePath: located.bundledNodePath } : {}),
+      allowedMcpTools: [],
+    });
+    expect(config.args).not.toContain("--hide-claude-auth");
+    const acp = LockedAcpSession.spawn(config, { allowedMcpTools: [] });
+    try {
+      const init = await acp.initialize(20_000);
+      const caps = init.agentCapabilities as { promptCapabilities?: { image?: unknown } } | undefined;
+      expect(caps?.promptCapabilities?.image).toBe(true);
+    } finally {
+      await acp.close();
+    }
+  }, 30_000);
 
   it("P2-1: the reader process starts without creating folders, changing permissions or adding database side files", async () => {
     expect(srcOf("src", "reader-entry.ts")).toContain("verifyDirOnly: true");

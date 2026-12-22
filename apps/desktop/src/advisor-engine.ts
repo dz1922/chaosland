@@ -944,6 +944,21 @@ const QA_EXAMPLES = [
   "苹果的市盈率是多少？",
 ];
 
+const GREETING_RE =
+  /^(?:hi|hello|hey|哈喽|哈啰|嗨|你好|您好|你们好|在吗|在么|早|早上好|上午好|中午好|下午好|晚上好|谢谢|多谢|thanks?|thank you)(?:啊|呀|呢|哦|你|您)?$/i;
+const HELP_RE =
+  /^(?:help|帮助|使用帮助|你是谁|(?:请问)?(?:你|这个|这里)?(?:能|会|可以|都能|都会|都可以)(?:帮我|帮忙)?(?:做|干|回答|问)(?:些|点)?(?:什么|啥|哪些(?:事|问题)?)|(?:你)?有(?:什么|哪些)功能|(?:这个)?(?:怎么|如何)(?:使用|用))$/i;
+
+/** A greeting, thanks, or "what can you do": answered with a short guide instead of a ledger lookup. */
+export function isSmallTalk(question: string): boolean {
+  const q = question.replace(/[\s。.!！?？~～,，、]+/g, " ").trim();
+  // 「你好，你能帮我做什么？」 is a greeting followed by a question about the assistant.
+  return (
+    q.length > 0 &&
+    (HELP_RE.test(q) || q.split(" ").every((part) => GREETING_RE.test(part) || HELP_RE.test(part)) || GREETING_RE.test(q))
+  );
+}
+
 function usd(value: string, factId: string): string {
   return `$${formatAmount(value, 2)} [fact:${factId}]`;
 }
@@ -1010,7 +1025,19 @@ export class QaEngine {
     const target = this.#matchHolding(q, holdings);
     const sorted = [...holdings].filter((h) => h.usd !== null).sort((a, b) => Number(b.usd?.value) - Number(a.usd?.value));
 
-    if (!holdingsPayload || !total?.usd) {
+    const hasHoldings = holdingsPayload !== null && total?.usd !== undefined && holdings.length > 0;
+    const smallTalk = isSmallTalk(q);
+
+    if (smallTalk) {
+      lines.push("你好！我可以帮你查账本里的持仓。");
+      if (hasHoldings) {
+        lines.push("可以这样问我：");
+        for (const ex of QA_EXAMPLES) lines.push(`· ${ex}`);
+      } else {
+        lines.push("现在还没有持仓数据。先在「同步」页面连接来源，或在「截图导入」页面导入持仓截图。");
+      }
+      lines.push("本机装好并登录 Copilot 或 Claude 后，还可以自由聊天。");
+    } else if (!holdingsPayload || !total?.usd) {
       lines.push("还没有持仓数据。先连接来源或导入截图。");
     } else if (target && /市盈率|估值|PEG|增速|盈利|负债|指标/i.test(q)) {
       const metrics =
@@ -1079,7 +1106,7 @@ export class QaEngine {
     const text = lines.filter((l) => !/^一共 \d+ 个持仓标的/.test(l)).join("\n");
     const knownTickers = holdings.map((h) => h.symbol).filter((s): s is string => typeof s === "string");
     const verdict = verifyNumericProvenance(text, registry, { sessionId, turn, knownTickers });
-    const answered = citedFactIds(text).length > 0;
+    const answered = smallTalk || citedFactIds(text).length > 0;
     const footer = `数据截止至 ${formatLocalTime(knownAt, this.#timeZone)}`;
     const modeLabel = OFFLINE_QA_LABEL;
     if (!verdict.valid) {
