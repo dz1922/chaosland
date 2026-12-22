@@ -18,8 +18,7 @@ function wipeSourceForm() {
   for (const input of document.querySelectorAll("#sources-fields input")) input.value = "";
   const name = el("sources-name");
   if (name) name.value = "";
-  const feedback = el("sources-feedback");
-  if (feedback) feedback.textContent = "";
+  if (el("sources-feedback")) setSourceFeedback("");
   if (sources.kinds.length > 0) renderKindFields();
 }
 
@@ -62,24 +61,81 @@ function renderKindFields() {
   }
 }
 
-function renderProbe(probe, message, saved) {
+/** Short result right beside the 检查并保存 button. */
+function setSourceFeedback(text, failed = false) {
+  const feedback = el("sources-feedback");
+  feedback.textContent = text;
+  feedback.className = failed ? "save-feedback danger-text" : "save-feedback";
+}
+
+/** Shows the result box for one check: what happened first, then why and what to do. Always brought into view. */
+function showCheckResult(message, details, { failed, saved }) {
   const box = el("sources-probe");
   clear(box);
-  box.appendChild(create("strong", "", message));
-  box.appendChild(create("p", "", `可读取：${probe.capabilitiesLabel} · 权限检查：${probe.permissionLabel}`));
-  if (probe.reason) box.appendChild(create("p", "hint-text", probe.reason));
-  if (probe.remediation) box.appendChild(create("p", "hint-text", probe.remediation));
+  box.className = failed ? "card probe-card source-card tone-error is-dangerous" : "card probe-card";
+  box.appendChild(create("strong", failed ? "danger-text" : "", message));
+  for (const line of details) box.appendChild(create("p", failed ? "" : "hint-text", line));
+  box.dataset.saved = saved ? "true" : "false";
+  box.dataset.failed = failed ? "true" : "false";
+  box.setAttribute("role", failed ? "alert" : "status");
+  box.hidden = false;
+  box.scrollIntoView?.({ block: "nearest" });
+}
+
+function hideCheckResult() {
+  clear(el("sources-probe"));
+  setHidden("sources-probe", true);
+  setHidden("sources-warning", true);
+}
+
+function renderProbe(probe, message, saved) {
+  const failed = !probe.ok || probe.dangerous;
+  const details = [];
+  if (probe.ok) details.push(`可读取：${probe.capabilitiesLabel} · 权限检查：${probe.permissionLabel}`);
+  if (probe.reason && !message.includes(probe.reason)) details.push(`原因：${probe.reason}`);
+  if (probe.remediation) details.push(`怎么解决：${probe.remediation}`);
   const warn = el("sources-warning");
   clear(warn);
-  if (probe.warnings.length > 0) {
+  // Without a connection nothing is known about permissions: that reminder would only hide the real reason.
+  if (probe.warnings.length > 0 && (probe.ok || probe.dangerous)) {
     for (const w of probe.warnings) warn.appendChild(create("p", "", w));
     warn.hidden = false;
     warn.classList.toggle("is-danger", probe.dangerous);
   } else {
     warn.hidden = true;
   }
-  box.dataset.saved = saved ? "true" : "false";
-  box.hidden = false;
+  showCheckResult(message, details, { failed, saved });
+}
+
+/**
+ * Runs one connection check. When the request itself breaks (no result at all), the reason is shown in the result box
+ * as well, not only in the banner at the top of the window. Resolves to the result, or undefined.
+ */
+async function runSourceCheck(button, check, onBroken) {
+  const epoch = currentEpoch();
+  let broken = null;
+  hideCheckResult();
+  const result = await runAction(
+    button,
+    async () => {
+      try {
+        return await check();
+      } catch (err) {
+        broken = err;
+        throw err;
+      }
+    },
+    "正在检查连接…",
+  );
+  if (broken !== null && stillCurrent(epoch)) {
+    const reason = extractFriendlyError(broken);
+    onBroken?.(reason);
+    showCheckResult(reason, ["怎么解决：请确认对应的程序或服务可以正常使用，核对填写内容后再试一次"], {
+      failed: true,
+      saved: false,
+    });
+  }
+  return result;
 }
 
 function renderSources(result) {
@@ -122,10 +178,10 @@ function renderSources(result) {
     const test = create("button", "secondary-btn small-btn", "检查连接");
     test.type = "button";
     test.addEventListener("click", async () => {
-      const r = await runAction(test, () => api.sources.test({ id: s.id, ...rendered }), "检查中…");
+      const r = await runSourceCheck(test, () => api.sources.test({ id: s.id, ...rendered }));
       if (!r) return;
-      renderProbe(r.probe, r.message || (r.probe.ok ? "连接正常" : "连接失败"), false);
       renderSources(r.sources);
+      renderProbe(r.probe, r.message || (r.probe.ok ? "连接正常" : "连接失败"), false);
     });
     const remove = create("button", "secondary-btn small-btn danger-text", "删除");
     remove.type = "button";
@@ -188,18 +244,23 @@ function bindSourceEvents() {
       ...(hostInput ? { host: hostInput.value.trim() } : {}),
       ...(portInput ? { port: Number(portInput.value) } : {}),
     };
-    const r = await runAction(el("sources-save-btn"), () => api.sources.add(params), "检查中…");
+    setSourceFeedback("");
+    const r = await runSourceCheck(
+      el("sources-save-btn"),
+      () => api.sources.add(params),
+      (reason) => setSourceFeedback(reason, true),
+    );
     // Never keep typed credentials around in the page.
     for (const input of document.querySelectorAll("#sources-fields input[data-credential]")) input.value = "";
     if (!r) return;
-    el("sources-feedback").textContent = r.message;
-    renderProbe(r.probe, r.message, r.saved);
     renderSources(r.sources);
     if (r.saved) {
       el("sources-name").value = "";
       el("sources-form").hidden = true;
       showToast(r.message);
     }
+    setSourceFeedback(r.message, !r.saved);
+    renderProbe(r.probe, r.message, r.saved);
   });
 }
 
@@ -211,9 +272,7 @@ document.addEventListener("chaosland:tab", (event) => {
 document.addEventListener("chaosland:mode-changed", () => {
   // Nothing from the previous ledger stays on screen.
   clear(el("sources-list"));
-  clear(el("sources-probe"));
-  el("sources-feedback").textContent = "";
-  setHidden("sources-probe", true);
-  setHidden("sources-warning", true);
+  hideCheckResult();
+  setSourceFeedback("");
   if (isTabActive("sync")) void loadSources().catch(() => {});
 });

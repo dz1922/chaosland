@@ -1,3 +1,4 @@
+import { createConnection, type Socket } from "node:net";
 import { type Instant, instantFromDate } from "@chaosland/kernel";
 import { SecretRedactor } from "./secrets.js";
 import type { Clock, ConnectorKind } from "./types.js";
@@ -169,8 +170,25 @@ function hasUserinfo(parsed: URL): boolean {
   return parsed.username.length > 0 || parsed.password.length > 0;
 }
 
+/** `tcp://host:port` of a local program: this machine only, an explicit port and nothing else in the address. */
+function normalizeTcpOrigin(parsed: URL): string {
+  // Non-HTTP addresses are not canonicalised by `URL` itself, so the host goes through an HTTP one.
+  const host = new URL(`http://${parsed.host}`).hostname;
+  if (!isLoopbackHostname(host)) {
+    throw new OutboundBlockedError(`tcp://${host}`, "直连方式只允许本机地址");
+  }
+  if (hasUserinfo(parsed) || parsed.port === "" || parsed.port === "0" || parsed.search || parsed.hash) {
+    throw new OutboundBlockedError(`tcp://${host}`, "本机地址或端口无效");
+  }
+  if (parsed.pathname !== "" && parsed.pathname !== "/") {
+    throw new OutboundBlockedError(`tcp://${host}`, "本机地址或端口无效");
+  }
+  return `tcp://${host}:${parsed.port}`;
+}
+
 export function normalizeOrigin(input: string): string {
   const parsed = new URL(input);
+  if (parsed.protocol === "tcp:") return normalizeTcpOrigin(parsed);
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(`Unsupported protocol '${parsed.protocol}' for outbound origin`);
   }
@@ -242,6 +260,7 @@ function isAllowedReadOnlyQueryPost(
  * - Loopback (`127.0.0.0/8` / `localhost` / `localhost.` / `[::1]` / IPv4-mapped IPv6) is denied unless explicitly enabled & whitelisted.
  * - Enforces `redirect: "manual"` (non-overridable) and rejects every 3xx redirect to prevent allowlist bypass.
  * - Only read-only HTTP methods (`GET` / `HEAD`) or explicitly allowlisted empty-body read-only query POST endpoints are permitted.
+ * - Raw connections exist only through `openLocalTcp`: configured `tcp://` address, this machine only.
  * - Every outbound request is logged with non-allowlisted query parameters masked as `<redacted>` and mandatory secret redaction.
  */
 export class OutboundNetworkGuard {
@@ -405,6 +424,44 @@ export class OutboundNetworkGuard {
       status: response.status,
     });
     return response;
+  }
+
+  /**
+   * Opens a direct connection to a configured local program (Futu OpenD). The only way a connector gets a raw
+   * connection: same allowlist, loopback switch and audit log as `fetch`, and only ever to this machine.
+   */
+  openLocalTcp(host: string, port: number, context?: OutboundRequestContext): Socket {
+    const requested = `tcp://${host}:${port}`;
+    let origin = requested;
+    let blockedReason: string | null = null;
+    try {
+      origin = normalizeOrigin(requested);
+      if (!this.#allowLoopback) blockedReason = "本机回环地址未获授权（仅配置 OpenD 或本地回放测试时放行）";
+      else if (!this.#allowedOrigins.has(origin)) blockedReason = "目标地址不在已配置连接器的出站白名单内";
+    } catch (error) {
+      blockedReason = error instanceof OutboundBlockedError ? error.reason : "本机地址或端口无效";
+    }
+    this.#logs.push({
+      timestamp: this.#clock.now(),
+      connectorId: context?.connectorId ?? null,
+      connectorKind: context?.connectorKind ?? null,
+      method: "TCP",
+      origin: this.#redactor.redactText(origin),
+      pathname: "/",
+      redactedQuery: null,
+      allowed: blockedReason === null,
+      ...(blockedReason !== null ? { blockedReason } : {}),
+    });
+    if (blockedReason !== null) throw new OutboundBlockedError(origin, blockedReason);
+
+    const socket = createConnection({ host: new URL(origin).hostname.replace(/^\[|\]$/g, ""), port });
+    socket.once("connect", () => {
+      // A local name must also have led to this machine.
+      if (!isLoopbackHostname(socket.remoteAddress ?? "")) {
+        socket.destroy(new OutboundBlockedError(origin, "直连方式只允许本机地址"));
+      }
+    });
+    return socket;
   }
 
   auditOutboundLog(): OutboundAuditReport {

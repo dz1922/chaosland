@@ -9,11 +9,13 @@ import type {
   ConnectorPositionLine,
   ConnectorPriceQuote,
   ConnectorProbeResult,
+  ConnectorTransportMode,
   HoldingsFetchResult,
   PriceQuoteRequest,
   PricesFetchResult,
   ReadOnlyConnector,
 } from "../types.js";
+import { createFutuOpenDLiveConnector } from "./futu-opend-live.js";
 import {
   defaultClock,
   describeConnectorError,
@@ -31,7 +33,12 @@ export type FutuOpenDConnectorConfig = {
   readonly name?: string;
   readonly host?: string;
   readonly port: number;
-  readonly protocol?: "http" | "https";
+  /** `live` (default): OpenD's own protocol. `replay`: the HTTP shape answered by the recorded test server. */
+  readonly transportMode?: ConnectorTransportMode;
+  /** `tcp` goes with `live`; `http` / `https` select `replay`. */
+  readonly protocol?: "tcp" | "http" | "https";
+  /** `live` only: time allowed for connecting and for every single request (default 5 seconds). */
+  readonly timeoutMs?: number;
   readonly secretStore?: SecretStore;
   readonly tokenRef?: string;
   readonly networkGuard: OutboundNetworkGuard;
@@ -111,13 +118,39 @@ function marketSymbolKey(market: Market, symbol: string): string {
   return `${market}:${symbol.trim().toUpperCase()}`;
 }
 
+const DEFAULT_HOST = "127.0.0.1";
+const DEFAULT_NAME = "富途 / moomoo OpenD";
+const DEFAULT_LIVE_TIMEOUT_MS = 5000;
+
 export function createFutuOpenDConnector(config: FutuOpenDConnectorConfig): ReadOnlyConnector {
-  const host = config.host ?? "127.0.0.1";
+  const usesHttp = config.protocol === "http" || config.protocol === "https";
+  const transportMode = config.transportMode ?? (usesHttp ? "replay" : "live");
+  if (config.protocol !== undefined && usesHttp !== (transportMode === "replay")) {
+    throw new Error(`OpenD transport '${transportMode}' does not go with protocol '${config.protocol}'`);
+  }
+  if (transportMode === "replay") return createFutuOpenDReplayConnector(config);
+  return createFutuOpenDLiveConnector({
+    id: config.id,
+    name: config.name ?? DEFAULT_NAME,
+    host: config.host ?? DEFAULT_HOST,
+    port: config.port,
+    ...(config.secretStore ? { secretStore: config.secretStore } : {}),
+    ...(config.tokenRef ? { tokenRef: config.tokenRef } : {}),
+    networkGuard: config.networkGuard,
+    redactor: config.redactor ?? new SecretRedactor(),
+    clock: config.clock ?? defaultClock(),
+    timeoutMs: config.timeoutMs ?? DEFAULT_LIVE_TIMEOUT_MS,
+  });
+}
+
+/** Recorded-answer variant for tests: plain HTTP requests, which the real OpenD does not understand. */
+function createFutuOpenDReplayConnector(config: FutuOpenDConnectorConfig): ReadOnlyConnector {
+  const host = config.host ?? DEFAULT_HOST;
   const protocol = config.protocol ?? "http";
   const baseUrl = `${protocol}://${host}:${config.port}`;
   const origin = normalizeOrigin(baseUrl);
   const clock = config.clock ?? defaultClock();
-  const name = config.name ?? "富途 / moomoo OpenD";
+  const name = config.name ?? DEFAULT_NAME;
   const redactor = config.redactor ?? new SecretRedactor();
 
   async function requestOpenD<T>(pathWithQuery: string, signal?: AbortSignal) {

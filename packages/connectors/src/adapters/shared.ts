@@ -14,6 +14,7 @@ import {
 import { OutboundBlockedError, type OutboundNetworkGuard } from "../network-guard.js";
 import { SecretRedactor, type SecretStore } from "../secrets.js";
 import type { Clock, ConnectorKind } from "../types.js";
+import { describeOpenDFailure } from "./futu-opend-errors.js";
 
 export type ConnectorHttpResult<T> =
   | { readonly ok: true; readonly status: number; readonly data: T }
@@ -63,6 +64,8 @@ function classifyHttpStatusSummary(status: number): string {
 }
 
 export function describeConnectorError(error: SafeError): { readonly reason: string; readonly remediation: string } {
+  const openD = describeOpenDFailure(error);
+  if (openD) return openD;
   const code = error.code.toLowerCase();
   if (code === "auth-expired" || code === "connector-auth-failed" || code === "connector-http-401" || code === "http-401") {
     return {
@@ -123,9 +126,23 @@ type GuardedRequestOptions = {
   readonly connectorId: number;
   readonly connectorKind: ConnectorKind;
   readonly redactor?: SecretRedactor;
+  /** Total time for the request and reading its answer. */
+  readonly timeoutMs?: number;
 };
 
-async function handleGuardedJsonResponse<T>(response: Response, redactor: SecretRedactor): Promise<ConnectorHttpResult<T>> {
+export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+
+/** Stops the request when the caller stops it or when its time is up, whichever comes first. */
+function requestSignal(options: GuardedRequestOptions): AbortSignal {
+  const timeout = AbortSignal.timeout(options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS);
+  return options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+}
+
+async function handleGuardedJsonResponse<T>(
+  response: Response,
+  redactor: SecretRedactor,
+  signal: AbortSignal,
+): Promise<ConnectorHttpResult<T>> {
   if (!response.ok) {
     // V11: Never read or embed raw upstream HTTP error bodies into error messages or persisted SQLite rows.
     await response.body?.cancel().catch(() => {});
@@ -144,7 +161,9 @@ async function handleGuardedJsonResponse<T>(response: Response, redactor: Secret
     return {
       ok: false,
       status: response.status,
-      error: redactAndSanitizeError("network-error", "读取上游响应流失败", redactor),
+      error: signal.aborted
+        ? redactAndSanitizeError("connector-timeout", "读取上游响应超时", redactor)
+        : redactAndSanitizeError("network-error", "读取上游响应流失败", redactor),
     };
   }
 
@@ -168,7 +187,10 @@ function handleGuardedRequestException(error: unknown, redactor: SecretRedactor)
       error: redactAndSanitizeError("permission-denied", error.message, redactor),
     };
   }
-  const isTimeout = error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
+  // The network guard reports a timeout as a plain error carrying this code.
+  const isTimeout =
+    error instanceof Error &&
+    (error.name === "AbortError" || error.name === "TimeoutError" || (error as { code?: unknown }).code === "connector-timeout");
   const safeErr = redactor.redactError(error, isTimeout ? "connector-timeout" : "network-error");
   return {
     ok: false,
@@ -183,20 +205,21 @@ export async function guardedGetJson<T>(
   options: GuardedRequestOptions,
 ): Promise<ConnectorHttpResult<T>> {
   const redactor = options.redactor ?? new SecretRedactor();
+  const signal = requestSignal(options);
   try {
     const response = await guard.fetch(
       url,
       {
         method: "GET",
         ...(options.headers ? { headers: options.headers } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
+        signal,
       },
       {
         connectorId: options.connectorId,
         connectorKind: options.connectorKind,
       },
     );
-    return await handleGuardedJsonResponse<T>(response, redactor);
+    return await handleGuardedJsonResponse<T>(response, redactor, signal);
   } catch (error) {
     return handleGuardedRequestException(error, redactor);
   }
@@ -208,19 +231,20 @@ export async function guardedReadOnlyQueryPostJson<T>(
   options: GuardedRequestOptions,
 ): Promise<ConnectorHttpResult<T>> {
   const redactor = options.redactor ?? new SecretRedactor();
+  const signal = requestSignal(options);
   try {
     const response = await guard.fetchReadOnlyQueryPost(
       url,
       {
         ...(options.headers ? { headers: options.headers } : {}),
-        ...(options.signal ? { signal: options.signal } : {}),
+        signal,
       },
       {
         connectorId: options.connectorId,
         connectorKind: options.connectorKind,
       },
     );
-    return await handleGuardedJsonResponse<T>(response, redactor);
+    return await handleGuardedJsonResponse<T>(response, redactor, signal);
   } catch (error) {
     return handleGuardedRequestException(error, redactor);
   }

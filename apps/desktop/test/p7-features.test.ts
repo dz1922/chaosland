@@ -14,6 +14,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -59,6 +60,7 @@ import {
   noteHistory,
 } from "../src/cognition-service.js";
 import {
+  buildConnector,
   ConnectorHostService,
   createSecretStoreForMode,
   demoProbeFactory,
@@ -68,6 +70,7 @@ import {
   type ProbeFactory,
   readSources,
   readSourcesFile,
+  realProbeFactory,
   SourcesFileDamagedError,
 } from "../src/connector-service.js";
 import {
@@ -1672,6 +1675,113 @@ describe("[P7-a review 2] regressions", () => {
     const preload = srcOf("src", "preload.cts");
     expect(preload).toContain('guarded("files:pick-screenshots", params)');
     expect(preload).toMatch(/guarded\("files:drop-screenshot"/);
+  });
+
+  it("a source that cannot be reached says why and what to do, next to the button and in view", async () => {
+    // The real check against a port nobody listens on (free a moment ago).
+    const server = createServer();
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    await new Promise<void>((r) => server.close(() => r()));
+    const env = await liveEnv(realProbeFactory);
+    const connector = buildConnector({
+      kind: "futu-opend",
+      id: 1,
+      name: "富途",
+      host: null,
+      port: null,
+      store: env.secretStore,
+      refs: {},
+    });
+    expect(connector.transportMode).toBe("live");
+    expect(connector.allowedOrigins).toEqual(["tcp://127.0.0.1:11111"]);
+    const refused = await env.services.connectors.add({
+      kind: "futu-opend",
+      name: "富途",
+      host: "127.0.0.1",
+      port,
+      credentials: {},
+    });
+    expect(refused).toMatchObject({ saved: false, message: `没有保存：连不上 127.0.0.1:${port}` });
+    expect(refused.probe.remediation).toContain("请确认已打开富途牛牛 / moomoo OpenD 并在软件里完成登录");
+    expect(refused.sources.sources).toEqual([]);
+
+    let answer: () => Promise<unknown> = async () => refused;
+    let busyLabel = "";
+    const page = loadPages({
+      sources: {
+        list: async () => refused.sources,
+        add: async () => {
+          busyLabel = `${page.el("sources-save-btn").disabled} ${page.el("sources-save-btn").textContent}`;
+          expect(page.el("sources-probe").hidden).toBe(true);
+          return answer();
+        },
+        test: () => answer(),
+      },
+    });
+    const box = page.el("sources-probe");
+    const shown: unknown[] = [];
+    Object.assign(box, { scrollIntoView: (options: unknown) => shown.push(options) });
+    const boxText = () =>
+      box
+        .all()
+        .map((n) => n.textContent)
+        .join("\n");
+    page.el("sources-save-btn").textContent = "检查并保存";
+    page.el("sources-form").hidden = true;
+    page.show("live", 1);
+    await page.el("sources-add-toggle").fire("click");
+    await page.el("sources-form").fire("submit");
+
+    expect(busyLabel).toBe("true 正在检查连接…");
+    expect(page.el("sources-save-btn").disabled).toBe(false);
+    expect(page.el("sources-save-btn").textContent).toBe("检查并保存");
+    expect(page.el("sources-form").hidden).toBe(false);
+    expect(page.el("sources-feedback").textContent).toBe(`没有保存：连不上 127.0.0.1:${port}`);
+    expect(page.el("sources-feedback").className).toContain("danger-text");
+    expect(box.hidden).toBe(false);
+    expect(box.dataset.failed).toBe("true");
+    expect(boxText()).toContain(`连不上 127.0.0.1:${port}`);
+    expect(boxText()).toContain("怎么解决：请确认已打开富途牛牛 / moomoo OpenD");
+    expect(shown).toEqual([{ block: "nearest" }]);
+    // The "permissions unknown" reminder would only hide the real reason.
+    expect(page.el("sources-warning").hidden).toBe(true);
+    expect(findP7ForbiddenTerms(boxText())).toEqual([]);
+
+    // The request itself breaks: same places, and the banner as before.
+    answer = async () => {
+      throw new Error("连接检查出错，请核对后重试");
+    };
+    await page.el("sources-form").fire("submit");
+    expect(page.el("sources-feedback").textContent).toBe("连接检查出错，请核对后重试");
+    expect(boxText()).toContain("连接检查出错，请核对后重试");
+    expect(boxText()).toContain("怎么解决：");
+    expect(box.hidden).toBe(false);
+    expect(shown).toHaveLength(2);
+    expect(page.banners).toEqual(["连接检查出错，请核对后重试"]);
+
+    // It breaks after the ledger was switched: nothing of the old ledger appears.
+    answer = async () => {
+      page.switchTo("demo", 2);
+      throw new Error("旧账本的错误");
+    };
+    await page.el("sources-form").fire("submit");
+    expect(box.hidden).toBe(true);
+    expect(page.el("sources-feedback").textContent).toBe("");
+
+    // Success closes the form and is no longer shown as a failure.
+    page.show("live", 3);
+    await page.el("sources-add-toggle").fire("click");
+    answer = async () => ({
+      ...refused,
+      saved: true,
+      message: "已添加",
+      probe: { ...refused.probe, ok: true, reason: null, remediation: null },
+    });
+    await page.el("sources-form").fire("submit");
+    expect(page.el("sources-form").hidden).toBe(true);
+    expect(box.dataset.failed).toBe("false");
+    expect(page.el("sources-feedback").className).not.toContain("danger-text");
   });
 
   it("P1-2: a dangerous source stays locked forever, a re-check stops its running sync, and a damaged list refuses adds", async () => {

@@ -48,7 +48,7 @@ export const CONNECTOR_KIND_INFO: Readonly<Record<ConnectorKind, ConnectorKindIn
   "futu-opend": {
     kind: "futu-opend",
     label: "富途 / moomoo 牛牛（本机行情程序）",
-    description: "港股、美股、A 股持仓与行情。需先打开官方行情程序。",
+    description: "港股、美股、A 股持仓。需先打开富途牛牛 / moomoo OpenD 并登录。",
     fields: [{ key: "token", label: "连接凭证（可留空）", optional: true }],
     needsHost: true,
   },
@@ -464,9 +464,10 @@ export function buildConnector(input: {
         name: input.name,
         host,
         port,
-        protocol: "http",
+        transportMode: "live",
+        protocol: "tcp",
         ...(input.refs.token ? { secretStore: input.store, tokenRef: input.refs.token } : {}),
-        networkGuard: new OutboundNetworkGuard({ allowedOrigins: [`http://${host}:${port}`], allowLoopback: true }),
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: [`tcp://${host}:${port}`], allowLoopback: true }),
       });
     }
   }
@@ -627,7 +628,7 @@ export class ConnectorHostService {
       return {
         ledgerMode: this.#o.mode,
         saved: false,
-        message: `没有保存：连接没有成功。${view.reason ?? ""}`,
+        message: `没有保存：${view.reason ?? "连接没有成功"}`,
         probe: view,
         sources: this.list(),
       };

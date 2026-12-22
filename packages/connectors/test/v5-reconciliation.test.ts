@@ -119,6 +119,7 @@ describe("[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & pri
       });
       const futu = createFutuOpenDConnector({
         id: 4,
+        transportMode: "replay",
         host: "127.0.0.1",
         port: replay.port,
         networkGuard: guard,
@@ -413,6 +414,7 @@ describe("[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & pri
       });
       const futu = createFutuOpenDConnector({
         id: 4,
+        transportMode: "replay",
         host: "127.0.0.1",
         port: replay.port,
         networkGuard: guard,
@@ -546,6 +548,7 @@ describe("[V5] 5-source replay reconciliation, partial buckets, sourceAsOf & pri
       });
       const futu = createFutuOpenDConnector({
         id: 4,
+        transportMode: "replay",
         host: "127.0.0.1",
         port: replay.port,
         networkGuard: guard,

@@ -3,7 +3,8 @@ import type { CorporateActionKind, InstrumentClass, InstrumentId, Market, Partia
 
 export type ConnectorKind = "okx" | "binance" | "snaptrade" | "futu-opend" | "twelvedata";
 
-export type ConnectorTransportMode = "replay";
+/** `replay`: HTTP request shape that the recorded test server can answer. `live`: the provider's own local protocol. */
+export type ConnectorTransportMode = "replay" | "live";
 
 export type ConnectorCapability = "holdings" | "prices" | "corporate-actions" | "fundamentals";
 

@@ -944,6 +944,7 @@ describe("[V10] scheduler deduplication, 3-day sleep catch-up, crash recovery, m
 
       const futu = createFutuOpenDConnector({
         id: 4,
+        transportMode: "replay",
         host: "127.0.0.1",
         port: replay.port,
         networkGuard: guard,
