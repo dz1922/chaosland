@@ -14,6 +14,7 @@
   const list = el("chat-list");
   const messages = el("chat-messages");
   const feedback = el("chat-feedback");
+  const SUGGESTIONS = ["我一共有多少钱？", "最大的持仓是什么？", "按市场分组"];
   const live = (guard) => formGuardCurrent(guard);
   const ledgerName = () => (chat.guard?.expectedMode === "demo" ? "演示账本" : "正式账本");
   const failure = (err) => {
@@ -26,6 +27,64 @@
     node.disabled = disabled;
     node.addEventListener("click", onClick);
     return node;
+  }
+
+  /** Shows which assistant answers; a name only when there is no doubt which one it is. */
+  function renderReady(result) {
+    const ready = el("chat-ready");
+    if (chat.guard?.expectedMode === "demo") {
+      ready.dataset.status = "offline";
+      ready.textContent = "演示 · 本地问答";
+      return;
+    }
+    const ok = result.assistantReady === true;
+    const signedIn = result.providers.filter((p) => p.status === "logged_in");
+    ready.dataset.status = ok ? "ok" : "offline";
+    ready.textContent = ok ? `${signedIn.length === 1 ? signedIn[0].name : "本机 AI"} 已就绪` : "本地问答";
+  }
+
+  function renderProviders(result) {
+    const box = el("advisor-providers");
+    clear(box);
+    for (const p of result.providers) {
+      const item = create("li", `provider-item provider-${p.status}`);
+      item.dataset.provider = p.provider;
+      item.append(
+        create("strong", "", p.name),
+        create("span", "provider-guidance", p.guidance),
+        create("span", `status-pill provider-status-${p.status}`, p.statusLabel),
+      );
+      box.append(item);
+    }
+  }
+
+  async function checkProviders(refresh) {
+    const guard = chat.guard;
+    if (!live(guard)) return;
+    const recheck = el("advisor-providers-refresh");
+    const note = el("ai-status-feedback");
+    recheck.disabled = true;
+    recheck.textContent = "正在检查…";
+    note.hidden = true;
+    try {
+      const result = await api.advisor.providers({ refresh, ...guard });
+      if (!live(guard) || result.ledgerMode !== guard.expectedMode) return;
+      renderProviders(result);
+      renderReady(result);
+    } catch (err) {
+      if (!live(guard)) return;
+      note.textContent = extractFriendlyError(err);
+      note.hidden = false;
+    } finally {
+      recheck.disabled = false;
+      recheck.textContent = "重新检查";
+    }
+  }
+
+  function showStatus(open) {
+    el("ai-status-popover").hidden = !open;
+    el("chat-ai-status").setAttribute("aria-expanded", String(open));
+    if (open) void checkProviders(false);
   }
 
   function openChat(focus = false) {
@@ -74,7 +133,7 @@
   function renderList() {
     clear(list);
     if (chat.threads.length === 0) {
-      list.append(create("p", "ai-empty", "还没有对话"));
+      list.append(create("p", "sidebar-empty", "还没有对话"));
       return;
     }
     const today = localDay(Date.now());
@@ -130,14 +189,15 @@
     card.dataset.status = action.status;
     card.append(create("strong", "", action.title), create("p", "", `${ledgerName()} · ${action.detail}`));
     if (action.status === "pending") {
-      card.append(
-        button("primary-btn", chat.busy ? "处理中…" : "执行", () => void decide(turn, "confirm"), chat.busy),
-        document.createTextNode(" "),
-        button("secondary-btn", "取消", () => void decide(turn, "cancel"), chat.busy),
+      const actions = create("div", "form-actions");
+      actions.append(
+        button("primary-btn small-btn", chat.busy ? "处理中…" : "执行", () => void decide(turn, "confirm"), chat.busy),
+        button("secondary-btn small-btn", "取消", () => void decide(turn, "cancel"), chat.busy),
       );
+      card.append(actions);
     } else {
       const status = { confirmed: "已执行", cancelled: "已取消", failed: "未完成" }[action.status];
-      card.append(create("p", "", `${status} · ${action.message}`));
+      card.append(create("p", "ai-action-result", `${status} · ${action.message}`));
     }
     return card;
   }
@@ -147,13 +207,18 @@
     wrapper.append(create("p", "ai-question", turn.question));
     const reply = turn.reply;
     if (!reply) {
-      wrapper.append(create("p", "ai-reply", "处理中…"));
+      const waiting = create("p", "ai-reply ai-waiting", "处理中");
+      const dots = create("span", "ai-dots");
+      dots.append(create("i"), create("i"), create("i"));
+      waiting.append(dots);
+      wrapper.append(waiting);
     } else if (reply.kind === "action") {
       wrapper.append(renderAction(reply.action, turn));
     } else if (reply.kind === "view") {
-      const strip = create("div", "ai-execution", `✓ ${reply.text}`);
+      const strip = create("div", "ai-execution");
+      strip.append(create("span", "", `✓ ${reply.text}`));
       if (chat.undos.has(index) && live(chat.guard)) {
-        strip.append(button("secondary-btn", "撤销", () => void undoFromButton(index), chat.busy || Boolean(chat.pending)));
+        strip.append(button("link-btn", "撤销", () => void undoFromButton(index), chat.busy || Boolean(chat.pending)));
       }
       wrapper.append(strip);
     } else if (reply.kind === "answer") {
@@ -171,19 +236,31 @@
     return wrapper;
   }
 
+  function renderWelcome() {
+    const box = create("div", "ai-welcome");
+    box.append(
+      create("p", "ai-welcome-title", "想了解什么？"),
+      create("p", "ai-welcome-desc", "直接提问，或让我切换视图、同步数据"),
+    );
+    const chips = create("div", "ai-suggestions");
+    const locked = !live(chat.guard) || chat.busy;
+    for (const prompt of SUGGESTIONS) chips.append(button("suggestion-btn", prompt, () => void send(prompt), locked));
+    box.append(chips);
+    return box;
+  }
+
   function render() {
     el("chat-title").textContent = chat.thread?.title ?? "新对话";
     renderList();
     clear(messages);
     const turns = chat.thread?.turns ?? [];
-    if (turns.length === 0 && !chat.pending && !chat.preview) {
-      messages.append(create("p", "ai-empty", "试试：「我一共有多少钱？」「按市场分组」"));
-    }
+    if (turns.length === 0 && !chat.pending && !chat.preview) messages.append(renderWelcome());
     for (const [index, turn] of turns.entries()) messages.append(renderTurn(turn, index));
     if (chat.pending) messages.append(renderTurn(chat.pending, turns.length));
     if (chat.preview) messages.append(renderTurn(chat.preview, turns.length));
     messages.scrollTop = messages.scrollHeight;
     const disabled = !live(chat.guard) || chat.busy;
+    el("chat-form").setAttribute("aria-busy", String(chat.busy));
     el("chat-new").disabled = disabled || Boolean(chat.pending);
     for (const id of ["chat-send", "chat-lynch", "chat-currency"]) el(id).disabled = disabled || Boolean(chat.pending);
     el("chat-screenshot").disabled = disabled;
@@ -216,22 +293,21 @@
     const ready = el("chat-ready");
     ready.dataset.status = "pending";
     ready.textContent = "检查中…";
+    showStatus(false);
+    clear(el("advisor-providers"));
     render();
   }
 
   async function connected(guard) {
     const ready = el("chat-ready");
     if (guard.expectedMode === "demo") {
-      ready.dataset.status = "offline";
-      ready.textContent = "演示 · 本地问答";
+      renderReady(null);
       return;
     }
     try {
       const value = await api.advisor.providers({ ...guard });
       if (!live(guard) || value.ledgerMode !== guard.expectedMode) return;
-      const ok = value.assistantReady === true;
-      ready.dataset.status = ok ? "ok" : "offline";
-      ready.textContent = ok ? "本机 AI 已就绪" : "本地问答";
+      renderReady(value);
     } catch {
       if (!live(guard)) return;
       ready.dataset.status = "offline";
@@ -548,13 +624,14 @@
     }, true);
   }
 
-  async function send() {
-    const question = input.value.trim();
+  /** Sends the typed text, or one of the suggested questions as it is (a typed draft then stays in the box). */
+  async function send(suggested) {
+    const question = suggested ?? input.value.trim();
     const guard = chat.guard;
     if (!question || !live(guard) || chat.busy || chat.pending) return;
     chat.busy = true;
     feedback.textContent = "";
-    input.value = "";
+    if (!suggested) input.value = "";
     chat.preview = { question };
     render();
     try {
@@ -615,6 +692,21 @@
     if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     void send();
+  });
+  el("chat-ai-status").addEventListener("click", () => showStatus(el("ai-status-popover").hidden));
+  el("advisor-providers-refresh").addEventListener("click", () => void checkProviders(true));
+  el("ai-status-settings").addEventListener("click", () => {
+    showStatus(false);
+    switchTab("settings");
+  });
+  document.addEventListener("click", (event) => {
+    if (el("ai-status-popover").hidden || !(event.target instanceof Element)) return;
+    if (!event.target.closest("#ai-status-popover, #chat-ai-status")) showStatus(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape" || el("ai-status-popover").hidden) return;
+    showStatus(false);
+    el("chat-ai-status").focus();
   });
   el("chat-current").addEventListener("click", () => insertPrompt(state.selectedHolding?.name ?? ""));
   el("chat-lynch").addEventListener("click", () => insertPrompt("林奇评估", true));

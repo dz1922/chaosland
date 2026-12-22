@@ -309,7 +309,7 @@ function createSessionControl(hostProc: UtilityProcess): SessionControl {
 }
 
 function createWindow(): BrowserWindow {
-  const backgroundColor = () => (nativeTheme.shouldUseDarkColors ? "#0b0b0c" : "#f2f2f4");
+  const backgroundColor = () => (nativeTheme.shouldUseDarkColors ? "#16171a" : "#ffffff");
   const created = new BrowserWindow({
     width: 1440,
     height: 880,
@@ -318,7 +318,8 @@ function createWindow(): BrowserWindow {
     show: false,
     title: "chaosland",
     backgroundColor: backgroundColor(),
-    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" } : {}),
+    // The window buttons sit centered in the 52px top bar (apps/desktop/static/index.css, --bar).
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 18 } } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
       sandbox: true,

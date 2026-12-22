@@ -2402,9 +2402,7 @@ describe("[P7-a review 3] regressions", () => {
     page.el("task-question").hidden = false;
     page.el("task-instrument").hidden = true;
     page.el("lynch-category").value = "fast_grower";
-    page.el("qa-input").value = "仓位集中吗？";
     page.el("lynch-result").hidden = false;
-    page.el("qa-answer").hidden = false;
     page.el("report-view").hidden = false;
 
     // Switch to demo ledger (epoch 2): every advisor control is wiped back to defaults.
@@ -2415,9 +2413,10 @@ describe("[P7-a review 3] regressions", () => {
     expect(page.el("task-question").hidden).toBe(true);
     expect(page.el("task-instrument").hidden).toBe(false);
     expect(page.el("lynch-category").value).toBe("");
-    expect(page.el("qa-input").value).toBe("");
     expect(page.el("lynch-result").hidden).toBe(true);
-    expect(page.el("qa-answer").hidden).toBe(true);
+    // An emptied 标的 list says so instead of showing a blank control.
+    expect(page.el("task-instrument").options.map((o) => o.textContent)).toEqual(["暂无可选标的"]);
+    expect(page.el("lynch-run-btn").disabled).toBe(true);
     expect(page.el("report-view").hidden).toBe(true);
     expect(page.run("advisor.formGuard")).toBeNull();
 

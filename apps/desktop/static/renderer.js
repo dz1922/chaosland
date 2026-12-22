@@ -513,7 +513,14 @@ function updateHoldingRowNode(node, row, ctx) {
   }
   const priceSub = `${row.priceSourceLabel} · ${row.dataTime}`;
   if (p.priceSub !== priceSub) {
-    node.priceSubEl.textContent = priceSub;
+    // 窄窗口换行时，日期不从中间断开，分隔点留在上一行
+    const sourceEl = document.createElement("span");
+    sourceEl.className = "nowrap";
+    sourceEl.textContent = `${row.priceSourceLabel} ·`;
+    const timeEl = document.createElement("span");
+    timeEl.className = "nowrap";
+    timeEl.textContent = row.dataTime;
+    node.priceSubEl.replaceChildren(sourceEl, " ", timeEl);
     p.priceSub = priceSub;
   }
   if (p.val !== row.valueDisplay) {
@@ -801,6 +808,7 @@ function renderPortfolio(overview) {
 
   const emptySection = el("empty-live-state");
   const populated = el("portfolio-populated");
+  el("workbench").dataset.empty = String(overview.isEmpty);
   if (overview.isEmpty) {
     renderedGroupPool.length = 0;
     renderedChangePool.length = 0;
@@ -1002,6 +1010,7 @@ function renderSyncHistory(history) {
   el("sidebar-sync").textContent = history.runs.some((r) => r.endedTime)
     ? `上次同步：${history.lastCompletedSummary}`
     : "未同步过";
+  el("sidebar-sync").title = el("sidebar-sync").textContent;
 
   const list = el("sync-runs-list");
   clear(list);
@@ -1250,7 +1259,8 @@ function switchTab(tab) {
   }
   if (tab === "sync") void refreshSyncHistory();
   if (tab === "settings") void refreshSettings();
-  const label = document.querySelector(".nav-tab.is-active")?.textContent;
+  el("workbench").dataset.activePage = tab;
+  const label = document.querySelector(".nav-tab.is-active")?.textContent.trim();
   if (label) el("workspace-title").textContent = label;
   document.dispatchEvent(new CustomEvent("chaosland:tab", { detail: { tab } }));
   publishWorkbenchContext();
