@@ -823,4 +823,76 @@ describe("HTTP sources never wait forever", () => {
     stop.abort();
     expect((await pending).ok).toBe(false);
   });
+
+  it("classifies HTTP 401, 403, 429, 504, and 500 responses cleanly without leaking details", async () => {
+    const cases: readonly [number, string, string][] = [
+      [401, "auth-expired", "密钥已过期"],
+      [403, "permission-denied", "权限不足"],
+      [429, "connector-rate-limited", "频率"],
+      [504, "connector-timeout", "连接超时"],
+      [500, "connector-http-500", "HTTP 500"],
+    ];
+    for (const [status, expectedCode, expectedReason] of cases) {
+      const server = createHttpServer((_req, res) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: `status-${status}` }));
+      });
+      const port = await listen(server);
+      cleanups.push(async () => {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      });
+      const origin = `http://127.0.0.1:${port}`;
+      const guard = new OutboundNetworkGuard({ allowLoopback: true, allowedOrigins: [origin] });
+      const res = await guardedGetJson(guard, new URL(origin), { connectorId: 1, connectorKind: "okx", timeoutMs: 2000 });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error.code).toBe(expectedCode);
+        expect(describeConnectorError(res.error).reason).toContain(expectedReason);
+      }
+    }
+  });
+
+  it("routes Shenzhen A-share symbols to QotMarket_CNSZ_Security (22) and Shanghai to CNSH (21)", async () => {
+    const requestedMarkets: number[] = [];
+    const openD = await startOpenD({
+      1001: initOk,
+      3203: (req) => {
+        for (const sec of req.c2s.messages(1)) {
+          const market = sec.int32(1);
+          if (market !== undefined) requestedMarkets.push(market);
+        }
+        return ok((w) =>
+          w
+            .message(1, (snap) =>
+              snap.message(1, (b) =>
+                b
+                  .message(1, (s) => s.varint(1, 22).string(2, "000001"))
+                  .string(7, "2026-06-17 15:00:00")
+                  .double(12, 11.25)
+                  .double(17, 1781679600),
+              ),
+            )
+            .message(1, (snap) =>
+              snap.message(1, (b) =>
+                b
+                  .message(1, (s) => s.varint(1, 21).string(2, "600519"))
+                  .string(7, "2026-06-17 15:00:00")
+                  .double(12, 1520.0)
+                  .double(17, 1781679600),
+              ),
+            ),
+        );
+      },
+    });
+    const { quotes } = await connect(openD.port).connector.fetchPrices([
+      quoteRequest(1, "000001", "CN", "CNY"),
+      quoteRequest(2, "600519", "CN", "CNY"),
+    ]);
+    expect(requestedMarkets).toEqual([22, 21]);
+    expect(quotes.map((q) => [q.instrumentId, q.price.amount, q.price.currency])).toEqual([
+      [1, "11.25", "CNY"],
+      [2, "1520", "CNY"],
+    ]);
+  });
 });

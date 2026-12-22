@@ -1,0 +1,13 @@
+# made by 100x verify mutate
+# command: pnpm build && node verify/system-seam-checker.mjs
+# defect: apps/desktop/src/advisor-engine.ts:306 word: "value" becomes "note"
+# exit: 2
+# digest: ff5ac97b3c48f227
+FAIL  system-snapshot-provenance-seam. a planted defect made the check fail at apps/desktop/src/advisor-engine.ts:306: word: "value" becomes "note" (exit 2)
+$ tsc -b
+apps/desktop/src/advisor-engine.ts(306,59): error TS2344: Type '"note" | "precision" | "unit"' does not satisfy the constraint 'keyof FactRecord'.
+  Type '"note"' is not assignable to type 'keyof FactRecord'.
+apps/desktop/src/advisor-engine.ts(308,38): error TS2339: Property 'value' does not exist on type 'Pick<FactRecord, "note" | "precision" | "unit">'.
+apps/desktop/src/advisor-engine.ts(467,75): error TS2741: Property 'note' is missing in type 'FactRecord' but required in type 'Pick<FactRecord, "note" | "precision" | "unit">'.
+apps/desktop/src/advisor-engine.ts(848,47): error TS2741: Property 'note' is missing in type 'FactRecord' but required in type 'Pick<FactRecord, "note" | "precision" | "unit">'.
+[ELIFECYCLE] Command failed with exit code 2.

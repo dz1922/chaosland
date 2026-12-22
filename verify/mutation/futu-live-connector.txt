@@ -1,0 +1,71 @@
+$ node verify/run-workspace.mjs pnpm exec vitest run packages/connectors/test/futu-opend-live.test.ts packages/connectors/test/v5-reconciliation.test.ts packages/connectors/test/v11-secret-safety.test.ts
+mutate futu-live-connector
+files packages/connectors/src/adapters/futu-opend-connection.ts, packages/connectors/src/adapters/futu-opend-errors.ts, packages/connectors/src/adapters/futu-opend-live.ts, packages/connectors/src/adapters/futu-opend.ts, packages/connectors/src/adapters/shared.ts
+planted 40 of 2238 possible edits (sampled, seed 1, at most 40).
+killed    28. The check failed on a planted defect.
+survived  12. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     28 of 40 caught of the defects that ran, 70%.
+
+survivors. Each is a defect the check did not notice.
+  packages/connectors/src/adapters/futu-opend-live.ts:97  word: "CC" becomes "USD"
+  packages/connectors/src/adapters/futu-opend-live.ts:98  word: "EC" becomes "securities"
+  packages/connectors/src/adapters/futu-opend-live.ts:128  condition: /^(?:00|30|20|12|15|16|18)\d+$/.test(code) becomes true
+  packages/connectors/src/adapters/futu-opend.ts:196  boolean: false becomes true
+  packages/connectors/src/adapters/futu-opend.ts:295  word: "none" becomes "prices"
+  packages/connectors/src/adapters/futu-opend.ts:313  word: "parse-error" becomes "fundamentals"
+  packages/connectors/src/adapters/shared.ts:60  condition: status === 429 becomes false
+  packages/connectors/src/adapters/shared.ts:76  word: "permission-denied" becomes "auth-expired"
+  packages/connectors/src/adapters/shared.ts:82  word: "rate-limited" becomes "base64"
+  packages/connectors/src/adapters/shared.ts:88  operand: delete || code === "connector-http-504"
+  packages/connectors/src/adapters/shared.ts:166  word: "network-error" becomes "permission-denied"
+  packages/connectors/src/adapters/shared.ts:286  number: 0 becomes 1
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    packages/connectors/src/adapters/futu-opend-connection.ts:95  word: "closed" becomes "data". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-errors.ts:34  word: "network-error" becomes "rejected". exit 1
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:88  word: "US" becomes "cash". exit 1
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:91  word: "OTHER" becomes "prices". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:95  word: "OTHER" becomes "securities". exit 2
+  survived  packages/connectors/src/adapters/futu-opend-live.ts:97  word: "CC" becomes "USD"
+  survived  packages/connectors/src/adapters/futu-opend-live.ts:98  word: "EC" becomes "securities"
+  survived  packages/connectors/src/adapters/futu-opend-live.ts:128  condition: /^(?:00|30|20|12|15|16|18)\d+$/.test(code) becomes true
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:128  word: "SZ" becomes "cash". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:166  word: "other" becomes "USD". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:215  word: "cash" becomes "USD". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:217  word: "CN" becomes "holdings". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:217  word: "USD" becomes "HKD". exit 1
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:217  word: "OTHER" becomes "cash". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:324  throw: delete throw Object.assign(new Error(safeError.message), { safeError });. exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:404  word: "partial" becomes "holdings". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-live.ts:413  word: "live" becomes "prices". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:39  word: "http" becomes "holdings". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:39  word: "http" becomes "replay". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:115  word: "holdings" becomes "tcp". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:115  word: "fundamentals" becomes "https". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:131  word: "replay" becomes "prices". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:183  word: "futu-opend" becomes "holdings". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:185  boolean: true becomes false. exit 2
+  survived  packages/connectors/src/adapters/futu-opend.ts:196  boolean: false becomes true
+  killed    packages/connectors/src/adapters/futu-opend.ts:198  word: "futu-opend" becomes "prices". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:207  word: "futu-opend" becomes "fundamentals". exit 2
+  killed    packages/connectors/src/adapters/futu-opend.ts:242  word: "securities" becomes "prices". exit 1
+  survived  packages/connectors/src/adapters/futu-opend.ts:295  word: "none" becomes "prices"
+  survived  packages/connectors/src/adapters/futu-opend.ts:313  word: "parse-error" becomes "fundamentals"
+  killed    packages/connectors/src/adapters/shared.ts:47  word: "auth-expired" becomes "sha256". exit 1
+  killed    packages/connectors/src/adapters/shared.ts:47  word: "auth-expired" becomes "permission-denied". exit 1
+  survived  packages/connectors/src/adapters/shared.ts:60  condition: status === 429 becomes false
+  survived  packages/connectors/src/adapters/shared.ts:76  word: "permission-denied" becomes "auth-expired"
+  survived  packages/connectors/src/adapters/shared.ts:82  word: "rate-limited" becomes "base64"
+  killed    packages/connectors/src/adapters/shared.ts:82  compare: === becomes !==. exit 2
+  survived  packages/connectors/src/adapters/shared.ts:88  operand: delete || code === "connector-http-504"
+  survived  packages/connectors/src/adapters/shared.ts:166  word: "network-error" becomes "permission-denied"
+  survived  packages/connectors/src/adapters/shared.ts:286  number: 0 becomes 1
+  killed    packages/connectors/src/adapters/shared.ts:309  word: "0" becomes "hex". exit 1

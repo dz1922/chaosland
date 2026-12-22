@@ -1,0 +1,85 @@
+$ pnpm build && node verify/futu-protocol-checker.mjs
+mutate futu-protocol-boundary
+files packages/connectors/src/adapters/futu-opend-protocol.ts, packages/connectors/src/network-guard.ts
+planted 40 of 1127 possible edits (sampled, seed 1, at most 40).
+killed    14. The check failed on a planted defect.
+survived  26. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     14 of 40 caught of the defects that ran, 35%.
+
+survivors. Each is a defect the check did not notice.
+  packages/connectors/src/adapters/futu-opend-protocol.ts:174  compare: > becomes >=
+  packages/connectors/src/adapters/futu-opend-protocol.ts:211  condition: field < 1 || field > 0x1fffffff becomes false
+  packages/connectors/src/adapters/futu-opend-protocol.ts:216  condition: wire === 5 becomes true
+  packages/connectors/src/adapters/futu-opend-protocol.ts:351  number: 1 becomes 0
+  packages/connectors/src/adapters/futu-opend-protocol.ts:372  number: 0 becomes 1
+  packages/connectors/src/adapters/futu-opend-protocol.ts:377  word: "serverVer" becomes "FT"
+  packages/connectors/src/adapters/futu-opend-protocol.ts:414  word: "funds" becomes "FT"
+  packages/connectors/src/adapters/futu-opend-protocol.ts:414  word: "funds" becomes "latin1"
+  packages/connectors/src/adapters/futu-opend-protocol.ts:443  word: "positionSide" becomes "FT"
+  packages/connectors/src/adapters/futu-opend-protocol.ts:444  word: "code" becomes "bigint"
+  packages/connectors/src/adapters/futu-opend-protocol.ts:445  word: "name" becomes "bigint"
+  packages/connectors/src/network-guard.ts:61  word: "HEAD" becomes "OutboundBlockedError"
+  packages/connectors/src/network-guard.ts:76  word: "symbol" becomes "permission-denied"
+  packages/connectors/src/network-guard.ts:83  word: "end_date" becomes "permission-denied"
+  packages/connectors/src/network-guard.ts:100  number: 255 becomes 256
+  packages/connectors/src/network-guard.ts:102  number: 8 becomes 9
+  packages/connectors/src/network-guard.ts:147  number: 2 becomes 3
+  packages/connectors/src/network-guard.ts:160  number: 0 becomes 1
+  packages/connectors/src/network-guard.ts:162  compare: === becomes !==
+  packages/connectors/src/network-guard.ts:219  word: "TimeoutError" becomes "symbol"
+  packages/connectors/src/network-guard.ts:227  logic: && becomes ||
+  packages/connectors/src/network-guard.ts:332  word: "method" becomes "permission-denied"
+  packages/connectors/src/network-guard.ts:332  word: "redirect" becomes "symbol"
+  packages/connectors/src/network-guard.ts:378  condition: !this.#allowedOrigins.has(origin) becomes true
+  packages/connectors/src/network-guard.ts:410  operand: delete || (response.status >= 300 && response.status < 400)
+  packages/connectors/src/network-guard.ts:410  compare: === becomes !==
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:63  number: 12 becomes 13. exit 1
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:112  word: "latin1" becomes "FT". exit 2
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:116  compare: === becomes !==. exit 1
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:125  condition: length > OPEND_MAX_BODY_BYTES becomes false. exit 1
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:174  compare: > becomes >=
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:211  condition: field < 1 || field > 0x1fffffff becomes false
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:216  condition: wire === 5 becomes true
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:217  throw: delete throw new OpenDProtocolError("字段类型无效");. exit 2
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:281  compare: < becomes <=. exit 2
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:291  condition: !Number.isFinite(value) becomes false. exit 1
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:351  number: 1 becomes 0
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:372  number: 0 becomes 1
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:377  word: "serverVer" becomes "FT"
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:414  word: "funds" becomes "FT"
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:414  word: "funds" becomes "latin1"
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:443  word: "positionSide" becomes "FT"
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:444  word: "code" becomes "bigint"
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:445  word: "name" becomes "bigint"
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:490  number: 7 becomes 8. exit 1
+  survived  packages/connectors/src/network-guard.ts:61  word: "HEAD" becomes "OutboundBlockedError"
+  survived  packages/connectors/src/network-guard.ts:76  word: "symbol" becomes "permission-denied"
+  survived  packages/connectors/src/network-guard.ts:83  word: "end_date" becomes "permission-denied"
+  survived  packages/connectors/src/network-guard.ts:100  number: 255 becomes 256
+  survived  packages/connectors/src/network-guard.ts:102  number: 8 becomes 9
+  survived  packages/connectors/src/network-guard.ts:147  number: 2 becomes 3
+  survived  packages/connectors/src/network-guard.ts:160  number: 0 becomes 1
+  survived  packages/connectors/src/network-guard.ts:162  compare: === becomes !==
+  killed    packages/connectors/src/network-guard.ts:219  operand: delete error instanceof Error &&. exit 2
+  survived  packages/connectors/src/network-guard.ts:219  word: "TimeoutError" becomes "symbol"
+  survived  packages/connectors/src/network-guard.ts:227  logic: && becomes ||
+  killed    packages/connectors/src/network-guard.ts:231  word: "string" becomes "GET". exit 2
+  killed    packages/connectors/src/network-guard.ts:267  compare: > becomes >=. exit 2
+  killed    packages/connectors/src/network-guard.ts:291  condition: isLoopbackHostname(parsed.hostname) && !this.#allowLoopback becomes true. exit 1
+  killed    packages/connectors/src/network-guard.ts:305  operand: delete && !this.#allowLoopback. exit 1
+  survived  packages/connectors/src/network-guard.ts:332  word: "method" becomes "permission-denied"
+  survived  packages/connectors/src/network-guard.ts:332  word: "redirect" becomes "symbol"
+  survived  packages/connectors/src/network-guard.ts:378  condition: !this.#allowedOrigins.has(origin) becomes true
+  killed    packages/connectors/src/network-guard.ts:386  word: "manual" becomes "GET". exit 2
+  survived  packages/connectors/src/network-guard.ts:410  operand: delete || (response.status >= 300 && response.status < 400)
+  survived  packages/connectors/src/network-guard.ts:410  compare: === becomes !==

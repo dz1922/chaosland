@@ -1,0 +1,73 @@
+$ pnpm build && node verify/provenance-checker.mjs
+mutate ai-numeric-provenance
+files packages/ai/src/provenance-verifier.ts
+planted 40 of 1777 possible edits (sampled, seed 1, at most 40).
+killed    26. The check failed on a planted defect.
+survived  14. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     26 of 40 caught of the defects that ran, 65%.
+
+survivors. Each is a defect the check did not notice.
+  packages/ai/src/provenance-verifier.ts:157  word: "10" becomes "unbound_number"
+  packages/ai/src/provenance-verifier.ts:158  word: "100" becomes "unbound_number"
+  packages/ai/src/provenance-verifier.ts:347  word: "datetime" becomes "ticker"
+  packages/ai/src/provenance-verifier.ts:390  boolean: false becomes true
+  packages/ai/src/provenance-verifier.ts:393  condition: stripped.length === 0 becomes true
+  packages/ai/src/provenance-verifier.ts:431  number: 1 becomes 0
+  packages/ai/src/provenance-verifier.ts:451  word: "USD" becomes "list_ordinal"
+  packages/ai/src/provenance-verifier.ts:452  operand: delete upper === "HK$" ||
+  packages/ai/src/provenance-verifier.ts:457  word: "CNY" becomes "missing_citation"
+  packages/ai/src/provenance-verifier.ts:503  number: 0 becomes 1
+  packages/ai/src/provenance-verifier.ts:569  number: 9 becomes 10
+  packages/ai/src/provenance-verifier.ts:675  condition: sourceDimension.kind === "percent" becomes true
+  packages/ai/src/provenance-verifier.ts:1311  number: 0 becomes 1
+  packages/ai/src/provenance-verifier.ts:1324  number: 0 becomes 1
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    packages/ai/src/provenance-verifier.ts:13  word: "datetime" becomes "list_ordinal". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:23  word: "missing_citation" becomes "citation". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:29  word: "method_context_mismatch" becomes "missing_citation". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:108  word: "true_error" becomes "datetime". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:157  word: "10" becomes "unbound_number"
+  survived  packages/ai/src/provenance-verifier.ts:158  word: "100" becomes "unbound_number"
+  killed    packages/ai/src/provenance-verifier.ts:191  condition: facts instanceof SessionFactRegistry becomes true. exit 2
+  survived  packages/ai/src/provenance-verifier.ts:347  word: "datetime" becomes "ticker"
+  survived  packages/ai/src/provenance-verifier.ts:390  boolean: false becomes true
+  survived  packages/ai/src/provenance-verifier.ts:393  condition: stripped.length === 0 becomes true
+  killed    packages/ai/src/provenance-verifier.ts:422  word: "list_ordinal" becomes "unknown_fact". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:431  number: 1 becomes 0
+  survived  packages/ai/src/provenance-verifier.ts:451  word: "USD" becomes "list_ordinal"
+  survived  packages/ai/src/provenance-verifier.ts:452  operand: delete upper === "HK$" ||
+  killed    packages/ai/src/provenance-verifier.ts:452  logic: || becomes &&. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:458  operand: delete || trimmed === "人民币". exit 1
+  survived  packages/ai/src/provenance-verifier.ts:457  word: "CNY" becomes "missing_citation"
+  killed    packages/ai/src/provenance-verifier.ts:464  word: "EUR" becomes "citation". exit 1
+  survived  packages/ai/src/provenance-verifier.ts:503  number: 0 becomes 1
+  killed    packages/ai/src/provenance-verifier.ts:556  word: "-" becomes "list_ordinal". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:569  number: 9 becomes 10
+  killed    packages/ai/src/provenance-verifier.ts:581  condition: !parsedNum becomes true. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:608  word: "currency" becomes "citation". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:608  word: "currency" becomes "unbound_number". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:675  condition: sourceDimension.kind === "percent" becomes true
+  killed    packages/ai/src/provenance-verifier.ts:687  word: "ratio" becomes "ticker". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:696  operand: delete || token.magnitudeHint === "亿". exit 1
+  killed    packages/ai/src/provenance-verifier.ts:712  word: "method_context_mismatch" becomes "unbound_number". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:718  compare: === becomes !==. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:786  word: "shares" becomes "citation". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:796  word: "ratio" becomes "datetime". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:832  word: "number" becomes "ticker". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:887  condition: !citation becomes true. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:987  word: "fact" becomes "unbound_number". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:1045  word: "fact" becomes "datetime". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:1078  word: "method" becomes "citation". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:1096  condition: token.overflow becomes false. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:1288  condition: expectedErrorCodes && expectedErrorCodes.length > 0 becomes false. exit 2
+  survived  packages/ai/src/provenance-verifier.ts:1311  number: 0 becomes 1
+  survived  packages/ai/src/provenance-verifier.ts:1324  number: 0 becomes 1

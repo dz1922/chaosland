@@ -1,0 +1,34 @@
+$ node verify/run-workspace.mjs pnpm smoke
+mutate desktop-renderer-e2e
+files apps/desktop/static/advisor.js, apps/desktop/static/renderer.js, apps/desktop/static/sources.js, apps/desktop/static/system.js, apps/desktop/static/workbench.js
+planted 10 of 6796 possible edits (sampled, seed 1, at most 10).
+killed    5. The check failed on a planted defect.
+survived  5. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     5 of 10 caught of the defects that ran, 50%.
+
+survivors. Each is a defect the check did not notice.
+  apps/desktop/static/advisor.js:174  word: "link-btn" becomes "lynch-run-btn"
+  apps/desktop/static/renderer.js:419  word: "unpriced-tag" becomes "list"
+  apps/desktop/static/renderer.js:822  condition: gapsSection becomes true
+  apps/desktop/static/renderer.js:1394  word: "screenshot" becomes "list"
+  apps/desktop/static/workbench.js:303  word: "chat-ready" becomes "button"
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  survived  apps/desktop/static/advisor.js:174  word: "link-btn" becomes "lynch-run-btn"
+  survived  apps/desktop/static/renderer.js:419  word: "unpriced-tag" becomes "list"
+  killed    apps/desktop/static/renderer.js:674  word: "button" becomes "ref". exit 1
+  survived  apps/desktop/static/renderer.js:822  condition: gapsSection becomes true
+  survived  apps/desktop/static/renderer.js:1394  word: "screenshot" becomes "list"
+  killed    apps/desktop/static/sources.js:53  word: "form-control" becomes "sources-name". exit 1
+  killed    apps/desktop/static/sources.js:242  condition: !/^\d+$/.test(rawPort) becomes false. exit 1
+  killed    apps/desktop/static/system.js:174  word: "enter-demo-btn" becomes "offline". exit 1
+  killed    apps/desktop/static/workbench.js:196  word: "cancel" becomes "button". exit 1
+  survived  apps/desktop/static/workbench.js:303  word: "chat-ready" becomes "button"

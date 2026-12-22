@@ -1,0 +1,67 @@
+ts	id	event	commit	hash	note	result
+2026-12-22T08:29:22Z	futu-protocol-boundary	add	be3c221	f12923fc020c4804	OpenD only connects to allowlisted loopback origins, encodes only read-only protoIds, rejects trade/tampered/bad-serial frames, and decodes 3203 curPrice from field 12 rather than highPrice field 8	unchecked
+2026-12-22T08:29:22Z	futu-live-connector	add	be3c221	f8ef048046377626	Live Futu OpenD connector handles timeouts, unsolicited 1003 Notify frames, multi-market GetFunds with omitted top-level currency, per-position error isolation, and zero secret leaks	unchecked
+2026-12-22T08:29:22Z	ai-numeric-provenance	add	be3c221	49712d67943ed0da	verifyNumericProvenance rejects uncited Arabic digits, tampered values, Chinese unit/magnitude numerals, circled numerals, and English spelled amounts while allowing registered cited facts and safe qualitative prose	unchecked
+2026-12-22T08:29:23Z	ai-lockdown-discovery	add	be3c221	18749783036ae00c	AI CLI discovery only resolves real executables under safe directories, login probes classify logged-out JSON and unpinned Copilot versions accurately, and LockedAcpSession denies+SIGKILLs any forbidden or smuggled host RPC	unchecked
+2026-12-22T08:29:23Z	system-snapshot-provenance-seam	add	be3c221	694247707ba321a6	Cross-block seam from allowlisted OpenD 3203 snapshot decoding through SessionFactRegistry provenance gating to desktop advisor provider views and fact-chip rendering preserves exact curPrice and blocks unverified claims	unchecked
+2026-12-22T08:29:23Z	desktop-host-services	add	be3c221	e74bce139949feb7	Desktop host handlers reject invalid OpenD ports, invalidate provider cache and surface honest Chinese errors on AI failure, rethrow user cancellation, and unify Settings/AI-rail provider detection	unchecked
+2026-12-22T08:29:23Z	desktop-renderer-e2e	add	be3c221	da48d97262332ea1	Real Electron desktop renderer boots cleanly, enforces strict port validation, preserves AI error copy and multi-turn chat, and renders all tabs without runtime errors or jargon	unchecked
+2026-12-22T08:29:23Z	waived-packages-ai-src-index-ts	waive	be3c221		Pure barrel re-export module with no runtime logic	waived
+2026-12-22T08:29:23Z	waived-packages-connectors-src-types-ts	waive	be3c221		Pure TypeScript interface and type declarations with no runtime logic	waived
+2026-12-22T08:29:31Z	futu-protocol-boundary	run	be3c221	f12923fc020c4804	exit 0, 0.4 s	holds
+2026-12-22T08:29:31Z	futu-live-connector	run	be3c221	f8ef048046377626	exit 0, 2.1 s	holds
+2026-12-22T08:29:33Z	ai-numeric-provenance	run	be3c221	49712d67943ed0da	exit 0, 0.4 s	holds
+2026-12-22T08:29:33Z	ai-lockdown-discovery	run	be3c221	18749783036ae00c	exit 0, 21.4 s	holds
+2026-12-22T08:29:55Z	system-snapshot-provenance-seam	run	be3c221	694247707ba321a6	exit 0, 0.3 s	holds
+2026-12-22T08:29:55Z	desktop-host-services	run	be3c221	e74bce139949feb7	exit 0, 12.9 s	holds
+2026-12-22T08:30:08Z	desktop-renderer-e2e	run	be3c221	da48d97262332ea1	exit 0, 10.8 s	holds
+2026-12-22T08:31:02Z	futu-protocol-boundary	mutate	be3c221	f12923fc020c4804	killed 12, survived 28, invalid 0. 40 planted of 1127 possible, seed 1. Report in verify/mutation/futu-protocol-boundary.txt	killed 12 of 40
+2026-12-22T08:31:16Z	ai-numeric-provenance	mutate	be3c221	49712d67943ed0da	killed 23, survived 17, invalid 0. 40 planted of 1777 possible, seed 1. Report in verify/mutation/ai-numeric-provenance.txt	killed 23 of 40
+2026-12-22T08:31:32Z	system-snapshot-provenance-seam	mutate	be3c221	694247707ba321a6	killed 22, survived 18, invalid 0. 40 planted of 4013 possible, seed 1. Report in verify/mutation/system-snapshot-provenance-seam.txt	killed 22 of 40
+2026-12-22T08:32:55Z	futu-live-connector	amend	be3c221	f8ef048046377626	was {"property":"Live Futu OpenD connector handles timeouts, unsolicited 1003 Notify frames, multi-market GetFunds with omitted top-level currency, per-position error isolation, and zero secret leaks","covers":"packages/connectors/src/adapters/futu-opend-connection.ts,packages/connectors/src/adapters/futu-opend-errors.ts,packages/connectors/src/adapters/futu-opend-live.ts,packages/connectors/src/adapters/futu-opend.ts,packages/connectors/src/adapters/shared.ts","command":"pnpm exec vitest run packages/connectors/test/futu-opend-live.test.ts packages/connectors/test/v5-reconciliation.test.ts packages/connectors/test/v11-secret-safety.test.ts","level":"sampled"} evidence: workspace subpackage symlinks required inside isolated 100x verify mutate copies	unchecked
+2026-12-22T08:32:55Z	ai-lockdown-discovery	amend	be3c221	18749783036ae00c	was {"property":"AI CLI discovery only resolves real executables under safe directories, login probes classify logged-out JSON and unpinned Copilot versions accurately, and LockedAcpSession denies+SIGKILLs any forbidden or smuggled host RPC","covers":"packages/ai/src/cli-discovery.ts,packages/ai/src/lockdown.ts","command":"pnpm exec vitest run packages/ai/test/cli-discovery.test.ts packages/ai/test/v7-ai-lockdown.test.ts","level":"sampled"} evidence: workspace subpackage symlinks required inside isolated 100x verify mutate copies	unchecked
+2026-12-22T08:32:56Z	desktop-host-services	amend	be3c221	e74bce139949feb7	was {"property":"Desktop host handlers reject invalid OpenD ports, invalidate provider cache and surface honest Chinese errors on AI failure, rethrow user cancellation, and unify Settings/AI-rail provider detection","covers":"apps/desktop/src/advisor-engine.ts,apps/desktop/src/ai-bridge.ts,apps/desktop/src/connector-service.ts,apps/desktop/src/feature-handlers.ts,apps/desktop/src/main.ts,apps/desktop/src/system-service.ts","command":"pnpm exec vitest run apps/desktop/test/p7-features.test.ts apps/desktop/test/ai-chat.test.ts apps/desktop/test/p7-macos-polish.test.ts","level":"sampled"} evidence: workspace subpackage symlinks required inside isolated 100x verify mutate copies	unchecked
+2026-12-22T08:32:56Z	desktop-renderer-e2e	amend	be3c221	da48d97262332ea1	was {"property":"Real Electron desktop renderer boots cleanly, enforces strict port validation, preserves AI error copy and multi-turn chat, and renders all tabs without runtime errors or jargon","covers":"apps/desktop/static/sources.js,apps/desktop/static/workbench.js,apps/desktop/static/system.js,apps/desktop/static/advisor.js,apps/desktop/static/renderer.js","command":"pnpm smoke","level":"sampled"} evidence: workspace subpackage symlinks required inside isolated 100x verify mutate copies	unchecked
+2026-12-22T08:32:56Z	futu-live-connector	run	be3c221	f8ef048046377626	exit 0, 2.9 s	holds
+2026-12-22T08:32:59Z	ai-lockdown-discovery	run	be3c221	18749783036ae00c	exit 0, 16.6 s	holds
+2026-12-22T08:33:15Z	desktop-host-services	run	be3c221	e74bce139949feb7	exit 0, 13.8 s	holds
+2026-12-22T08:33:29Z	desktop-renderer-e2e	run	be3c221	da48d97262332ea1	exit 0, 10.5 s	holds
+2026-12-22T08:35:08Z	futu-live-connector	mutate	be3c221	f8ef048046377626	killed 15, survived 9, invalid 0. 24 planted of 2238 possible, seed 1. Report in verify/mutation/futu-live-connector.txt	killed 15 of 24
+2026-12-22T08:37:30Z	ai-lockdown-discovery	mutate	be3c221	18749783036ae00c	killed 10, survived 2, invalid 0. 12 planted of 3438 possible, seed 1. Report in verify/mutation/ai-lockdown-discovery.txt	killed 10 of 12
+2026-12-22T08:39:11Z	desktop-host-services	mutate	be3c221	e74bce139949feb7	killed 12, survived 4, invalid 0. 16 planted of 6888 possible, seed 1. Report in verify/mutation/desktop-host-services.txt	killed 12 of 16
+2026-12-22T08:40:58Z	desktop-renderer-e2e	mutate	be3c221	da48d97262332ea1	killed 2, survived 8, invalid 0. 10 planted of 6796 possible, seed 1. Report in verify/mutation/desktop-renderer-e2e.txt	killed 2 of 10
+2026-12-22T08:43:38Z	futu-protocol-boundary	run	be3c221	f12923fc020c4804	exit 1, 2.5 s	broken
+2026-12-22T08:43:41Z	futu-live-connector	run	be3c221	f8ef048046377626	exit 1, 2.6 s	broken
+2026-12-22T08:43:43Z	ai-numeric-provenance	run	be3c221	49712d67943ed0da	exit 0, 0.4 s	holds
+2026-12-22T08:43:44Z	ai-lockdown-discovery	run	be3c221	18749783036ae00c	exit 0, 11 s	holds
+2026-12-22T08:43:55Z	system-snapshot-provenance-seam	run	be3c221	694247707ba321a6	exit 0, 0.4 s	holds
+2026-12-22T08:43:55Z	desktop-host-services	run	be3c221	e74bce139949feb7	exit 1, 8.1 s	broken
+2026-12-22T08:44:03Z	desktop-renderer-e2e	run	be3c221	da48d97262332ea1	exit 1, 9.2 s	broken
+2026-12-22T08:45:37Z	futu-protocol-boundary	run	be3c221	f12923fc020c4804	exit 0, 0.3 s	holds
+2026-12-22T08:45:38Z	futu-live-connector	run	be3c221	f8ef048046377626	exit 1, 2 s	broken
+2026-12-22T08:45:40Z	ai-numeric-provenance	run	be3c221	49712d67943ed0da	exit 0, 0.3 s	holds
+2026-12-22T08:45:40Z	ai-lockdown-discovery	run	be3c221	18749783036ae00c	exit 0, 11.4 s	holds
+2026-12-22T08:45:51Z	system-snapshot-provenance-seam	run	be3c221	694247707ba321a6	exit 0, 0.3 s	holds
+2026-12-22T08:45:52Z	desktop-host-services	run	be3c221	e74bce139949feb7	exit 0, 8 s	holds
+2026-12-22T08:46:00Z	desktop-renderer-e2e	run	be3c221	da48d97262332ea1	exit 1, 8.5 s	broken
+2026-12-22T08:46:54Z	futu-protocol-boundary	run	be3c221	f12923fc020c4804	exit 0, 0.3 s	holds
+2026-12-22T08:46:54Z	futu-live-connector	run	be3c221	f8ef048046377626	exit 1, 2 s	broken
+2026-12-22T08:46:56Z	ai-numeric-provenance	run	be3c221	49712d67943ed0da	exit 0, 0.3 s	holds
+2026-12-22T08:46:56Z	ai-lockdown-discovery	run	be3c221	18749783036ae00c	exit 0, 12.8 s	holds
+2026-12-22T08:47:09Z	system-snapshot-provenance-seam	run	be3c221	694247707ba321a6	exit 0, 0.3 s	holds
+2026-12-22T08:47:10Z	desktop-host-services	run	be3c221	e74bce139949feb7	exit 0, 11 s	holds
+2026-12-22T08:47:21Z	desktop-renderer-e2e	run	be3c221	da48d97262332ea1	exit 0, 9.9 s	holds
+2026-12-22T08:47:49Z	futu-protocol-boundary	run	be3c221	f12923fc020c4804	exit 0, 0.3 s	holds
+2026-12-22T08:47:49Z	futu-live-connector	run	be3c221	f8ef048046377626	exit 0, 2 s	holds
+2026-12-22T08:47:51Z	ai-numeric-provenance	run	be3c221	49712d67943ed0da	exit 0, 0.3 s	holds
+2026-12-22T08:47:51Z	ai-lockdown-discovery	run	be3c221	18749783036ae00c	exit 0, 12.8 s	holds
+2026-12-22T08:48:04Z	system-snapshot-provenance-seam	run	be3c221	694247707ba321a6	exit 0, 0.3 s	holds
+2026-12-22T08:48:05Z	desktop-host-services	run	be3c221	e74bce139949feb7	exit 0, 9.7 s	holds
+2026-12-22T08:48:14Z	desktop-renderer-e2e	run	be3c221	da48d97262332ea1	exit 0, 9.7 s	holds
+2026-12-22T08:48:52Z	futu-protocol-boundary	mutate	be3c221	f12923fc020c4804	killed 14, survived 26, invalid 0. 40 planted of 1127 possible, seed 1. Report in verify/mutation/futu-protocol-boundary.txt	killed 14 of 40
+2026-12-22T08:49:04Z	ai-numeric-provenance	mutate	be3c221	49712d67943ed0da	killed 26, survived 14, invalid 0. 40 planted of 1777 possible, seed 1. Report in verify/mutation/ai-numeric-provenance.txt	killed 26 of 40
+2026-12-22T08:49:18Z	system-snapshot-provenance-seam	mutate	be3c221	694247707ba321a6	killed 25, survived 15, invalid 0. 40 planted of 4013 possible, seed 1. Report in verify/mutation/system-snapshot-provenance-seam.txt	killed 25 of 40
+2026-12-22T08:50:05Z	futu-live-connector	mutate	be3c221	f8ef048046377626	killed 28, survived 12, invalid 0. 40 planted of 2238 possible, seed 1. Report in verify/mutation/futu-live-connector.txt	killed 28 of 40
+2026-12-22T08:53:10Z	desktop-host-services	mutate	be3c221	e74bce139949feb7	killed 26, survived 14, invalid 0. 40 planted of 6888 possible, seed 1. Report in verify/mutation/desktop-host-services.txt	killed 26 of 40
+2026-12-22T08:55:43Z	desktop-renderer-e2e	mutate	be3c221	da48d97262332ea1	killed 2, survived 8, invalid 0. 10 planted of 6796 possible, seed 1. Report in verify/mutation/desktop-renderer-e2e.txt	killed 2 of 10
+2026-12-22T08:58:57Z	desktop-renderer-e2e	mutate	be3c221	da48d97262332ea1	killed 5, survived 5, invalid 0. 10 planted of 6796 possible, seed 1. Report in verify/mutation/desktop-renderer-e2e.txt	killed 5 of 10

@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run packages/connectors/test/futu-opend-live.test.ts packages/connectors/test/v5-reconciliation.test.ts packages/connectors/test/v11-secret-safety.test.ts
+# defect: packages/connectors/src/adapters/futu-opend-connection.ts:95 word: "closed" becomes "data"
+# exit: 2
+# digest: c6b6c5b8d86eb40a
+FAIL  futu-live-connector. a planted defect made the check fail at packages/connectors/src/adapters/futu-opend-connection.ts:95: word: "closed" becomes "data" (exit 2)
+packages/connectors/src/adapters/futu-opend-connection.ts(95,35): error TS2345: Argument of type '"data" | "refused"' is not assignable to parameter of type 'OpenDFailureKind'.
+  Type '"data"' is not assignable to type 'OpenDFailureKind'.

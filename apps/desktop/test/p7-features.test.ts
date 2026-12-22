@@ -1202,6 +1202,7 @@ describe("[P7-a review] regressions", () => {
     expect(answer.engine).toBe("offline");
     expect(answer.modeLabel).toBe(OFFLINE_QA_LABEL);
     expect(answer.usage).toContain("本机 AI 未响应");
+    await expect(ready["advisor.ask"]?.({ mode: "live", question: "   " })).rejects.toThrow(/问题不能为空/);
     env.services.cognition.save(
       {
         instrument: "MSFT",

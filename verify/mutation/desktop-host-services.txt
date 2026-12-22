@@ -1,0 +1,73 @@
+$ node verify/run-workspace.mjs pnpm exec vitest run apps/desktop/test/p7-features.test.ts apps/desktop/test/ai-chat.test.ts apps/desktop/test/p7-macos-polish.test.ts
+mutate desktop-host-services
+files apps/desktop/src/advisor-engine.ts, apps/desktop/src/ai-bridge.ts, apps/desktop/src/connector-service.ts, apps/desktop/src/feature-handlers.ts, apps/desktop/src/main.ts, apps/desktop/src/system-service.ts
+planted 40 of 6888 possible edits (sampled, seed 1, at most 40).
+killed    26. The check failed on a planted defect.
+survived  14. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     26 of 40 caught of the defects that ran, 65%.
+
+survivors. Each is a defect the check did not notice.
+  apps/desktop/src/ai-bridge.ts:338  operand: delete && !Number.isFinite(value)
+  apps/desktop/src/ai-bridge.ts:556  compare: <= becomes <
+  apps/desktop/src/connector-service.ts:77  word: "twelvedata" becomes "snaptrade"
+  apps/desktop/src/connector-service.ts:295  compare: !== becomes ===
+  apps/desktop/src/connector-service.ts:310  word: "dangerous" becomes "apiKey"
+  apps/desktop/src/connector-service.ts:456  word: "clientId" becomes "apiKey"
+  apps/desktop/src/connector-service.ts:831  operand: delete || !this.#usable(id)
+  apps/desktop/src/connector-service.ts:938  number: 0 becomes 1
+  apps/desktop/src/feature-handlers.ts:159  word: "id" becomes "revision"
+  apps/desktop/src/feature-handlers.ts:226  operand: delete item === undefined ||
+  apps/desktop/src/feature-handlers.ts:329  word: "symbol" becomes "archived"
+  apps/desktop/src/feature-handlers.ts:473  word: "draftId" becomes "includeArchived"
+  apps/desktop/src/feature-handlers.ts:578  word: "question" becomes "includeArchived"
+  apps/desktop/src/main.ts:319  word: "chaosland" becomes "demo"
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    apps/desktop/src/advisor-engine.ts:266  compare: < becomes <=. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:306  word: "unit" becomes "text". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:440  compare: === becomes !==. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:688  word: "partial" becomes "method". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:698  compare: < becomes <=. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:741  compare: > becomes >=. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:1201  word: "logged_in" becomes "method". exit 2
+  killed    apps/desktop/src/ai-bridge.ts:70  word: "copilot" becomes "instrument_search". exit 2
+  killed    apps/desktop/src/ai-bridge.ts:72  word: "Copilot" becomes "fundamentals_get". exit 1
+  killed    apps/desktop/src/ai-bridge.ts:217  logic: || becomes &&. exit 2
+  survived  apps/desktop/src/ai-bridge.ts:338  operand: delete && !Number.isFinite(value)
+  survived  apps/desktop/src/ai-bridge.ts:556  compare: <= becomes <
+  killed    apps/desktop/src/ai-bridge.ts:645  word: "string" becomes "holdings_changes". exit 2
+  killed    apps/desktop/src/ai-bridge.ts:650  logic: && becomes ||. exit 1
+  killed    apps/desktop/src/connector-service.ts:60  word: "apiKey" becomes "snaptrade". exit 1
+  survived  apps/desktop/src/connector-service.ts:77  word: "twelvedata" becomes "snaptrade"
+  killed    apps/desktop/src/connector-service.ts:205  word: "auditStatus" becomes "binance". exit 2
+  survived  apps/desktop/src/connector-service.ts:295  compare: !== becomes ===
+  survived  apps/desktop/src/connector-service.ts:310  word: "dangerous" becomes "apiKey"
+  killed    apps/desktop/src/connector-service.ts:435  word: "binance" becomes "secretKey". exit 2
+  survived  apps/desktop/src/connector-service.ts:456  word: "clientId" becomes "apiKey"
+  killed    apps/desktop/src/connector-service.ts:659  word: "verified_readonly" becomes "snaptrade". exit 2
+  survived  apps/desktop/src/connector-service.ts:831  operand: delete || !this.#usable(id)
+  survived  apps/desktop/src/connector-service.ts:938  number: 0 becomes 1
+  killed    apps/desktop/src/connector-service.ts:961  word: "failed" becomes "twelvedata". exit 2
+  survived  apps/desktop/src/feature-handlers.ts:159  word: "id" becomes "revision"
+  survived  apps/desktop/src/feature-handlers.ts:226  operand: delete item === undefined ||
+  survived  apps/desktop/src/feature-handlers.ts:329  word: "symbol" becomes "archived"
+  killed    apps/desktop/src/feature-handlers.ts:381  word: "status" becomes "includeArchived". exit 1
+  survived  apps/desktop/src/feature-handlers.ts:473  word: "draftId" becomes "includeArchived"
+  survived  apps/desktop/src/feature-handlers.ts:578  word: "question" becomes "includeArchived"
+  killed    apps/desktop/src/feature-handlers.ts:597  word: "name" becomes "query". exit 1
+  killed    apps/desktop/src/feature-handlers.ts:609  compare: > becomes >=. exit 2
+  survived  apps/desktop/src/main.ts:319  word: "chaosland" becomes "demo"
+  killed    apps/desktop/src/main.ts:824  condition: !picked becomes false. exit 2
+  killed    apps/desktop/src/system-service.ts:165  word: "unknown" becomes "boolean". exit 2
+  killed    apps/desktop/src/system-service.ts:182  word: "ready" becomes "boolean". exit 2
+  killed    apps/desktop/src/system-service.ts:205  word: "codex" becomes "onboardingDismissed". exit 1
+  killed    apps/desktop/src/system-service.ts:341  word: "darwin" becomes "object". exit 2
+  killed    apps/desktop/src/system-service.ts:455  word: "Error" becomes "object". exit 1

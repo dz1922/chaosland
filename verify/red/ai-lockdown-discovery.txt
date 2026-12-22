@@ -1,0 +1,99 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run packages/ai/test/cli-discovery.test.ts packages/ai/test/v7-ai-lockdown.test.ts
+# defect: packages/ai/src/lockdown.ts:223 word: "exec_command" becomes "health"
+# exit: 1
+# digest: e5a35a60eaa76de5
+FAIL  ai-lockdown-discovery. a planted defect made the check fail at packages/ai/src/lockdown.ts:223: word: "exec_command" becomes "health" (exit 1)
+Scope: all 12 workspace projects
+✓ Lockfile passes supply-chain policies (verified 1d ago)
+Lockfile is up to date, resolution step is skipped
+Already up to date
+Done in 150ms using pnpm v12.15.0
+
+ RUN  v5.1.2 <project>
+
+(node:91724) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:91729) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ❯ packages/ai/test/v7-ai-lockdown.test.ts (6 tests | 2 failed) 410ms
+   ❯ [V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines (6)
+     × enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools 170ms
+     × runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies full normal ACP chain (initialize -> session/new -> session/prompt -> session/update), env isolation, and flushed ACP deny before SIGKILL 73ms
+ ❯ packages/ai/test/cli-discovery.test.ts (20 tests | 1 failed) 52165ms
+   ❯ login check of the installed assistants (4)
+     × reports the installed programs correctly with the search path of an app opened from Finder 8031ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  packages/ai/test/cli-discovery.test.ts > login check of the installed assistants > reports the installed programs correctly with the search path of an app opened from Finder
+AssertionError: expected [ …(3) ] to deeply equal [ …(3) ]
+
+- Expected
++ Received
+
+@@ -1,14 +1,14 @@
+  [
+    [
+      "claude",
+-     "logged_in",
++     "probe_error",
+      "<tmp>/chaosland-cli-PuWFVM/.local/bin/claude",
+    ],
+    [
+      "codex",
+-     "not_logged_in",
++     "probe_error",
+      "<tmp>/chaosland-cli-PuWFVM/.npm-global/bin/codex",
+    ],
+    [
+      "copilot",
+      "logged_in",
+
+ ❯ packages/ai/test/cli-discovery.test.ts:241:72
+    239|
+    240|     const found = await detectLocalProviders({ sourceEnv: sourceEnv(ho…
+    241|     expect(found.map((d) => [d.provider, d.statusCode, d.executable]))…
+       |                                                                        ^
+    242|       ["claude", "logged_in", claude],
+    243|       ["codex", "not_logged_in", codex],
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯
+
+ FAIL  packages/ai/test/v7-ai-lockdown.test.ts > [V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > enforces builtInTools=[] before launch and immediately SIGKILLs a live child process advertising forbidden tools
+AssertionError: expected false to be true // Object.is equality
+
+- Expected
++ Received
+
+- true
++ false
+
+ ❯ packages/ai/test/v7-ai-lockdown.test.ts:135:37
+    133|       });
+    134|     });
+    135|     expect(goodOutcome.decision.ok).toBe(true);
+       |                                     ^
+    136|     expect(goodOutcome.exitCode).toBe(0);
+    137|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯
+
+ FAIL  packages/ai/test/v7-ai-lockdown.test.ts > [V7] AI lockdown, ACP adapter guard, env allowlist & Decision 7 redlines > runs LockedAcpSession over real JSON-RPC stdin/stdout: verifies full normal ACP chain (initialize -> session/new -> session/prompt -> session/update), env isolation, and flushed ACP deny before SIGKILL
+LockedAcpSessionViolationError: Unauthorized tools advertised by 'claude' adapter: health
+ ❯ LockedAcpSession.initialize packages/ai/src/lockdown.ts:1227:25
+    1225|         reason: inspection.reason,
+    1226|       };
+    1227|       const violation = new LockedAcpSessionViolationError(inspection.…
+       |                         ^
+    1228|       this.violationError = violation;
+    1229|       throw violation;
+ ❯ packages/ai/test/v7-ai-lockdown.test.ts:518:27
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/3]⎯
+
+
+ Test Files  2 failed (2)
+      Tests  3 failed | 23 passed (26)
+   Start at  16:35:38
+   Duration  53.03s (tests 98%, transform 1%, import 1%)

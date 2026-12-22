@@ -417,9 +417,28 @@ describe("desktop shell", () => {
       const visibleText = async () => (await chat.textContent()) ?? "";
       const attribute = (selector: string, name: string) => page.locator(selector).getAttribute(name);
       await page.locator('#health[data-status="ok"]').waitFor();
+      expect(await page.locator("#chat-ready").isVisible()).toBe(true);
+      await expect
+        .poll(async () => (await page.locator("#chat-ready").getAttribute("data-status")) ?? "", { timeout: 10_000 })
+        .toMatch(/^(ready|offline)$/);
       expect(await page.locator(".workbench-sidebar").evaluate((node) => node.clientWidth)).toBe(243);
       expect(await page.locator("#ai-panel").evaluate((node) => node.clientWidth)).toBe(359);
       expect(await page.locator(".workbench-workspace").isVisible()).toBe(true);
+
+      // Real Electron Sync form: Futu OpenD port rejects non-digit scientific notation ("1e4") and credential inputs carry form-control.
+      await page.locator('button[data-tab="sync"]').click();
+      await page.locator("#sources-add-toggle").click();
+      await page.locator("#sources-kind").selectOption("twelvedata");
+      expect(await page.locator("#sources-fields input[type=password]").first().getAttribute("class")).toContain("form-control");
+      await page.locator("#sources-kind").selectOption("futu-opend");
+      const portInput = page.locator("#sources-fields input[name=port]");
+      await portInput.fill("1e4");
+      await page.locator("#sources-save-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#sources-feedback").textContent()) ?? "", { timeout: 5_000 })
+        .toContain("端口不正确");
+      await page.locator("#sources-add-toggle").click();
+      await page.locator('button[data-tab="portfolio"]').click();
       await page.locator("#chat-collapse").click();
       expect(await page.locator("#ai-panel").isVisible()).toBe(false);
       await page.locator("#chat-expand").click();

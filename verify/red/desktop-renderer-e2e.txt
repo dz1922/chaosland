@@ -1,0 +1,39 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm smoke
+# defect: apps/desktop/static/renderer.js:674 word: "button" becomes "ref"
+# exit: 1
+# digest: 1389632d2b7d24c7
+FAIL  desktop-renderer-e2e. a planted defect made the check fail at apps/desktop/static/renderer.js:674: word: "button" becomes "ref" (exit 1)
+$ pnpm build && node apps/desktop/test/run-smoke.mjs
+$ tsc -b
+
+ RUN  v5.1.2 <project>
+
+(node:7288) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ❯ apps/desktop/test/smoke.test.ts (8 tests | 1 failed) 7876ms
+   ❯ desktop shell (8)
+     × starts with empty real ledger, switches to isolated demo ledger, verifies 4-way grouping/V2/lineage/sync/settings, and keeps reading history after host crash 473ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  apps/desktop/test/smoke.test.ts > desktop shell > starts with empty real ledger, switches to isolated demo ledger, verifies 4-way grouping/V2/lineage/sync/settings, and keeps reading history after host crash
+AssertionError: expected 0 to be greater than 0
+ ❯ verifyDisplayedDailyChangesConservation apps/desktop/test/smoke.test.ts:262:32
+    260|         };
+    261|       });
+    262|       expect(rowDeltas.length).toBeGreaterThan(0);
+       |                                ^
+    263|       expect(matchFlag).toBe("true");
+    264|       const toCents = (s: string) => Math.round(Number(s) * 100);
+ ❯ apps/desktop/test/smoke.test.ts:271:5
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed (1)
+      Tests  1 failed | 7 passed (8)
+   Start at  16:56:58
+   Duration  8.28s (tests 96%, import 3%)
+
+[ELIFECYCLE] Command failed with exit code 1.

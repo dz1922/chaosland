@@ -1,0 +1,24 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run apps/desktop/test/p7-features.test.ts apps/desktop/test/ai-chat.test.ts apps/desktop/test/p7-macos-polish.test.ts
+# defect: apps/desktop/src/advisor-engine.ts:266 compare: < becomes <=
+# exit: 2
+# digest: 5a5893278140175f
+FAIL  desktop-host-services. a planted defect made the check fail at apps/desktop/src/advisor-engine.ts:266: compare: < becomes <= (exit 2)
+apps/desktop/src/advisor-engine.ts(266,37): error TS1005: '>' expected.
+apps/desktop/src/advisor-engine.ts(266,56): error TS1109: Expression expected.
+apps/desktop/src/advisor-engine.ts(267,3): error TS1128: Declaration or statement expected.
+apps/desktop/src/advisor-engine.ts(268,12): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(269,8): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(270,8): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(271,8): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(272,4): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(273,13): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(274,22): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(275,8): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(276,19): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(277,21): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(278,22): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(279,14): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(280,6): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(281,21): error TS1005: ';' expected.
+apps/desktop/src/advisor-engine.ts(282,1): error TS1109: Expression expected.

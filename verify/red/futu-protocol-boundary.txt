@@ -1,0 +1,34 @@
+# made by 100x verify mutate
+# command: pnpm build && node verify/futu-protocol-checker.mjs
+# defect: packages/connectors/src/adapters/futu-opend-protocol.ts:63 number: 12 becomes 13
+# exit: 1
+# digest: a8a53c6b30b1c615
+FAIL  futu-protocol-boundary. a planted defect made the check fail at packages/connectors/src/adapters/futu-opend-protocol.ts:63: number: 12 becomes 13 (exit 1)
+$ tsc -b
+Model Futu OpenD read-only TCP Protobuf protocol & OutboundNetworkGuard. 5 states, 4 transitions, deepest path 3.
+Exhaustive. Every reachable state was visited, so a pass is a proof for this model and these bounds.
+  assumes allowlist fixed to tcp://127.0.0.1:11111 and outboundCount bounded to 2 for exhaustive enumeration
+  assumes real OpenD socket timing and concurrent TCP peers are tested separately by futu-opend-live.test.ts
+  assumes strong fairness: every enabled step is eventually taken
+pass  inv:outbound-only-allowlisted. 5 states checked, exhaustive
+pass  inv:snapshot-curprice-not-highprice. 5 states checked, exhaustive
+pass  inv:connected-only-on-allowed-port. 5 states checked, exhaustive
+pass  guard:connectPort. 30 enabled and refused cases agree with the implementation, every refusal an error, exhaustive
+pass  post:connectPort. 1 transitions checked, exhaustive
+pass  pinned:connectPort. phase, port pinned. Each was asked against up to 9 other values, a sample and not a proof
+pass  values:connectPort. tried [-1,0,11111.5,11111,11112,65536]
+FAIL  guard:sendOutbound. the model allows sendOutbound(1001) but the implementation refused it: roundtrip mismatch (and 5 more). Steps: connectPort(11111), sendOutbound(1001).
+pass  post:sendOutbound. 0 transitions checked, exhaustive
+pass  pinned:sendOutbound. the step never ran, so no field was asked about
+pass  values:sendOutbound. tried [-1,0,1001.5,1001,1003,2001,2202,3203,99999]
+FAIL  guard:receiveInbound. the model allows receiveInbound("snapshot") but the implementation refused it: Cannot read properties of undefined (reading 'body') (and 1 more). Steps: connectPort(11111), receiveInbound("snapshot").
+pass  post:receiveInbound. 1 transitions checked, exhaustive
+pass  pinned:receiveInbound. notifySeen pinned. Each was asked against up to 1 other values, a sample and not a proof
+pass  values:receiveInbound. tried ["snapshot","notify-unsolicited","notify-with-serial","trade-order","bad-sha1"]. They are not all numbers, so zero, a negative and a fraction are not asked for
+pass  guard:closeSession. 5 enabled and refused cases agree with the implementation, every refusal an error, exhaustive
+pass  post:closeSession. 2 transitions checked, exhaustive
+pass  pinned:closeSession. phase pinned. Each was asked against up to 8 other values, a sample and not a proof
+pass  pure. no apply changed its input
+pass  deadlock. every state has a step or is a stopping point, exhaustive
+FAIL  coverage. these steps were never possible in any reachable state: sendOutbound. Check the model, or mark one optional.
+pass  live:connected-session-can-close. holds from 2 states under strong fairness, exhaustive

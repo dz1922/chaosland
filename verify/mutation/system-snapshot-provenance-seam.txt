@@ -1,0 +1,74 @@
+$ pnpm build && node verify/system-seam-checker.mjs
+mutate system-snapshot-provenance-seam
+files apps/desktop/src/advisor-engine.ts, packages/ai/src/provenance-verifier.ts, packages/connectors/src/adapters/futu-opend-protocol.ts, packages/connectors/src/network-guard.ts
+planted 40 of 4013 possible edits (sampled, seed 1, at most 40).
+killed    25. The check failed on a planted defect.
+survived  15. The check passed with the defect in place.
+invalid   0. The edit left code that does not parse, so it was not run.
+score     25 of 40 caught of the defects that ran, 62.5%.
+
+survivors. Each is a defect the check did not notice.
+  apps/desktop/src/advisor-engine.ts:538  arithmetic: - becomes +
+  apps/desktop/src/advisor-engine.ts:900  boolean: false becomes true
+  packages/ai/src/provenance-verifier.ts:360  number: 0 becomes 1
+  packages/ai/src/provenance-verifier.ts:417  number: 0 becomes 1
+  packages/ai/src/provenance-verifier.ts:827  condition: turn.turnSeq !== undefined && record.turnSeq !== undefined && record.turnSeq !== null &&... becomes false
+  packages/ai/src/provenance-verifier.ts:989  boolean: false becomes true
+  packages/ai/src/provenance-verifier.ts:1202  word: "unbound_number" becomes "unknown_fact"
+  packages/ai/src/provenance-verifier.ts:1246  condition: overlapsAny(start, end, exemptSpans) || overlapsAny(start, end, seen) becomes true
+  packages/connectors/src/adapters/futu-opend-protocol.ts:264  number: 1 becomes 0
+  packages/connectors/src/network-guard.ts:43  word: "OutboundBlockedError" becomes "GET"
+  packages/connectors/src/network-guard.ts:114  word: "0" becomes "OutboundBlockedError"
+  packages/connectors/src/network-guard.ts:146  compare: === becomes !==
+  packages/connectors/src/network-guard.ts:229  compare: !== becomes ===
+  packages/connectors/src/network-guard.ts:237  word: "network-error" becomes "OutboundBlockedError"
+  packages/connectors/src/network-guard.ts:332  word: "body" becomes "OutboundBlockedError"
+
+next. Read each survivor: is it a gap in the check, or an edit that changes nothing? For a gap, add a case that fails with that defect in, then run this again. --min <percent> makes a lower score exit 1.
+
+What this cannot show. A survivor is a defect the check did not notice, or an edit that changes nothing a person could see (an equivalent defect). Only a reader can tell which.
+A count is about the defects planted and says nothing about the ones that were not.
+Edits are single and come from a fixed list, so a defect that needs two is not measured.
+The automatic edits read JavaScript and TypeScript. --edits takes a list of edits for any other language.
+
+every defect
+  killed    apps/desktop/src/advisor-engine.ts:306  word: "value" becomes "note". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:361  condition: !m becomes true. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:438  word: "string" becomes "method". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:447  word: "holding" becomes "fact". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:451  logic: && becomes ||. exit 2
+  survived  apps/desktop/src/advisor-engine.ts:538  arithmetic: - becomes +
+  killed    apps/desktop/src/advisor-engine.ts:673  word: "stalwart" becomes "method". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:679  word: "slow_grower" becomes "fact". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:685  compare: < becomes <=. exit 2
+  survived  apps/desktop/src/advisor-engine.ts:900  boolean: false becomes true
+  killed    apps/desktop/src/advisor-engine.ts:1080  word: "string" becomes "method". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:1080  word: "string" becomes "text". exit 2
+  killed    apps/desktop/src/advisor-engine.ts:1090  condition: /最大|最多|重仓|第一/.test(q) && sorted[0]?.usd becomes true. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:1183  compare: < becomes <=. exit 2
+  killed    apps/desktop/src/advisor-engine.ts:1183  word: "Claude" becomes "fact". exit 1
+  killed    apps/desktop/src/advisor-engine.ts:1183  word: "Copilot" becomes "text". exit 1
+  killed    packages/ai/src/provenance-verifier.ts:26  word: "future_fact" becomes "datetime". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:360  number: 0 becomes 1
+  survived  packages/ai/src/provenance-verifier.ts:417  number: 0 becomes 1
+  killed    packages/ai/src/provenance-verifier.ts:465  compare: === becomes !==. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:733  compare: === becomes !==. exit 2
+  killed    packages/ai/src/provenance-verifier.ts:742  condition: sourceDimension.kind === "currency" becomes false. exit 2
+  survived  packages/ai/src/provenance-verifier.ts:827  condition: turn.turnSeq !== undefined && record.turnSeq !== undefined && record.turnSeq !== null &&... becomes false
+  killed    packages/ai/src/provenance-verifier.ts:867  word: "citation" becomes "unknown_fact". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:989  boolean: false becomes true
+  killed    packages/ai/src/provenance-verifier.ts:994  word: "value_mismatch" becomes "datetime". exit 2
+  killed    packages/ai/src/provenance-verifier.ts:1111  word: "value_mismatch" becomes "list_ordinal". exit 2
+  survived  packages/ai/src/provenance-verifier.ts:1202  word: "unbound_number" becomes "unknown_fact"
+  survived  packages/ai/src/provenance-verifier.ts:1246  condition: overlapsAny(start, end, exemptSpans) || overlapsAny(start, end, seen) becomes true
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:58  word: "FT" becomes "OpenDProtocolError". exit 1
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:112  compare: !== becomes ===. exit 1
+  killed    packages/connectors/src/adapters/futu-opend-protocol.ts:123  compare: !== becomes ===. exit 1
+  survived  packages/connectors/src/adapters/futu-opend-protocol.ts:264  number: 1 becomes 0
+  survived  packages/connectors/src/network-guard.ts:43  word: "OutboundBlockedError" becomes "GET"
+  survived  packages/connectors/src/network-guard.ts:114  word: "0" becomes "OutboundBlockedError"
+  survived  packages/connectors/src/network-guard.ts:146  compare: === becomes !==
+  survived  packages/connectors/src/network-guard.ts:229  compare: !== becomes ===
+  survived  packages/connectors/src/network-guard.ts:237  word: "network-error" becomes "OutboundBlockedError"
+  survived  packages/connectors/src/network-guard.ts:332  word: "body" becomes "OutboundBlockedError"
+  killed    packages/connectors/src/network-guard.ts:440  condition: !this.#allowedOrigins.has(origin) becomes false. exit 1
