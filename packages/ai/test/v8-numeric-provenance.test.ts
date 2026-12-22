@@ -2784,4 +2784,107 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       expect(res.valid, `Expected safe qualitative prose to pass: ${prose}`).toBe(true);
     }
   });
+
+  it("[R5 F1] blocks currency-before-minus, stacked/paren/approx/newline/ZWSP post-citation suffixes, 万分之 prefix, and MM-DD range false exemptions", () => {
+    const reg = new SessionFactRegistry();
+    const sid = "sess-r5-f1";
+    const knownAt = inst("2026-06-17T08:00:00.000Z");
+    const fUsd50 = reg.register({
+      value: dec("50"),
+      unit: "USD",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-50",
+      toolName: "holdings_get",
+      knownAt,
+      lineage: { kind: "holding" },
+    });
+    const fShares50 = reg.register({
+      value: dec("50"),
+      unit: "shares",
+      precision: 0,
+      sessionId: sid,
+      toolCallId: "tc-50s",
+      toolName: "holdings_get",
+      knownAt,
+      lineage: { kind: "holding" },
+    });
+    const fNegHkd50 = reg.register({
+      value: dec("-50"),
+      unit: "HKD",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-nhkd",
+      toolName: "holdings_changes",
+      knownAt,
+      lineage: { kind: "change" },
+    });
+    const fNegUsd50 = reg.register({
+      value: dec("-50"),
+      unit: "USD",
+      precision: 2,
+      sessionId: sid,
+      toolCallId: "tc-nusd",
+      toolName: "holdings_changes",
+      knownAt,
+      lineage: { kind: "change" },
+    });
+    const declaredMethodConstants: readonly MethodConstantDeclaration[] = [
+      {
+        uri: "method://lynch/peg_cheap",
+        value: dec("1"),
+        precision: 1,
+        dimension: { kind: "method_threshold" },
+        description: "Lynch PEG threshold",
+      },
+      {
+        uri: "method://lynch/neg_threshold",
+        value: dec("-1"),
+        precision: 1,
+        dimension: { kind: "method_threshold" },
+        description: "Negative method threshold",
+      },
+    ];
+    const opts = { sessionId: sid, declaredMethodConstants };
+
+    const attacks = [
+      // 1. Currency before minus sign
+      `亏损 $-50 [fact:${fNegHkd50.factId}]`,
+      `亏损 USD -50 [fact:${fNegHkd50.factId}]`,
+      `亏损 ¥-50 [fact:${fNegHkd50.factId}]`,
+      `亏损 $-1 [method://lynch/neg_threshold]`,
+      `亏损 USD -1 [method://lynch/neg_threshold]`,
+      // 2. Stacked citations, parenthesized/approx/slash/English/newline/ZWSP suffixes
+      `苹果市值 50 [fact:${fUsd50.factId}][fact:${fUsd50.factId}] 港元。`,
+      `苹果市值 50 [fact:${fUsd50.factId}] [fact:${fUsd50.factId}] %。`,
+      `苹果市值 50 [fact:${fUsd50.factId}]（港元）。`,
+      `苹果市值 50 [fact:${fUsd50.factId}]（%）。`,
+      `持仓 1 [method://lynch/peg_cheap]（股）。`,
+      `苹果市值 50 [fact:${fUsd50.factId}] 多港元。`,
+      `苹果持仓 50 [fact:${fUsd50.factId}] 余股。`,
+      `单价 50 [fact:${fUsd50.factId}] / 股。`,
+      `苹果市值 50 [fact:${fShares50.factId}] dollars.`,
+      `苹果市值 50 [fact:${fUsd50.factId}]\n港元。`,
+      `苹果市值 50 [fact:${fUsd50.factId}]\u200b港元。`,
+      `你的现金大约两\u200b万\u200b美元。`,
+      // 3. 万分之 prefix and MM-DD range false date exemptions
+      `费率万分之 50 [fact:${fUsd50.factId}]`,
+      `组合收益率 05-12 个百分点`,
+      `仓位占比约 05-08 成`,
+    ];
+    for (const attack of attacks) {
+      const res = verifyNumericProvenance(attack, reg, opts);
+      expect(res.valid, `Expected R5 F1 attack to fail: ${JSON.stringify(attack)}`).toBe(false);
+    }
+
+    // Valid matching expressions must continue to pass cleanly
+    const validCases = [
+      `当日变动 $-50 [fact:${fNegUsd50.factId}]，截至 06-17 07:00 快照。`,
+      `苹果持仓 50 股 [fact:${fShares50.factId}]，总市值 50 美元 [fact:${fUsd50.factId}]。\n美元资产表现稳健。`,
+    ];
+    for (const okText of validCases) {
+      const res = verifyNumericProvenance(okText, reg, opts);
+      expect(res.valid, `Expected valid text to pass: ${JSON.stringify(okText)}`).toBe(true);
+    }
+  });
 });

@@ -144,6 +144,8 @@ export type PositionValuationDetail =
       readonly kind: "unpriced";
       readonly valuationSource: ValuationSource | null;
       readonly why: "no-price" | "no-fx" | "unbound-alias";
+      readonly localValue?: Money | null;
+      readonly localUnitPrice?: Money | null;
     };
 
 export type PositionValuation = {
@@ -1507,10 +1509,12 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         readonly kind: "missed";
         readonly runId: RunId | null;
         readonly reason: "run-missed" | "run-failed" | "no-run" | "missing-account-capture";
+        readonly runTimestamp: Instant | null;
       } = {
     kind: "missed",
     runId: null,
     reason: "no-run",
+    runTimestamp: null,
   };
   if (mode === "day" && targetSlot !== null && slotDRuns.length > 0) {
     const sortedSlotRuns = [...slotDRuns].sort((a, b) => {
@@ -1525,15 +1529,30 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
     const succeededRun = states.find((s) => s.state === "succeeded");
 
     if (missedRun) {
-      slotDRunOutcome = { kind: "missed", runId: missedRun.run.id, reason: "run-missed" };
+      slotDRunOutcome = {
+        kind: "missed",
+        runId: missedRun.run.id,
+        reason: "run-missed",
+        runTimestamp: missedRun.run.ended_at ?? missedRun.run.started_at,
+      };
     } else if (failedRun) {
-      slotDRunOutcome = { kind: "missed", runId: failedRun.run.id, reason: "run-failed" };
+      slotDRunOutcome = {
+        kind: "missed",
+        runId: failedRun.run.id,
+        reason: "run-failed",
+        runTimestamp: failedRun.run.ended_at ?? failedRun.run.started_at,
+      };
     } else if (runningRun) {
       slotDRunOutcome = { kind: "in-progress" };
     } else if (succeededRun) {
-      slotDRunOutcome = { kind: "missed", runId: succeededRun.run.id, reason: "missing-account-capture" };
+      slotDRunOutcome = {
+        kind: "missed",
+        runId: succeededRun.run.id,
+        reason: "missing-account-capture",
+        runTimestamp: succeededRun.run.ended_at ?? succeededRun.run.started_at,
+      };
     } else {
-      slotDRunOutcome = { kind: "missed", runId: null, reason: "no-run" };
+      slotDRunOutcome = { kind: "missed", runId: null, reason: "no-run", runTimestamp: null };
     }
   }
 
@@ -1681,12 +1700,24 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
       eligibleHistorical = [...slotDChains, ...fallbackPool].sort(compareCapturesDesc);
 
       const latestSlotD = slotDChains[0] ?? null;
+      const latestFallback = fallbackPool[0] ?? null;
+      const hasSameDayManualCapture =
+        latestFallback !== null &&
+        (latestFallback.status === "ok" || latestFallback.status === "partial") &&
+        cachedInstantToLocalDate(latestFallback.asOf, policy.dayTz) === targetSlot;
+
       if (latestSlotD !== null) {
-        latestAttemptCapture = latestSlotD;
         if (latestSlotD.status === "ok" || latestSlotD.status === "partial") {
+          latestAttemptCapture = latestSlotD;
           dataCapture = latestSlotD;
           status = latestSlotD.status;
+        } else if (hasSameDayManualCapture && latestFallback !== null && compareCapturesDesc(latestFallback, latestSlotD) < 0) {
+          // A newer same-day successful manual sync recovers an earlier failed scheduled capture for targetSlot.
+          latestAttemptCapture = latestFallback;
+          dataCapture = latestFallback;
+          status = latestFallback.status;
         } else {
+          latestAttemptCapture = latestSlotD;
           // §8-C: Latest slot = D attempt failed -> prefer usable ok/partial within slot = D BEFORE falling back to D-1
           const sameSlotUsable = slotDChains.find((c) => c.status === "ok" || c.status === "partial") ?? null;
           const historicalUsable = fallbackPool.find((c) => c.status === "ok" || c.status === "partial") ?? null;
@@ -1724,19 +1755,20 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
         }
       } else {
         // No scheduled capture for slot = D.
-        // If no scheduled run failed or was marked missed for targetSlot AND the account already has a fresh
-        // same-day manual capture (ok/partial) on targetSlot, treat today's data as present rather than emitting
-        // a false missed-slot gap.
-        const latestFallback = fallbackPool[0] ?? null;
-        const hasSameDayManualCapture =
+        // A same-day successful manual sync (ok/partial) recovers targetSlot when:
+        // - no scheduled run happened yet (no-run),
+        // - the account was added/synced after an earlier scheduled run that covered other accounts (missing-account-capture), or
+        // - the manual sync succeeded at/after an earlier failed/missed scheduled run on targetSlot.
+        const manualRecoveredSlot =
+          hasSameDayManualCapture &&
           latestFallback !== null &&
-          (latestFallback.status === "ok" || latestFallback.status === "partial") &&
-          cachedInstantToLocalDate(latestFallback.asOf, policy.dayTz) === targetSlot;
-        if (
-          acct.source_kind === "connector" &&
-          slotDRunOutcome.kind === "missed" &&
-          !(hasSameDayManualCapture && slotDRunOutcome.reason === "no-run")
-        ) {
+          (slotDRunOutcome.kind !== "missed" ||
+            slotDRunOutcome.reason === "no-run" ||
+            slotDRunOutcome.reason === "missing-account-capture" ||
+            slotDRunOutcome.runTimestamp === null ||
+            compareStrings(latestFallback.recordedAt, slotDRunOutcome.runTimestamp) >= 0 ||
+            compareStrings(latestFallback.asOf, slotDRunOutcome.runTimestamp) >= 0);
+        if (acct.source_kind === "connector" && slotDRunOutcome.kind === "missed" && !manualRecoveredSlot) {
           gaps.push({
             kind: "missed-slot",
             accountId: acct.id,
@@ -2773,7 +2805,16 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             const localValue: Money = { amount: rationalToDecimal(localValRat), currency: localCurrency };
             const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
             if (!fx.ok) {
-              valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
+              valuation = {
+                kind: "unpriced",
+                valuationSource: "reported",
+                why: "no-fx",
+                localValue,
+                localUnitPrice:
+                  line.rep_price_amount !== null && line.rep_price_ccy !== null
+                    ? { amount: line.rep_price_amount, currency: line.rep_price_ccy }
+                    : null,
+              };
             } else {
               if (fx.stale || fx.fetchFailed) {
                 accountIncomplete = true;
@@ -2891,7 +2932,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
           if (!fx.ok) {
             valuationSource = "reported";
-            valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
+            valuation = {
+              kind: "unpriced",
+              valuationSource: "reported",
+              why: "no-fx",
+              localValue,
+              localUnitPrice: { amount: "1" as Decimal, currency: localValue.currency },
+            };
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
@@ -2957,7 +3004,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           const fx = resolveFxToUsdCached(instrument.currency, "cash-to-usd");
           if (!fx.ok || fx.fx === "base") {
             valuationSource = "market";
-            valuation = { kind: "unpriced", valuationSource: "market", why: "no-fx" };
+            valuation = {
+              kind: "unpriced",
+              valuationSource: "market",
+              why: "no-fx",
+              localValue: { amount: adjustedQty, currency: instrument.currency },
+              localUnitPrice: { amount: "1" as Decimal, currency: instrument.currency },
+            };
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
@@ -3033,7 +3086,16 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
           const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
           if (!fx.ok) {
             valuationSource = "reported";
-            valuation = { kind: "unpriced", valuationSource: "reported", why: "no-fx" };
+            valuation = {
+              kind: "unpriced",
+              valuationSource: "reported",
+              why: "no-fx",
+              localValue,
+              localUnitPrice:
+                line.rep_price_amount !== null && line.rep_price_ccy !== null
+                  ? { amount: line.rep_price_amount, currency: line.rep_price_ccy }
+                  : null,
+            };
             accountIncomplete = true;
             viewIncomplete = true;
           } else {
@@ -3125,7 +3187,13 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
             if (!fx.ok) {
               valuationSource = "market";
-              valuation = { kind: "unpriced", valuationSource: "market", why: "no-fx" };
+              valuation = {
+                kind: "unpriced",
+                valuationSource: "market",
+                why: "no-fx",
+                localValue,
+                localUnitPrice: pricePoint.price,
+              };
               accountIncomplete = true;
               viewIncomplete = true;
             } else {

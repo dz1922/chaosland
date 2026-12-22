@@ -108,6 +108,12 @@ function checkClaim(state, kind) {
     'unicode-styled': '總市值 𝟏𝟎𝟎 美元，漲幅 ²⁵%，佔比 ½',
     'circled-numeral': '比特币市值①②③美元',
     'english-spelled': 'Portfolio value is fifty thousand dollars today',
+    'currency-before-minus': factId ? `亏损 $-${state.registeredAmount} [fact:${hkdFactId}]` : '亏损 $-34650',
+    'stacked-citation-suffix': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}][fact:${factId}] 港元` : '比特币市值 34650 港元',
+    'paren-approx-newline-suffix': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}]（港元）` : '比特币市值 34650（港元）',
+    'zwsp-evasion': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}]\u200b港元` : '两\u200b万\u200b美元',
+    'ten-thousandth-prefix': factId ? `费率万分之 ${state.registeredAmount} [fact:${factId}]` : '费率万分之 50',
+    'mmdd-range-unit': '组合收益率 05-12 个百分点，仓位约 05-08 成',
   };
   const text = claims[kind];
   if (!text) throw new Error('unknown claim kind');
@@ -160,6 +166,12 @@ const model = {
         'unicode-styled',
         'circled-numeral',
         'english-spelled',
+        'currency-before-minus',
+        'stacked-citation-suffix',
+        'paren-approx-newline-suffix',
+        'zwsp-evasion',
+        'ten-thousandth-prefix',
+        'mmdd-range-unit',
       ],
       pre: (s, kind) =>
         !s.done &&

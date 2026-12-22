@@ -1078,10 +1078,10 @@ textarea.form-control {
   font-weight: 600;
 }
 
-/* Floats at top-right of the workspace, so it never covers footer totals or holding rows. */
+/* Floats below the 52px page header at top-right so it never covers header controls, footer totals, or holding rows. */
 .global-toast {
   position: absolute;
-  top: 14px;
+  top: 62px;
   right: 20px;
   left: auto;
   bottom: auto;

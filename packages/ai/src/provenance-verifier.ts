@@ -138,7 +138,7 @@ type CitationMatch = {
   readonly end: number;
 };
 
-type TokenUnitKind = "currency" | "shares" | "percent" | "permille" | "ratio" | "count" | null;
+type TokenUnitKind = "currency" | "shares" | "percent" | "permille" | "ten_thousandth" | "tenth" | "ratio" | "count" | null;
 
 type ParsedNumericToken = {
   readonly start: number;
@@ -153,6 +153,7 @@ type ParsedNumericToken = {
   readonly magnitudePower: number | null;
   readonly unitKind: TokenUnitKind;
   readonly unitHint: string | null;
+  readonly tokenConflictReason?: string | null;
 };
 
 type PostCitationSuffix = {
@@ -170,6 +171,7 @@ type PostCitationSuffix = {
 const TEN = "10" as Decimal;
 const HUNDRED = "100" as Decimal;
 const THOUSAND = "1000" as Decimal;
+const TEN_THOUSAND = "10000" as Decimal;
 const MAX_SCIENTIFIC_EXP = 30;
 
 export function normalizeMethodUri(rawRef: string): string {
@@ -299,14 +301,63 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function isInvisibleFormatCharCode(code: number): boolean {
+  return code === 0x00ad || (code >= 0x200b && code <= 0x200f) || (code >= 0x2060 && code <= 0x206f) || code === 0xfeff;
+}
+
+/**
+ * Removes invisible Unicode format characters (ZWSP, soft hyphen, BOM, directional marks, etc.)
+ * while retaining an exact character-to-original-UTF-16 index map so reported spans stay exact.
+ */
+function stripInvisibleFormatCharsWithMap(text: string): {
+  readonly cleanText: string;
+  readonly origIndices: readonly number[];
+  readonly origLength: number;
+} {
+  let hasInvisible = false;
+  for (let i = 0; i < text.length; i += 1) {
+    if (isInvisibleFormatCharCode(text.charCodeAt(i))) {
+      hasInvisible = true;
+      break;
+    }
+  }
+  if (!hasInvisible) {
+    const origIndices = new Array<number>(text.length);
+    for (let i = 0; i < text.length; i += 1) origIndices[i] = i;
+    return { cleanText: text, origIndices, origLength: text.length };
+  }
+  const chars: string[] = [];
+  const origIndices: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (isInvisibleFormatCharCode(text.charCodeAt(i))) continue;
+    chars.push(text[i] ?? "");
+    origIndices.push(i);
+  }
+  return { cleanText: chars.join(""), origIndices, origLength: text.length };
+}
+
+function mapSpanToOriginal(
+  start: number,
+  end: number,
+  origIndices: readonly number[],
+  origLength: number,
+): { readonly start: number; readonly end: number } {
+  if (origIndices.length === 0 || start >= origIndices.length) {
+    return { start: origLength, end: origLength };
+  }
+  const origStart = origIndices[start] ?? origLength;
+  const origEnd = end > start ? (origIndices[end - 1] ?? origStart) + 1 : origStart;
+  return { start: origStart, end: origEnd };
+}
+
 function hasLeadingCurrencyOrAmountPrefix(normText: string, start: number): boolean {
   const before = normText.slice(Math.max(0, start - 8), start);
   return /(?:US\$|HK\$|CN¥|[$¥￥€£]|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY))[ \t]*$/.test(before);
 }
 
 function hasTrailingNumericUnit(normText: string, end: number): boolean {
-  const after = normText.slice(end, end + 12);
-  return /^[ \t]*(?:%|‰|千(?!分之)|万|亿|倍|股(?![价市权息东票本])|份|美元|港元|港币|人民币|欧元|英镑|日元|元(?!素)|(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?)(?![A-Za-z]))/.test(
+  const after = normText.slice(end, end + 16);
+  return /^[ \t]*(?:%|‰|个百分点|個百分點|百分点|百分點|个点|個點|千分点|千分點|万分点|萬分點|基点|基點|成|折|千(?!分之)|万(?!分之)|萬(?!分之)|亿|億|倍(?!股)|股(?![价市权息东票本])|份|美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?|dollars?|bucks?|yuan|percent|pct|bps)(?![A-Za-z]))/i.test(
     after,
   );
 }
@@ -344,8 +395,8 @@ function collectDateTimeExemptions(normText: string, origText: string, exemption
     /(?<![\d.+-])(?:19|20|21)\d{2}年/g,
     // Standard time HH:MM or HH:MM:SS
     /(?<![\d.+-])(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d.])/g,
-    // MM-DD date (e.g. 12-16, 06-17) not attached to currency/percent/decimals
-    /(?<![\d.$¥￥€£+-])(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d.%万亿倍元股])/g,
+    // MM-DD date (e.g. 12-16, 06-17) not attached to currency/percent/decimals/range units
+    /(?<![\d.$¥￥€£+-])(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?![\d.%‰万萬亿億倍元圓圆块塊股成折])/g,
     // Fiscal period identifiers (FY2025, 2025FY, 2026Q1, Q1 2026, 2025H1, Q1-Q4)
     /(?<![A-Za-z0-9])(?:FY\s*(?:19|20)\d{2}|(?:19|20)\d{2}\s*(?:FY|Q[1-4]|H[12]|财年)|Q[1-4]\s*(?:19|20)\d{2}|H[12]\s*(?:19|20)\d{2}|Q[1-4])(?![A-Za-z0-9])/g,
   ];
@@ -460,16 +511,42 @@ function collectListOrdinalExemptions(
 
 function mapCurrencySymbolOrWord(raw: string): string | null {
   const trimmed = raw.trim();
-  const upper = trimmed.toUpperCase();
-  if (trimmed === "$" || upper === "US$" || upper === "USD" || trimmed === "美元" || trimmed === "美金") return "USD";
-  if (upper === "HK$" || upper === "HKD" || trimmed === "港元" || trimmed === "港币" || trimmed === "港幣" || trimmed === "港纸")
+  const upper = trimmed.toUpperCase().replace(/\s+/g, " ");
+  if (
+    trimmed === "$" ||
+    upper === "US$" ||
+    upper === "USD" ||
+    upper === "DOLLAR" ||
+    upper === "DOLLARS" ||
+    upper === "US DOLLAR" ||
+    upper === "US DOLLARS" ||
+    upper === "BUCK" ||
+    upper === "BUCKS" ||
+    trimmed === "美元" ||
+    trimmed === "美金" ||
+    trimmed === "刀"
+  ) {
+    return "USD";
+  }
+  if (
+    upper === "HK$" ||
+    upper === "HKD" ||
+    upper === "HK DOLLAR" ||
+    upper === "HK DOLLARS" ||
+    trimmed === "港元" ||
+    trimmed === "港币" ||
+    trimmed === "港幣" ||
+    trimmed === "港纸"
+  ) {
     return "HKD";
+  }
   if (
     trimmed === "¥" ||
     trimmed === "￥" ||
     upper === "CN¥" ||
     upper === "CNY" ||
     upper === "RMB" ||
+    upper === "YUAN" ||
     trimmed === "人民币" ||
     trimmed === "人民幣" ||
     trimmed === "元" ||
@@ -480,9 +557,13 @@ function mapCurrencySymbolOrWord(raw: string): string | null {
   ) {
     return "CNY";
   }
-  if (trimmed === "€" || upper === "EUR" || trimmed === "欧元" || trimmed === "歐元") return "EUR";
-  if (trimmed === "£" || upper === "GBP" || trimmed === "英镑" || trimmed === "英鎊") return "GBP";
-  if (upper === "JPY" || trimmed === "日元" || trimmed === "日圓") return "JPY";
+  if (trimmed === "€" || upper === "EUR" || upper === "EURO" || upper === "EUROS" || trimmed === "欧元" || trimmed === "歐元") {
+    return "EUR";
+  }
+  if (trimmed === "£" || upper === "GBP" || upper === "POUND" || upper === "POUNDS" || trimmed === "英镑" || trimmed === "英鎊") {
+    return "GBP";
+  }
+  if (upper === "JPY" || upper === "YEN" || trimmed === "日元" || trimmed === "日圓") return "JPY";
   return null;
 }
 
@@ -556,17 +637,18 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
   const tokens: ParsedNumericToken[] = [];
 
   // Branch 1: Accounting parenthesized negative e.g. "(100)", "($125.50)", "(12.5%)", "(1.25e6)"
-  // Branch 2: Signed/unsigned currency/ratio/scientific number with optional Chinese prefix ("百分之"/"千分之") + magnitude + unit suffix
-  const prefixRatioWord = "(?:百分之|千分之)";
-  const prefixCcy = "(?:US\\$|HK\\$|CN¥|[$¥￥€£]|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY)(?=[ \\t]*\\d))";
+  // Branch 2: Signed/unsigned currency/ratio/scientific number with optional Chinese prefix ("百分之"/"千分之"/"万分之")
+  //           and currency either BEFORE or AFTER the sign ("$-50", "USD -50", "-$50", "-USD 50") + magnitude + unit suffix.
+  const prefixRatioWord = "(?:百分之|千分之|万分之|萬分之)";
+  const prefixCcy = "(?:US\\$|HK\\$|CN¥|[$¥￥€£]|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY)(?=[ \\t]*[+-]?\\d))";
   const numCore = "(\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.(\\d+))?(?:[eE]([+-]?\\d+))?";
-  const trailingMag = "(?:[ \\t]*(百[亿億]|十[亿億]|千[万萬]|百[万萬]|十[万萬]|千(?!分之)|[万萬]|[亿億]))?";
+  const trailingMag = "(?:[ \\t]*(百[亿億]|十[亿億]|千[万萬]|百[万萬]|十[万萬]|千(?!分之)|[万萬](?!分之)|[亿億]))?";
   const trailingUnit =
-    "(?:[ \\t]*(%|‰|倍(?!股)|(?<![A-Za-z])[xX](?![A-Za-z])|股(?![价市权息东票本])|份|美元|美金|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?)(?![A-Za-z])))?";
+    "(?:[ \\t]*(%|‰|个百分点|個百分點|百分点|百分點|个点|個點|基点|基點|成|折|倍(?!股)|(?<![A-Za-z])[xX](?![A-Za-z])|股(?![价市权息东票本])|份|美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:US[ \\t]+dollars?|HK[ \\t]+dollars?|dollars?|bucks?|yuan|euros?|pounds?|yen|USD|HKD|CNY|RMB|EUR|GBP|JPY|shares?|percent|pct|bps|basis[ \\t]+points?)(?![A-Za-z])))?";
 
   const combinedRe = new RegExp(
-    `\\((?:(${prefixRatioWord})[ \\t]*)?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}\\)|(?:(${prefixRatioWord})[ \\t]*)?([+-])?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}`,
-    "g",
+    `\\((?:(${prefixRatioWord})[ \\t]*)?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}\\)|(?:(${prefixRatioWord})[ \\t]*)?(?:(${prefixCcy})[ \\t]*)?([+-])?(?:(${prefixCcy})[ \\t]*)?${numCore}${trailingMag}${trailingUnit}`,
+    "gi",
   );
 
   for (const match of normText.matchAll(combinedRe)) {
@@ -588,6 +670,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
     let magRaw: string | undefined;
     let unitRaw: string | undefined;
     let sign: "" | "-";
+    let tokenConflictReason: string | null = null;
 
     if (isAccountingNegative) {
       prefixRatioRaw = match[1];
@@ -600,15 +683,27 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
       sign = "-";
     } else {
       prefixRatioRaw = match[8];
-      const rawSign = match[9] ?? "";
+      const prefixCcyBeforeSign = match[9];
+      const rawSign = match[10] ?? "";
+      const prefixCcyAfterSign = match[11];
       const prevChar = start > 0 ? (normText[start - 1] ?? "") : "";
-      sign = rawSign === "-" && (prefixRatioRaw !== undefined || !/[0-9A-Za-z]/.test(prevChar)) ? "-" : "";
-      prefixCurrencyRaw = match[10];
-      intPartRaw = (match[11] ?? "").replaceAll(",", "");
-      fracPartRaw = match[12] ?? "";
-      expRaw = match[13];
-      magRaw = match[14];
-      unitRaw = match[15];
+      sign =
+        rawSign === "-" && (prefixRatioRaw !== undefined || prefixCcyBeforeSign !== undefined || !/[0-9A-Za-z]/.test(prevChar))
+          ? "-"
+          : "";
+      if (prefixCcyBeforeSign !== undefined && prefixCcyAfterSign !== undefined) {
+        const c1 = mapCurrencySymbolOrWord(prefixCcyBeforeSign);
+        const c2 = mapCurrencySymbolOrWord(prefixCcyAfterSign);
+        if (c1 !== c2) {
+          tokenConflictReason = `Conflicting prefix currencies '${prefixCcyBeforeSign}' and '${prefixCcyAfterSign}'`;
+        }
+      }
+      prefixCurrencyRaw = prefixCcyBeforeSign ?? prefixCcyAfterSign;
+      intPartRaw = (match[12] ?? "").replaceAll(",", "");
+      fracPartRaw = match[13] ?? "";
+      expRaw = match[14];
+      magRaw = match[15];
+      unitRaw = match[16];
     }
 
     const parsedNum = parseScientificOrPlainDecimal(sign, intPartRaw, fracPartRaw, expRaw);
@@ -616,34 +711,70 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
 
     const prefixCurrency = prefixCurrencyRaw ? mapCurrencySymbolOrWord(prefixCurrencyRaw) : null;
     const suffixCurrency = unitRaw ? mapCurrencySymbolOrWord(unitRaw) : null;
+    if (prefixCurrency !== null && suffixCurrency !== null && prefixCurrency !== suffixCurrency) {
+      tokenConflictReason ??= `Conflicting currencies '${prefixCurrency}' and '${suffixCurrency}'`;
+    }
     const currencyHint = prefixCurrency ?? suffixCurrency;
     const magnitudePower = parseMagnitudePower(magRaw);
     const magnitudeHint = magnitudePower !== null && magRaw ? magRaw : null;
 
     let unitKind: TokenUnitKind = null;
     let unitHint: string | null = null;
-    if (unitRaw === "‰" || prefixRatioRaw === "千分之") {
+    const unitLower = unitRaw?.toLowerCase() ?? "";
+    if (
+      prefixRatioRaw === "万分之" ||
+      prefixRatioRaw === "萬分之" ||
+      unitRaw === "基点" ||
+      unitRaw === "基點" ||
+      unitLower === "bps" ||
+      /^basis[ \t]+points?$/.test(unitLower)
+    ) {
+      unitKind = "ten_thousandth";
+      unitHint = unitRaw ?? prefixRatioRaw ?? null;
+    } else if (unitRaw === "‰" || prefixRatioRaw === "千分之") {
       unitKind = "permille";
       unitHint = unitRaw === "‰" ? "‰" : "千分之";
-    } else if (unitRaw === "%" || prefixRatioRaw === "百分之") {
-      unitKind = "percent";
-      unitHint = unitRaw === "%" ? "%" : "百分之";
+    } else if (unitRaw === "成" || unitRaw === "折") {
+      unitKind = "tenth";
+      unitHint = unitRaw;
     } else if (
-      unitRaw === "股" ||
-      unitRaw === "份" ||
-      unitRaw?.toLowerCase() === "share" ||
-      unitRaw?.toLowerCase() === "shares"
+      unitRaw === "%" ||
+      prefixRatioRaw === "百分之" ||
+      unitRaw === "个百分点" ||
+      unitRaw === "個百分點" ||
+      unitRaw === "百分点" ||
+      unitRaw === "百分點" ||
+      unitRaw === "个点" ||
+      unitRaw === "個點" ||
+      unitLower === "percent" ||
+      unitLower === "pct"
     ) {
+      unitKind = "percent";
+      unitHint = unitRaw ?? prefixRatioRaw ?? "%";
+    } else if (unitRaw === "股" || unitRaw === "份" || unitLower === "share" || unitLower === "shares") {
       unitKind = "shares";
-      unitHint = unitRaw;
-    } else if (unitRaw === "倍" || unitRaw === "x" || unitRaw === "X") {
+      unitHint = unitRaw ?? null;
+    } else if (unitRaw === "倍" || unitLower === "x") {
       unitKind = "ratio";
-      unitHint = unitRaw;
+      unitHint = unitRaw ?? null;
     } else if (currencyHint !== null) {
       unitKind = "currency";
       unitHint = unitRaw ?? prefixCurrencyRaw ?? currencyHint;
     } else if (magnitudeHint !== null) {
       unitHint = magnitudeHint;
+    }
+
+    if (
+      prefixRatioRaw !== undefined &&
+      unitKind !== null &&
+      unitKind !== "percent" &&
+      unitKind !== "permille" &&
+      unitKind !== "ten_thousandth"
+    ) {
+      tokenConflictReason ??= `Conflicting prefix ratio '${prefixRatioRaw}' and unit '${unitHint ?? unitKind}'`;
+    }
+    if (currencyHint !== null && unitKind !== null && unitKind !== "currency") {
+      tokenConflictReason ??= `Conflicting currency '${currencyHint}' and unit '${unitHint ?? unitKind}'`;
     }
 
     tokens.push({
@@ -659,6 +790,7 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
       magnitudePower,
       unitKind,
       unitHint,
+      tokenConflictReason,
     });
   }
 
@@ -666,16 +798,22 @@ function scanNumericTokens(normText: string, origText: string, exemptSpans: read
 }
 
 const POST_CITATION_MAG_PART =
-  "(百[亿億]|十[亿億]|千[万萬]|百[万萬]|十[万萬]|[亿億]|[万萬]|千(?!分之)|(?<![A-Za-z])(?:billion|million|thousand|[kKmMbB])(?![A-Za-z]))";
+  "(百[亿億]|十[亿億]|千[万萬]|百[万萬]|十[万萬]|[亿億]|[万萬](?!分之)|千(?!分之)|(?<![A-Za-z])(?:billion|million|thousand|[kKmMbB])(?![A-Za-z]))";
 const POST_CITATION_UNIT_PART =
-  "(%|‰|个百分点|個百分點|百分点|百分點|个点|個點|倍(?!股)|(?<![A-Za-z])(?:percent|pct|bps|basis[ \\t]+points?|[xX])(?![A-Za-z])|股(?![价市权息东票本])|份|(?<![A-Za-z])shares?(?![A-Za-z])|US\\$|HK\\$|CN¥|[$¥￥€£]|美元|美金|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:USD|HKD|CNY|RMB|EUR|GBP|JPY)(?![A-Za-z]))";
+  "(%|‰|个百分点|個百分點|百分点|百分點|个点|個點|基点|基點|成|折|倍(?!股)|(?<![A-Za-z])(?:percent|pct|bps|basis[ \\t]+points?|[xX])(?![A-Za-z])|股(?![价市权息东票本])|份|(?<![A-Za-z])shares?(?![A-Za-z])|US\\$|HK\\$|CN¥|[$¥￥€£]|美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:US[ \\t]+dollars?|HK[ \\t]+dollars?|dollars?|bucks?|yuan|euros?|pounds?|yen|USD|HKD|CNY|RMB|EUR|GBP|JPY)(?![A-Za-z]))";
+const POST_CITATION_APPROX_PREFIX = "(?:(?:多|余|餘|左右|以上|以下|大约|大約|约|約|近|超|超过|超過)[ \\t]*)?";
 const POST_CITATION_SUFFIX_RE = new RegExp(
-  `^[ \\t*_~\`]*(?:[)）][ \\t*_~\`]*)?(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})`,
+  `^[ \\t*_~\`]*(?:[)）][ \\t*_~\`]*)?(?:[(（/][ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*[)）])?`,
+  "i",
+);
+const POST_CITATION_NEXTLINE_SUFFIX_RE = new RegExp(
+  `^[ \\t]*\\r?\\n[ \\t*_~\`]*(?:[(（/][ \\t*_~\`]*)?${POST_CITATION_APPROX_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*[)）])?(?=[ \\t，。、；：！？,.;:!?)）\\r\\n]|$)`,
+  "i",
 );
 
 function parseSinglePostCitationSuffix(normText: string, offset: number): PostCitationSuffix | null {
   const after = normText.slice(offset);
-  const m = POST_CITATION_SUFFIX_RE.exec(after);
+  const m = POST_CITATION_SUFFIX_RE.exec(after) ?? POST_CITATION_NEXTLINE_SUFFIX_RE.exec(after);
   if (!m) return null;
   const magRaw = m[1];
   const unitRaw = m[2] ?? m[3];
@@ -685,9 +823,16 @@ function parseSinglePostCitationSuffix(normText: string, offset: number): PostCi
 
   let unitKind: TokenUnitKind = null;
   let unitHint: string | null = null;
-  if (unitRaw === "‰" || unitRaw?.toLowerCase() === "bps" || /^basis[ \t]+points?$/i.test(unitRaw ?? "")) {
-    unitKind = "permille";
+  const unitLower = unitRaw?.toLowerCase() ?? "";
+  if (unitRaw === "基点" || unitRaw === "基點" || unitLower === "bps" || /^basis[ \t]+points?$/.test(unitLower)) {
+    unitKind = "ten_thousandth";
     unitHint = unitRaw ?? null;
+  } else if (unitRaw === "‰") {
+    unitKind = "permille";
+    unitHint = unitRaw;
+  } else if (unitRaw === "成" || unitRaw === "折") {
+    unitKind = "tenth";
+    unitHint = unitRaw;
   } else if (
     unitRaw === "%" ||
     unitRaw === "个百分点" ||
@@ -696,15 +841,15 @@ function parseSinglePostCitationSuffix(normText: string, offset: number): PostCi
     unitRaw === "百分點" ||
     unitRaw === "个点" ||
     unitRaw === "個點" ||
-    unitRaw?.toLowerCase() === "percent" ||
-    unitRaw?.toLowerCase() === "pct"
+    unitLower === "percent" ||
+    unitLower === "pct"
   ) {
     unitKind = "percent";
     unitHint = unitRaw ?? null;
-  } else if (unitRaw === "股" || unitRaw === "份" || unitRaw?.toLowerCase() === "share" || unitRaw?.toLowerCase() === "shares") {
+  } else if (unitRaw === "股" || unitRaw === "份" || unitLower === "share" || unitLower === "shares") {
     unitKind = "shares";
     unitHint = unitRaw ?? null;
-  } else if (unitRaw === "倍" || unitRaw === "x" || unitRaw === "X") {
+  } else if (unitRaw === "倍" || unitLower === "x") {
     unitKind = "ratio";
     unitHint = unitRaw ?? null;
   } else if (currencyHint !== null) {
@@ -812,6 +957,25 @@ function findAttachedCitation(normText: string, tokenEnd: number, citations: rea
   return null;
 }
 
+function findAttachedCitationChain(
+  normText: string,
+  tokenEnd: number,
+  citations: readonly CitationMatch[],
+): { readonly primary: CitationMatch; readonly chainEnd: number } | null {
+  const primary = findAttachedCitation(normText, tokenEnd, citations);
+  if (!primary) return null;
+  let chainEnd = primary.end;
+  for (;;) {
+    const after = normText.slice(chainEnd);
+    const bridge = /^[ \t*_~`]*(?:[)）][ \t*_~`]*)?(?:[(（][ \t*_~`]*)?/.exec(after);
+    const nextStart = chainEnd + (bridge?.[0]?.length ?? 0);
+    const nextCitation = citations.find((c) => c.start === nextStart);
+    if (!nextCitation) break;
+    chainEnd = nextCitation.end;
+  }
+  return { primary, chainEnd };
+}
+
 /**
  * Single deterministic rounding rule (ROUND_HALF_UP) at declared source precision only.
  * Exact matches always pass; arbitrary precision downgrade (e.g. 0.52 -> 1) and half-even tie-breaking are rejected.
@@ -838,11 +1002,23 @@ function doesClaimMatchValue(
 ): boolean {
   if (token.overflow) return false;
 
-  // Step 1: Convert sourceValue into the token's display unit (handling % vs ‰ jointly with any magnitude suffix).
+  // Step 1: Convert sourceValue into the token's display unit (handling % vs ‰ vs ‱/bps vs 成/折 jointly with any magnitude suffix).
   let expectedInUnit = sourceValue;
   let effectivePrecision = sourcePrecision;
 
-  if (token.unitKind === "permille") {
+  if (token.unitKind === "ten_thousandth") {
+    if (sourceDimension.kind === "percent") {
+      // 1% = 100 bps = 万分之100
+      expectedInUnit = mulDecimal(sourceValue, HUNDRED);
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else if (sourceDimension.kind === "ratio") {
+      // 0.005 = 50 bps = 万分之50
+      expectedInUnit = mulDecimal(sourceValue, TEN_THOUSAND);
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else {
+      return false;
+    }
+  } else if (token.unitKind === "permille") {
     if (sourceDimension.kind === "percent") {
       // sourceValue is in percent (1‰ = 0.1%, so 12500 percent = 125000‰ = 12.5万‰, NOT 1.25万‰)
       expectedInUnit = mulDecimal(sourceValue, TEN);
@@ -850,6 +1026,18 @@ function doesClaimMatchValue(
     } else if (sourceDimension.kind === "ratio") {
       // sourceValue is a ratio (0.125 -> 125‰)
       expectedInUnit = mulDecimal(sourceValue, THOUSAND);
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else {
+      return false;
+    }
+  } else if (token.unitKind === "tenth") {
+    if (sourceDimension.kind === "percent") {
+      const shifted = shiftDecimalByPowerOfTen(sourceValue, -1);
+      if (!shifted) return false;
+      expectedInUnit = shifted;
+      effectivePrecision = Math.max(sourcePrecision, 2);
+    } else if (sourceDimension.kind === "ratio") {
+      expectedInUnit = mulDecimal(sourceValue, TEN);
       effectivePrecision = Math.max(sourcePrecision, 2);
     } else {
       return false;
@@ -889,6 +1077,8 @@ function validateDimensionCompatibility(
         token.unitKind === "currency" ||
         token.unitKind === "percent" ||
         token.unitKind === "permille" ||
+        token.unitKind === "ten_thousandth" ||
+        token.unitKind === "tenth" ||
         token.magnitudePower !== null
       ) {
         return {
@@ -926,6 +1116,8 @@ function validateDimensionCompatibility(
         token.unitKind === "shares" ||
         token.unitKind === "percent" ||
         token.unitKind === "permille" ||
+        token.unitKind === "ten_thousandth" ||
+        token.unitKind === "tenth" ||
         token.unitKind === "ratio" ||
         token.magnitudePower !== null
       ) {
@@ -967,7 +1159,10 @@ function validateDimensionCompatibility(
     };
   }
   if (
-    (token.unitKind === "percent" || token.unitKind === "permille") &&
+    (token.unitKind === "percent" ||
+      token.unitKind === "permille" ||
+      token.unitKind === "ten_thousandth" ||
+      token.unitKind === "tenth") &&
     sourceDimension.kind !== "percent" &&
     sourceDimension.kind !== "ratio"
   ) {
@@ -1032,24 +1227,26 @@ export function verifyNumericProvenance(
 ): ProvenanceVerificationResult {
   const registry = normalizeRegistry(sessionFacts);
   const methodMap = buildMethodMap(options.declaredMethodConstants);
-  const normText = normalizeTextPreservingOffsets(answerText);
+  const stripped = stripInvisibleFormatCharsWithMap(answerText);
+  const cleanText = stripped.cleanText;
+  const normText = normalizeTextPreservingOffsets(cleanText);
 
   const exemptions: ProvenanceExemption[] = [];
   const exemptSpans: Span[] = [];
 
   // 1. Collect citation tags first so digits inside factIds / method URIs are never misread as numbers
-  const citations = collectCitations(normText, answerText);
+  const citations = collectCitations(normText, cleanText);
   for (const citation of citations) {
     addExemption(exemptions, exemptSpans, "citation", citation.raw, citation.start, citation.end);
   }
 
   // 2. Collect §8-T non-business numeric exemptions with exact standalone boundaries
-  collectDateTimeExemptions(normText, answerText, exemptions, exemptSpans);
-  collectTickerExemptions(normText, answerText, options.knownTickers, exemptions, exemptSpans);
-  collectListOrdinalExemptions(normText, answerText, exemptions, exemptSpans);
+  collectDateTimeExemptions(normText, cleanText, exemptions, exemptSpans);
+  collectTickerExemptions(normText, cleanText, options.knownTickers, exemptions, exemptSpans);
+  collectListOrdinalExemptions(normText, cleanText, exemptions, exemptSpans);
 
   // 3. Scan all remaining business numeric tokens
-  const tokens = scanNumericTokens(normText, answerText, exemptSpans);
+  const tokens = scanNumericTokens(normText, cleanText, exemptSpans);
   const checkedNumbers: CheckedNumericClaim[] = [];
   const errors: ProvenanceError[] = [];
 
@@ -1059,9 +1256,10 @@ export function verifyNumericProvenance(
   const consumedSuffixSpans: Span[] = [];
 
   for (const rawToken of tokens) {
-    const citation = findAttachedCitation(normText, rawToken.end, citations);
+    const citationChain = findAttachedCitationChain(normText, rawToken.end, citations);
+    const citation = citationChain?.primary ?? null;
 
-    if (!citation) {
+    if (!citation || !citationChain) {
       checkedNumbers.push({
         tokenText: rawToken.tokenText,
         claimedValue: rawToken.claimedValue,
@@ -1089,11 +1287,12 @@ export function verifyNumericProvenance(
       continue;
     }
 
-    const postSuffix = parsePostCitationSuffix(normText, citation.end);
+    const postSuffix = parsePostCitationSuffix(normText, citationChain.chainEnd);
     if (postSuffix) {
       consumedSuffixSpans.push({ start: postSuffix.start, end: postSuffix.end });
     }
-    const { token, conflictReason } = mergePostCitationSuffix(rawToken, postSuffix);
+    const { token, conflictReason: suffixConflictReason } = mergePostCitationSuffix(rawToken, postSuffix);
+    const conflictReason = rawToken.tokenConflictReason ?? suffixConflictReason;
     if (conflictReason !== null) {
       checkedNumbers.push({
         tokenText: token.tokenText,
@@ -1391,7 +1590,7 @@ export function verifyNumericProvenance(
   }
 
   const tokenSpans: Span[] = tokens.map((t) => ({ start: t.start, end: t.end }));
-  const spelledClaims = scanSpelledNumericClaims(normText, answerText, [...exemptSpans, ...tokenSpans, ...consumedSuffixSpans]);
+  const spelledClaims = scanSpelledNumericClaims(normText, cleanText, [...exemptSpans, ...tokenSpans, ...consumedSuffixSpans]);
   for (const spelled of spelledClaims) {
     checkedNumbers.push({
       tokenText: spelled.tokenText,
@@ -1417,11 +1616,21 @@ export function verifyNumericProvenance(
     });
   }
 
+  const mapSpan = (s: number, e: number) => mapSpanToOriginal(s, e, stripped.origIndices, stripped.origLength);
   return {
     valid: errors.length === 0,
-    checkedNumbers,
-    exemptions,
-    errors,
+    checkedNumbers: checkedNumbers.map((item) => {
+      const mapped = mapSpan(item.start, item.end);
+      return { ...item, start: mapped.start, end: mapped.end };
+    }),
+    exemptions: exemptions.map((item) => {
+      const mapped = mapSpan(item.start, item.end);
+      return { ...item, start: mapped.start, end: mapped.end };
+    }),
+    errors: errors.map((item) => {
+      const mapped = mapSpan(item.start, item.end);
+      return { ...item, start: mapped.start, end: mapped.end };
+    }),
   };
 }
 

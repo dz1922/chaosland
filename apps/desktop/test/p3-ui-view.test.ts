@@ -1950,8 +1950,8 @@ describe("P3-a desktop portfolio reader/writer services", () => {
     expect(nextDayOverview.summary.completenessLabel).toBe("不完整");
     expect(nextDayOverview.gaps.some((g) => g.tag === "当日漏跑")).toBe(true);
 
-    // A scheduled run that explicitly failed on 2026-06-18 must still report 当日漏跑 even if a manual capture also exists.
-    const failedScheduledRun = repo.insertRun({
+    // R5 F2 S4: Earlier scheduled run failed at 07:00 (+08:00), then manual sync succeeded at 12:05 (+08:00) -> recovered ("完整")!
+    const earlierFailedRun = repo.insertRun({
       scheduleId: "daily",
       slot: "2026-06-18",
       triggerKind: "scheduled",
@@ -1959,14 +1959,210 @@ describe("P3-a desktop portfolio reader/writer services", () => {
       startedAt: inst("2026-06-17T23:00:00.000Z"),
     });
     repo.finishRun({
-      id: failedScheduledRun.id,
+      id: earlierFailedRun.id,
       state: "failed",
       endedAt: inst("2026-06-17T23:01:00.000Z"),
-      error: { code: "timeout", message: "scheduled run failed" },
+      error: { code: "timeout", message: "morning scheduled run failed" },
     });
-    const afterFailedSched = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
-    expect(afterFailedSched.summary.completenessLabel).toBe("不完整");
-    expect(afterFailedSched.gaps.some((g) => g.tag === "当日漏跑")).toBe(true);
+    const afterManualRecoveryS4 = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterManualRecoveryS4.summary.completenessLabel).toBe("完整");
+    expect(afterManualRecoveryS4.gaps.some((g) => g.tag === "当日漏跑")).toBe(false);
+
+    // R5 F2 S5: Earlier scheduled run wrote a failed capture for slot=2026-06-18 at 07:00 (+08:00),
+    // and the newer 12:05 (+08:00) manual ok capture still recovers both 同步失败 and 当日漏跑!
+    repo.insertCapture({
+      accountId: syncAcc.id,
+      asOf: inst("2026-06-17T23:01:00.000Z"),
+      recordedAt: inst("2026-06-17T23:01:05.000Z"),
+      slot: "2026-06-18",
+      origin: { kind: "run", runId: earlierFailedRun.id },
+      outcome: {
+        status: "failed",
+        error: { code: "opend-closed", message: "OpenD not running" },
+      },
+    });
+    const afterManualRecoveryS5 = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterManualRecoveryS5.summary.completenessLabel).toBe("完整");
+    expect(afterManualRecoveryS5.gaps.some((g) => g.tag === "同步失败" || g.tag === "当日漏跑")).toBe(false);
+
+    // R5 F2 S2: Second connector account added AFTER an earlier scheduled run succeeded for Account 1,
+    // then synced via manual sync -> Account 2 is also recovered ("完整") with zero 当日漏跑!
+    const acct2 = repo.insertAccount({
+      source: { kind: "connector", connectorId: 201, externalKey: "futu-us-2" },
+      label: "富途美股二号",
+      institution: "富途 / moomoo",
+      createdAt: inst("2026-06-18T04:20:00.000Z"),
+    });
+    const alias2 = repo.insertAlias({
+      scope: { kind: "connector", ref: "201" },
+      rawKey: "NVDA",
+      rawName: asUntrusted("NVIDIA"),
+    });
+    const nvda = repo.insertInstrument(
+      { class: "equity", symbol: "NVDA", venue: "NASDAQ", market: "US", currency: ccy("USD"), name: "英伟达" },
+      inst("2026-06-18T04:20:00.000Z"),
+    );
+    repo.insertAliasBinding({
+      aliasId: alias2.id,
+      recordedAt: inst("2026-06-18T04:20:00.000Z"),
+      instrumentId: nvda.id,
+      by: { kind: "connector", connectorId: 201 },
+    });
+    const manualRun2 = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: inst("2026-06-18T04:25:00.000Z") });
+    repo.insertCapture({
+      accountId: acct2.id,
+      asOf: inst("2026-06-18T04:25:00.000Z"),
+      sourceAsOf: inst("2026-06-18T04:25:00.000Z"),
+      recordedAt: inst("2026-06-18T04:25:05.000Z"),
+      origin: { kind: "run", runId: manualRun2.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: alias2.id,
+            bucket: "main",
+            qty: dec("5"),
+            reportedPrice: { amount: dec("120"), currency: ccy("USD") },
+            reportedValue: { amount: dec("600"), currency: ccy("USD") },
+          },
+        ],
+      },
+    });
+    repo.finishRun({ id: manualRun2.id, state: "succeeded", endedAt: inst("2026-06-18T04:25:05.000Z") });
+    const afterNewAccountS2 = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterNewAccountS2.summary.completenessLabel).toBe("完整");
+    expect(afterNewAccountS2.gaps.some((g) => g.tag === "当日漏跑")).toBe(false);
+
+    // R5 F2 S6: If the LATEST manual sync itself fails after an earlier success, 同步失败 MUST still be shown!
+    const failedManualRun = repo.insertRun({
+      triggerKind: "manual",
+      state: "running",
+      startedAt: inst("2026-06-18T04:40:00.000Z"),
+    });
+    repo.insertCapture({
+      accountId: acct2.id,
+      asOf: inst("2026-06-18T04:40:00.000Z"),
+      recordedAt: inst("2026-06-18T04:40:05.000Z"),
+      origin: { kind: "run", runId: failedManualRun.id },
+      outcome: {
+        status: "failed",
+        error: { code: "network-error", message: "manual sync failed" },
+      },
+    });
+    repo.finishRun({ id: failedManualRun.id, state: "failed", endedAt: inst("2026-06-18T04:40:05.000Z") });
+    const afterFailedManualS6 = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterFailedManualS6.summary.completenessLabel).toBe("不完整");
+    expect(afterFailedManualS6.gaps.some((g) => g.tag === "同步失败")).toBe(true);
+
+    // R5 F2 S4b: If a LATER scheduled run fails AFTER the manual sync on 2026-06-18, 当日漏跑 MUST still be shown!
+    const laterFailedRun = repo.insertRun({
+      scheduleId: "daily",
+      slot: "2026-06-18",
+      attempt: 2,
+      triggerKind: "scheduled",
+      state: "running",
+      startedAt: inst("2026-06-18T04:50:00.000Z"),
+    });
+    repo.finishRun({
+      id: laterFailedRun.id,
+      state: "failed",
+      endedAt: inst("2026-06-18T04:51:00.000Z"),
+      error: { code: "timeout", message: "later scheduled run failed" },
+    });
+    const afterLaterFailedSched = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    expect(afterLaterFailedSched.summary.completenessLabel).toBe("不完整");
+    expect(afterLaterFailedSched.gaps.some((g) => g.tag === "当日漏跑")).toBe(true);
+
+    db.close();
+  });
+
+  it("[R5 F3] preserves native unit price instead of 无报价 when valuation is blocked only by missing-fx, and anchors toast below page header", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "chaosland-r5-f3-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "ledger.sqlite");
+    const { db } = await openLedgerWriter(dbPath);
+    const repo = createLedgerRepository(db);
+    const asOf = inst("2026-06-18T04:00:00.000Z");
+    const acct = repo.insertAccount({
+      source: { kind: "connector", connectorId: 300, externalKey: "futu-hk-fx" },
+      label: "富途港股",
+      institution: "富途 / moomoo",
+      createdAt: asOf,
+    });
+    const tencent = repo.insertInstrument(
+      { class: "equity", symbol: "0700.HK", venue: "HKEX", market: "HK", currency: ccy("HKD"), name: "腾讯控股" },
+      asOf,
+    );
+    const hkdCash = repo.insertInstrument(
+      { class: "cash", symbol: "HKD", market: "HK", currency: ccy("HKD"), name: "港元现金" },
+      asOf,
+    );
+    const aTencent = repo.insertAlias({
+      scope: { kind: "connector", ref: "300" },
+      rawKey: "0700.HK",
+      rawName: asUntrusted("腾讯控股"),
+    });
+    const aCash = repo.insertAlias({ scope: { kind: "connector", ref: "300" }, rawKey: "HKD", rawName: asUntrusted("港元现金") });
+    repo.insertAliasBinding({
+      aliasId: aTencent.id,
+      recordedAt: asOf,
+      instrumentId: tencent.id,
+      by: { kind: "connector", connectorId: 300 },
+    });
+    repo.insertAliasBinding({
+      aliasId: aCash.id,
+      recordedAt: asOf,
+      instrumentId: hkdCash.id,
+      by: { kind: "connector", connectorId: 300 },
+    });
+
+    const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: asOf });
+    repo.insertCapture({
+      accountId: acct.id,
+      asOf,
+      sourceAsOf: asOf,
+      recordedAt: asOf,
+      origin: { kind: "run", runId: run.id },
+      outcome: {
+        status: "ok",
+        lines: [
+          {
+            aliasId: aTencent.id,
+            bucket: "main",
+            qty: dec("100"),
+            reportedPrice: { amount: dec("420"), currency: ccy("HKD") },
+            reportedValue: { amount: dec("42000"), currency: ccy("HKD") },
+          },
+          {
+            aliasId: aCash.id,
+            bucket: "main",
+            qty: dec("5000"),
+            reportedValue: { amount: dec("5000"), currency: ccy("HKD") },
+          },
+        ],
+      },
+    });
+    repo.finishRun({ id: run.id, state: "succeeded", endedAt: asOf });
+
+    const reader = createPortfolioReaderService(db, {
+      ledgerMode: "live",
+      defaultTimeZone: "Asia/Shanghai",
+      now: () => inst("2026-06-18T05:00:00.000Z"),
+    });
+    const overview = reader.getPortfolioOverview({ date: "2026-06-18", displayCurrency: "USD" });
+    const allRows = overview.groups.flatMap((g) => g.rows);
+    const tencentRow = allRows.find((h) => h.symbol === "0700.HK");
+    const cashRow = allRows.find((h) => h.symbol === "HKD");
+
+    expect(tencentRow?.unitPrice).toBe("HK$420.00");
+    expect(tencentRow?.priceSourceLabel).toBe("缺汇率（未折算）");
+    expect(cashRow?.unitPrice).toBe("HK$1.00");
+    expect(cashRow?.priceSourceLabel).toBe("缺汇率（未折算）");
+
+    // Verify .global-toast sits below the 52px page header so it never occludes top-right controls
+    const css = readFileSync(new URL("../static/index.css", import.meta.url), "utf8");
+    const toastBlock = /\.global-toast\s*\{[^}]*\}/.exec(css)?.[0] ?? "";
+    expect(toastBlock).toMatch(/top:\s*6[0-9]px/);
 
     db.close();
   });

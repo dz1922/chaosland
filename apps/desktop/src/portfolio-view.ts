@@ -1578,6 +1578,27 @@ function computeRowUnitPriceDisplay(
   const formattedTime = latestInstant ? formatLocalDateTime(latestInstant, timeZone) : "暂无记录";
 
   if (!firstPriced || firstPriced.valuation.kind === "unpriced") {
+    const missingFxLine = lines.find((l) => l.valuation.kind === "unpriced" && l.valuation.why === "no-fx");
+    if (missingFxLine && missingFxLine.valuation.kind === "unpriced") {
+      if (missingFxLine.valuation.localUnitPrice) {
+        return {
+          unitPrice: formatMoney(missingFxLine.valuation.localUnitPrice.amount, missingFxLine.valuation.localUnitPrice.currency),
+          priceSourceLabel: "缺汇率（未折算）",
+          dataTime: formattedTime,
+        };
+      }
+      if (missingFxLine.valuation.localValue && compareDecimal(missingFxLine.rawQty, ZERO) > 0) {
+        return {
+          unitPrice: formatMoney(
+            mustDiv(missingFxLine.valuation.localValue.amount, missingFxLine.rawQty, 4),
+            missingFxLine.valuation.localValue.currency,
+          ),
+          priceSourceLabel: "缺汇率（未折算）",
+          dataTime: formattedTime,
+        };
+      }
+      return { unitPrice: "缺汇率", priceSourceLabel: "缺少汇率（未折算）", dataTime: formattedTime };
+    }
     return { unitPrice: null, priceSourceLabel: "暂无估值", dataTime: formattedTime };
   }
   if (firstPriced.valuation.kind === "quoted") {

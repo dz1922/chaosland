@@ -98,3 +98,11 @@ ts	id	event	commit	hash	note	result
 2026-12-22T10:50:55Z	system-snapshot-provenance-seam	sync	95226b3	f0e4f5538060d702	Verified OpenD -> provenance -> desktop render seam after provenance-verifier R4 F1/F4 hardening; system-seam-checker.mjs passes exhaustively.	holds
 2026-12-22T10:50:56Z	desktop-renderer-e2e	sync	95226b3	f6ebf1cd2f50af58	Fixed system.js p.provider matching and workbench.js cold-start providers event; pnpm smoke 8/8 passes including cold-start First-Run Guide and Settings badge parity.	holds
 2026-12-22T10:50:56Z	bitemporal-account-visibility	sync	95226b3	fd39d00e3fa8894f	Added same-day manual capture completeness rule in holdings.ts while preserving missed-slot on prior-day stale captures and failed scheduled runs; v3-gaps-and-staleness and p3-ui-view pass.	holds
+2026-12-22T11:27:59Z	ai-numeric-provenance	run	3fd11f0	522261c5a43d6d5f	exit 0, 0.5 s	holds
+2026-12-22T11:28:09Z	ai-numeric-provenance	sync	3fd11f0	522261c5a43d6d5f	Hardened provenance-verifier.ts for R5 F1 (currency-before-minus, stacked/parenthesized/approx/slash/English/newline/ZWSP post-citation suffixes, 万分之, MM-DD range units) and expanded provenance-checker.mjs with all 6 bypass classes; exhaustive check passes.	holds
+2026-12-22T11:28:09Z	system-snapshot-provenance-seam	run	3fd11f0	db6df3fe23510aea	exit 0, 0.4 s	holds
+2026-12-22T11:28:09Z	system-snapshot-provenance-seam	sync	3fd11f0	db6df3fe23510aea	Verified end-to-end snapshot-to-provenance seam after R5 F1/F2/F3 changes in provenance-verifier.ts, holdings.ts, and portfolio-view.ts; exhaustive seam check passes.	holds
+2026-12-22T11:28:09Z	desktop-host-services	run	3fd11f0	9dcce2fcb1272ca9	exit 0, 11 s	holds
+2026-12-22T11:28:20Z	desktop-host-services	sync	3fd11f0	9dcce2fcb1272ca9	Updated portfolio-view.ts computeRowUnitPriceDisplay for R5 F3 missing-fx native unit price display and index.css toast offset; full desktop host/UI service tests pass.	holds
+2026-12-22T11:28:21Z	bitemporal-account-visibility	run	3fd11f0	a2b43b2cd1be6eed	exit 0, 4.9 s	holds
+2026-12-22T11:28:26Z	bitemporal-account-visibility	sync	3fd11f0	a2b43b2cd1be6eed	Updated holdings.ts same-day manual sync recovery (R5 F2 S1-S6) and attached localUnitPrice/localValue on no-fx valuation results (R5 F3); bitemporal visibility and recovery tests pass.	holds
