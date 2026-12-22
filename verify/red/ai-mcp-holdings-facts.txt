@@ -1,0 +1,8 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run packages/ai/test/v8-numeric-provenance.test.ts
+# defect: packages/ai/src/mcp-tools.ts:480 word: "unbound-alias" becomes "no-fx"
+# exit: 2
+# digest: 58dcebf8a08ddabb
+FAIL  ai-mcp-holdings-facts. a planted defect made the check fail at packages/ai/src/mcp-tools.ts:480: word: "unbound-alias" becomes "no-fx" (exit 2)
+packages/ai/src/mcp-tools.ts(489,43): error TS2322: Type '"no-fx" | "no-price" | "unbound-alias"' is not assignable to type '"no-fx" | "no-price" | null'.
+  Type '"unbound-alias"' is not assignable to type '"no-fx" | "no-price" | null'.

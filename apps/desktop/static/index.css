@@ -1398,6 +1398,22 @@ body.is-mode-switching .app-shell {
 
 .table-wrap {
   overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--surface) 28%, transparent), linear-gradient(to left, var(--surface) 28%, transparent),
+    radial-gradient(farthest-side at 0 50%, rgba(0, 0, 0, 0.1), transparent),
+    radial-gradient(farthest-side at 100% 50%, rgba(0, 0, 0, 0.1), transparent);
+  background-position:
+    left center,
+    right center,
+    left center,
+    right center;
+  background-repeat: no-repeat;
+  background-size:
+    24px 100%,
+    24px 100%,
+    10px 100%,
+    10px 100%;
+  background-attachment: local, local, scroll, scroll;
 }
 
 .holdings-table,
@@ -3290,6 +3306,26 @@ body.is-mode-switching .app-shell {
   }
 
   .shot-table tr > :last-child {
+    padding-right: 10px;
+  }
+
+  .holdings-table th,
+  .holdings-table td {
+    padding: 8px 4px;
+    font-size: 12px;
+  }
+
+  .holdings-table tr > :first-child {
+    max-width: 112px;
+    padding-left: 10px;
+  }
+
+  .holdings-table tr > :nth-child(2) {
+    max-width: 84px;
+    overflow-wrap: anywhere;
+  }
+
+  .holdings-table tr > :last-child {
     padding-right: 10px;
   }
 }

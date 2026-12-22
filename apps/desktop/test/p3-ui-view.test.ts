@@ -2482,7 +2482,7 @@ describe("P3-a desktop portfolio reader/writer services", () => {
             reportedPrice: { amount: dec("420"), currency: ccy("HKD") },
             reportedValue: { amount: dec("42000"), currency: ccy("HKD") },
           },
-          { aliasId: aCash.id, bucket: "main", qty: dec("5000") },
+          { aliasId: aCash.id, bucket: "main", qty: dec("5000"), reportedValue: { amount: dec("5000"), currency: ccy("HKD") } },
         ],
       },
     });

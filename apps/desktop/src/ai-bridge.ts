@@ -437,12 +437,16 @@ export type AssistantTurnResult = {
   readonly toolCalls: number;
 };
 
-function knownTickersOf(runtime: ReadOnlyMcpRuntime): string[] {
-  const out = new Set<string>();
+function knownIdentifiersOf(runtime: ReadOnlyMcpRuntime): {
+  readonly knownTickers: string[];
+  readonly knownAccountSuffixes: string[];
+} {
+  const tickers = new Set<string>();
+  const accountSuffixes = new Set<string>();
   try {
     const instRows = runtime.db.prepare("SELECT symbol FROM instrument").all() as { symbol: string }[];
     for (const r of instRows) {
-      if (r.symbol) out.add(r.symbol);
+      if (r.symbol) tickers.add(r.symbol);
     }
   } catch {
     // Ignore read failures; verifier falls back to empty knownTickers.
@@ -455,22 +459,27 @@ function knownTickersOf(runtime: ReadOnlyMcpRuntime): string[] {
     for (const r of accRows) {
       const label = r.label?.trim();
       if (label && /\d/.test(label)) {
-        out.add(label);
+        // Keep full non-pure-digit labels (e.g. "美股 8821") in knownTickers;
+        // extract bare suffixes (e.g. "8821") strictly into context-gated knownAccountSuffixes.
+        if (!/^\d+$/.test(label)) tickers.add(label);
         for (const m of label.matchAll(/(?<![A-Za-z0-9])(?:[A-Za-z]{1,4}\d{2,}|\d{3,})(?![A-Za-z0-9])/g)) {
-          if (m[0]) out.add(m[0]);
+          if (m[0]) accountSuffixes.add(m[0]);
         }
       }
       const masked = r.masked_number?.trim();
       if (masked && /\d/.test(masked)) {
-        out.add(masked);
+        if (!/^\d+$/.test(masked)) tickers.add(masked);
         const digits = masked.replace(/^\*+/, "");
-        if (digits.length >= 3 && /^\d+$/.test(digits)) out.add(digits);
+        if (digits.length >= 3 && /^\d+$/.test(digits)) accountSuffixes.add(digits);
       }
     }
   } catch {
     // Ignore read failures if account table unavailable.
   }
-  return [...out];
+  return {
+    knownTickers: [...tickers],
+    knownAccountSuffixes: [...accountSuffixes],
+  };
 }
 
 /** True when the ledger holds no position at all (nothing synced or imported yet). */
@@ -513,9 +522,10 @@ function questionPrompt(input: {
     "怎么回答：",
     "· 打招呼、问你能做什么、聊投资概念或一般问题：直接自然地回答，不需要查账本。",
     "· 问到用户自己的持仓、金额、收益、价格或指标：先用账本工具查，再回答；查不到就直说没有这项数据，不要猜。",
-    "· 回答里出现的每一个数字，都必须紧跟它在工具结果里的出处标记，写成 [fact:事实编号]；需要计算的比例或差值，先用 calc 工具算出来，再引用它返回的事实编号。",
-    "· 没有出处的数字一律不要写，也不要改写成中文数字；解释概念时用文字说明，不要举带数字的例子。指数名称（如标普500、沪深300）可以照常写。",
-    "· 金额四舍五入到两位小数，并写上币种。",
+    "· 回答里出现的每一个账本数字（金额、数量、价格、比例、收益或指标等），都必须紧跟它在工具结果里的出处标记，写成 [fact:事实编号]；需要计算的比例或差值，先用 calc 工具算出来，再引用它返回的事实编号。",
+    "· 列表编号（如 1、2、 或 （1）（2））、证券代码（如 0700.HK）、账户名称与尾号（如 尾号 8821、美股 8821）以及指数名称（如标普500、沪深300）属于标识而非账本数字，照常直接写即可，不要给它们加 [fact:...] 标记。",
+    "· 没有出处的其他数字一律不要写，也不要改写成中文数字；解释概念时用文字说明，不要举带数字的例子。",
+    "· 金额四舍五入到两位小数，并写上币种；若某标的缺少汇率导致美元估值为空，可说明缺少汇率并按工具里的原币种价格或市值引用。",
     "· 只写普通文字和换行，不要用星号、井号、表格等排版符号，不要提到工具名称或其他技术名词。",
     ...(input.emptyLedger
       ? [
@@ -531,7 +541,7 @@ function questionPrompt(input: {
 
 const REVISE_PROMPT = [
   "刚才的回答里有数字没有出处，或者和出处对不上，不能给用户看。请重新写一遍完整的回答，只输出回答本身：",
-  "账本里的数字按工具结果原样写，并紧跟 [fact:事实编号]；其他数字全部去掉，改用文字说明，也不要写成中文数字。",
+  "账本里的金额、数量、价格和指标按工具结果原样写，并紧跟 [fact:事实编号]；列表编号（如 1、、（1））、证券代码（如 0700.HK）和账户尾号（如 尾号 8821）直接写，不要加 [fact:...]；其他没有出处的数字全部去掉，改用文字说明，也不要写成中文数字。",
 ].join("\n");
 
 /** Common names that contain digits but state no amount; they are matched whole, never next to a unit or currency. */
@@ -939,11 +949,17 @@ export class AssistantBridge {
   ): Promise<QaAnswer> {
     return this.#serial("ask", signal, async (serialTurn) => {
       const runtime = await this.#ensureRuntime();
-      const knownTickers = [...knownTickersOf(runtime), ...NAMES_WITH_DIGITS];
+      const ids = knownIdentifiersOf(runtime);
+      const knownTickers = [...ids.knownTickers, ...NAMES_WITH_DIGITS];
+      const knownAccountSuffixes = ids.knownAccountSuffixes;
       const passes = (r: AssistantTurnResult) =>
         !SPELLED_AMOUNT_RE.test(plainAnswer(r.text)) &&
-        verifyNumericProvenance(plainAnswer(r.text), runtime.registry, { sessionId: r.sessionId, turn: r.turn, knownTickers })
-          .valid;
+        verifyNumericProvenance(plainAnswer(r.text), runtime.registry, {
+          sessionId: r.sessionId,
+          turn: r.turn,
+          knownTickers,
+          knownAccountSuffixes,
+        }).valid;
       const emptyLedger = ledgerIsEmpty(runtime);
       const result = await this.#withAssistant(serialTurn, (provider, turn) =>
         this.#turn(

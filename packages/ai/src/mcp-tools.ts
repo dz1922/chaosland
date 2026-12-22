@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { type Currency, type Decimal, type Instant, parseCurrency, parseInstant } from "@chaosland/kernel";
+import { addDecimal, type Currency, type Decimal, type Instant, parseCurrency, parseInstant } from "@chaosland/kernel";
 import {
   diffHoldings,
   holdingsAt,
@@ -452,17 +452,21 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             holding_ids: rowHoldingIds,
           };
 
+          const isCash = h.instrumentClass === "cash";
+          const qtyUnit = isCash && h.currency ? h.currency : "shares";
+          const qtyPrecision = isCash ? 2 : 4;
+
           const qtyFact = registry.register({
             value: h.qty,
-            unit: "shares",
-            precision: 4,
+            unit: qtyUnit,
+            precision: qtyPrecision,
             sessionId: context.sessionId,
             ...turnMetaFromContext(context),
             toolCallId: context.toolCallId,
             toolName: "holdings_get",
             knownAt,
             asOf: latestLineAsOf,
-            label: `${h.symbol ?? "unbound"} qty`,
+            label: `${h.symbol ?? "unbound"} ${isCash ? "cash balance" : "qty"}`,
             lineage: {
               kind: "holding",
               sourceTable: "position_line",
@@ -472,6 +476,100 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             },
           });
           producedFactIds.push(qtyFact.factId);
+
+          let missingReason: "no-fx" | "no-price" | "unbound-alias" | null = null;
+          let localCcy: Currency | null = null;
+          let localSum: Decimal | null = null;
+          let uniformLocalCcy = true;
+          let latestLocalUnitPrice: { readonly amount: Decimal; readonly currency: Currency } | null = null;
+
+          for (const line of h.lines) {
+            const v = line.valuation;
+            if (v.kind === "unpriced") {
+              if (missingReason === null) missingReason = v.why;
+              if (v.localValue) {
+                if (localCcy === null) {
+                  localCcy = v.localValue.currency;
+                  localSum = v.localValue.amount;
+                } else if (localCcy === v.localValue.currency && localSum !== null) {
+                  localSum = addDecimal(localSum, v.localValue.amount);
+                } else {
+                  uniformLocalCcy = false;
+                }
+              }
+              if (!isCash && v.localUnitPrice) {
+                latestLocalUnitPrice = v.localUnitPrice;
+              }
+            } else if (v.kind === "quoted") {
+              if (localCcy === null) {
+                localCcy = v.localValue.currency;
+                localSum = v.localValue.amount;
+              } else if (localCcy === v.localValue.currency && localSum !== null) {
+                localSum = addDecimal(localSum, v.localValue.amount);
+              } else {
+                uniformLocalCcy = false;
+              }
+              if (!isCash && v.price !== "cash-par") {
+                latestLocalUnitPrice = v.price.price;
+              }
+            } else if (v.kind === "reported") {
+              if (localCcy === null) {
+                localCcy = v.localValue.currency;
+                localSum = v.localValue.amount;
+              } else if (localCcy === v.localValue.currency && localSum !== null) {
+                localSum = addDecimal(localSum, v.localValue.amount);
+              } else {
+                uniformLocalCcy = false;
+              }
+            }
+          }
+
+          const localUnitPriceFact = latestLocalUnitPrice
+            ? registry.register({
+                value: latestLocalUnitPrice.amount,
+                unit: latestLocalUnitPrice.currency,
+                precision: 4,
+                sessionId: context.sessionId,
+                ...turnMetaFromContext(context),
+                toolCallId: context.toolCallId,
+                toolName: "holdings_get",
+                knownAt,
+                asOf: cutoff,
+                label: `${h.symbol ?? "unbound"} local unit price`,
+                lineage: {
+                  kind: "holding",
+                  sourceTable: "position_line",
+                  sourceIds,
+                  holdingIds: rowHoldingIds,
+                  captureIds: rowCaptureIds,
+                },
+              })
+            : null;
+          if (localUnitPriceFact) producedFactIds.push(localUnitPriceFact.factId);
+
+          const localValueFact =
+            uniformLocalCcy && localCcy !== null && localSum !== null
+              ? registry.register({
+                  value: localSum,
+                  unit: localCcy,
+                  precision: 2,
+                  sessionId: context.sessionId,
+                  ...turnMetaFromContext(context),
+                  toolCallId: context.toolCallId,
+                  toolName: "holdings_get",
+                  knownAt,
+                  asOf: cutoff,
+                  label: `${h.symbol ?? "unbound"} local value`,
+                  lineage: {
+                    kind: "holding",
+                    sourceTable: "position_line",
+                    sourceIds,
+                    holdingIds: rowHoldingIds,
+                    captureIds: rowCaptureIds,
+                  },
+                })
+              : null;
+          if (localValueFact) producedFactIds.push(localValueFact.factId);
 
           const usdFact = h.usd
             ? registry.register({
@@ -527,15 +625,23 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
 
           return {
             instrumentId: h.instrumentId,
+            instrumentClass: h.instrumentClass,
             symbol: h.symbol,
             name: h.name,
             market: h.market,
             currency: h.currency,
             incomplete: h.incomplete,
+            missingReason,
             accounts: h.accounts,
             holdingIds: rowHoldingIds,
             captureIds: rowCaptureIds,
-            qty: { value: qtyFact.value, factId: qtyFact.factId },
+            qty: { value: qtyFact.value, unit: qtyFact.unit, factId: qtyFact.factId },
+            localUnitPrice: localUnitPriceFact
+              ? { value: localUnitPriceFact.value, currency: localUnitPriceFact.unit, factId: localUnitPriceFact.factId }
+              : null,
+            localValue: localValueFact
+              ? { value: localValueFact.value, currency: localValueFact.unit, factId: localValueFact.factId }
+              : null,
             usd: usdFact ? { value: usdFact.value, currency: "USD", factId: usdFact.factId } : null,
             display: displayFact ? { value: displayFact.value, currency: displayFact.unit, factId: displayFact.factId } : null,
           };
@@ -597,6 +703,27 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
           : null;
         if (totalDisplayFact) producedFactIds.push(totalDisplayFact.factId);
 
+        const enrichedGaps = view.gaps.map((g) => {
+          if (g.kind !== "missing-fx") return g;
+          const affectedInstrumentIds = view.holdings
+            .filter((h) =>
+              h.lines.some(
+                (l) =>
+                  l.valuation.kind === "unpriced" &&
+                  l.valuation.why === "no-fx" &&
+                  (l.valuation.localValue?.currency === g.currency || h.currency === g.currency) &&
+                  (g.reason === "cash-to-usd"
+                    ? h.instrumentClass === "cash"
+                    : g.reason === "position-to-usd"
+                      ? h.instrumentClass !== "cash"
+                      : true),
+              ),
+            )
+            .map((h) => h.instrumentId)
+            .filter((id): id is number => id !== null);
+          return { ...g, affectedInstrumentIds };
+        });
+
         return {
           factIds: producedFactIds,
           result: jsonOk({
@@ -604,7 +731,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
             cutoff,
             displayCurrency: display,
             incomplete: view.incomplete,
-            gapCount: view.gaps.length,
+            gapCount: enrichedGaps.length,
             total: {
               usd: { value: totalUsdFact.value, currency: "USD", factId: totalUsdFact.factId },
               display: totalDisplayFact
@@ -612,7 +739,7 @@ export function createReadOnlyMcpTools(options: ReadOnlyMcpToolsetOptions): {
                 : null,
             },
             holdings,
-            gaps: view.gaps,
+            gaps: enrichedGaps,
           }),
         };
       },

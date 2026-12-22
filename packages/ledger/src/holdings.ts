@@ -2939,7 +2939,8 @@ export function holdingsAt(db: DatabaseSync, viewKey: ViewKey): HoldingsView {
             amount: line.rep_value_amount as Decimal,
             currency: line.rep_value_ccy as Currency,
           };
-          const fx = resolveFxToUsdCached(localValue.currency, "position-to-usd");
+          // Cash reported value still converts cash to USD, so missing FX must record cash-to-usd
+          const fx = resolveFxToUsdCached(localValue.currency, "cash-to-usd");
           if (!fx.ok) {
             valuationSource = "reported";
             valuation = {

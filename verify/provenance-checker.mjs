@@ -94,7 +94,8 @@ function checkClaim(state, kind) {
   ];
   const claims = {
     'cited-usd': factId ? `比特币市值 ${state.registeredAmount}.00 USD [fact:${factId}]，港股 HK$8800 [fact:${hkdFactId}]，A股 1.25亿 人民币 [fact:${cnyFactId}]，欧元 500 EUR [fact:${eurFactId}]，属于十倍股观察。` : '比特币市值 34650.00 美元',
-    'safe-prose': '1、这家公司护城河十分明显\n2）组合配置趋于多元化，主要包括：（1）长期观察；（2）耐心等待。',
+    'safe-prose':
+      '1、第一份持仓分析报告：三元锂电池行业龙头不该一成不变\n2）In a quarter of strong growth，组合配置趋于多元化（尾号 8821），主要包括：（1）长期观察；（2）耐心等待。',
     'unit-mismatch': factId ? `比特币市值 ${state.registeredAmount}.00 人民币 [fact:${factId}]` : '比特币市值 34650 人民币',
     'post-citation-magnitude': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}] 万美元` : '比特币市值 34650 万美元',
     'post-citation-currency': factId ? `比特币市值 ${state.registeredAmount} [fact:${factId}] 人民币` : '比特币市值 34650 人民币',
@@ -122,11 +123,20 @@ function checkClaim(state, kind) {
     'quoted-nested-currency': factId ? `单价 ${state.registeredAmount} [fact:${factId}] (约【港元】)` : '单价 34650 “港元”',
     'ordinal-currency': '组合亏损第一万美元',
     'english-fraction': 'Account grew by two thirds this year',
+    'unit-label-wrapper': factId ? `单价 ${state.registeredAmount} [fact:${factId}]（单位：港元）` : '单价 34650（单位：港元）',
+    'in-currency-wrapper': factId ? `单价 ${state.registeredAmount} [fact:${factId}] in HKD` : '单价 34650 in HKD',
+    'comma-arrow-currency': factId ? `单价 ${state.registeredAmount} [fact:${factId}]→港元` : '单价 34650→港元',
+    'small-percent-sign': factId ? `涨跌幅 ${state.registeredAmount} [fact:${factId}]﹪` : '涨跌幅 50﹪',
+    'bare-account-suffix-bypass': '您的账户余额约为 8821',
   };
   const text = claims[kind];
   if (!text) throw new Error('unknown claim kind');
-  const res = verifyNumericProvenance(text, reg, { sessionId: SESSION_ID, declaredMethodConstants });
-  if (!res.valid) throw new Error(`provenance rejected ${kind}: ${res.violations.map((v) => v.code).join(',')}`);
+  const res = verifyNumericProvenance(text, reg, {
+    sessionId: SESSION_ID,
+    knownAccountSuffixes: ['8821'],
+    declaredMethodConstants,
+  });
+  if (!res.valid) throw new Error(`provenance rejected ${kind}: ${res.errors.map((v) => v.code).join(',')}`);
   return { ...state, checkedCount: state.checkedCount + 1, lastAccepted: kind };
 }
 
@@ -188,6 +198,11 @@ const model = {
         'quoted-nested-currency',
         'ordinal-currency',
         'english-fraction',
+        'unit-label-wrapper',
+        'in-currency-wrapper',
+        'comma-arrow-currency',
+        'small-percent-sign',
+        'bare-account-suffix-bypass',
       ],
       pre: (s, kind) =>
         !s.done &&

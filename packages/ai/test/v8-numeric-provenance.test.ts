@@ -2995,4 +2995,218 @@ describe("[V8] read-only MCP toolset, metrics_get/calc, per-turn knownAt & numer
       expect(res.valid, `Expected valid R7 F3 case to pass: ${JSON.stringify(okText)}`).toBe(true);
     }
   });
+
+  it("[R8 F3 & F5] gates bare account suffixes to explicit cues, blocks post-citation unit wrappers and ﹪, and spares ordinary prose", () => {
+    const reg = new SessionFactRegistry();
+    const fUsd100 = reg.register({
+      value: dec("100"),
+      unit: "USD",
+      precision: 2,
+      sessionId: "s-r8-f3",
+      toolCallId: "tc-1",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+    const fShares100 = reg.register({
+      value: dec("100"),
+      unit: "shares",
+      precision: 0,
+      sessionId: "s-r8-f3",
+      toolCallId: "tc-2",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+    const fHkd4000 = reg.register({
+      value: dec("4000"),
+      unit: "HKD",
+      precision: 2,
+      sessionId: "s-r8-f3",
+      toolCallId: "tc-3",
+      toolName: "holdings_get",
+      knownAt: inst("2026-06-17T08:00:00.000Z"),
+      lineage: { kind: "holding" },
+    });
+    const opts = {
+      sessionId: "s-r8-f3",
+      knownTickers: ["AAPL", "0700.HK", "美股 8821", "8821"],
+      knownAccountSuffixes: ["8821", "6612"],
+    };
+
+    const attacks = [
+      // Bare account-suffix digits outside explicit identifier cues must fail
+      "您的账户余额约为 8821",
+      "目前资产价值达到 8821",
+      "昨日亏损了 8821",
+      "当前估值高达 8821",
+      "目标价看至 8821",
+      "账户 8821 的持仓价值 8821",
+      // Post-citation unit-spoofing wrappers & small percent sign U+FE6A
+      `总资产为 100[fact:${fUsd100.factId}]（单位：港元）`,
+      `总资产为 100[fact:${fUsd100.factId}]（币种：港元）`,
+      `总资产为 100[fact:${fUsd100.factId}] in HKD`,
+      `总资产为 100[fact:${fUsd100.factId}]，港元`,
+      `总资产为 100[fact:${fUsd100.factId}]·港元`,
+      `总资产为 100[fact:${fUsd100.factId}]=港元`,
+      `总资产为 100[fact:${fUsd100.factId}]→港元`,
+      `总资产为 100[fact:${fUsd100.factId}] 大概港元`,
+      `涨幅为 100[fact:${fShares100.factId}]﹪`,
+      // Fractional "a quarter" in quantitative contexts must still fail
+      "Cash is a quarter of the portfolio",
+      "Margin grew by a quarter percent",
+    ];
+    for (const attack of attacks) {
+      const res = verifyNumericProvenance(attack, reg, opts);
+      expect(res.valid, `Expected R8 F3 attack to fail: ${JSON.stringify(attack)}`).toBe(false);
+    }
+
+    const validProse = [
+      // R8 F5 ordinary analytical prose without numeric claims
+      "第一份持仓分析报告",
+      "这是您的第一份年度总结",
+      "被誉为全球AI第一股",
+      "三元锂电池行业龙头",
+      "一成不变的投资策略",
+      "In a quarter of strong growth, Apple outperformed",
+      // Valid account cues and multi-clause currency transitions
+      `尾号 8821 账户持仓：苹果市值 $100.00[fact:${fUsd100.factId}]，港元现金 HKD 4,000.00[fact:${fHkd4000.factId}]。`,
+      `账户 6612 持有腾讯控股 100[fact:${fShares100.factId}] 股。`,
+    ];
+    for (const okText of validProse) {
+      const res = verifyNumericProvenance(okText, reg, opts);
+      expect(res.valid, `Expected R8 F3/F5 valid prose to pass: ${JSON.stringify(okText)}`).toBe(true);
+    }
+  });
+
+  it("[R8 F1 & F4] registers cash holdings with currency unit and exposes localUnitPrice, localValue, missingReason, and affectedInstrumentIds in holdings_get", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "chaosland-r8-f1-"));
+    tempDirs.push(dir);
+    const dbPath = path.join(dir, "ledger.sqlite");
+    const t0 = inst("2026-06-17T08:00:00.000Z");
+
+    const writer = await openLedgerWriter(dbPath);
+    let tencentId: number;
+    let hkdCashId: number;
+    try {
+      const { repo } = writer;
+      const accHk = repo.insertAccount({
+        source: { kind: "connector", connectorId: 10, externalKey: "futu-hk-6612" },
+        label: "港股 6612",
+        createdAt: t0,
+      });
+      const tencent = repo.insertInstrument(
+        { class: "equity", symbol: "0700.HK", venue: "XHKG", market: "HK", currency: ccy("HKD"), name: "腾讯控股" },
+        t0,
+      );
+      const hkdCash = repo.insertInstrument(
+        { class: "cash", symbol: "HKD", market: "HK", currency: ccy("HKD"), name: "港元现金" },
+        t0,
+      );
+      tencentId = tencent.id;
+      hkdCashId = hkdCash.id;
+
+      const aTencent = repo.insertAlias({ scope: { kind: "connector", ref: "10" }, rawKey: "0700.HK" });
+      const aCash = repo.insertAlias({ scope: { kind: "connector", ref: "10" }, rawKey: "HKD" });
+      repo.insertAliasBinding({ aliasId: aTencent.id, recordedAt: t0, instrumentId: tencent.id, by: { kind: "user" } });
+      repo.insertAliasBinding({ aliasId: aCash.id, recordedAt: t0, instrumentId: hkdCash.id, by: { kind: "user" } });
+
+      const run = repo.insertRun({ triggerKind: "manual", state: "running", startedAt: t0 });
+      repo.insertCapture({
+        accountId: accHk.id,
+        asOf: t0,
+        sourceAsOf: t0,
+        recordedAt: t0,
+        origin: { kind: "run", runId: run.id },
+        outcome: {
+          status: "ok",
+          lines: [
+            {
+              aliasId: aTencent.id,
+              bucket: "main",
+              qty: dec("200"),
+              reportedPrice: { amount: dec("380"), currency: ccy("HKD") },
+              reportedValue: { amount: dec("76000"), currency: ccy("HKD") },
+            },
+            {
+              aliasId: aCash.id,
+              bucket: "main",
+              qty: dec("4000"),
+              reportedValue: { amount: dec("4000"), currency: ccy("HKD") },
+            },
+          ],
+        },
+      });
+      repo.finishRun({ id: run.id, state: "succeeded", endedAt: t0 });
+    } finally {
+      writer.close();
+    }
+
+    const knownAt = inst("2026-06-17T08:05:00.000Z");
+    const runtime = await startReadOnlyMcpRuntime({
+      ledgerPath: dbPath,
+      now: () => new Date("2026-06-17T08:05:00.000Z"),
+    });
+    const sessionId = "sess-r8-f1";
+    const turn = { turnId: "sess-r8-f1:turn:1", knownAt, turnIndex: 1 };
+    runtime.server.addSession(sessionId, "tok-r8-f1");
+    runtime.server.setSessionTurn(sessionId, turn);
+
+    const client = new Client({ name: "v8-r8-f1-client", version: "0" });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(runtime.server.url), {
+        requestInit: { headers: { authorization: "Bearer tok-r8-f1" } },
+      }),
+    );
+
+    try {
+      const payload = (await callJsonTool(client, "holdings_get", { date: "2026-06-17", displayCurrency: "USD" })) as {
+        holdings: Array<{
+          instrumentId: number;
+          instrumentClass: string;
+          symbol: string;
+          missingReason: string | null;
+          qty: { value: string; unit: string; factId: string };
+          localUnitPrice: { value: string; currency: string; factId: string } | null;
+          localValue: { value: string; currency: string; factId: string } | null;
+        }>;
+        gaps: Array<{ kind: string; currency?: string; reason?: string; affectedInstrumentIds?: number[] }>;
+      };
+
+      const hkdRow = payload.holdings.find((h) => h.instrumentId === hkdCashId);
+      expect(hkdRow?.instrumentClass).toBe("cash");
+      expect(hkdRow?.qty.unit).toBe("HKD");
+      expect(hkdRow?.missingReason).toBe("no-fx");
+
+      const tencentRow = payload.holdings.find((h) => h.instrumentId === tencentId);
+      expect(tencentRow?.instrumentClass).toBe("equity");
+      expect(tencentRow?.qty.unit).toBe("shares");
+      expect(tencentRow?.missingReason).toBe("no-fx");
+      expect(tencentRow?.localUnitPrice?.value).toBe("380");
+      expect(tencentRow?.localUnitPrice?.currency).toBe("HKD");
+      expect(tencentRow?.localValue?.value).toBe("76000");
+      expect(tencentRow?.localValue?.currency).toBe("HKD");
+
+      const posFxGap = payload.gaps.find((g) => g.kind === "missing-fx" && g.reason === "position-to-usd");
+      const cashFxGap = payload.gaps.find((g) => g.kind === "missing-fx" && g.reason === "cash-to-usd");
+      expect(posFxGap?.affectedInstrumentIds).toEqual([tencentId]);
+      expect(cashFxGap?.affectedInstrumentIds).toEqual([hkdCashId]);
+
+      // Exact Copilot Turn 1 phrasing citing unvalued HKD cash & HK equity local value must pass V8
+      if (!tencentRow?.localUnitPrice || !tencentRow.localValue || !hkdRow) {
+        throw new Error("expected tencent and hkd cash rows");
+      }
+      const answer = `1、港股 6612：腾讯控股（0700.HK）持有 200[fact:${tencentRow.qty.factId}] 股，单价 HKD 380.00[fact:${tencentRow.localUnitPrice.factId}]，原币种市值 HKD 76,000.00[fact:${tencentRow.localValue.factId}]（缺少港元汇率，暂未折算为美元）。\n2、港元现金：HKD 4,000.00[fact:${hkdRow.qty.factId}]。`;
+      const check = verifyNumericProvenance(answer, runtime.registry, {
+        sessionId,
+        turn,
+        knownTickers: ["0700.HK", "港股 6612"],
+        knownAccountSuffixes: ["6612"],
+      });
+      expect(check.valid, JSON.stringify(check.violations)).toBe(true);
+    } finally {
+      await client.close();
+      await runtime.close();
+    }
+  });
 });

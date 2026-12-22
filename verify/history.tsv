@@ -127,3 +127,14 @@ ts	id	event	commit	hash	note	result
 2026-12-22T13:06:29Z	system-snapshot-provenance-seam	sync	70b3273	152ed2d7b6360168	R7 F2/F3: system-seam-checker.mjs re-run against updated provenance-verifier.ts; all 4 states and 3 transitions hold	holds
 2026-12-22T13:06:29Z	desktop-host-services	sync	70b3273	695b12afa3f2865a	R7 F1/F3/F4/F5: updated syncOutcomeFromRun dual-capability partial missing-FX toast, knownTickersOf account suffixes, Demo Sync price_point refresh, missing-FX gap dedup, and future price_point date guard; p3-ui-view.test.ts 23/23 and smoke 8/8 pass	holds
 2026-12-22T13:06:29Z	bitemporal-account-visibility	sync	70b3273	654eeb58e3076f44	R7 F6: removed asOf fallback from manualRecoversFailedSlotD in holdings.ts so earlier manual capture cannot mask later failed scheduled capture; p3-ui-view.test.ts S12 and pnpm verify 22/22 pass	holds
+2026-12-22T14:00:47Z	ai-mcp-holdings-facts	add	c996805	945f9fcefa42a98c	Read-only MCP holdings_get registers cash holdings with currency units, exposes per-holding localUnitPrice/localValue/missingReason, and preserves distinct missing-fx affectedInstrumentIds under per-turn knownAt	unchecked
+2026-12-22T14:00:47Z	ai-mcp-holdings-facts	run	c996805	945f9fcefa42a98c	exit 0, 1 s	holds
+2026-12-22T14:00:59Z	ai-mcp-holdings-facts	mutate	c996805	945f9fcefa42a98c	killed 6, survived 2, invalid 0. 8 planted of 236 possible, seed 1. Report in verify/mutation/ai-mcp-holdings-facts.txt	killed 6 of 8
+2026-12-22T14:01:23Z	ai-numeric-provenance	run	c996805	15ae5fdd6f756104	exit 0, 1.2 s	holds
+2026-12-22T14:01:25Z	ai-numeric-provenance	sync	c996805	15ae5fdd6f756104	R8 F3+F5: gated pure-digit account suffixes to explicit cues, blocked post-citation unit wrappers and small percent U+FE6A, spared ordinary prose compounds and currency-headed list items	holds
+2026-12-22T14:01:25Z	system-snapshot-provenance-seam	run	c996805	1e0de5cc30ca767e	exit 0, 0.3 s	holds
+2026-12-22T14:01:25Z	system-snapshot-provenance-seam	sync	c996805	1e0de5cc30ca767e	R8 F1+F3+F5: verified cross-block seam after provenance verifier and offline QA cash unit updates	holds
+2026-12-22T14:01:25Z	desktop-host-services	run	c996805	30a533600860f7eb	exit 0, 14.6 s	holds
+2026-12-22T14:01:40Z	desktop-host-services	sync	c996805	30a533600860f7eb	R8 F2+F3+F4: aligned ai-bridge prompt/exemptions with knownAccountSuffixes and fixed offline QA cash unit formatting	holds
+2026-12-22T14:01:40Z	bitemporal-account-visibility	run	c996805	dfa343f5e3b95625	exit 0, 4.9 s	holds
+2026-12-22T14:01:45Z	bitemporal-account-visibility	sync	c996805	dfa343f5e3b95625	R8 F4: fixed same-day reported cash FX lookup in holdingsAt to use cash-to-usd so cash and equity missing-fx gaps stay distinct	holds

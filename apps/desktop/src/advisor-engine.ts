@@ -930,9 +930,10 @@ type ToolPayload = Record<string, unknown>;
 
 type HoldingRow = {
   readonly instrumentId: number | null;
+  readonly instrumentClass?: string | null;
   readonly symbol: string | null;
   readonly name: string | null;
-  readonly qty: { readonly value: string; readonly factId: string };
+  readonly qty: { readonly value: string; readonly unit?: string; readonly factId: string };
   readonly usd: { readonly value: string; readonly factId: string } | null;
 };
 
@@ -964,6 +965,9 @@ function usd(value: string, factId: string): string {
 }
 
 function quantity(row: HoldingRow): string {
+  if (row.instrumentClass === "cash" && row.qty.unit && row.qty.unit !== "shares") {
+    return `余额 ${row.qty.unit} ${formatAmount(row.qty.value, 2)} [fact:${row.qty.factId}]`;
+  }
   const n = formatAmount(row.qty.value, 4).replace(/\.?0+$/, "");
   // Crypto is counted in coins, not shares.
   return row.symbol && /^(BTC|ETH|USDT|SOL)$/i.test(row.symbol)

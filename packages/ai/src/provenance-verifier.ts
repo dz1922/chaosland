@@ -69,6 +69,7 @@ export type VerifyProvenanceOptions = {
   readonly maxKnownAt?: Instant;
   readonly turnId?: string;
   readonly knownTickers?: Iterable<string>;
+  readonly knownAccountSuffixes?: Iterable<string>;
   readonly declaredMethodConstants?: ReadonlyMap<string, MethodConstantDeclaration> | readonly MethodConstantDeclaration[];
 };
 
@@ -94,6 +95,7 @@ export type ProvenanceEvalCase = {
   readonly turnId?: string;
   readonly facts: SessionFactRegistry | readonly FactRecord[];
   readonly knownTickers?: readonly string[];
+  readonly knownAccountSuffixes?: readonly string[];
   readonly declaredMethodConstants?: readonly MethodConstantDeclaration[];
   readonly expectedValid: boolean;
   readonly expectedErrorCodes?: readonly ProvenanceErrorCode[];
@@ -254,20 +256,23 @@ function normalizeTextPreservingOffsets(text: string): string {
     ) {
       // Unicode horizontal spaces (NBSP, ideographic full-width space, thin/hair/en/em spaces) -> ASCII space
       out[i] = " ";
-    } else if (code === 0xff0e) {
-      // Full-width period -> ASCII dot
+    } else if (code === 0xff0e || code === 0xfe52) {
+      // Full-width or small period -> ASCII dot
       out[i] = ".";
-    } else if (code === 0xff0b) {
-      // Full-width plus -> ASCII plus
+    } else if (code === 0xff0b || code === 0xfe62) {
+      // Full-width or small plus -> ASCII plus
       out[i] = "+";
-    } else if (code === 0xff0d || code === 0x2212) {
-      // Full-width hyphen-minus or Unicode minus (U+2212) -> ASCII minus
+    } else if (code === 0xff0d || code === 0x2212 || code === 0xfe63) {
+      // Full-width hyphen-minus, Unicode minus (U+2212), or small hyphen-minus -> ASCII minus
       out[i] = "-";
-    } else if (code === 0xff04) {
+    } else if (code === 0xff04 || code === 0xfe69) {
       out[i] = "$";
-    } else if (code === 0xff05) {
+    } else if (code === 0xff05 || code === 0xfe6a) {
+      // Full-width % (U+FF05) or small % (U+FE6A) -> ASCII %
       out[i] = "%";
-    } else if (code === 0xff0c) {
+    } else if (code === 0xffe1) {
+      out[i] = "£";
+    } else if (code === 0xff0c || code === 0xfe50) {
       const prev = i > 0 ? (text[i - 1] ?? "") : "";
       const next1 = i + 1 < text.length ? (text[i + 1] ?? "") : "";
       const next2 = i + 2 < text.length ? (text[i + 2] ?? "") : "";
@@ -436,8 +441,8 @@ function collectDateTimeExemptions(normText: string, origText: string, exemption
   }
 }
 
-const NUMERIC_TICKER_AMOUNT_PREFIX_RE =
-  /(?:盈利|亏损|盈亏|收益|市值|总额|金额|单价|现价|报价|成本|价格|净值|上涨|下跌|增长|减少|变动|变化|约|共计|合计|总计|共)[ \t：:]*$/;
+const ACCOUNT_SUFFIX_PREFIX_RE =
+  /(?:(?:尾号|尾號|账户|賬戶|账号|賬號|帐户|帳戶|子账户|子賬戶|子账号|子賬號|卡号|卡號|户号|戶號)(?:为|為|是)?|(?:代码|代碼|标的|標的|股票代码|股票代碼|证券代码|證券代碼)(?:为|為|是)?|account|acct|ticker|symbol|#|\*{2,})[ \t：:（(「『"']*$/i;
 
 function collectTickerExemptions(
   normText: string,
@@ -461,10 +466,15 @@ function collectTickerExemptions(
       if (hasLeadingCurrencyOrAmountPrefix(normText, start) || hasTrailingNumericUnit(normText, end)) {
         continue;
       }
+      const after = normText.slice(end, end + 16);
+      if (/^[ \t*_~`]*\[(?:fact|method):/.test(after)) {
+        continue;
+      }
       if (isPureDigits) {
-        const before = normText.slice(Math.max(0, start - 10), start);
-        const after = normText.slice(end, end + 16);
-        if (NUMERIC_TICKER_AMOUNT_PREFIX_RE.test(before) || /^[ \t*_~`]*\[(?:fact|method):/.test(after)) {
+        // Pure-digit strings (e.g. "8821" or bare "0700") require an explicit identifier cue immediately before them
+        // so monetary claims like "账户余额约为 8821" or "目标价看至 8821" can never bypass provenance checks.
+        const before = normText.slice(Math.max(0, start - 16), start);
+        if (!ACCOUNT_SUFFIX_PREFIX_RE.test(before)) {
           continue;
         }
       }
@@ -473,13 +483,55 @@ function collectTickerExemptions(
   }
 }
 
+function collectAccountSuffixExemptions(
+  normText: string,
+  origText: string,
+  knownAccountSuffixes: Iterable<string> | undefined,
+  exemptions: ProvenanceExemption[],
+  spans: Span[],
+): void {
+  if (!knownAccountSuffixes) return;
+  const unique = Array.from(new Set(Array.from(knownAccountSuffixes, (t) => t.trim()).filter((t) => t.length > 0)));
+  unique.sort((a, b) => b.length - a.length);
+
+  for (const suffix of unique) {
+    if (!/\d/.test(suffix)) continue;
+    const re = new RegExp(`(?<![A-Za-z0-9.+-])${escapeRegExp(suffix)}(?![A-Za-z0-9.])`, "g");
+    for (const match of normText.matchAll(re)) {
+      const start = match.index ?? 0;
+      const end = start + match[0].length;
+      if (overlapsAny(start, end, spans)) continue;
+      if (hasLeadingCurrencyOrAmountPrefix(normText, start) || hasTrailingNumericUnit(normText, end)) {
+        continue;
+      }
+      const after = normText.slice(end, end + 16);
+      if (/^[ \t*_~`]*\[(?:fact|method):/.test(after)) {
+        continue;
+      }
+      const before = normText.slice(Math.max(0, start - 16), start);
+      if (!ACCOUNT_SUFFIX_PREFIX_RE.test(before)) {
+        continue;
+      }
+      addExemption(exemptions, spans, "ticker", origText.slice(start, end), start, end);
+    }
+  }
+}
+
 const MAX_PAREN_LIST_ORDINAL = 20;
+
+const LIST_ITEM_CURRENCY_HEADING_RE =
+  /^(?:USD|HKD|CNY|RMB|EUR|JPY|GBP|CAD|AUD|SGD|CHF|TWD|KRW|美元|美金|港元|港币|人民币|欧元|日元|日圆|英镑|台币|新台币|新币|加元|澳元|瑞郎)[ \t]*(?:现金|账户|账号|资产|持仓|余额|存款|汇率|仓位|头寸|市场|组合|基金|债券|股票|Cash|Account|Balance|Holdings|Assets|FX|Market)/i;
 
 function stripLeadingMarkdownEmphasis(text: string): string {
   return text.replace(/^[ \t*_~`]+/, "");
 }
 
-function hasValidListItemBodyAfterOrdinal(normText: string, end: number, requireWhitespace = true): boolean {
+function hasValidListItemBodyAfterOrdinal(
+  normText: string,
+  end: number,
+  requireWhitespace = true,
+  allowCurrencyHeading = false,
+): boolean {
   const lineEndIdx = normText.indexOf("\n", end);
   const restOfLine = lineEndIdx === -1 ? normText.slice(end) : normText.slice(end, lineEndIdx);
   // ASCII ordinals (`1.`, `1)`, `(1)`) require horizontal whitespace after punctuation;
@@ -499,8 +551,9 @@ function hasValidListItemBodyAfterOrdinal(normText: string, end: number, require
   if (/^(?:[（(【[「『][ \t*_~`]*)?\[(?:fact|method):/.test(stripped)) {
     return false;
   }
-  // Never exempt if followed by a currency/amount/unit context (e.g. `(100) USD`, `(100) 美元`, `(100) %`)
-  if (hasTrailingNumericUnit(normText, end)) {
+  // Never exempt if followed by a currency/amount/unit context (e.g. `(100) USD`, `(100) 美元`, `(100) %`),
+  // unless a small list ordinal introduces a currency-named asset/account heading like `2、港元现金：...`.
+  if (hasTrailingNumericUnit(normText, end) && !(allowCurrencyHeading && LIST_ITEM_CURRENCY_HEADING_RE.test(stripped))) {
     return false;
   }
   return true;
@@ -517,8 +570,13 @@ function collectListOrdinalExemptions(
     const base = (match.index ?? 0) + (match[1]?.length ?? 0) + (match[2]?.length ?? 0);
     const len = (match[3]?.length ?? 0) + (match[4]?.length ?? 0);
     const end = base + len;
+    const ordValue = Number(match[3] ?? "0");
     const requireWhitespace = match[4] !== "、" && match[4] !== "）";
-    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace)) {
+    const allowCurrencyHeading = ordValue >= 1 && ordValue <= MAX_PAREN_LIST_ORDINAL;
+    if (
+      hasLeadingCurrencyOrAmountPrefix(normText, base) ||
+      !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace, allowCurrencyHeading)
+    ) {
       continue;
     }
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
@@ -534,7 +592,10 @@ function collectListOrdinalExemptions(
       continue;
     }
     const requireWhitespace = !(match[3]?.endsWith("）") ?? false);
-    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace)) {
+    if (
+      hasLeadingCurrencyOrAmountPrefix(normText, base) ||
+      !hasValidListItemBodyAfterOrdinal(normText, end, requireWhitespace, true)
+    ) {
       continue;
     }
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
@@ -551,7 +612,7 @@ function collectListOrdinalExemptions(
     if (!Number.isSafeInteger(ordinalValue) || ordinalValue < 1 || ordinalValue > MAX_PAREN_LIST_ORDINAL) {
       continue;
     }
-    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, false)) {
+    if (hasLeadingCurrencyOrAmountPrefix(normText, base) || !hasValidListItemBodyAfterOrdinal(normText, end, false, true)) {
       continue;
     }
     addExemption(exemptions, spans, "list_ordinal", origText.slice(base, end), base, end);
@@ -857,12 +918,20 @@ const POST_CITATION_MAG_PART =
   "(百[亿億]|十[亿億]|千[万萬]|百[万萬]|十[万萬]|[亿億]|[万萬](?!分之)|千(?!分之)|(?<![A-Za-z])(?:billion|million|thousand|[kKmMbB])(?![A-Za-z]))";
 const POST_CITATION_UNIT_PART =
   "(%|‰|个百分点|個百分點|百分点|百分點|个点|個點|基点|基點|成|折|倍(?!股)|(?<![A-Za-z])(?:percent|pct|bps|basis[ \\t]+points?|[xX])(?![A-Za-z])|股(?![价市权息东票本])|份|(?<![A-Za-z])shares?(?![A-Za-z])|US\\$|HK\\$|CN¥|[$¥￥€£]|美元|美金|刀|港元|港币|港幣|港纸|人民币|人民幣|欧元|歐元|英镑|英鎊|日元|日圓|元(?!素)|圓|圆|块|塊|(?<![A-Za-z])(?:US[ \\t]+dollars?|HK[ \\t]+dollars?|dollars?|bucks?|yuan|euros?|pounds?|yen|USD|HKD|CNY|RMB|EUR|GBP|JPY)(?![A-Za-z]))";
-const POST_CITATION_MODIFIER_PART = "(?:多|余|餘|左右|以上|以下|大约|大約|约|約|近|超|超过|超過|的)";
-const POST_CITATION_OPEN_BRACKET = "(?:[(（【「『“\"‘'《<:/：—–-]|\\[(?!fact:|method:))";
+const POST_CITATION_MODIFIER_PART =
+  "(?:(?:单位|單位|币种|幣種|货币|貨幣|计价|計價|unit|currency)[ \\t]*[:：=]?|多|余|餘|左右|以上|以下|大概|大约|大約|约合|約合|折合|约|約|近|超|超过|超過|以|按|的|(?<![A-Za-z])(?:in|as|of)(?![A-Za-z]))";
+const POST_CITATION_OPEN_BRACKET = "(?:->|=>|[(（【「『“\"‘'《<:/：—–\\-·•=→⇒]|\\[(?!fact:|method:))";
 const POST_CITATION_CLOSE_BRACKET = "[)）】\\]」』”\"’'》>]";
-const POST_CITATION_WRAP_PREFIX = `(?:(?:${POST_CITATION_OPEN_BRACKET}|${POST_CITATION_MODIFIER_PART})[ \\t*_~\`]*){0,5}`;
+const POST_CITATION_WRAP_PREFIX = `(?:(?:${POST_CITATION_OPEN_BRACKET}|${POST_CITATION_MODIFIER_PART})[ \\t*_~\`]*){0,6}`;
 const POST_CITATION_SUFFIX_RE = new RegExp(
   `^[ \\t*_~\`]*(?:${POST_CITATION_CLOSE_BRACKET}[ \\t*_~\`]*){0,2}${POST_CITATION_WRAP_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET}){0,3}`,
+  "i",
+);
+// Comma-separated appositive unit (e.g. "100[fact:f1]，港元。" or "100[fact:f1], HKD") —
+// requires trailing punctuation/closing-bracket/newline/EOF (not space followed by another token)
+// so a new clause like "1.25亿 人民币[fact:f1]，欧元 500 EUR[fact:f2]" is never misread.
+const POST_CITATION_COMMA_SUFFIX_RE = new RegExp(
+  `^[ \\t*_~\`]*[,，][ \\t*_~\`]*${POST_CITATION_WRAP_PREFIX}(?:(?:${POST_CITATION_MAG_PART}(?:[ \\t]*${POST_CITATION_UNIT_PART})?)|${POST_CITATION_UNIT_PART})(?:[ \\t]*${POST_CITATION_CLOSE_BRACKET}){0,3}(?=[ \\t]*(?:[，。、；：！？,.;:!?)）】\\]」』”"'》>\\r\\n]|$))`,
   "i",
 );
 const POST_CITATION_NEXTLINE_SUFFIX_RE = new RegExp(
@@ -872,7 +941,10 @@ const POST_CITATION_NEXTLINE_SUFFIX_RE = new RegExp(
 
 function parseSinglePostCitationSuffix(normText: string, offset: number): PostCitationSuffix | null {
   const after = normText.slice(offset);
-  const m = POST_CITATION_SUFFIX_RE.exec(after) ?? POST_CITATION_NEXTLINE_SUFFIX_RE.exec(after);
+  const m =
+    POST_CITATION_SUFFIX_RE.exec(after) ??
+    POST_CITATION_COMMA_SUFFIX_RE.exec(after) ??
+    POST_CITATION_NEXTLINE_SUFFIX_RE.exec(after);
   if (!m) return null;
   const magRaw = m[1];
   const unitRaw = m[2] ?? m[3];
@@ -1302,6 +1374,7 @@ export function verifyNumericProvenance(
   // 2. Collect §8-T non-business numeric exemptions with exact standalone boundaries
   collectDateTimeExemptions(normText, cleanText, exemptions, exemptSpans);
   collectTickerExemptions(normText, cleanText, options.knownTickers, exemptions, exemptSpans);
+  collectAccountSuffixExemptions(normText, cleanText, options.knownAccountSuffixes, exemptions, exemptSpans);
   collectListOrdinalExemptions(normText, cleanText, exemptions, exemptSpans);
 
   // 3. Scan all remaining business numeric tokens
@@ -1709,10 +1782,39 @@ const SPELLED_ENGLISH_AMOUNT_RE =
   /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion)(?:[\s-]+(?:and\s+)?(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion))*\s+(?:dollars?|usd|hkd|cny|rmb|yuan|bucks?|percent|shares?|basis\s+points?|bps|times|fold)\b/gi;
 
 const SPELLED_ENGLISH_FRACTION_RE =
-  /\b(?:a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine))?[\s-]+(?:halves|half|thirds?(?!-party\b)|quarters?|fourths?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|hundredths?|thousandths?)\b/gi;
+  /\b(?:(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[\s-]+(?:one|two|three|four|five|six|seven|eight|nine))?[\s-]+(?:halves|half|thirds?(?!-party\b)|quarters?|fourths?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|hundredths?|thousandths?)|(?:a|an|one)[\s-]+(?:half|third(?!-party\b)|fourth|fifth|sixth|seventh|eighth|ninth|tenth|hundredth|thousandth)|(?:a|an|one)[\s-]+quarter(?=\s+(?:of\s+(?:the|my|your|our|its|total|all|a|an|holdings?|portfolio|assets?|positions?|cash|equity|shares?|value|revenue|profit|income|earnings?|sales?|market|funds?|\d)|higher|lower|more|less|above|below|up|down|percent|%|points?|billion|million|thousand|dollars?|shares?)\b))\b/gi;
 
 const SPELLED_CHINESE_FRACTION_RE =
   /(?<![\d.零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億])[一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億]+分之[零〇一二两兩三四五六七八九十百千万亿壹贰貳叁參叄肆伍陆陸柒捌玖拾佰仟萬億点點]+/g;
+
+// Small ordinal counters after "第" (e.g. "第一份持仓分析报告", "全球AI第一股") are non-monetary prose,
+// whereas "第一万美元" / "第一万股" / "第一百元" carry currency or magnitude and stay rejected.
+const SAFE_CHINESE_ORDINAL_COUNTER_RE = /^[一二三四五六七八九十][股份]$/;
+
+// Fixed non-numeric Chinese technical/idiom compounds containing numeral+unit characters.
+const SAFE_CHINESE_COMPOUND_AFTER_RE = new Map<string, RegExp>([
+  ["三元", /^(?:锂|鋰|材料|催化|电池|電池|方程|体系|體系|结构|結構|一次|二次|论|論)/],
+  ["二元", /^(?:对立|對立|化|论|論|一次|二次|结构|結構|体系|體系|期权|期權)/],
+  ["一元", /^(?:化|论|論|一次|二次|复始|復始)/],
+  ["一成", /^不变|^不變/],
+]);
+
+function isSafeChineseProseCompound(normText: string, start: number, end: number, matched: string): boolean {
+  if (start > 0 && normText[start - 1] === "第" && SAFE_CHINESE_ORDINAL_COUNTER_RE.test(matched)) {
+    return true;
+  }
+  const afterRule = SAFE_CHINESE_COMPOUND_AFTER_RE.get(matched);
+  if (afterRule?.test(normText.slice(end, end + 6))) {
+    return true;
+  }
+  if (matched === "三折" && normText.slice(Math.max(0, start - 2), start) === "一波") {
+    return true;
+  }
+  if (matched === "百折" && /^不[挠撓]/.test(normText.slice(end, end + 4))) {
+    return true;
+  }
+  return false;
+}
 
 function scanSpelledNumericClaims(
   normText: string,
@@ -1738,6 +1840,7 @@ function scanSpelledNumericClaims(
       const start = m.index;
       const end = start + m[0].length;
       if (overlapsAny(start, end, exemptSpans) || overlapsAny(start, end, seen)) continue;
+      if (isSafeChineseProseCompound(normText, start, end, m[0])) continue;
       seen.push({ start, end });
       hits.push({ tokenText: rawText.slice(start, end), start, end });
     }
@@ -1828,6 +1931,7 @@ export function evaluateProvenanceSuite(cases: readonly ProvenanceEvalCase[]): P
       ...(item.maxKnownAt !== undefined ? { maxKnownAt: item.maxKnownAt } : {}),
       ...(item.turnId !== undefined ? { turnId: item.turnId } : {}),
       ...(item.knownTickers !== undefined ? { knownTickers: item.knownTickers } : {}),
+      ...(item.knownAccountSuffixes !== undefined ? { knownAccountSuffixes: item.knownAccountSuffixes } : {}),
       ...(item.declaredMethodConstants !== undefined ? { declaredMethodConstants: item.declaredMethodConstants } : {}),
     });
 
