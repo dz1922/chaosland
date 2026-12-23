@@ -68,6 +68,7 @@ import {
   listImportAccounts,
   type PictureReader,
   type ScreenshotHostService,
+  type TextReader,
 } from "./screenshot-service.js";
 
 // Socket handlers for the P7 features. Every handler validates its params against a fixed allow-list first.
@@ -405,6 +406,13 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     if (!assistant) return { kind: "unavailable", reason: ASSISTANT_NOT_READY_PICTURE };
     return { kind: "ready", label: "本机 AI 助手", transcribe: (input) => assistant.transcribe({ ...input, signal }) };
   };
+  /** Formal ledger with a ready assistant only; otherwise the built-in rules read the text. */
+  const textReader = async (s: HostModeServices, signal: AbortSignal): Promise<TextReader | undefined> => {
+    if (s.mode !== "live") return undefined;
+    const assistant = await readyAssistant(s);
+    if (!assistant) return undefined;
+    return { label: "本机 AI 助手", transcribe: (input) => assistant.transcribeText({ ...input, signal }) };
+  };
   const answerQuestion = async (
     p: Obj,
     s: HostModeServices,
@@ -427,7 +435,11 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     if (s.assistant && picked !== undefined && picked !== "auto") {
       // A service picked for this very question is used or refused plainly, never quietly swapped for local rules.
       if (picked === "codex") throw new HostCommandError("notice", "Codex 暂未开放对话，请换一个 AI 服务。");
-      const { error } = resolveProviderOrder(aiSettings().config, picked);
+      const currentSettings = aiSettings();
+      if (currentSettings.damaged) {
+        throw new HostCommandError("notice", "AI 服务设置文件已损坏，请先到「设置」中恢复默认设置。");
+      }
+      const { error } = resolveProviderOrder(currentSettings.config, picked);
       if (error !== null) throw new HostCommandError("notice", error);
     }
     const offlineQuestion = symbol ? question.replace(/当前选中(?:的标的|标的)?|这只(?:股票|标的)?|这个标的/g, symbol) : question;
@@ -582,6 +594,26 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
         ...(accountId !== undefined ? { accountId } : {}),
         ...(newAccountLabel ? { newAccountLabel } : {}),
       });
+    },
+    "screenshot.setAccount": async (params) => {
+      const p = paramsObject(params, ["draftId", "accountId", "newAccountLabel"]);
+      const s = await svc(p);
+      const accountId = optInt(p, "accountId", { min: 1, label: "账户" });
+      const newAccountLabel = optStr(p, "newAccountLabel", { max: 40, label: "账户名称" });
+      if (accountId !== undefined && newAccountLabel) throw new HostCommandError("notice", "请只选一个账户，或只填一个新账户名");
+      return s.screenshot.setAccount(draftId(p), {
+        ...(accountId !== undefined ? { accountId } : {}),
+        ...(newAccountLabel ? { newAccountLabel } : {}),
+      });
+    },
+    "screenshot.text": async (params, context) => {
+      // Only the words the user typed or pasted travel here, never a file location.
+      const p = paramsObject(params, ["draftId", "text"]);
+      const s = await svc(p);
+      const text = str(p, "text", { max: MAX_CHAT_QUESTION_LENGTH, multiline: true, label: "持仓文字" });
+      return withAssistantCancel("screenshot.text", context, options, async (signal) =>
+        s.screenshot.addText(draftId(p), text, await textReader(s, signal)),
+      );
     },
     "screenshot.view": async (params) => {
       const p = paramsObject(params, ["draftId"]);

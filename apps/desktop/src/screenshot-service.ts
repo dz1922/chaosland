@@ -41,6 +41,7 @@ import {
 } from "./data-layout.js";
 import { buildDemoSamplePage, demoSamplePageBySha } from "./demo-screenshot.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import { CODE_COLUMN_LABEL, parseFreeformHoldingsText } from "./holdings-text-parser.js";
 import { ImageFileError, readImageFileNoFollow } from "./image-file.js";
 
 // Host-only screenshot import service (`chaosland-host`). Drafts live in host memory; only an explicit,
@@ -101,6 +102,8 @@ export type DraftRowView = {
   readonly market: ScreenMarket;
   readonly marketLabel: string;
   readonly currency: string | null;
+  /** The value a currency edit has to name as the old one (what is written, even when it is not supported). */
+  readonly currencyText: string | null;
   readonly cells: readonly DraftCellView[];
   readonly status: "pending" | "warning" | "confirmed";
   readonly statusLabel: string;
@@ -124,14 +127,26 @@ export type PendingImageView = {
 export type DraftViewResult = {
   readonly ledgerMode: LedgerMode;
   readonly draftId: string;
-  readonly accountId: number;
+  /** Real manual account id in SQLite, or `null` when targeting a brand-new account that will only be created on commit. */
+  readonly accountId: number | null;
   readonly accountLabel: string;
+  /** Whether the target account does not exist yet and will be created atomically on commit. */
+  readonly accountIsNew: boolean;
+  /** Number of positions in the target account's latest ok snapshot (0 for new or empty accounts). */
+  readonly existingHoldingsCount: number;
+  /** True when an automatically synced account already uses this same name (risk of double-counting). */
+  readonly sameNameAsSyncedAccount: boolean;
+  /** Account named in the text the user sent, when it differs from the target account. Never applied by itself. */
+  readonly suggestedAccountLabel: string | null;
   readonly status: "editing" | "confirmed" | "discarded";
   readonly statusLabel: string;
   readonly pages: readonly {
     readonly pageNo: number;
     readonly label: string;
     readonly unreadable: boolean;
+    readonly kind: "screenshot" | "text";
+    /** How many rows were read from this page. */
+    readonly rowCount: number;
     /** Set when the page keeps the original picture (can be shown as a small preview). */
     readonly imageId: string | null;
   }[];
@@ -337,6 +352,19 @@ export type PictureReader =
   | { readonly kind: "ready"; readonly label: string; readonly transcribe: ScreenshotTranscriber }
   | { readonly kind: "unavailable"; readonly reason: string };
 
+/** Optional reader for holdings the user typed or pasted; the built-in rules take over whenever it is not usable. */
+export type TextReader = {
+  readonly label: string;
+  readonly transcribe: (input: {
+    readonly text: string;
+    readonly sha256: string;
+    readonly at: Instant;
+  }) => Promise<B2PageTranscription>;
+};
+
+/** The manual account a draft goes to: an existing one, or a name (an existing manual account of that name is used). */
+export type DraftAccountInput = { readonly accountId?: number; readonly newAccountLabel?: string };
+
 export type ScreenshotServiceOptions = {
   readonly mode: LedgerMode;
   readonly db: DatabaseSync;
@@ -358,6 +386,9 @@ type PendingImage = {
 
 const MAX_PENDING_IMAGES = 30;
 
+/** Sentinel workspace accountId while a draft targets a brand-new manual account (created atomically on commit). */
+const PENDING_NEW_ACCOUNT_ID = Number.MAX_SAFE_INTEGER;
+
 export class ScreenshotHostService {
   readonly mode: LedgerMode;
   readonly #db: DatabaseSync;
@@ -367,6 +398,8 @@ export class ScreenshotHostService {
   readonly #previews = new Map<string, { draftId: string; ops: readonly JsonPatchOp[] }>();
   readonly #notices = new Map<string, string>();
   readonly #pendingImages = new Map<string, PendingImage[]>();
+  readonly #suggestedAccounts = new Map<string, string>();
+  readonly #pendingNewAccounts = new Map<string, string>();
   readonly #blobDir: string;
   readonly #screenshotsDir: string;
   readonly #dataDir: string;
@@ -397,9 +430,28 @@ export class ScreenshotHostService {
     return instantFromDate(this.#now());
   }
 
-  #accountLabel(accountId: number): string {
+  #accountLabel(draftId: string, accountId: number): string {
+    const pending = this.#pendingNewAccounts.get(draftId);
+    if (pending !== undefined && accountId === PENDING_NEW_ACCOUNT_ID) return pending;
     const row = this.#db.prepare("SELECT label FROM account WHERE id = ?").get(accountId) as { label: string } | undefined;
     return row?.label ?? `账户 ${accountId}`;
+  }
+
+  #existingHoldingsCount(accountId: number): number {
+    if (accountId === PENDING_NEW_ACCOUNT_ID) return 0;
+    const row = this.#db
+      .prepare(
+        "SELECT line_count FROM capture WHERE account_id = ? AND status = 'ok' ORDER BY as_of DESC, recorded_at DESC, id DESC LIMIT 1",
+      )
+      .get(accountId) as { line_count: number } | undefined;
+    return row?.line_count ?? 0;
+  }
+
+  #sameNameAsSynced(label: string): boolean {
+    const synced = this.#db
+      .prepare("SELECT label FROM account WHERE source_kind != 'manual' AND id NOT IN (SELECT account_id FROM purge_grant)")
+      .all() as { label: string }[];
+    return synced.some((a) => sameAccountLabel(a.label, label));
   }
 
   #requireDraft(draftId: string): DraftState {
@@ -408,28 +460,49 @@ export class ScreenshotHostService {
     return state;
   }
 
-  createDraft(input: { readonly accountId?: number; readonly newAccountLabel?: string }): DraftViewResult {
-    let accountId = input.accountId;
-    if (accountId === undefined) {
-      const label = input.newAccountLabel?.trim();
-      if (!label) throw new HostCommandError("notice", "请选择手动账户或填写新账户名");
-      const created = this.#repo.insertAccount({
-        source: { kind: "manual" },
-        label,
-        institution: label,
-        createdAt: this.#nowInstant(),
-      });
-      accountId = created.id;
-    } else {
-      const row = this.#db.prepare("SELECT source_kind FROM account WHERE id = ?").get(accountId) as
+  /**
+   * Resolves the manual account target WITHOUT inserting into SQLite yet. An existing manual account (matching by
+   * normalized label) is reused immediately; a brand-new manual account name is held in memory and created atomically
+   * inside the commit transaction so discarded drafts never pollute the ledger with empty orphan accounts.
+   */
+  #resolveManualAccount(input: DraftAccountInput): { readonly accountId: number; readonly pendingLabel: string | null } {
+    if (input.accountId !== undefined) {
+      const row = this.#db.prepare("SELECT source_kind FROM account WHERE id = ?").get(input.accountId) as
         | { source_kind: string }
         | undefined;
       if (!row) throw new HostCommandError("notice", "找不到这个账户");
       if (row.source_kind !== "manual") throw new HostCommandError("notice", "自动同步的账户不能用截图补录");
+      return { accountId: input.accountId, pendingLabel: null };
     }
-    const id = accountId;
-    const draft = guard(() => this.#workspace.createDraft({ accountId: id }));
+    const label = input.newAccountLabel?.trim();
+    if (!label) throw new HostCommandError("notice", "请选择手动账户或填写新账户名");
+    const manual = this.#db
+      .prepare(
+        "SELECT id, label FROM account WHERE source_kind = 'manual' AND id NOT IN (SELECT account_id FROM purge_grant) ORDER BY id",
+      )
+      .all() as { id: number; label: string }[];
+    const same = manual.find((a) => sameAccountLabel(a.label, label));
+    if (same) return { accountId: same.id, pendingLabel: null };
+    return { accountId: PENDING_NEW_ACCOUNT_ID, pendingLabel: label };
+  }
+
+  createDraft(input: DraftAccountInput): DraftViewResult {
+    const resolved = this.#resolveManualAccount(input);
+    const draft = guard(() => this.#workspace.createDraft({ accountId: resolved.accountId }));
+    if (resolved.pendingLabel !== null) this.#pendingNewAccounts.set(draft.draftId, resolved.pendingLabel);
     return this.view(draft.draftId);
+  }
+
+  /** Points an open draft at another manual account (rows and confirmations stay). */
+  setAccount(draftId: string, input: DraftAccountInput): DraftViewResult {
+    if (this.#requireDraft(draftId).status !== "editing") throw new HostCommandError("notice", "草稿已入账或已放弃");
+    const resolved = this.#resolveManualAccount(input);
+    guard(() => this.#workspace.setAccount(draftId, resolved.accountId));
+    if (resolved.pendingLabel !== null) this.#pendingNewAccounts.set(draftId, resolved.pendingLabel);
+    else this.#pendingNewAccounts.delete(draftId);
+    this.#suggestedAccounts.delete(draftId);
+    this.#notices.set(draftId, `会录入到「${this.#accountLabel(draftId, resolved.accountId)}」。`);
+    return this.view(draftId);
   }
 
   view(draftId: string): DraftViewResult {
@@ -442,6 +515,7 @@ export class ScreenshotHostService {
 
   #toView(v: DraftView, noticeText: string | null): DraftViewResult {
     const state = v.state;
+    const typedPages = new Set(state.pages.filter(isTypedPage).map((p) => p.pageNo));
     const rows: DraftRowView[] = v.rows.map((row) => {
       const accepted = new Set<CheckId>(row.review.status === "confirmed" ? row.review.acceptedChecks : []);
       const findings = rowFindings(v.findings, row.lineNo)
@@ -466,6 +540,7 @@ export class ScreenshotHostService {
         market: row.market,
         marketLabel: MARKET_LABELS[row.market],
         currency: row.currency,
+        currencyText: row.currency ?? row.currencyShown,
         cells,
         status,
         statusLabel: ROW_STATUS_LABELS[status],
@@ -480,7 +555,7 @@ export class ScreenshotHostService {
         confirmedName: ident.status === "confirmed" ? ident.confirmed.name : null,
         findings,
         hardErrors: findings.filter((f) => !f.waivable).length,
-        sourcesLabel: row.sources.map((s) => `第 ${s.pageNo} 张`).join("、"),
+        sourcesLabel: row.sources.map((s) => (typedPages.has(s.pageNo) ? "文字" : `第 ${s.pageNo} 张`)).join("、"),
       };
     });
     const draftAccepted = new Set(state.draftAcceptedChecks);
@@ -498,20 +573,31 @@ export class ScreenshotHostService {
       img.rows.length === 0 ? `第 ${i + 1} 张截图还没录入，请录入或移除` : `第 ${i + 1} 张截图还没点「完成这张」`,
     );
     const commitBlockers = [...v.commitBlockers, ...pendingBlockers];
+    const accountIsNew = state.accountId === PENDING_NEW_ACCOUNT_ID && this.#pendingNewAccounts.has(state.draftId);
+    const accountLabel = this.#accountLabel(state.draftId, state.accountId);
+    const existingHoldingsCount = accountIsNew ? 0 : this.#existingHoldingsCount(state.accountId);
+    const sameNameAsSyncedAccount = this.#sameNameAsSynced(accountLabel);
+    const suggested = state.status === "editing" ? (this.#suggestedAccounts.get(state.draftId) ?? null) : null;
     return {
       ledgerMode: this.mode,
       draftId: state.draftId,
-      accountId: state.accountId,
-      accountLabel: this.#accountLabel(state.accountId),
+      accountId: accountIsNew ? null : state.accountId,
+      accountLabel,
+      accountIsNew,
+      existingHoldingsCount,
+      sameNameAsSyncedAccount,
+      suggestedAccountLabel: suggested !== null && !sameAccountLabel(suggested, accountLabel) ? suggested : null,
       status: state.status,
       statusLabel: state.status === "editing" ? "核对中" : state.status === "confirmed" ? "已写入账本" : "已放弃",
       pages: state.pages.map((p) => ({
         pageNo: p.pageNo,
         label:
           p.source.kind === "text"
-            ? `第 ${p.pageNo} 页（手动补录）`
+            ? `第 ${p.pageNo} 页（${isTypedPage(p) ? "文字录入" : "手动补录"}）`
             : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，请重传）" : ""}${p.source.model === MANUAL_FROM_IMAGE_MODEL ? "（对照截图录入）" : ""}`,
         unreadable: p.unreadable,
+        kind: p.source.kind === "text" ? "text" : "screenshot",
+        rowCount: p.positions.length,
         imageId: p.blobPath ? imageIdOf(p.source.fileSha256) : null,
       })),
       pendingImages: pending.map((img, i) => ({
@@ -613,6 +699,98 @@ export class ScreenshotHostService {
     return this.view(draftId);
   }
 
+  /**
+   * Adds holdings the user typed or pasted. With a ready reader (formal ledger, local assistant) its transcription is
+   * used after the same checks as for a picture; when it fails or does not fit, and in the demo ledger, the built-in
+   * rules read the text. Nothing is added when no holding is found, and an account named in the text is only suggested.
+   */
+  async addText(draftId: string, rawText: string, reader?: TextReader): Promise<DraftViewResult> {
+    const state = this.#requireDraft(draftId);
+    if (state.status !== "editing") throw new HostCommandError("notice", "草稿已入账或已放弃");
+    const sha = sha256Hex(Buffer.from(rawText, "utf8"));
+    if (state.pages.some((p) => p.source.fileSha256 === sha)) throw new HostCommandError("notice", "这段文字已经加过了");
+    const at = this.#nowInstant();
+    const byRules = parseFreeformHoldingsText(rawText, at);
+    if (byRules.accountHints.length > 1) {
+      throw new HostCommandError(
+        "notice",
+        `这段文字里有好几个账户（${byRules.accountHints.slice(0, 5).join("、")}），一次只能录入一个账户，请分开发送。`,
+      );
+    }
+    let fallbackNotice = "";
+    if (reader && this.mode === "live") {
+      let read: B2PageTranscription | null = null;
+      try {
+        read = await reader.transcribe({ text: rawText, sha256: sha, at });
+      } catch {
+        // Any failure (not ready, out of time, unusable reply): the built-in rules read the text instead.
+      }
+      if (
+        read?.source?.fileSha256 === sha &&
+        read.source.kind === "text" &&
+        read.positions.length > 0 &&
+        read.positions.length >= byRules.transcription.positions.length
+      ) {
+        const unreadNote =
+          byRules.unreadParts > 0 && read.positions.length === byRules.transcription.positions.length
+            ? ` 另有 ${byRules.unreadParts} 处内容没读出来，请核对是否遗漏。`
+            : "";
+        const message = `已由${reader.label}识别 ${read.positions.length} 行，请逐行核对。${unreadNote}`;
+        try {
+          return this.#addTextPage(
+            draftId,
+            read,
+            read.account.brokerShown ?? read.account.accountShown ?? byRules.accountHint,
+            message,
+          );
+        } catch (error) {
+          if (error instanceof HostCommandError && /已经入账|找不到这份草稿|加过了/.test(error.message)) throw error;
+        }
+      }
+      fallbackNotice =
+        read && read.positions.length < byRules.transcription.positions.length
+          ? `${reader.label}漏掉了部分持仓，已改按文字直接整理。`
+          : `${reader.label}这次没能识别，已改按文字直接整理。`;
+    }
+    const count = byRules.transcription.positions.length;
+    if (count === 0) {
+      throw new HostCommandError(
+        "notice",
+        "没有从这段文字里找到持仓。可以这样写：「贵州茅台 200 股，现价 1500」，或直接粘贴表格。",
+      );
+    }
+    const notes = [
+      `${fallbackNotice}已从文字里读出 ${count} 行，请逐行核对`,
+      ...(byRules.assumedMarketValues > 0 ? [`有 ${byRules.assumedMarketValues} 个没写明的金额按市值填入`] : []),
+      ...(byRules.unreadParts > 0 ? [`有 ${byRules.unreadParts} 处带数字的内容没看懂，没有录入`] : []),
+    ];
+    return this.#addTextPage(draftId, byRules.transcription, byRules.accountHint, notes.join("；"));
+  }
+
+  /** The account named in the text stays out of the page itself, so text and pictures can share one draft. */
+  #addTextPage(draftId: string, read: B2PageTranscription, accountHint: string | null, message: string): DraftViewResult {
+    const before = new Set(this.#requireDraft(draftId).rows.map((r) => r.lineNo));
+    const added = this.#addPage(
+      draftId,
+      { ...read, account: { ...read.account, brokerShown: null, accountShown: null } },
+      undefined,
+      message,
+    );
+    for (const row of this.#requireDraft(draftId).rows) {
+      if (before.has(row.lineNo) || row.instrument.status === "confirmed") continue;
+      const written = row.otherCols.find((c) => c.label === CODE_COLUMN_LABEL)?.cell.raw ?? row.nameShown;
+      if (!written) continue;
+      const hits = lookupSymbolCandidates({ code: written, market: row.market }).filter((c) => c.matchedBy === "code");
+      const known = new Set(row.instrument.candidates.map(candidateKey));
+      const fresh = hits.filter((c) => !known.has(candidateKey(c)));
+      if (fresh.length > 0) guard(() => this.#workspace.suggestCandidates(draftId, row.lineNo, fresh));
+    }
+    const hint = accountHint?.trim().slice(0, 40);
+    if (hint) this.#suggestedAccounts.set(draftId, hint);
+    this.#notices.set(draftId, added.notice ?? "");
+    return this.view(draftId);
+  }
+
   /** The original picture of a pending image or of a page, for the small preview next to the rows. */
   imagePreview(draftId: string, imageId: string): { readonly imageId: string; readonly dataUrl: string } {
     const state = this.#requireDraft(draftId);
@@ -701,7 +879,7 @@ export class ScreenshotHostService {
         kind: "text",
         fileSha256: sha256Hex(new TextEncoder().encode(text)),
         extractedAt: at,
-        model: "手动补录",
+        model: MANUAL_ROW_MODEL,
         promptVersion: "manual-1",
       },
       account: { brokerShown: null, accountShown: null, accountTypeShown: null, currencyShown: input.currency },
@@ -836,13 +1014,30 @@ export class ScreenshotHostService {
     this.#requireDraft(draftId);
     guard(() => this.#workspace.discard(draftId));
     this.#pendingImages.delete(draftId);
-    return this.view(draftId);
+    this.#suggestedAccounts.delete(draftId);
+    const result = this.view(draftId);
+    this.#pendingNewAccounts.delete(draftId);
+    return result;
   }
 
   commit(draftId: string): CommitScreenshotResult {
     const state = this.#requireDraft(draftId);
     if ((this.#pendingImages.get(draftId) ?? []).length > 0) {
       throw new HostCommandError("notice", "还有截图没有完成对照录入，请先完成或移除后再写入账本");
+    }
+    const pendingLabel = state.accountId === PENDING_NEW_ACCOUNT_ID ? (this.#pendingNewAccounts.get(draftId) ?? null) : null;
+    let priorCount = 0;
+    if (pendingLabel === null) {
+      priorCount = this.#existingHoldingsCount(state.accountId);
+    } else {
+      const existingManual = (
+        this.#db
+          .prepare(
+            "SELECT id, label FROM account WHERE source_kind = 'manual' AND id NOT IN (SELECT account_id FROM purge_grant) ORDER BY id",
+          )
+          .all() as { id: number; label: string }[]
+      ).find((a) => sameAccountLabel(a.label, pendingLabel));
+      if (existingManual) priorCount = this.#existingHoldingsCount(existingManual.id);
     }
     const now = this.#nowInstant();
     let asOf = state.pages.reduce<Instant | null>(
@@ -863,7 +1058,8 @@ export class ScreenshotHostService {
       try {
         writeStructuredFileInside(this.#screenshotsDir, evidencePath, {
           draftId,
-          accountId: state.accountId,
+          accountId: pendingLabel === null ? state.accountId : null,
+          accountLabel: pendingLabel ?? this.#accountLabel(draftId, state.accountId),
           recordedAt: now,
           images,
         });
@@ -873,7 +1069,14 @@ export class ScreenshotHostService {
     }
     let result: ReturnType<typeof commitScreenshotDraft>;
     try {
-      result = guard(() => commitScreenshotDraft(this.#workspace, draftId, { db: this.#db, asOf: asOfFinal, recordedAt: now }));
+      result = guard(() =>
+        commitScreenshotDraft(this.#workspace, draftId, {
+          db: this.#db,
+          asOf: asOfFinal,
+          recordedAt: now,
+          ...(pendingLabel !== null ? { createManualAccount: { label: pendingLabel, institution: pendingLabel } } : {}),
+        }),
+      );
     } catch (error) {
       if (evidencePath !== null && !this.#draftCommitted(draftId)) {
         try {
@@ -884,14 +1087,20 @@ export class ScreenshotHostService {
       }
       throw error;
     }
-    const accountLabel = this.#accountLabel(state.accountId);
+    this.#pendingNewAccounts.delete(draftId);
+    this.#suggestedAccounts.delete(draftId);
+    const accountLabel = this.#accountLabel(draftId, result.accountId);
     const linked = images.length > 0 ? `已关联 ${images.length} 张截图原图。` : "";
+    const detail =
+      priorCount > 0
+        ? `已替换为本次 ${result.lineCount} 行持仓（原有 ${priorCount} 行历史快照已完整保留）。`
+        : `新增一份 ${result.lineCount} 行的持仓快照，旧快照全部保留。`;
     return {
       ledgerMode: this.mode,
       captureId: result.captureId,
       lineCount: result.lineCount,
       accountLabel,
-      message: `已写入账本：「${accountLabel}」新增一份 ${result.lineCount} 行的持仓快照，旧快照全部保留。${linked}`,
+      message: `已写入账本：「${accountLabel}」${detail}${linked}`,
     };
   }
 
@@ -945,6 +1154,19 @@ export class ScreenshotHostService {
     }
   }
 }
+
+/** Account names match when only whitespace or letter case differ (matches commit.ts). */
+function sameAccountLabel(a: string, b: string): boolean {
+  const norm = (s: string) => s.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+  return norm(a) === norm(b);
+}
+
+/** A page read from the user's own words (as opposed to a row typed into the form). */
+function isTypedPage(page: { readonly source: { readonly kind: string; readonly model: string } }): boolean {
+  return page.source.kind === "text" && page.source.model !== MANUAL_ROW_MODEL;
+}
+
+const MANUAL_ROW_MODEL = "手动补录";
 
 const SAFE_DRAFT_ID = /^[A-Za-z0-9_]{1,64}$/;
 

@@ -11,9 +11,6 @@ const shot = {
   formGuard: null,
   /** imageId -> picture shown as a small preview (only data the writer process returned for this draft). */
   previews: new Map(),
-  /** Pictures brought over from the AI panel, waiting until an account is chosen (and the ledger they belong to). */
-  queue: [],
-  queueGuard: null,
 };
 
 const MAX_DROPPED_BYTES = 20 * 1024 * 1024;
@@ -87,15 +84,6 @@ function wipeShotDrafts() {
     if (input) input.value = "";
   }
   setHidden("shot-result", true);
-  setShotQueue([], null);
-}
-
-/** Pictures waiting for an account; the note says so in plain sight. */
-function setShotQueue(files, guard) {
-  shot.queue = files;
-  shot.queueGuard = guard;
-  el("shot-queue-note").textContent = files.length > 0 ? `已带入 ${files.length} 张截图，选好账户后自动导入` : "";
-  setHidden("shot-queue-note", files.length === 0);
 }
 
 registerDraftWiper(wipeShotDrafts);
@@ -372,6 +360,7 @@ function renderShotView(view) {
     for (const b of view.commitBlockers) blockers.appendChild(create("li", "", b));
   }
   el("shot-commit-btn").disabled = !view.canCommit;
+  tellShotDraft("view", { draftId: view.draftId, view });
 }
 
 async function startShotDraft() {
@@ -396,12 +385,6 @@ async function startShotDraft() {
     shot.guard = guard;
     renderShotView(view);
     await loadShotAccounts().catch(() => {});
-    const waiting = shot.queue;
-    const ctx = shotContext();
-    if (waiting.length > 0 && shot.queueGuard && formGuardCurrent(shot.queueGuard) && shotStillOwns(ctx)) {
-      setShotQueue([], null);
-      await importShotPictures(waiting, ctx);
-    }
   }
 }
 
@@ -430,7 +413,7 @@ async function dropShotFile(file, ctx) {
   return api.screenshot.dropImage({ ...ctx.guard, name: file.name, bytes });
 }
 
-/** Imports pictures into the draft the action started for (dropped here, or brought over from the AI panel). */
+/** Imports pictures into the draft the action started for (dropped on this page). */
 async function importShotPictures(files, ctx) {
   const tokens = [];
   for (const file of files) {
@@ -442,33 +425,43 @@ async function importShotPictures(files, ctx) {
   await addShotFiles(tokens, ctx);
 }
 
-const MAX_QUEUED_SHOTS = 20;
+/** Tells the AI panel what happened to a draft here (it may show the same one as a card). */
+function tellShotDraft(kind, detail) {
+  document.dispatchEvent(new CustomEvent("chaosland:shot-draft", { detail: { from: "page", kind, ...detail } }));
+}
 
 /**
- * Takes pictures from the AI panel: straight into the open draft, or kept until an account is chosen. They go through
- * exactly the same checks as pictures dropped on this page. Returns whether they were taken.
+ * Opens a draft started in the AI panel here, with every detail. A different draft that already holds something on
+ * this page is never pushed aside. Returns whether the draft is now open.
  */
-// biome-ignore lint/correctness/noUnusedVariables: called by chat-files.js
-async function bringShotPictures(files) {
-  const guard = captureFormGuard();
-  if (!guard) return false;
-  switchTab("screenshot");
-  const ctx = shotContext();
-  if (shotStillOwns(ctx)) {
-    await importShotPictures(files, ctx);
-    return true;
-  }
-  const remaining = Math.max(0, MAX_QUEUED_SHOTS - shot.queue.length);
-  if (remaining === 0) {
-    showErrorBanner(`待导入截图已满（最多 ${MAX_QUEUED_SHOTS} 张），请先选择账户开始导入`);
+// biome-ignore lint/correctness/noUnusedVariables: called by chat-holdings.js
+async function openShotDraftInPage(draftId, guard) {
+  if (!formGuardCurrent(guard)) return false;
+  const open = shotStillOwns(shotContext()) ? shot.view : null;
+  if (open && open.draftId !== draftId && open.pages.length + open.pendingImages.length > 0) {
+    switchTab("screenshot");
+    showErrorBanner("这里还有一份没处理完的草稿，请先写入或放弃，再展开对话里的那份");
     return false;
   }
-  if (files.length > remaining) {
-    showErrorBanner(`最多可暂存 ${MAX_QUEUED_SHOTS} 张截图，已保留前 ${remaining} 张，请先选择账户导入`);
+  if (open && open.draftId !== draftId && open.status === "editing") {
+    void api.screenshot.discard({ ...shot.guard, draftId: open.draftId }).catch(() => {});
   }
-  setShotQueue([...shot.queue, ...files.slice(0, remaining)], guard);
+  const view = await api.screenshot.view({ ...guard, draftId });
+  if (!formGuardCurrent(guard)) return false;
+  if (shot.draftId !== draftId) resetShotWorkspace();
+  setHidden("shot-result", true);
+  shot.guard = guard;
+  switchTab("screenshot");
+  renderShotView(view);
   return true;
 }
+
+document.addEventListener("chaosland:shot-draft", (event) => {
+  const { from, kind, draftId, view } = event.detail;
+  if (from !== "chat" || shot.draftId !== draftId || !shotStillOwns(shotContext())) return;
+  if (kind === "view") renderShotView(view);
+  else resetShotWorkspace();
+});
 
 function bindShotEvents() {
   el("shot-start-btn").addEventListener("click", () => void startShotDraft());
@@ -589,6 +582,7 @@ function bindShotEvents() {
     const result = await runAction(el("shot-discard-btn"), () => api.screenshot.discard(shotParams()));
     if (!result || !shotStillOwns(ctx)) return;
     resetShotWorkspace();
+    tellShotDraft("discarded", { draftId: ctx.draftId });
     showToast("已放弃，账本未变");
   });
   el("shot-commit-btn").addEventListener("click", async () => {
@@ -597,6 +591,7 @@ function bindShotEvents() {
     const result = await runAction(el("shot-commit-btn"), () => api.screenshot.commit(shotParams()), "写入中…");
     if (!result || !shotStillOwns(ctx)) return;
     resetShotWorkspace();
+    tellShotDraft("committed", { draftId: ctx.draftId, result });
     const box = el("shot-result");
     box.textContent = result.message;
     box.hidden = false;

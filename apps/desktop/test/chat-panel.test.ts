@@ -236,9 +236,9 @@ describe("AI panel: showing a reply", () => {
     const body = show([[text('<img src=x onerror=alert(1)> <b>粗</b> & "引号"')]]);
     expect(body.textContent).toBe('<img src=x onerror=alert(1)> <b>粗</b> & "引号"');
     expect(body.all("img")).toHaveLength(0);
-    expect(source("chat-core.js") + source("chat-view.js") + source("chat-files.js") + source("workbench.js")).not.toMatch(
-      /innerHTML|outerHTML|insertAdjacentHTML|document\.write/,
-    );
+    for (const name of ["chat-core.js", "chat-view.js", "chat-files.js", "chat-holdings.js", "workbench.js"]) {
+      expect(source(name)).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    }
   });
 
   it("keeps lists with their own numbers, and never takes a minus sign for a list mark", () => {

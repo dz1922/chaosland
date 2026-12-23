@@ -1,4 +1,4 @@
-import { type AiProviderId, LOCKED_ADAPTER_VERSIONS, resolveProgramFile } from "@chaosland/ai";
+import { type AiProviderId, LOCKED_ADAPTER_VERSIONS } from "@chaosland/ai";
 import type { ProviderDetection } from "./advisor-engine.js";
 import {
   AI_CONFIG_DAMAGED_MESSAGE,
@@ -8,6 +8,7 @@ import {
   type AiProvidersConfigState,
   type ModelOption,
   modelOptions,
+  resolveSafeProgramPath,
 } from "./ai-providers-config.js";
 import { formatLocalTime } from "./cognition-service.js";
 import { findForbiddenTechnicalTerms } from "./portfolio-view.js";
@@ -99,13 +100,19 @@ function statusOf(id: AiProviderId, input: AiProvidersStateInput): readonly [AiP
   }
   if (input.settings.damaged) return ["disabled", "设置恢复后才能使用。"];
   if (!enabled) return ["disabled", "打开右上角的开关后才会使用它。"];
-  if (binaryPath !== "" && resolveProgramFile(binaryPath) === null) {
+  if (binaryPath !== "" && resolveSafeProgramPath(id, binaryPath) === null) {
     return ["path_invalid", "自定义位置找不到可用的程序，请修改，或清空后自动查找。"];
   }
   switch (found?.statusCode) {
     case "logged_in": {
-      if (input.installed === null || input.installed(id))
-        return ["ready", `使用您在 ${name} 官方应用里的登录，无需在这里填写任何密钥。`];
+      if (input.installed === null || input.installed(id)) {
+        return [
+          "ready",
+          id === "copilot"
+            ? "使用您本机已完成的 Copilot 登录，无需在这里填写任何密钥。"
+            : `使用您在 ${name} 官方应用里的登录，无需在这里填写任何密钥。`,
+        ];
+      }
       if (id === "copilot") {
         const need = LOCKED_ADAPTER_VERSIONS.copilot.exactVersion;
         return ["version_mismatch", `已登录，但这个版本还不受支持（需要 ${need}）。`];
@@ -113,7 +120,12 @@ function statusOf(id: AiProviderId, input: AiProvidersStateInput): readonly [AiP
       return ["not_ready", "已登录，但这台电脑还缺少对话需要的运行组件。"];
     }
     case "not_logged_in":
-      return ["not_logged_in", `请打开 ${name} 官方应用完成登录，再回来点「检测」。`];
+      return [
+        "not_logged_in",
+        id === "copilot"
+          ? "请先在本机完成 Copilot 登录，再回来点「检测」。"
+          : `请打开 ${name} 官方应用完成登录，再回来点「检测」。`,
+      ];
     case "not_installed":
       return ["not_installed", `请从 ${name} 官网安装并登录，再回来点「检测」。`];
     default: {

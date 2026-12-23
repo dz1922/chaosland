@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { lstatSync, renameSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type AiProviderId, isAppBinary, isCleanAbsolutePath, resolveProgramFile } from "@chaosland/ai";
@@ -108,6 +109,68 @@ function isProviderId(value: unknown): value is AiProviderId {
   return typeof value === "string" && (AI_PROVIDER_IDS as readonly string[]).includes(value);
 }
 
+const SENSITIVE_PROGRAM_DIR_RE = /^\.(?:claude|codex|copilot)$/i;
+
+function isSafeResolvedTarget(provider: AiProviderId, realPath: string): boolean {
+  const parts = realPath.split("/");
+  if (parts.some((part) => SENSITIVE_PROGRAM_DIR_RE.test(part))) return false;
+  const lowerParts = parts.map((p) => p.toLowerCase());
+  const realBase = lowerParts[lowerParts.length - 1] ?? "";
+  if (
+    realBase === provider ||
+    realBase === `${provider}.js` ||
+    realBase === `${provider}.cjs` ||
+    realBase === `${provider}.mjs`
+  ) {
+    return true;
+  }
+  // Tool-manager shims (volta/mise/asdf) are legitimate targets when named cleanly.
+  if (/^(?:volta-shim|mise|asdf)$/.test(realBase)) return true;
+  // Official provider install layouts:
+  // - Claude native installer: ~/.local/share/claude/versions/<semver>
+  // - Claude npm package: .../@anthropic-ai/claude-code/(cli|index|main|claude).js
+  // - Copilot Homebrew/npm package: .../@github/copilot/(npm-loader|index|cli|main|copilot).js
+  // - Codex npm package: .../@openai/codex/(codex|index|cli|main).js
+  if (provider === "claude") {
+    const parent = lowerParts[lowerParts.length - 2] ?? "";
+    const grand = lowerParts[lowerParts.length - 3] ?? "";
+    if (grand === "claude" && parent === "versions" && /^\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?$/.test(realBase)) {
+      return true;
+    }
+    if (
+      lowerParts.includes("@anthropic-ai") &&
+      lowerParts.includes("claude-code") &&
+      /^(?:cli|index|main|claude)\.(?:js|cjs|mjs)$/.test(realBase)
+    ) {
+      return true;
+    }
+  } else if (provider === "copilot") {
+    if (
+      lowerParts.includes("@github") &&
+      lowerParts.includes("copilot") &&
+      /^(?:npm-loader|index|cli|main|copilot)\.(?:js|cjs|mjs)$/.test(realBase)
+    ) {
+      return true;
+    }
+  } else if (provider === "codex") {
+    if (
+      lowerParts.includes("@openai") &&
+      lowerParts.includes("codex") &&
+      /^(?:codex|index|cli|main)\.(?:js|cjs|mjs)$/.test(realBase)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Resolves a user-chosen program path and refuses symlinks to unrelated programs or credential directories. */
+export function resolveSafeProgramPath(provider: AiProviderId, candidate: string): string | null {
+  const real = resolveProgramFile(candidate);
+  if (real === null || !isSafeResolvedTarget(provider, real)) return null;
+  return real;
+}
+
 /**
  * A place chosen by hand must name the assistant's own program (so no other program can ever be started through it),
  * must not be this app, and must not lie in a folder where an assistant keeps its sign-in data. Whether the file exists
@@ -120,9 +183,9 @@ function validateProgramPath(provider: AiProviderId, value: unknown): string {
   if (!isCleanAbsolutePath(value)) throw new AiProvidersConfigError("程序位置需要填写以 / 开头的完整位置");
   if (isAppBinary(value)) throw new AiProvidersConfigError("程序位置不能指向应用本身，请选择官方程序");
   if (basename(value) !== provider) {
-    throw new AiProvidersConfigError(`${AI_PROVIDER_NAMES[provider]} 的程序位置需要以 ${provider} 结尾`);
+    throw new AiProvidersConfigError(`请选择 ${AI_PROVIDER_NAMES[provider]} 程序本身（文件名为 ${provider}）`);
   }
-  if (value.split("/").some((part) => /^\.(?:claude|codex|copilot)$/i.test(part))) {
+  if (value.split("/").some((part) => SENSITIVE_PROGRAM_DIR_RE.test(part))) {
     throw new AiProvidersConfigError("这个文件夹保存着登录信息，请选择程序安装的位置");
   }
   return value;
@@ -131,6 +194,9 @@ function validateProgramPath(provider: AiProviderId, value: unknown): string {
 function validateProviderSettings(provider: AiProviderId, value: unknown): AiProviderSettings {
   const raw = exactObject(value, ["enabled", "model", "effort", "binaryPath"]);
   if (typeof raw.enabled !== "boolean") throw new AiProvidersConfigError("启用开关格式不正确");
+  if (provider === "codex" && raw.enabled) {
+    throw new AiProvidersConfigError("Codex 暂未开放对话，暂时无法启用");
+  }
   if (typeof raw.model !== "string" || (raw.model !== "" && !isModelName(raw.model))) {
     throw new AiProvidersConfigError("模型名称只能包含字母、数字和 . _ : / -，最多 80 个字符");
   }
@@ -149,6 +215,9 @@ export function validateAiProvidersConfig(input: unknown): AiProvidersConfig {
   if (raw.version !== 1) throw new AiProvidersConfigError("AI 服务设置的版本不受支持");
   if (raw.defaultProvider !== "auto" && !isProviderId(raw.defaultProvider)) {
     throw new AiProvidersConfigError("默认服务不正确");
+  }
+  if (raw.defaultProvider === "codex") {
+    throw new AiProvidersConfigError("Codex 暂未开放对话，不能设为默认服务");
   }
   if (typeof raw.autoFallback !== "boolean") throw new AiProvidersConfigError("自动切换开关格式不正确");
   const priority = raw.priority;
@@ -213,7 +282,7 @@ export function writeAiProvidersConfig(dataDir: string, config: unknown): AiProv
   }
   for (const id of AI_PROVIDER_IDS) {
     const path = next.providers[id].binaryPath;
-    if (path !== "" && path !== previous.providers[id].binaryPath && resolveProgramFile(path) === null) {
+    if (path !== "" && path !== previous.providers[id].binaryPath && resolveSafeProgramPath(id, path) === null) {
       throw new AiProvidersConfigError(`在这个位置找不到可用的 ${AI_PROVIDER_NAMES[id]} 程序，请检查后再保存`);
     }
   }
@@ -223,7 +292,8 @@ export function writeAiProvidersConfig(dataDir: string, config: unknown): AiProv
 
 /**
  * Starts over with the default settings after the user asked for it. An unusable file is kept next to the new one under
- * another name; a usable one is left alone.
+ * another name; a usable one is left alone. If writing defaults fails after moving the damaged file aside, roll back so
+ * the damaged file is not silently replaced by a missing-file default state.
  */
 export function restoreDefaultAiProvidersConfig(dataDir: string, now: Date = new Date()): AiProvidersConfig {
   try {
@@ -231,10 +301,21 @@ export function restoreDefaultAiProvidersConfig(dataDir: string, now: Date = new
   } catch {
     const folder = verifiedFolderInside(dataDir, dataDir, false);
     if (folder === null) throw new AiProvidersConfigError("找不到应用的数据文件夹");
+    const target = aiProvidersPath(folder);
+    const backup = join(folder, `ai-providers.damaged-${now.getTime()}-${randomBytes(4).toString("hex")}.json`);
     // Renaming moves a link itself, never what it points to.
-    renameSync(aiProvidersPath(folder), join(folder, `ai-providers.damaged-${now.getTime()}.json`));
-    writeStructuredFileInside(dataDir, aiProvidersPath(dataDir), DEFAULT_AI_PROVIDERS_CONFIG);
-    return DEFAULT_AI_PROVIDERS_CONFIG;
+    renameSync(target, backup);
+    try {
+      writeStructuredFileInside(dataDir, target, DEFAULT_AI_PROVIDERS_CONFIG);
+      return DEFAULT_AI_PROVIDERS_CONFIG;
+    } catch (error) {
+      try {
+        renameSync(backup, target);
+      } catch {
+        // Best-effort rollback if the filesystem itself is failing.
+      }
+      throw error;
+    }
   }
 }
 
@@ -266,10 +347,12 @@ export function createAiProvidersConfigReader(dataDir: string): () => AiProvider
   };
 }
 
-/** The program places chosen by hand, for the program lookup. */
+/** The program places chosen by hand, for the program lookup (symlink targets re-verified at use time). */
 export function chosenProgramPaths(config: AiProvidersConfig): Partial<Record<AiProviderId, string>> {
   return Object.fromEntries(
-    AI_PROVIDER_IDS.filter((id) => config.providers[id].binaryPath !== "").map((id) => [id, config.providers[id].binaryPath]),
+    AI_PROVIDER_IDS.filter(
+      (id) => config.providers[id].binaryPath !== "" && resolveSafeProgramPath(id, config.providers[id].binaryPath) !== null,
+    ).map((id) => [id, config.providers[id].binaryPath]),
   );
 }
 

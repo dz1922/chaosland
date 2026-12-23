@@ -272,7 +272,6 @@
               </label>
               <button type="button" id="shot-start-btn" class="primary-btn">开始导入</button>
             </div>
-            <p id="shot-queue-note" class="hint-text" role="status" hidden></p>
           </section>
 
           <section id="shot-workspace" class="section-block" hidden>
@@ -807,6 +806,7 @@
             <div id="chat-top"></div>
             <div id="chat-msgs" class="ai-log" role="log" aria-live="polite" aria-relevant="additions" aria-label="消息"></div>
             <div id="chat-live-slot"></div>
+            <div id="chat-holdings-slot"></div>
           </section>
           <button type="button" id="chat-bottom" class="ai-bottom" hidden>回到底部</button>
         </div>
@@ -816,8 +816,8 @@
           <div id="chat-ai-picker" class="ai-picker" role="dialog" aria-label="这次对话使用的 AI 服务" hidden></div>
           <div id="chat-scope" class="ai-scope" hidden></div>
           <div id="chat-files" class="ai-files" hidden>
-            <ul id="chat-files-list" class="ai-files-list" aria-label="待导入的截图"></ul>
-            <button type="button" id="chat-files-import" class="link-btn">去导入</button>
+            <ul id="chat-files-list" class="ai-files-list" aria-label="待发送的截图"></ul>
+            <p class="hint-text">发送后整理成持仓草稿，核对无误才写入账本</p>
           </div>
           <textarea id="chat-input" rows="2" maxlength="4000" aria-label="对话内容" placeholder="提问或下指令..."></textarea>
           <div class="ai-composer-footer">
@@ -918,6 +918,7 @@
     <script src="chat-core.js"></script>
     <script src="chat-view.js"></script>
     <script src="chat-files.js"></script>
+    <script src="chat-holdings.js"></script>
     <script src="chat-panel.js"></script>
     <script src="workbench.js"></script>
   </body>

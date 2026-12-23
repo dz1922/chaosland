@@ -29,6 +29,7 @@ import {
   parseProbeArgs,
   readAiProvidersConfig,
   resolveProviderOrder,
+  resolveSafeProgramPath,
   restoreDefaultAiProvidersConfig,
   saveAiProvidersFromArgs,
   validateAiProvidersConfig,
@@ -165,6 +166,28 @@ describe("settings file", () => {
     // Other settings can still be changed while the program is gone.
     writeAiProvidersConfig(dir, { ...wanted, autoFallback: false });
     expect(readAiProvidersConfig(dir).autoFallback).toBe(false);
+  });
+
+  it("refuses symlinks pointing to unrelated binaries or credential dirs, and rejects enabling codex", () => {
+    const dir = tempDir();
+    const otherBin = program(join(dir, "other"), "python3");
+    const badLink = join(dir, "bin", "claude");
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    symlinkSync(otherBin, badLink);
+    expect(() => writeAiProvidersConfig(dir, config({}, { claude: { binaryPath: badLink } }))).toThrow(
+      /找不到可用的 Claude 程序/,
+    );
+
+    const credBin = program(join(dir, ".claude", "local"), "claude");
+    const credLink = join(dir, "bin2", "claude");
+    mkdirSync(join(dir, "bin2"), { recursive: true });
+    symlinkSync(credBin, credLink);
+    expect(() => writeAiProvidersConfig(dir, config({}, { claude: { binaryPath: credLink } }))).toThrow(
+      /找不到可用的 Claude 程序/,
+    );
+
+    expect(() => validateAiProvidersConfig(config({ defaultProvider: "codex" }))).toThrow(/暂未开放/);
+    expect(() => validateAiProvidersConfig(config({}, { codex: { enabled: true } }))).toThrow(/暂未开放/);
   });
 
   it("never uses or overwrites a damaged file, a link, a second name, a pipe or an oversized file", () => {
@@ -723,6 +746,42 @@ describe("red lines", () => {
       expect(code, file).not.toMatch(/hide-claude-auth|credentials|child_process|\bspawn\(|execFile|process\.env/);
     }
     expect(JSON.stringify(D)).not.toMatch(/key|token|secret|password/i);
+  });
+
+  it("accepts official symlink layouts (Claude native versions & Copilot Homebrew/npm) while blocking unrelated targets", () => {
+    const root = tempDir();
+    // 1. Official Claude native installer: ~/.local/bin/claude -> ~/.local/share/claude/versions/2.1.347
+    const claudeTarget = program(join(root, ".local", "share", "claude", "versions"), "2.1.347", "#!/bin/sh\necho 2.1.347\n");
+    const claudeBinDir = join(root, ".local", "bin");
+    mkdirSync(claudeBinDir, { recursive: true });
+    const claudeLink = join(claudeBinDir, "claude");
+    symlinkSync(claudeTarget, claudeLink);
+    expect(resolveSafeProgramPath("claude", claudeLink)).toBe(realpathSync(claudeTarget));
+
+    // 2. Official Copilot Homebrew/npm layout: /opt/homebrew/bin/copilot -> .../@github/copilot/npm-loader.js
+    const copilotTarget = program(
+      join(root, "opt", "lib", "node_modules", "@github", "copilot"),
+      "npm-loader.js",
+      "#!/usr/bin/env node\n",
+    );
+    const brewBin = join(root, "opt", "bin");
+    mkdirSync(brewBin, { recursive: true });
+    const copilotLink = join(brewBin, "copilot");
+    symlinkSync(copilotTarget, copilotLink);
+    expect(resolveSafeProgramPath("copilot", copilotLink)).toBe(realpathSync(copilotTarget));
+
+    // 3. Symlink masquerading as claude -> unrelated program or arbitrary folder containing "claude"
+    const fakePy = program(join(root, "usr", "bin"), "python3", "#!/bin/sh\n");
+    const badLink1 = join(root, "bin1", "claude");
+    mkdirSync(join(root, "bin1"), { recursive: true });
+    symlinkSync(fakePy, badLink1);
+    expect(resolveSafeProgramPath("claude", badLink1)).toBeNull();
+
+    const fakePkg = program(join(root, "my-claude-evil"), "index.js", "#!/usr/bin/env node\n");
+    const badLink2 = join(root, "bin2", "claude");
+    mkdirSync(join(root, "bin2"), { recursive: true });
+    symlinkSync(fakePkg, badLink2);
+    expect(resolveSafeProgramPath("claude", badLink2)).toBeNull();
   });
 
   it("shows only plain words (V17)", () => {

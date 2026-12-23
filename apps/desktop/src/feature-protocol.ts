@@ -34,6 +34,8 @@ export const FEATURE_WRITER_COMMANDS = [
   "notes.proposal.accept",
   "notes.proposal.reject",
   "screenshot.create",
+  "screenshot.setAccount",
+  "screenshot.text",
   "screenshot.view",
   "screenshot.sample",
   "screenshot.file",
@@ -91,6 +93,7 @@ export const ASSISTANT_TURN_BUDGET_MS = Object.freeze({
   ask: 120_000,
   suggest: 120_000,
   transcribe: 90_000,
+  transcribeText: 60_000,
 });
 /** Extra time the window waits on top of an assistant turn budget (the fallback answer and the reply travel). */
 export const ASSISTANT_OUTER_MARGIN_MS = 15_000;
@@ -100,6 +103,7 @@ export function hostTimeout(cmd: string): number {
   if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.file") return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "screenshot.text") return ASSISTANT_TURN_BUDGET_MS.transcribeText + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "sources.futuAuthComplete") return 310_000;
   if (cmd.startsWith("sources.") || cmd === "advisor.tasks.run") return 60_000;
   return 20_000;

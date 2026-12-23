@@ -118,6 +118,8 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
   screenshot: {
     accounts: reader("screenshot.accounts"),
     create: host("screenshot.create"),
+    setAccount: host("screenshot.setAccount"),
+    addText: host("screenshot.text"),
     view: host("screenshot.view"),
     addSample: host("screenshot.sample"),
     addFile: host("screenshot.file"),

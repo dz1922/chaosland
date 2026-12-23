@@ -37,6 +37,22 @@
       feedback.textContent = words;
     },
     changed: () => renderControls(),
+    busy: () => holdings.busy(),
+  });
+  const holdings = createChatHoldings({
+    slot: el("chat-holdings-slot"),
+    guard: () => chat.guard,
+    say: (words) => {
+      feedback.textContent = words;
+    },
+    announce: (words) => announce(words),
+    locked: () => chat.busy || Boolean(chat.pending),
+    changed: () => {
+      renderControls();
+      updateContext();
+    },
+    reveal: (end) => revealHoldings(end === true),
+    committed: (done, guard) => void keepHoldings(done, guard),
   });
 
   /** Shows which assistant answers first with the saved settings. */
@@ -301,9 +317,9 @@
 
   let topKey = "";
   function renderTop(holding) {
-    const empty = !chat.thread?.turns.length && !chat.attempt && !chat.pending;
+    const empty = !chat.thread?.turns.length && !chat.attempt && !chat.pending && !holdings.active();
     const kind = chat.loading ? "loading" : empty ? "welcome" : "";
-    const locked = !live(chat.guard) || chat.busy;
+    const locked = !live(chat.guard) || chat.busy || holdings.busy();
     const prompts = kind === "welcome" ? chatSuggestions(holding) : [];
     const key = [kind, locked, ...prompts].join("|");
     if (key === topKey) return;
@@ -412,13 +428,13 @@
 
   function renderControls() {
     const usable = live(chat.guard);
-    const locked = !usable || chat.busy || Boolean(chat.pending);
-    const working = chat.attempt !== null && chat.attempt.phase !== "failed";
-    el("chat-form").setAttribute("aria-busy", String(chat.busy));
+    const locked = !usable || chat.busy || Boolean(chat.pending) || holdings.busy();
+    const working = (chat.attempt !== null && chat.attempt.phase !== "failed") || holdings.busy();
+    el("chat-form").setAttribute("aria-busy", String(chat.busy || holdings.busy()));
     el("chat-form").classList.toggle("has-files", pictures.count() > 0);
     el("chat-send").setAttribute("aria-busy", String(working));
     for (const id of ["chat-new", "chat-send", "chat-lynch", "chat-currency"]) el(id).disabled = locked;
-    el("chat-screenshot").disabled = !usable || chat.busy;
+    el("chat-screenshot").disabled = !usable || chat.busy || holdings.busy();
     // Read-only rather than disabled: the text stays readable, selectable and focused while a question is answered.
     input.disabled = !usable;
     input.readOnly = locked;
@@ -464,6 +480,7 @@
     chat.loading = false;
     chat.everything = false;
     clearComposer();
+    holdings.wipe();
     pictures.wipe();
     const ready = el("chat-ready");
     ready.dataset.status = "pending";
@@ -1012,11 +1029,71 @@
     if (attempt.typed && input.value.trim() === attempt.question) input.value = "";
   }
 
+  /** Puts waiting pictures and typed holdings into the draft card, or carries out a sentence about the open draft. */
+  async function sendHoldings(words, intent = null) {
+    const guard = chat.guard;
+    if (chat.attempt?.phase === "failed") {
+      dropAttempt();
+      render();
+    }
+    let taken = false;
+    if (intent && intent.kind !== "start") taken = await holdings.follow(intent, words);
+    else {
+      const sent = await holdings.send({ words, pictures: pictures.list() });
+      if (!live(guard)) return;
+      pictures.remove(sent.done);
+      taken = sent.textTaken;
+    }
+    if (!live(guard)) return;
+    // Whatever did not get through stays in the box, so it can be corrected and sent again.
+    if (taken && input.value.trim() === words) input.value = "";
+    pictures.render();
+    focusInput();
+  }
+
+  /** Shows the draft card from its beginning, or its end (a correction waiting there). */
+  function revealHoldings(end) {
+    following = false;
+    const slot = el("chat-holdings-slot");
+    messages.scrollTop = end ? messages.scrollHeight : slot.offsetTop - messages.offsetTop;
+    following = isChatAtEnd(messages);
+    toBottom.hidden = following;
+  }
+
+  /** Notes in the conversation what was written to the ledger (the ledger itself is already final here). */
+  async function keepHoldings({ question, askedAt, clientId, message }, guard) {
+    const save = () => saveTurn({ question, askedAt, clientId, reply: text(message) }, guard);
+    if (!live(guard)) return;
+    // Written from the full page while a question is being answered: that question keeps the panel busy itself.
+    const alone = !chat.busy;
+    if (alone) chat.busy = true;
+    render();
+    try {
+      await save().catch(() => (live(guard) ? save() : false));
+    } catch {
+      if (live(guard)) feedback.textContent = `${message} 这条记录没能存进对话。`;
+    } finally {
+      if (live(guard)) {
+        if (alone) chat.busy = false;
+        render();
+        followEnd(true);
+      }
+    }
+  }
+
   /** Sends the typed text, or one of the suggested questions as it is (a typed draft then stays in the box). */
   function send(suggested) {
     const question = suggested ?? input.value.trim();
-    if (!live(chat.guard) || chat.busy || chat.pending) return undefined;
-    if (!question) return pictures.send();
+    if (!live(chat.guard) || chat.busy || chat.pending || holdings.busy()) return undefined;
+    // A suggested question is never about the pictures or the words waiting in the box.
+    if (suggested === undefined) {
+      if (pictures.count() > 0) return sendHoldings(question);
+      const intent = question
+        ? chatHoldingsIntent(question, holdings.active(), holdings.names(), holdings.accountLabels())
+        : null;
+      if (intent) return sendHoldings(question, intent);
+    }
+    if (!question) return undefined;
     const failed = chat.attempt;
     // The same question again after a failure keeps its number, so it can never be saved twice.
     if (failed?.phase === "failed" && !failed.noRetry && failed.question === question) return run(failed);
@@ -1140,7 +1217,7 @@
   });
   el("chat-lynch").addEventListener("click", () => insertPrompt("林奇评估", true));
   el("chat-currency").addEventListener("click", () => insertPrompt("换成人民币", true));
-  el("chat-screenshot").addEventListener("click", () => switchTab("screenshot"));
+  el("chat-screenshot").addEventListener("click", () => void pictures.pick());
   const aiTabs = Array.from(document.querySelectorAll(".ai-tabs [role=tab]"));
   for (const [index, tab] of aiTabs.entries()) {
     tab.addEventListener("keydown", (event) => {

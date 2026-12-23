@@ -1843,7 +1843,8 @@ export function createSanitizedProviderProbe(
         if (typeof reportedVersion === "string" && reportedVersion.trim().length > 0) {
           const check = verifyLockedAdapterVersion("copilot", reportedVersion);
           if (!check.ok) {
-            const detail = `当前版本 ${reportedVersion} 暂不匹配（需 ${LOCKED_ADAPTER_VERSIONS.copilot.exactVersion}）`;
+            const safeVersion = version.version ?? "未知";
+            const detail = `当前版本 ${safeVersion} 暂不匹配（需 ${LOCKED_ADAPTER_VERSIONS.copilot.exactVersion}）`;
             return {
               installed: true,
               loggedIn: false,

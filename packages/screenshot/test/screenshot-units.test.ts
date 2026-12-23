@@ -316,6 +316,24 @@ describe("screenshot import units: parsing, tolerances, rules, symbols, blobs, w
     expect(added.state.pages[0]?.blobPath).toBe(`blobs/${sha}`);
   });
 
+  it("points an open draft at another account, and nothing else about the draft changes", () => {
+    const d = draftOf(page([{ name: "腾讯控股", fields: { qty: "100", price: "1.00", marketValue: "100.00" } }]));
+    const before = d.ws.getState(d.draftId);
+    const moved = d.ws.setAccount(d.draftId, 7);
+    expect(moved.accountId).toBe(7);
+    expect(moved.rows).toEqual(before?.rows);
+    expect(moved.pages).toEqual(before?.pages);
+    // The earlier version still names the earlier account.
+    expect(d.ws.getState(d.draftId, before?.updatedAt)?.accountId).toBe(1);
+    for (const bad of [0, -1, 1.5, Number.NaN, "7" as unknown as number]) {
+      expect(() => d.ws.setAccount(d.draftId, bad)).toThrow(/目标账户无效/);
+    }
+    expect(d.ws.getState(d.draftId)?.accountId).toBe(7);
+    d.ws.discard(d.draftId);
+    expect(() => d.ws.setAccount(d.draftId, 8)).toThrow(DraftActionError);
+    expect(() => d.ws.setAccount("draft_missing", 8)).toThrow(/找不到这份草稿/);
+  });
+
   it("keeps a bitemporal version history and commits atomically (all-or-nothing) through the ledger repository", async () => {
     const d = draftOf(page([{ name: "腾讯控股", fields: { qty: "100", price: "1.00", marketValue: "100.00" } }]));
     const v1 = d.ws.getState(d.draftId);

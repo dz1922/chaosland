@@ -670,6 +670,17 @@ export class ScreenshotDraftWorkspace {
     return immutableSnapshot(stored);
   }
 
+  /** Points an open draft at another target account. Pages, rows and confirmations stay as they are. */
+  setAccount(draftId: string, accountId: number): DraftState {
+    const state = this.#requireEditing(draftId);
+    if (!Number.isSafeInteger(accountId) || accountId <= 0) {
+      throw new DraftActionError("invalid-account", "目标账户无效");
+    }
+    if (state.accountId === accountId) return immutableSnapshot(state);
+    const at = this.#tick();
+    return this.#commit({ ...state, updatedAt: at, accountId }, at);
+  }
+
   /** Latest state, or the state as it was known at `knownAt` (bitemporal read). Always a fresh frozen copy. */
   getState(draftId: string, knownAt?: Instant): DraftState | undefined {
     const s = this.#internal(draftId, knownAt);

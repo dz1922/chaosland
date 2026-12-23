@@ -3152,13 +3152,15 @@ body.is-mode-switching .app-shell {
 }
 
 .ai-log,
-#chat-live-slot {
+#chat-live-slot,
+#chat-holdings-slot {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.ai-log:not(:empty) + #chat-live-slot:not(:empty) {
+.ai-log:not(:empty) + #chat-live-slot:not(:empty),
+:is(.ai-log, #chat-live-slot):not(:empty) ~ #chat-holdings-slot:not(:empty) {
   margin-top: 8px;
 }
 
@@ -3619,12 +3621,164 @@ body.is-mode-switching .app-shell {
   font-size: 12px;
 }
 
-.ai-file img {
+.ai-file img,
+.ai-file-mark {
   flex: none;
   width: 28px;
   height: 28px;
   border-radius: 4px;
   object-fit: cover;
+}
+
+.ai-file-mark {
+  display: grid;
+  place-items: center;
+  background: var(--track);
+  color: var(--text-muted);
+}
+
+.ai-files > .hint-text {
+  margin: 0;
+}
+
+/* The holdings draft inside the conversation: one narrow column, every row on its own. */
+.holdings-card .ai-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.holdings-card p,
+.holdings-card .form-actions {
+  margin: 0;
+}
+
+.holdings-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.holdings-account-label,
+.holdings-cell-label {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+
+.holdings-account .form-control {
+  flex: 1 1 120px;
+  height: var(--control-sm);
+  font-size: 12px;
+}
+
+.holdings-suggested {
+  flex: 1 0 100%;
+}
+
+.holdings-suggested .link-btn {
+  margin-left: 6px;
+}
+
+.holdings-notice {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.holdings-problem {
+  color: var(--danger);
+}
+
+.holdings-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.holdings-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+}
+
+.holdings-row-head,
+.holdings-codes,
+.holdings-cells,
+.holdings-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.holdings-row-name {
+  font-weight: 600;
+}
+
+.holdings-row-head .status-pill,
+.holdings-row-actions .holdings-confirm-row {
+  margin-left: auto;
+}
+
+.holdings-cells {
+  gap: 4px 14px;
+}
+
+.holdings-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.holdings-currency {
+  width: auto;
+  height: var(--control-sm);
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.holdings-currency.needs-review {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.holdings-tag {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.holdings-confirm-ready {
+  align-self: flex-start;
+}
+
+.holdings-pending,
+.holdings-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.holdings-preview {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+}
+
+.holdings-blockers {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.holdings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .ai-file-name {

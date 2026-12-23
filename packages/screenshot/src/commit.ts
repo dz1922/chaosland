@@ -45,10 +45,16 @@ export type CommitOptions = {
   /** When the screenshot data was true (the capture's asOf and sourceAsOf). */
   readonly asOf: Instant;
   readonly recordedAt?: Instant;
+  /**
+   * When committing a draft targeted at a brand-new manual account, create (or reuse by normalized label) the
+   * manual account atomically inside the same write lock so discarded drafts never leave empty orphan accounts.
+   */
+  readonly createManualAccount?: { readonly label: string; readonly institution?: string };
 };
 
 export type CommitResult = {
   readonly captureId: number;
+  readonly accountId: number;
   /** The capture's `recorded_at`, fixed before the transaction began. */
   readonly committedAt: Instant;
   /**
@@ -139,7 +145,11 @@ export function syncCommittedDraft(
   if (!found) return null;
   const state = workspace.getState(draftId);
   if (state && state.accountId !== found.accountId) {
-    throw new CommitBlockedError(["本机记录里这份草稿入账到的账户和草稿上的账户不一致，请核对"]);
+    if (state.accountId === Number.MAX_SAFE_INTEGER) {
+      workspace.setAccount(draftId, found.accountId);
+    } else {
+      throw new CommitBlockedError(["本机记录里这份草稿入账到的账户和草稿上的账户不一致，请核对"]);
+    }
   }
   if (state) workspace.markCommitted(draftId, found.captureId);
   return found;
@@ -179,7 +189,6 @@ export function commitScreenshotDraft(
   // Every piece of metadata is fixed before the transaction starts; nothing is computed after COMMIT.
   const recordedAt = options.recordedAt ?? instantFromDate(new Date());
   if (!parseInstant(recordedAt).ok) throw new CommitBlockedError(["入账时间格式不对"]);
-  const accountRef = String(state.accountId);
 
   // Draft-level waivers still relevant now.
   const openDraftChecks = new Set(
@@ -235,14 +244,37 @@ export function commitScreenshotDraft(
   db.exec("BEGIN IMMEDIATE;");
   let committed = false;
   let result: Omit<CommitResult, "draftSynced" | "syncError">;
+  let effectiveAccountId = state.accountId;
   try {
     // Account and draft_id checks run INSIDE the write lock: nothing can change between check and write.
     const already = draftIdBlockers(db, draftId);
     if (already) throw already;
-    const dbBlockers = accountBlockers(db, state.accountId);
-    if (dbBlockers.length > 0) throw new CommitBlockedError(dbBlockers);
 
     const repo = createLedgerRepository(nestedTransactionView(db));
+    if (options.createManualAccount) {
+      const label = options.createManualAccount.label.trim();
+      if (!label) throw new CommitBlockedError(["目标账户名称不能为空"]);
+      const norm = (s: string) => s.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
+      const existingManual = (
+        db
+          .prepare(
+            "SELECT id, label FROM account WHERE source_kind = 'manual' AND id NOT IN (SELECT account_id FROM purge_grant) ORDER BY id",
+          )
+          .all() as { id: number; label: string }[]
+      ).find((a) => norm(a.label) === norm(label));
+      effectiveAccountId =
+        existingManual?.id ??
+        repo.insertAccount({
+          source: { kind: "manual" },
+          label,
+          institution: options.createManualAccount.institution?.trim() || label,
+          createdAt: recordedAt,
+        }).id;
+    }
+    const dbBlockers = accountBlockers(db, effectiveAccountId);
+    if (dbBlockers.length > 0) throw new CommitBlockedError(dbBlockers);
+    const accountRef = String(effectiveAccountId);
+
     const findInstrument = db.prepare("SELECT id FROM instrument WHERE class = ? AND symbol = ? AND venue = ?");
     const findAlias = db.prepare("SELECT id FROM alias WHERE scope_kind = 'account' AND scope_ref = ? AND raw_key = ?");
     const latestBinding = db.prepare(
@@ -297,7 +329,7 @@ export function commitScreenshotDraft(
     }
 
     const capture = repo.insertCapture({
-      accountId: state.accountId,
+      accountId: effectiveAccountId,
       asOf: options.asOf,
       recordedAt,
       slot: null,
@@ -307,6 +339,7 @@ export function commitScreenshotDraft(
     });
     result = {
       captureId: capture.id,
+      accountId: effectiveAccountId,
       committedAt: recordedAt,
       lineCount: capture.lineCount,
       waiverCount: capture.waiverCount,
@@ -330,6 +363,7 @@ export function commitScreenshotDraft(
   // The ledger write is final from here on. A failure to update the in-memory draft is reported, not
   // turned into a false "commit failed"; syncCommittedDraft() repairs it from the ledger by draft_id.
   try {
+    if (state.accountId !== effectiveAccountId) workspace.setAccount(draftId, effectiveAccountId);
     workspace.markCommitted(draftId, result.captureId);
     return { ...result, draftSynced: true };
   } catch (error) {

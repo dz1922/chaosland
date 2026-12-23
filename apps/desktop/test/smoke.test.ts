@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type HostResponse, type McpSession, requestHost } from "@chaosland/host/protocol";
 import { asUntrusted, parseCurrency, parseDecimal, parseInstant } from "@chaosland/kernel";
-import { createLedgerRepository, openLedgerWriter } from "@chaosland/ledger";
+import { createLedgerRepository, openLedgerReader, openLedgerWriter } from "@chaosland/ledger";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { _electron, type ElectronApplication } from "playwright-core";
@@ -737,6 +737,8 @@ describe("desktop shell", () => {
       await saved.locator(".ai-reply ol li").nth(1).waitFor();
       expect(await input.inputValue()).toBe("");
       expect(await live.locator(".ai-card").count()).toBe(0);
+      expect(await page.locator("#chat-holdings-slot *").count()).toBe(0);
+      expect(await page.locator("#shot-workspace").isVisible()).toBe(false);
       expect(await saved.locator(".ai-reply strong").first().textContent()).toBe("重点");
       expect(await saved.locator(".ai-reply img").count()).toBe(0);
       expect(await saved.locator("a.ai-link").count()).toBe(0);
@@ -818,7 +820,7 @@ describe("desktop shell", () => {
       await handle.dblclick();
       expect(await width()).toBe(359);
 
-      // ---- Pictures: a real one waits for an account, a disguised one is refused ----
+      // ---- Pictures: a real one becomes a draft card, a disguised one is refused ----
       await input.evaluate((node) => {
         const canvas = document.createElement("canvas");
         canvas.width = canvas.height = 8;
@@ -831,13 +833,15 @@ describe("desktop shell", () => {
       await expect.poll(async () => (await page.locator("#chat-feedback").textContent()) ?? "").toContain("fake.png");
       expect(await page.locator(".ai-file").count()).toBe(1);
       expect(await page.locator(".ai-file img").getAttribute("src")).toMatch(/^data:image\/png/);
-      await page.locator("#chat-files-import").click();
-      await expect.poll(() => page.locator("#shot-queue-note").textContent()).toContain("已带入 1 张截图");
+      await input.press("Enter");
+      const card = page.locator(".holdings-card");
+      await expect.poll(() => card.textContent(), { timeout: 10_000 }).toContain("没能自动识别");
       expect(await page.locator("#chat-files").isVisible()).toBe(false);
-      await page.locator("#shot-new-account").fill("示例账户");
-      await page.locator("#shot-start-btn").click();
+      expect(await card.locator(".holdings-commit").isDisabled()).toBe(true);
+      // The page on the left stays where it is until 「展开完整核对页」 opens the very same draft there.
+      expect(await page.locator("#page-screenshot").isVisible()).toBe(false);
+      await card.locator(".holdings-expand").click();
       await expect.poll(() => page.locator("#shot-pending-list [data-image-id]").count(), { timeout: 10_000 }).toBe(1);
-      expect(await page.locator("#shot-queue-note").isVisible()).toBe(false);
 
       // ---- Nothing typed, picked or half-answered follows into the other ledger ----
       await page.locator('button[data-tab="portfolio"]').click();
@@ -852,6 +856,133 @@ describe("desktop shell", () => {
       expect(await live.locator(".ai-card").count()).toBe(0);
       expect(await saved.locator(".ai-card").count()).toBe(0);
       expect(readFileSync(demoFile, "utf8")).not.toContain("还没发出去的问题");
+    } finally {
+      await isolatedApp?.close();
+      rmSync(isolatedDir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  it("holdings told in the chat: draft card → check → correction → commit, and the same draft on the full page", async () => {
+    const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-chat-holdings-"));
+    let isolatedApp: ElectronApplication | undefined;
+    try {
+      const launchArgs =
+        isLinux && (process.env.CI || process.env.CHAOSLAND_ELECTRON_NO_SANDBOX === "1") ? ["--no-sandbox", APP_DIR] : [APP_DIR];
+      isolatedApp = await _electron.launch({
+        executablePath: electronPath,
+        args: launchArgs,
+        env: { ...process.env, CHAOSLAND_DATA_DIR: isolatedDir, CHAOSLAND_SMOKE_TEST: "1" },
+      });
+      const page = await isolatedApp.firstWindow();
+      await page.waitForLoadState("domcontentloaded");
+      const input = page.locator("#chat-input");
+      await expect.poll(() => input.isEditable(), { timeout: 15_000 }).toBe(true);
+      const card = page.locator(".holdings-card");
+      const row = (n: number) => card.locator(`.holdings-row[data-line-no="${n}"]`);
+      const cell = (n: number, field: string) => row(n).locator(`[data-focus-key="cell-${n}-${field}"]`);
+      const send = async (words: string) => {
+        await expect.poll(() => input.isEditable()).toBe(true);
+        await input.fill(words);
+        await input.press("Enter");
+      };
+      const captures = () => {
+        const db = openLedgerReader(join(isolatedDir, "chaosland.db"));
+        try {
+          return Number((db.prepare("SELECT COUNT(*) AS c FROM capture").get() as { c: number }).c);
+        } finally {
+          db.close();
+        }
+      };
+
+      // ---- Told in one sentence: a new account from the text, two rows to check, nothing written ----
+      await send("示例证券：贵州茅台 200 股 现价 1500，腾讯控股 300 股 市值 120000 港元");
+      await expect.poll(() => card.locator(".holdings-row").count(), { timeout: 10_000 }).toBe(2);
+      expect(await input.inputValue()).toBe("");
+      expect(await page.locator("#chat-holdings-account option:checked").textContent()).toBe("示例证券（写入时新建）");
+      expect(await cell(1, "price").textContent()).toBe("1500");
+      expect(await cell(2, "marketValue").textContent()).toBe("120000 港元");
+      expect(await card.locator(".holdings-commit").isDisabled()).toBe(true);
+      expect(await card.locator(".holdings-confirm-ready").isDisabled()).toBe(true);
+      expect(captures()).toBe(0);
+      expect(findP7ForbiddenTerms((await card.textContent()) ?? "")).toEqual([]);
+
+      // ---- One more row and a correction, both by just saying so ----
+      await send("再加一条：苹果 50 股 现价 220 美元");
+      await expect.poll(() => card.locator(".holdings-row").count(), { timeout: 10_000 }).toBe(3);
+      await send("把苹果数量改为 60");
+      await expect.poll(() => card.locator(".holdings-preview").textContent()).toContain("50 → 60");
+      expect(await cell(3, "qty").textContent()).toBe("50");
+      await card.getByRole("button", { name: "应用修改" }).click();
+      await expect.poll(() => cell(3, "qty").textContent()).toBe("60");
+      expect(await card.locator(".holdings-preview").count()).toBe(0);
+
+      // ---- Edited in place, codes picked by hand, then every clear row at once ----
+      await cell(1, "price").click();
+      await row(1).locator(".cell-input").fill("1510");
+      await row(1).locator(".cell-input").press("Enter");
+      await expect.poll(() => cell(1, "price").textContent()).toBe("1510");
+      for (const [n, code] of [
+        [1, "600519.SS"],
+        [2, "0700.HK"],
+        [3, "AAPL"],
+      ] as const) {
+        await row(n).locator(".candidate-btn", { hasText: code }).first().click();
+        await expect.poll(() => row(n).locator(".code-confirmed").textContent()).toContain(code);
+      }
+      expect(await card.locator(".holdings-commit").isDisabled()).toBe(true);
+      await card.locator(".holdings-confirm-ready").click();
+      await expect.poll(() => card.locator(".holdings-row.status-confirmed").count()).toBe(3);
+
+      // ---- Another account by a sentence, then the same draft on the full page and back ----
+      await send("改到示例二号账户");
+      await expect.poll(() => page.locator("#chat-holdings-account option:checked").textContent()).toBe("示例二号（写入时新建）");
+      await card.locator(".holdings-expand").click();
+      await expect.poll(() => page.locator("#shot-account-label").textContent()).toContain("示例二号");
+      expect(await page.locator("#shot-rows .shot-row").count()).toBe(3);
+      await page.locator('#shot-rows [data-line-no="3"][data-field="qty"]').click();
+      await page.locator("#shot-rows .cell-input").fill("70");
+      await page.locator("#shot-rows .cell-input").press("Enter");
+      await expect.poll(() => cell(3, "qty").textContent()).toBe("70");
+      expect(await card.locator(".holdings-commit").isDisabled()).toBe(true);
+      await row(3).locator(".holdings-confirm-row").click();
+      await expect.poll(() => card.locator(".holdings-commit").isEnabled()).toBe(true);
+      expect(await page.locator("#shot-commit-btn").isEnabled()).toBe(true);
+      expect(captures()).toBe(0);
+
+      // ---- Written only now; the conversation keeps a short note and the portfolio shows it ----
+      await card.locator(".holdings-commit").click();
+      await expect.poll(() => card.count(), { timeout: 10_000 }).toBe(0);
+      expect(captures()).toBe(1);
+      await expect.poll(() => page.locator("#chat-msgs").textContent()).toContain("已写入账本：「示例二号」新增一份 3 行");
+      expect(await page.locator("#shot-workspace").isVisible()).toBe(false);
+      await page.locator('button[data-tab="portfolio"]').click();
+      await expect.poll(() => page.locator("#holdings-groups").textContent()).toContain("贵州茅台");
+
+      // ---- Picked in the system dialog: waits above the box, then a draft; given up on the full page ----
+      const picture = join(isolatedDir, "picked.png");
+      writeFileSync(
+        picture,
+        Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"),
+      );
+      await isolatedApp.evaluate(({ dialog }, file) => {
+        dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
+      }, realpathSync(picture));
+      await page.locator("#chat-screenshot").click();
+      await expect.poll(() => page.locator(".ai-file").count()).toBe(1);
+      expect(await page.locator("#page-portfolio").isVisible()).toBe(true);
+      await page.locator("#chat-send").click();
+      await expect.poll(() => card.textContent(), { timeout: 10_000 }).toContain("没能自动识别");
+      await card.locator(".holdings-expand").click();
+      await expect.poll(() => page.locator("#shot-pending-list [data-image-id]").count()).toBe(1);
+      await page.locator("#shot-discard-btn").click();
+      await expect.poll(() => card.count()).toBe(0);
+      expect(captures()).toBe(1);
+
+      // ---- Text without any holding leaves no card and stays in the box ----
+      await send("帮我录入 3 份 45 元");
+      await expect.poll(() => page.locator("#chat-feedback").textContent()).toContain("没有从这段文字里找到持仓");
+      expect(await card.count()).toBe(0);
+      expect(await input.inputValue()).toBe("帮我录入 3 份 45 元");
     } finally {
       await isolatedApp?.close();
       rmSync(isolatedDir, { recursive: true, force: true });
