@@ -178,6 +178,12 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     save: (...args: unknown[]) => electron.ipcRenderer.invoke("proxy:save", ...args),
     test: (...args: unknown[]) => electron.ipcRenderer.invoke("proxy:test", ...args),
   },
+  // The user's own assistants: which may be used, in what order, with which model. Never any key or sign-in data.
+  aiProviders: {
+    get: (...args: unknown[]) => electron.ipcRenderer.invoke("ai-providers:get", ...args),
+    save: (...args: unknown[]) => electron.ipcRenderer.invoke("ai-providers:save", ...args),
+    probe: (...args: unknown[]) => electron.ipcRenderer.invoke("ai-providers:probe", ...args),
+  },
   // Version and update. No argument is accepted (and none is added here): main refuses anything passed.
   update: {
     getState: (...args: unknown[]) => electron.ipcRenderer.invoke("update:get-state", ...args),

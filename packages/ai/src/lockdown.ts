@@ -821,6 +821,20 @@ function unsafeCopilotOption(configOptions: unknown): string | null {
   return null;
 }
 
+/** The only session options the host may change: which model answers, and how long it thinks. Never a permission mode. */
+const CHANGEABLE_SESSION_OPTIONS: Readonly<Record<"model" | "effort", ReadonlySet<string>>> = {
+  model: new Set(["model"]),
+  effort: new Set(["effort", "reasoning_effort", "thought_level"]),
+};
+const SESSION_CHOICE_VALUE_RE = /^[A-Za-z0-9._:/-]{1,80}$/;
+
+export type SessionChoice = {
+  readonly kind: "model" | "effort";
+  readonly value: string;
+  /** The session's own option to set; without one a model is chosen through `session/set_model`. */
+  readonly configId?: string;
+};
+
 function findRejectOptionId(params: unknown): string | null {
   if (typeof params !== "object" || params === null) return null;
   const options = (params as { options?: unknown }).options;
@@ -1255,6 +1269,33 @@ export class LockedAcpSession {
   }
 
   /**
+   * Chooses the model or the thinking effort of an open session with the standard ACP requests. Nothing else can be
+   * changed this way: the option must be on the fixed list above, and a Copilot session that reports a changed permission
+   * mode in its answer is stopped. Rejects when the program does not know the request; callers may ignore that.
+   */
+  async applySessionChoice(sessionId: string, choice: SessionChoice, timeoutMs = 2000): Promise<Record<string, unknown>> {
+    if (!SESSION_CHOICE_VALUE_RE.test(choice.value)) throw new Error("ACP session choice has an unsupported value");
+    if (choice.configId !== undefined && !CHANGEABLE_SESSION_OPTIONS[choice.kind].has(choice.configId)) {
+      throw new Error("ACP session option may not be changed");
+    }
+    if (choice.configId === undefined && choice.kind !== "model") throw new Error("ACP session option is missing");
+    const rawResult =
+      choice.configId === undefined
+        ? await this.sendRequest("session/set_model", { sessionId, modelId: choice.value }, timeoutMs)
+        : await this.sendRequest(
+            "session/set_config_option",
+            { sessionId, configId: choice.configId, value: choice.value },
+            timeoutMs,
+          );
+    const result = (typeof rawResult === "object" && rawResult !== null ? rawResult : {}) as Record<string, unknown>;
+    if (this.config.provider === "copilot") {
+      const unsafe = unsafeCopilotOption(result.configOptions);
+      if (unsafe !== null) throw this.stopSession("launch_rejected", `Copilot session left the locked mode: ${unsafe}`);
+    }
+    return result;
+  }
+
+  /**
    * Standard ACP `session/prompt` request.
    */
   async prompt(
@@ -1531,6 +1572,8 @@ export type LocalProviderDetection = {
   readonly statusLabel: ProviderStatusLabel;
   readonly executable: string;
   readonly detail?: string;
+  /** The version the program itself reported, when it did. */
+  readonly version?: string;
 };
 
 export type ProviderProbeResult = {
@@ -1540,6 +1583,7 @@ export type ProviderProbeResult = {
   readonly error?: string;
   readonly executable?: string;
   readonly detail?: string;
+  readonly version?: string;
 };
 
 export type ProviderProbeFn = (provider: AiProviderId) => Promise<ProviderProbeResult> | ProviderProbeResult;
@@ -1680,6 +1724,12 @@ const defaultExecFn: ExecFileLike = async (file, args, { acp, ...options }) => {
   return { stdout: String(res.stdout), stderr: String(res.stderr) };
 };
 
+/** The plain version number in a program's own version line, or nothing. */
+function versionField(text: unknown): { version?: string } {
+  const found = typeof text === "string" ? /(?<![\w.])\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,40})?/.exec(text) : null;
+  return found ? { version: found[0] } : {};
+}
+
 const ACP_ERROR_AUTH_REQUIRED = -32000;
 const ACP_ERROR_NOT_FOUND = -32002;
 
@@ -1755,10 +1805,12 @@ export function createSanitizedProviderProbe(
     const sanitizedEnv = buildSanitizedChildEnv(sourceEnv);
     const env = discovery ? withProgramDirs(sanitizedEnv, executable, discovery) : sanitizedEnv;
     const notInstalled = { installed: false, loggedIn: false, statusCode: "not_installed", executable } as const;
+    let version: { version?: string } = {};
 
     if (provider !== "copilot") {
       try {
-        await run(executable, ["--version"], { timeout: VERSION_PROBE_TIMEOUT_MS, env });
+        const out = await run(executable, ["--version"], { timeout: VERSION_PROBE_TIMEOUT_MS, env });
+        version = versionField(out.stdout);
       } catch (err) {
         const e = err as ExecFileErrorLike;
         if (e?.code === "ENOENT") return notInstalled;
@@ -1787,30 +1839,39 @@ export function createSanitizedProviderProbe(
           initResult !== null && typeof initResult === "object"
             ? (initResult as { agentInfo?: { version?: unknown } }).agentInfo?.version
             : undefined;
+        version = versionField(reportedVersion);
         if (typeof reportedVersion === "string" && reportedVersion.trim().length > 0) {
           const check = verifyLockedAdapterVersion("copilot", reportedVersion);
           if (!check.ok) {
             const detail = `当前版本 ${reportedVersion} 暂不匹配（需 ${LOCKED_ADAPTER_VERSIONS.copilot.exactVersion}）`;
-            return { installed: true, loggedIn: false, statusCode: "probe_error", executable, error: check.reason, detail };
+            return {
+              installed: true,
+              loggedIn: false,
+              statusCode: "probe_error",
+              executable,
+              error: check.reason,
+              detail,
+              ...version,
+            };
           }
         }
         const code = findAcpResponse(stdout, COPILOT_LOGIN_CHECK.untilId)?.error?.code;
         if (code === ACP_ERROR_AUTH_REQUIRED) {
-          return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
+          return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable, ...version };
         }
         if (code !== ACP_ERROR_NOT_FOUND) {
           const detail = "登录状态答复无法识别";
-          return { installed: true, loggedIn: false, statusCode: "probe_error", executable, error: detail, detail };
+          return { installed: true, loggedIn: false, statusCode: "probe_error", executable, error: detail, detail, ...version };
         }
       } else {
         const statusArgs = provider === "claude" ? ["auth", "status"] : ["login", "status"];
         const out = await run(executable, statusArgs, { timeout: VERSION_PROBE_TIMEOUT_MS, env });
         const combined = `${out.stdout}\n${out.stderr}`;
         if (UNAUTHENTICATED_HINT_RE.test(combined)) {
-          return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable };
+          return { installed: true, loggedIn: false, statusCode: "not_logged_in", executable, ...version };
         }
       }
-      return { installed: true, loggedIn: true, statusCode: "logged_in", executable };
+      return { installed: true, loggedIn: true, statusCode: "logged_in", executable, ...version };
     } catch (err) {
       const e = err as ExecFileErrorLike;
       if (provider === "copilot" && e?.code === "ENOENT") return notInstalled;
@@ -1820,6 +1881,7 @@ export function createSanitizedProviderProbe(
         loggedIn: false,
         statusCode: classified.statusCode,
         executable,
+        ...version,
         ...(classified.statusCode === "probe_error" ? { error: e?.message ?? String(err) } : {}),
         ...(classified.detail !== undefined ? { detail: classified.detail } : {}),
       };
@@ -1837,10 +1899,13 @@ export async function detectLocalProviders(options?: {
   readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
   readonly execFn?: ExecFileLike;
   readonly discovery?: CliDiscoveryOptions;
+  /** Checks only these; a program that is not listed is never started. */
+  readonly providers?: readonly AiProviderId[];
 }): Promise<readonly LocalProviderDetection[]> {
   const probe =
     options?.probe ?? createSanitizedProviderProbe(options?.sourceEnv ?? process.env, options?.execFn, options?.discovery);
-  const providers: readonly AiProviderId[] = ["claude", "codex", "copilot"];
+  const all: readonly AiProviderId[] = ["claude", "codex", "copilot"];
+  const providers = all.filter((provider) => options?.providers?.includes(provider) ?? true);
 
   // Checked side by side: each one starts its own program, and the window only waits a limited time.
   return Promise.all(
@@ -1869,6 +1934,7 @@ export async function detectLocalProviders(options?: {
         statusLabel: STATUS_LABELS[statusCode],
         executable: probed.executable ?? DEFAULT_PROVIDER_EXECUTABLES[provider],
         ...(probed.detail !== undefined ? { detail: probed.detail } : {}),
+        ...(probed.version !== undefined ? { version: probed.version } : {}),
       };
     }),
   );

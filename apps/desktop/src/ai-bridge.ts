@@ -33,6 +33,17 @@ import {
   type TranscribedPosition,
 } from "@chaosland/screenshot";
 import { ASSISTANT_QA_LABEL, citedFactIds, collectFactDetails, type QaAnswer, segmentize } from "./advisor-engine.js";
+import {
+  type AiEffort,
+  type AiProviderChoice,
+  type AiProvidersConfig,
+  type AssistantChoice,
+  chosenProgramPaths,
+  cleanModelOptions,
+  DEFAULT_AI_PROVIDERS_CONFIG,
+  type ModelOption,
+  resolveProviderOrder,
+} from "./ai-providers-config.js";
 import { type ProgressSink, type ToolTrace, ToolTraceLog, verificationTrace } from "./chat-progress.js";
 import { formatLocalTime } from "./cognition-service.js";
 import type { LedgerMode } from "./desktop-protocol.js";
@@ -40,7 +51,8 @@ import { ASSISTANT_OUTER_MARGIN_MS, ASSISTANT_TURN_BUDGET_MS } from "./feature-p
 
 export { ASSISTANT_OUTER_MARGIN_MS, ASSISTANT_TURN_BUDGET_MS };
 
-// Bridge between chaosland-host and the user's own, unmodified local assistants: Copilot first, then Claude.
+// Bridge between chaosland-host and the user's own, unmodified local assistants, in the order the user chose
+// (Copilot first, then Claude, unless changed in Settings). One that is switched off is never started.
 //
 // - The assistant runs through the locked adapter (`buildAdapterLaunchConfig` + `LockedAcpSession`): no built-in tools,
 //   one loopback read-only data service, a per-question session password, sanitized environment. It never receives
@@ -67,8 +79,10 @@ export const ASSISTANT_ALLOWED_TOOLS: readonly string[] = [
 
 export type BridgedProvider = "copilot" | "claude";
 
-/** Order in which the assistants are used. */
-export const ASSISTANT_PRIORITY: readonly BridgedProvider[] = ["copilot", "claude"];
+/** The assistants a conversation can be held with in this version. */
+function isBridged(provider: AiProviderId): provider is BridgedProvider {
+  return provider === "copilot" || provider === "claude";
+}
 
 const ASSISTANT_NAMES: Readonly<Record<BridgedProvider, string>> = { copilot: "Copilot", claude: "Claude" };
 
@@ -103,6 +117,11 @@ export type AssistantBridgeOptions = {
   readonly timeZone: string;
   readonly displayCurrency: () => Currency;
   readonly sourceEnv: Readonly<Record<string, string | undefined>>;
+  /**
+   * The latest assistant settings, asked for before every use. The same settings must come back as the same object; a
+   * new object makes the bridge look for the programs again. Without it the default settings apply.
+   */
+  readonly getConfig?: () => AiProvidersConfig;
   readonly now?: () => Date;
   /** Test seam: overrides the total turn budget (milliseconds) for every kind of request. */
   readonly promptTimeoutMs?: number;
@@ -114,6 +133,54 @@ export type AssistantBridgeOptions = {
    */
   readonly launchOverride?: (config: AdapterLaunchConfig) => AdapterLaunchConfig;
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Model and thinking effort of a session
+// ---------------------------------------------------------------------------------------------------------------
+
+/** How long the assistant may take to accept a model or effort choice; it then simply goes on with its default. */
+const SESSION_CHOICE_TIMEOUT_MS = 2_500;
+
+type SessionOption = {
+  readonly id: string;
+  readonly category: string | null;
+  readonly values: readonly { readonly value: unknown; readonly label?: unknown }[];
+};
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+
+/** The choices a session offers (`configOptions`), with grouped values flattened. */
+function sessionOptions(session: Record<string, unknown>): SessionOption[] {
+  if (!Array.isArray(session.configOptions)) return [];
+  return session.configOptions.flatMap((item: unknown): SessionOption[] => {
+    const option = asRecord(item);
+    if (!option || typeof option.id !== "string") return [];
+    const entries = (Array.isArray(option.options) ? option.options : []).flatMap((entry: unknown) => {
+      const group = asRecord(entry)?.options;
+      return Array.isArray(group) ? (group as unknown[]) : [entry];
+    });
+    const values = entries.flatMap((entry) => {
+      const value = asRecord(entry);
+      return value ? [{ value: value.value, label: value.name }] : [];
+    });
+    return [{ id: option.id, category: typeof option.category === "string" ? option.category : null, values }];
+  });
+}
+
+const modelOptionOf = (options: readonly SessionOption[]) => options.find((o) => o.id === "model" || o.category === "model");
+const effortOptionOf = (options: readonly SessionOption[]) =>
+  options.find((o) => o.category === "thought_level" || o.id === "effort" || o.id === "reasoning_effort");
+
+/** The models an open session says it can use (never read from anywhere else). */
+export function advertisedModels(session: Record<string, unknown>): ModelOption[] {
+  const listed = asRecord(session.models)?.availableModels;
+  const models = (Array.isArray(listed) ? listed : []).flatMap((entry: unknown) => {
+    const model = asRecord(entry);
+    return model ? [{ value: model.modelId, label: model.name }] : [];
+  });
+  return cleanModelOptions([...models, ...(modelOptionOf(sessionOptions(session))?.values ?? [])]);
+}
 
 /** A refusal with a plain message for the user (e.g. the assistant cannot read pictures). */
 export class AssistantUserError extends Error {
@@ -438,6 +505,8 @@ export type AssistantTurnResult = {
   readonly toolCalls: number;
   /** The ledger tools used, in plain words (shown under the answer). */
   readonly toolTraces: readonly ToolTrace[];
+  /** Chosen settings the service did not accept; it answered with its own default instead. */
+  readonly notApplied: readonly string[];
 };
 
 function knownIdentifiersOf(runtime: ReadOnlyMcpRuntime): {
@@ -641,6 +710,8 @@ type TurnOptions = {
   readonly signal?: AbortSignal;
   /** Where to report what is happening right now (never part of the answer). */
   readonly progress?: ProgressSink;
+  /** What the user picked for this one question. */
+  readonly choice?: AssistantChoice;
 };
 
 /** A correction is only asked for when at least this much time is left. */
@@ -798,6 +869,10 @@ export class AssistantBridge {
   #runtime: Promise<ReadOnlyMcpRuntime> | null = null;
   #queue: Promise<unknown> = Promise.resolve();
   readonly #locations = new Map<BridgedProvider, { readonly at: number; readonly value: AssistantAdapterLocation | null }>();
+  /** The settings the remembered places belong to. */
+  #config: AiProvidersConfig | null = null;
+  /** Models each assistant reported in its latest session. */
+  readonly #models = new Map<AiProviderId, readonly ModelOption[]>();
   /** Assistants the last login check found signed in; null before any check (then every located one is tried). */
   #ready: ReadonlySet<string> | null = null;
   readonly #active = new Set<LockedAcpSession>();
@@ -808,17 +883,45 @@ export class AssistantBridge {
   }
 
   /** Whether a locked assistant can be started, given the ones found signed in (also used to pick one later). */
-  available(readyProviders: readonly string[]): boolean {
+  available(readyProviders: readonly string[], provider?: AiProviderChoice): boolean {
     this.#ready = new Set(readyProviders);
-    return this.#candidates().length > 0;
+    return this.#candidates(provider).length > 0;
   }
 
-  /** The usable assistants in order of preference. */
-  #candidates(): BridgedProvider[] {
-    return ASSISTANT_PRIORITY.filter((p) => (this.#ready?.has(p) ?? true) && this.#locate(p) !== null);
+  /** Whether this one could be started right now as far as its program and version go (the sign-in is checked apart). */
+  installed(provider: AiProviderId): boolean {
+    return isBridged(provider) && this.#locate(provider) !== null;
+  }
+
+  /** Models the assistant itself reported in its latest session; empty before the first one. */
+  reportedModels(provider: AiProviderId): readonly ModelOption[] {
+    return this.#models.get(provider) ?? [];
+  }
+
+  /** The latest settings; a change forgets where the programs were found. */
+  #settings(): AiProvidersConfig {
+    const config = this.#o.getConfig?.() ?? DEFAULT_AI_PROVIDERS_CONFIG;
+    if (config !== this.#config) {
+      this.#locations.clear();
+      this.#config = config;
+    }
+    return config;
+  }
+
+  /** The usable assistants in the order set by the user (or for this one question); none that is switched off. */
+  #candidates(provider?: AiProviderChoice): BridgedProvider[] {
+    const config = this.#settings();
+    const usable = resolveProviderOrder(config, provider)
+      .order.filter(isBridged)
+      .filter((p) => (this.#ready?.has(p) ?? true) && this.#locate(p) !== null);
+    return config.autoFallback ? usable : usable.slice(0, 1);
   }
 
   #locate(provider: BridgedProvider): AssistantAdapterLocation | null {
+    const config = this.#settings();
+    const chosen = config.providers[provider].binaryPath;
+    // A place chosen by hand is used exactly, or the assistant is not available: never some other copy instead.
+    if (chosen !== "" && resolveProgramFile(chosen) === null) return null;
     if (this.#o.locateAdapter) {
       const value = this.#o.locateAdapter(provider);
       return provider === "copilot" && value?.binaryPath === undefined ? null : value;
@@ -827,7 +930,7 @@ export class AssistantBridge {
     const known = this.#locations.get(provider);
     if (known && Date.now() - known.at < 60_000) return known.value;
     const value = locatePinnedAdapter(provider, {
-      discovery: cliDiscoveryOptions(this.#o.sourceEnv),
+      discovery: { ...cliDiscoveryOptions(this.#o.sourceEnv), programPaths: chosenProgramPaths(config) },
       findNode: () => locateSystemNode(this.#o.sourceEnv),
     });
     this.#locations.set(provider, { at: Date.now(), value });
@@ -837,14 +940,20 @@ export class AssistantBridge {
   /**
    * Runs one request with the preferred assistant and moves on to the next one when it fails (not signed in any more,
    * stopped by the lock, no answer). All attempts share the time of the request; an attempt with another assistant
-   * still behind it may use at most 60% of what is left. A cancelled or expired request is never tried again.
+   * still behind it may use at most 60% of what is left. A cancelled or expired request is never tried again. With
+   * automatic switching turned off there is only ever one assistant to try.
    */
   async #withAssistant<T>(turn: TurnOptions, run: (provider: BridgedProvider, turn: TurnOptions) => Promise<T>): Promise<T> {
-    const queue = this.#candidates();
+    const queue = this.#candidates(turn.choice?.provider);
     let failure: unknown = new Error("assistant adapter unavailable");
     let retried = false;
     while (queue.length > 0) {
       const provider = queue[0] as BridgedProvider;
+      // Switched off while an earlier assistant was still trying.
+      if (!this.#settings().providers[provider].enabled) {
+        queue.shift();
+        continue;
+      }
       const left = turn.deadline - Date.now();
       const deadline = queue.length > 1 ? Date.now() + left * 0.6 : turn.deadline;
       try {
@@ -888,12 +997,14 @@ export class AssistantBridge {
     signal: AbortSignal | undefined,
     fn: (turn: TurnOptions) => Promise<T>,
     progress?: ProgressSink,
+    choice?: AssistantChoice,
   ): Promise<T> {
     const turn: TurnOptions = {
       kind,
       deadline: Date.now() + this.#budget(kind),
       ...(signal ? { signal } : {}),
       ...(progress ? { progress } : {}),
+      ...(choice ? { choice } : {}),
     };
     progress?.stage("queued");
     const job = () =>
@@ -978,6 +1089,9 @@ export class AssistantBridge {
       const created = await step(acp.newSession({ cwd: this.#o.workDir, timeoutMs: Math.min(20_000, remaining()) }));
       acpSessionId = typeof created.sessionId === "string" ? created.sessionId : "";
       if (!acpSessionId) throw new Error("assistant did not open a session");
+      const reported = advertisedModels(created);
+      if (reported.length > 0) this.#models.set(provider, reported);
+      const notApplied = await this.#applyChoice(acp, provider, created, acpSessionId, opts.choice, step, remaining);
       const body = prompt(formatLocalTime(handle.knownAt, this.#o.timeZone));
       let result = await this.#promptOnce(acp, provider, acpSessionId, body, step, remaining);
       const answer = (): AssistantTurnResult => ({
@@ -988,6 +1102,7 @@ export class AssistantBridge {
         provider,
         toolCalls: acp?.getSessionUpdates().filter((u) => u.sessionUpdate === "tool_call").length ?? 0,
         toolTraces: follower.tools.list(),
+        notApplied,
       });
       if (review) opts.progress?.stage("verifying");
       const followUp = remaining() > MIN_REVISE_MS ? (review?.(answer()) ?? null) : null;
@@ -1009,6 +1124,47 @@ export class AssistantBridge {
       }
       runtime.server.removeSession(sessionId);
     }
+  }
+
+  /**
+   * Asks the open session for the chosen model and thinking effort. Only these two standard requests are ever sent, and
+   * only when something was chosen. A service that does not know them, refuses them or does not answer goes on with its
+   * own default; what was not accepted is returned so the answer can say so. A broken lock still ends the turn.
+   */
+  async #applyChoice(
+    acp: LockedAcpSession,
+    provider: BridgedProvider,
+    created: Record<string, unknown>,
+    sessionId: string,
+    choice: AssistantChoice | undefined,
+    step: <T>(p: Promise<T>) => Promise<T>,
+    remaining: () => number,
+  ): Promise<string[]> {
+    const saved = this.#settings().providers[provider];
+    // A model belongs to one service: the one picked for this question never carries over to a fallback.
+    const model = choice?.provider === provider && choice.model !== undefined ? choice.model : saved.model;
+    const effort: AiEffort = choice?.effort ?? saved.effort;
+    const notApplied: string[] = [];
+    let options = sessionOptions(created);
+    const apply = async (request: Parameters<LockedAcpSession["applySessionChoice"]>[1], label: string) => {
+      try {
+        const timeout = Math.min(SESSION_CHOICE_TIMEOUT_MS, remaining());
+        const result = await step(acp.applySessionChoice(sessionId, request, timeout));
+        if (Array.isArray(result.configOptions)) options = sessionOptions(result);
+      } catch (error) {
+        if (acp.isTerminated() || error instanceof AssistantUserError || error instanceof LedgerToolsBlockedError) throw error;
+        notApplied.push(label);
+      }
+    };
+    if (model !== "") {
+      const configId = modelOptionOf(options)?.id;
+      await apply({ kind: "model", value: model, ...(configId !== undefined ? { configId } : {}) }, "模型");
+    }
+    if (effort !== "default") {
+      // The model may change which efforts exist, so this comes second and looks at the latest options.
+      await apply({ kind: "effort", value: effort, configId: effortOptionOf(options)?.id ?? "effort" }, "思考深度");
+    }
+    return notApplied;
   }
 
   /** Sends one request in an open session and returns the assistant's reply to it. */
@@ -1041,7 +1197,7 @@ export class AssistantBridge {
   /**
    * Answers one message of a conversation with the locked assistant. Every number is checked against its ledger source;
    * an answer that fails gets one correction, and is withheld when it still fails. `progress` only hears what is
-   * happening meanwhile; nothing reported there is ever part of the answer.
+   * happening meanwhile; nothing reported there is ever part of the answer. `choice` holds for this question only.
    */
   ask(
     question: string,
@@ -1049,6 +1205,7 @@ export class AssistantBridge {
     viewHint?: string,
     history: readonly AssistantHistoryTurn[] = [],
     progress?: ProgressSink,
+    choice?: AssistantChoice,
   ): Promise<QaAnswer> {
     const answer = async (serialTurn: TurnOptions): Promise<QaAnswer> => {
       const runtime = await this.#ensureRuntime();
@@ -1074,7 +1231,9 @@ export class AssistantBridge {
         ),
       );
       const footer = `数据截止至 ${formatLocalTime(result.knownAt, this.#o.timeZone)}`;
-      const usage = `${ASSISTANT_NAMES[result.provider]}（只读）${result.toolCalls > 0 ? `，查询账本 ${result.toolCalls} 次` : ""}`;
+      const queried = result.toolCalls > 0 ? `，查询账本 ${result.toolCalls} 次` : "";
+      const ignored = result.notApplied.length > 0 ? `，所选${result.notApplied.join("和")}未生效` : "";
+      const usage = `${ASSISTANT_NAMES[result.provider]}（只读）${queried}${ignored}`;
       const text = plainAnswer(result.text);
       if (!passes(result) || text.length === 0) {
         return {
@@ -1110,7 +1269,7 @@ export class AssistantBridge {
         toolTraces: [...result.toolTraces, ...verificationTrace({ passed: true, cited: cited.length })],
       };
     };
-    return this.#serial("ask", signal, answer, progress);
+    return this.#serial("ask", signal, answer, progress, choice);
   }
 
   /**

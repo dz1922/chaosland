@@ -178,6 +178,7 @@
     document.dispatchEvent(new Event("chaosland:providers-refresh"));
   });
   document.addEventListener("chaosland:providers", () => render());
+  el("system-ai-manage").addEventListener("click", () => showAiServices());
   el("system-show-guide").addEventListener("click", async () => {
     await setDismissed(false);
     switchTab("portfolio");

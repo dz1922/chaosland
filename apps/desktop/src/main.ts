@@ -79,6 +79,8 @@ const HOST_ENTRY = join(import.meta.dirname, "host-entry.js");
 const READER_ENTRY = join(import.meta.dirname, "reader-entry.js");
 const CHILD_START_TIMEOUT_MS = 15_000;
 const SESSION_CONTROL_TIMEOUT_MS = 5000;
+/** A login check starts each assistant's own program; the slowest one may take this long. */
+const AI_PROVIDERS_TIMEOUT_MS = 35_000;
 /** On quit: how long each background process gets to stop on its own before it is force-stopped. */
 const CHILD_STOP_TIMEOUT_MS = 3000;
 /** On quit: how long a force-stopped background process is waited for before it is reported as stuck. */
@@ -431,11 +433,13 @@ function maybeNotifySyncResult(result: SyncTriggerResult): void {
  * are read; no program is started here (the runtime version is checked right before a real conversation).
  */
 async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
-  const [{ cliDiscoveryOptions, cliProgramDirs, sanitizePathEnv }, { isPinnedAdapterInstalled }] = await Promise.all([
+  const [{ cliDiscoveryOptions, cliProgramDirs, sanitizePathEnv }, { isPinnedAdapterInstalled }, aiConfig] = await Promise.all([
     import("@chaosland/ai"),
     import("./ai-bridge.js"),
+    import("./ai-providers-config.js"),
   ]);
-  const discovery = cliDiscoveryOptions(process.env);
+  const programPaths = aiConfig.chosenProgramPaths(aiConfig.createAiProvidersConfigReader(app.getPath("userData"))().config);
+  const discovery = { ...cliDiscoveryOptions(process.env), programPaths };
   return detectAssistants({
     searchPath: sanitizePathEnv(Object.hasOwn(process.env, "PATH") ? process.env.PATH : undefined),
     extraDirs: standardProgramDirs(),
@@ -694,6 +698,42 @@ async function boot(): Promise<void> {
     assertTrustedSender(event);
     if (args.length > 1) throw new Error("参数格式不正确");
     return proxy.testConnection(args.length === 1 ? args[0] : undefined);
+  });
+
+  // The user's own assistants. Main checks and saves the settings; the ledger writer (the only process that starts an
+  // assistant) reads them again before every use and reports the state. Loaded on demand, like the check above.
+  const aiProvidersState = async (request: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    try {
+      return await requestFeature(hostSocket, "aiProviders.state", request, AI_PROVIDERS_TIMEOUT_MS, ipcAuthToken);
+    } catch (error) {
+      wrapIpcError(error, "host-unavailable");
+    }
+  };
+  ipcMain.handle("ai-providers:get", (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    if (args.length > 0) throw new Error("参数格式不正确");
+    return aiProvidersState({ refresh: false });
+  });
+  ipcMain.handle("ai-providers:save", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    const { aiConfigErrorMessage, saveAiProvidersFromArgs } = await import("./ai-providers-config.js");
+    try {
+      saveAiProvidersFromArgs(dataDir, args);
+    } catch (error) {
+      throw new Error(aiConfigErrorMessage(error));
+    }
+    return aiProvidersState({ refresh: false });
+  });
+  ipcMain.handle("ai-providers:probe", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    const { aiConfigErrorMessage, parseProbeArgs } = await import("./ai-providers-config.js");
+    let request: Record<string, unknown>;
+    try {
+      request = { ...parseProbeArgs(args) };
+    } catch (error) {
+      throw new Error(aiConfigErrorMessage(error));
+    }
+    return aiProvidersState(request);
   });
 
   // Version and update: checks local release folder first, then public GitHub Releases when packaged.

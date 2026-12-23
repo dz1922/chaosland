@@ -39,7 +39,7 @@
     changed: () => renderControls(),
   });
 
-  /** Shows which assistant answers (Copilot first, then Claude when both are signed in). */
+  /** Shows which assistant answers first with the saved settings. */
   function renderReady(result) {
     const ready = el("chat-ready");
     if (chat.guard?.expectedMode === "demo") {
@@ -49,7 +49,7 @@
     }
     const ok = result.assistantReady === true;
     const signedIn = result.providers.filter((p) => p.status === "logged_in");
-    const active = signedIn.find((p) => p.provider === "copilot") ?? signedIn.find((p) => p.provider === "claude") ?? signedIn[0];
+    const active = signedIn.find((p) => p.provider === result.preferred) ?? signedIn[0];
     ready.dataset.status = ok ? "ok" : "offline";
     ready.textContent = ok ? `${active ? active.name : "本机 AI"} 已就绪` : "本地问答";
   }
@@ -690,13 +690,14 @@
     };
   }
 
-  async function ask(question, clientId, attemptId, view, guard) {
+  async function ask({ question, clientId, attemptId, view, choice }, guard) {
     const history = recentHistory();
     const answer = await api.advisor.ask({
       question,
       view,
       clientId,
       attemptId,
+      ...choice,
       ...(history.length > 0 ? { history } : {}),
       ...guard,
     });
@@ -890,7 +891,8 @@
   }
 
   /** Carries out the request. Returns its reply (and how to undo it), or nothing once it waits for a decision. */
-  async function answerTo({ question, clientId, attemptId, view }, guard) {
+  async function answerTo(attempt, guard) {
+    const { question } = attempt;
     const route = routeWorkbenchPrompt(question);
     switch (route.type) {
       case "refuse": {
@@ -906,7 +908,7 @@
       case "action":
         return { reply: await propose(route, question, guard) };
       default:
-        return { reply: await ask(question, clientId, attemptId, view, guard) };
+        return { reply: await ask(attempt, guard) };
     }
   }
 
@@ -924,6 +926,8 @@
     Object.assign(attempt, {
       turn,
       attemptId: crypto.randomUUID(),
+      // Trying again uses the service picked now: switching to another one is what a failure asks for.
+      choice: chatAiChoice(),
       phase: "working",
       stage: "",
       label: "",
@@ -1063,6 +1067,7 @@
   });
   api.chat.onStatus(onStatus);
   document.addEventListener("chaosland:providers-refresh", () => void checkProviders(true));
+  document.addEventListener("chaosland:ai-saved", () => void checkProviders(false));
   el("chat-new").addEventListener("click", () => void add());
   el("chat-form").addEventListener("submit", (event) => {
     event.preventDefault();
@@ -1117,7 +1122,7 @@
   el("advisor-providers-refresh").addEventListener("click", () => void checkProviders(true));
   el("ai-status-settings").addEventListener("click", () => {
     showStatus(false);
-    switchTab("settings");
+    showAiServices();
   });
   document.addEventListener("click", (event) => {
     if (el("ai-status-popover").hidden || !(event.target instanceof Element)) return;

@@ -91,7 +91,16 @@ rl.on("line", (line) => {
       return;
     }
     mcp = msg.params.mcpServers[0];
-    send({ id: msg.id, result: { sessionId: SESSION, configOptions: scenario.configOptions ?? [] } });
+    const models = scenario.models ? { models: { availableModels: scenario.models } } : {};
+    send({ id: msg.id, result: { sessionId: SESSION, configOptions: scenario.configOptions ?? [], ...models } });
+  } else if (msg.method === "session/set_model" || msg.method === "session/set_config_option") {
+    // `choices`: "accept", "refuse", or left out (a program that does not know the request and stays silent).
+    log({ event: "choice", method: msg.method, params: msg.params });
+    if (scenario.choices === "accept") {
+      send({ id: msg.id, result: { configOptions: scenario.configOptionsAfter ?? scenario.configOptions ?? [] } });
+    } else if (scenario.choices === "refuse") {
+      send({ id: msg.id, error: { code: -32601, message: "Method not found" } });
+    }
   } else if (msg.method === "session/prompt") {
     void runPrompt(msg);
   }

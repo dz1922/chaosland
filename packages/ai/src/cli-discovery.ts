@@ -19,6 +19,11 @@ export type CliDiscoveryOptions = {
   readonly systemDirs?: readonly string[];
   readonly platform?: NodeJS.Platform;
   readonly arch?: string;
+  /**
+   * Places the user chose by hand. A program named here is looked for at exactly that place and nowhere else; every
+   * other check (real file, permissions, not the app itself, pinned version) stays as it is.
+   */
+  readonly programPaths?: Readonly<Partial<Record<CliProgram, string>>>;
 };
 
 export const SYSTEM_PROGRAM_DIRS: readonly string[] = Object.freeze(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]);
@@ -103,6 +108,11 @@ function expandDir(home: string, pattern: string): string[] {
 
 /** Every folder searched for a program, in order. */
 export function cliProgramDirs(program: CliProgram, options: CliDiscoveryOptions = {}): string[] {
+  const chosen = options.programPaths?.[program];
+  if (chosen !== undefined) {
+    // The file must carry the program's own name, so a chosen place can never start some other program.
+    return isCleanAbsolutePath(chosen) && path.posix.basename(chosen) === program ? [path.posix.dirname(chosen)] : [];
+  }
   const dirs = [...(options.systemDirs ?? SYSTEM_PROGRAM_DIRS)];
   const home = options.home;
   if (home !== undefined && isCleanAbsolutePath(home)) {

@@ -2813,6 +2813,164 @@ body.is-mode-switching .app-shell {
   font-variant-numeric: tabular-nums;
 }
 
+/* AI 服务: one block per service inside the card. */
+.ai-services:focus {
+  outline: none;
+}
+
+.ai-services .danger-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+}
+
+.ai-services .danger-banner[hidden] {
+  display: none;
+}
+
+.ai-services .danger-banner p {
+  margin: 0;
+}
+
+.ai-services-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.ai-service {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+}
+
+.ai-service-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--control-sm);
+}
+
+.ai-service-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ai-service-head .health-badge {
+  margin-right: auto;
+}
+
+.ai-service .secondary-btn {
+  height: var(--control-sm);
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.ai-service-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-service-tags li {
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--track);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.ai-service-field {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px 10px;
+}
+
+.ai-service-field .form-control {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+}
+
+.ai-service-custom {
+  display: flex;
+  gap: 6px;
+  grid-column: 2;
+}
+
+.ai-efforts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.ai-efforts .seg-btn {
+  padding: 0 4px;
+}
+
+.ai-service .form-help {
+  margin: 0;
+}
+
+.ai-service details {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.ai-service summary {
+  width: fit-content;
+  cursor: default;
+}
+
+.ai-service details > * + *,
+.ai-service details > .form-help {
+  margin-top: 8px;
+}
+
+.ai-service .ai-service-custom .form-control {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-sm);
+}
+
+.ai-services .settings-row + .switch-row {
+  border-top: 1px solid var(--border);
+}
+
+.ai-service-path {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.ai-services-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  min-height: 18px;
+  margin: 10px 0 0;
+}
+
+#ai-providers-feedback[data-tone="ok"] {
+  color: var(--positive);
+}
+
+#ai-providers-feedback[data-tone="error"] {
+  color: var(--negative);
+}
+
 /* ---------------------------------------------------------------------------------------------------------------
    AI panel
    --------------------------------------------------------------------------------------------------------------- */
@@ -3572,6 +3730,127 @@ body.is-mode-switching .app-shell {
   color: var(--text-muted);
   font-size: 11px;
   text-align: center;
+}
+
+/* Which AI service answers: a small pill next to the send button, and the choices above it. */
+.ai-composer {
+  position: relative;
+}
+
+.ai-composer-footer {
+  flex-wrap: wrap;
+}
+
+.ai-composer-footer .ai-shortcuts {
+  flex: 1 0 calc(100% + 7px);
+}
+
+.ai-composer-footer .send-btn {
+  margin-left: auto;
+}
+
+.ai-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: calc(100% - 40px);
+  height: 24px;
+  padding: 0 6px 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: default;
+}
+
+.ai-pill[hidden] {
+  display: none;
+}
+
+.ai-pill:hover,
+.ai-pill[aria-expanded="true"] {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.ai-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-pill .icon {
+  flex: none;
+  width: 12px;
+  height: 12px;
+}
+
+.ai-picker {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(100%, 320px);
+  max-height: min(56vh, 420px);
+  padding: 12px 14px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-float);
+}
+
+.ai-picker[hidden] {
+  display: none;
+}
+
+.ai-picker-services {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-picker-service {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: default;
+}
+
+.ai-picker-service:hover {
+  background: var(--hover);
+}
+
+.ai-picker-service[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.ai-picker-service small {
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.ai-picker .link-btn {
+  align-self: flex-start;
 }
 
 /* 数字出处 */

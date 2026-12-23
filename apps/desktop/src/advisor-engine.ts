@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
+  type AiProviderId,
+  cliDiscoveryOptions,
   createReadOnlyMcpTools,
   detectLocalProviders,
   type FactRecord,
   formatDataCutoffFooter,
   type LocalProviderDetection,
+  locateCliPrograms,
   SessionFactRegistry,
   verifyNumericProvenance,
 } from "@chaosland/ai";
@@ -1233,7 +1236,19 @@ const PROVIDER_GUIDANCE: Readonly<Record<string, string>> = {
   probe_error: "稍后刷新",
 };
 
-export function toProviderViews(detections: readonly LocalProviderDetection[], now: Date, timeZone: string): ProvidersResult {
+/** What is known about one assistant; `not_checked`: its program is there, but it was not started to ask more. */
+export type ProviderDetection = Omit<LocalProviderDetection, "statusCode" | "statusLabel"> & {
+  readonly statusCode: LocalProviderDetection["statusCode"] | "not_checked";
+  readonly statusLabel: string;
+};
+
+export function toProviderViews(
+  detections: readonly ProviderDetection[],
+  now: Date,
+  timeZone: string,
+  /** Switched off by the user: shown as such, never as ready. */
+  disabled: readonly string[] = [],
+): ProvidersResult {
   const providers = detections.map((d) => {
     if (d.provider === "codex") {
       const installed = d.statusCode !== "not_installed";
@@ -1243,6 +1258,15 @@ export function toProviderViews(detections: readonly LocalProviderDetection[], n
         status: installed ? ("not_supported" as const) : d.statusCode,
         statusLabel: installed ? "已安装 · 暂未开放" : "未安装",
         guidance: installed ? "v1 仅检测安装，暂未开放对话" : "v1 暂未开放对话",
+      };
+    }
+    if (disabled.includes(d.provider)) {
+      return {
+        provider: d.provider,
+        name: PROVIDER_NAMES[d.provider] ?? d.provider,
+        status: "disabled" as const,
+        statusLabel: "已停用",
+        guidance: "可在设置的「AI 服务」里开启",
       };
     }
     return {
@@ -1255,20 +1279,44 @@ export function toProviderViews(detections: readonly LocalProviderDetection[], n
   });
   return {
     providers,
-    anyReady: detections.some((d) => d.statusCode === "logged_in" && d.provider !== "codex"),
+    anyReady: providers.some((p) => p.status === "logged_in"),
     checkedTime: formatLocalTime(now.toISOString(), timeZone),
   };
 }
 
-export async function detectProviders(options: { readonly stub: boolean }): Promise<readonly LocalProviderDetection[]> {
+export type DetectProvidersOptions = {
+  readonly stub: boolean;
+  /** Only these are looked at (all of them when left out). */
+  readonly providers?: readonly AiProviderId[];
+  /** Switched off: only checks whether the program file is there and never starts it. */
+  readonly disabled?: readonly AiProviderId[];
+  /** Program places chosen by the user. */
+  readonly programPaths?: Readonly<Partial<Record<AiProviderId, string>>>;
+  /** Test seam: the environment the programs are looked up with. */
+  readonly sourceEnv?: Readonly<Record<string, string | undefined>>;
+};
+
+export async function detectProviders(options: DetectProvidersOptions): Promise<readonly ProviderDetection[]> {
+  const wanted = options.providers ?? (["claude", "codex", "copilot"] as const);
   if (options.stub) {
     // Smoke / test runs never spawn the real assistants.
     return detectLocalProviders({
+      providers: wanted,
       probe: async (provider) =>
         provider === "claude"
           ? { installed: true, loggedIn: true, executable: "claude" }
           : { installed: false, loggedIn: false, executable: provider },
     });
   }
-  return detectLocalProviders();
+  const sourceEnv = options.sourceEnv ?? process.env;
+  const discovery = { ...cliDiscoveryOptions(sourceEnv), programPaths: options.programPaths ?? {} };
+  const off = wanted.filter((provider) => options.disabled?.includes(provider));
+  const checked = await detectLocalProviders({ sourceEnv, discovery, providers: wanted.filter((p) => !off.includes(p)) });
+  const present = off.map((provider): ProviderDetection => {
+    const executable = locateCliPrograms(provider, discovery)[0]?.path;
+    return executable === undefined
+      ? { provider, statusCode: "not_installed", statusLabel: "未安装", executable: provider }
+      : { provider, statusCode: "not_checked", statusLabel: "未检测", executable };
+  });
+  return [...checked, ...present];
 }

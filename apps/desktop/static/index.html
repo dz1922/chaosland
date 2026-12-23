@@ -692,6 +692,32 @@
               </form>
             </div>
             <div class="settings-column">
+              <section id="ai-providers-card" class="card settings-card ai-services" aria-labelledby="ai-providers-title" tabindex="-1">
+                <div class="provider-head">
+                  <h2 id="ai-providers-title" class="section-title">AI 服务</h2>
+                  <button type="button" id="ai-providers-check" class="secondary-btn">全部检测</button>
+                </div>
+                <p class="section-desc">使用您在官方应用里的登录，这里不需要填写密钥</p>
+                <div id="ai-providers-damaged" class="danger-banner" role="alert" hidden>
+                  <p id="ai-providers-damaged-text"></p>
+                  <button type="button" id="ai-providers-restore" class="secondary-btn small-btn">恢复默认设置</button>
+                </div>
+                <div class="settings-row">
+                  <label for="ai-default-provider">默认服务</label>
+                  <select id="ai-default-provider" class="form-control" disabled>
+                    <option value="auto">自动选择</option>
+                    <option value="claude">Claude</option>
+                    <option value="copilot">Copilot</option>
+                  </select>
+                </div>
+                <label class="switch-row" for="ai-auto-fallback">
+                  <span>不可用时自动切换其他已登录服务</span>
+                  <input type="checkbox" id="ai-auto-fallback" class="switch" role="switch" aria-checked="false" disabled />
+                </label>
+                <div id="ai-providers-list" class="ai-services-list"><p class="hint-text">正在检测…</p></div>
+                <p class="ai-services-foot"><span id="ai-providers-checked" class="hint-text"></span><span id="ai-providers-feedback" class="save-feedback" role="status" aria-live="polite"></span></p>
+              </section>
+
               <section id="system-card" class="card settings-card system-card" aria-labelledby="system-title">
                 <div class="provider-head">
                   <h2 id="system-title" class="section-title">本机设置</h2>
@@ -713,6 +739,7 @@
                 <div class="switch-row">
                   <span class="switch-row-title">本机 AI</span>
                   <span id="system-ai" class="env-badges"></span>
+                  <button type="button" id="system-ai-manage" class="link-btn">前往配置</button>
                 </div>
                 <div class="form-actions">
                   <button type="button" id="system-show-guide" class="secondary-btn">显示引导</button>
@@ -786,6 +813,7 @@
         <p id="chat-announce" class="sr-only" role="status"></p>
         <p id="chat-feedback" class="ai-feedback" role="status"></p>
         <form id="chat-form" class="ai-composer" aria-busy="false">
+          <div id="chat-ai-picker" class="ai-picker" role="dialog" aria-label="这次对话使用的 AI 服务" hidden></div>
           <div id="chat-scope" class="ai-scope" hidden></div>
           <div id="chat-files" class="ai-files" hidden>
             <ul id="chat-files-list" class="ai-files-list" aria-label="待导入的截图"></ul>
@@ -799,6 +827,10 @@
               <button type="button" id="chat-currency" class="ghost-btn">换币种</button>
               <button type="button" id="chat-screenshot" class="ghost-btn">传截图</button>
             </div>
+            <button type="button" id="chat-ai-pill" class="ai-pill" aria-haspopup="dialog" aria-controls="chat-ai-picker" aria-expanded="false" title="选择这次对话使用的 AI 服务" hidden>
+              <span id="chat-ai-pill-text" class="ai-pill-text">自动</span>
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 9.8 8 6.3l3.5 3.5" /></svg>
+            </button>
             <button type="submit" id="chat-send" class="send-btn" aria-label="发送" title="发送">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.8V3.6M4.2 7.2 8 3.4l3.8 3.8" /></svg>
             </button>
@@ -881,6 +913,7 @@
     <script src="sources.js"></script>
     <script src="system.js"></script>
     <script src="proxy.js"></script>
+    <script src="ai-providers.js"></script>
     <script src="workbench-routing.js"></script>
     <script src="chat-core.js"></script>
     <script src="chat-view.js"></script>

@@ -82,6 +82,7 @@ export {
   type RuntimeToolOrPermissionRequest,
   SAFE_FALLBACK_PATH,
   type SanitizeChildEnvOptions,
+  type SessionChoice,
   sanitizePathEnv,
   type VersionVerificationResult,
   verifyLockedAdapterVersion,

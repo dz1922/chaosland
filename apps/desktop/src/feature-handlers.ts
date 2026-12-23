@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import type { AiProviderId } from "@chaosland/ai";
 import { HostCommandError } from "@chaosland/host/protocol";
 import type { SocketCommandContext, SocketHandlers } from "@chaosland/host/server";
 import { type Currency, instantFromDate } from "@chaosland/kernel";
@@ -9,12 +10,25 @@ import {
   detectProviders,
   evaluateLynchView,
   listLynchCandidates,
+  type ProviderDetection,
   type ProvidersResult,
   type QaAnswer,
   toProviderViews,
 } from "./advisor-engine.js";
 import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
 import type { AssistantBridge, AssistantHistoryTurn } from "./ai-bridge.js";
+import {
+  AI_PROVIDER_IDS,
+  AI_PROVIDER_NAMES,
+  AiProvidersConfigError,
+  type AiProvidersConfigState,
+  type AssistantChoice,
+  chosenProgramPaths,
+  DEFAULT_AI_PROVIDERS_CONFIG,
+  resolveProviderOrder,
+  validateAssistantChoice,
+} from "./ai-providers-config.js";
+import { type AiProvidersState, buildAiProvidersState } from "./ai-providers-state.js";
 import { type ChatProgressMessage, createProgressReporter } from "./chat-progress.js";
 import {
   type CognitionHostService,
@@ -195,10 +209,14 @@ export type HostFeatureOptions = {
   readonly now?: () => Date;
   /** Test seam for the local assistant check. */
   readonly detect?: typeof detectProviders;
+  /** The latest assistant settings of this device; the defaults when left out. */
+  readonly getAiConfig?: () => AiProvidersConfigState;
   /** Test seam: shorten the request-level wait before cancelling the local assistant. */
   readonly requestTimeoutMs?: (cmd: string) => number;
   /** Hears what is happening while a question is being answered (shown live, never saved). */
   readonly onChatProgress?: (message: ChatProgressMessage) => void;
+  /** Hands host-entry the answer to main's internal question about the state of the assistants. */
+  readonly onRegisterAiState?: (state: (params: unknown) => Promise<AiProvidersState>) => void;
   /** Registers a hook so host-entry can cancel in-flight questions for one ledger when switching ledgers. */
   readonly onRegisterCancelAsking?: (cancelForMode: (mode: LedgerMode) => void) => void;
 };
@@ -235,6 +253,15 @@ function historyParam(p: Obj): AssistantHistoryTurn[] {
       answer: optStr(turn, "answer", { max: 20_000, multiline: true, label: "对话记录" }) ?? "",
     };
   });
+}
+
+/** Optional choice of service, model and thinking effort for one question. */
+function choiceParam(p: Obj): AssistantChoice | undefined {
+  try {
+    return validateAssistantChoice({ provider: p.provider, model: p.model, effort: p.effort });
+  } catch (error) {
+    throw new HostCommandError("notice", error instanceof AiProvidersConfigError ? error.message : "AI 服务选项不正确");
+  }
 }
 
 function noteForm(p: Obj) {
@@ -291,7 +318,11 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
   const svc = (p: Obj) => options.getServices(modeOf(p));
   const draftId = (p: Obj) => opaqueId(p, "draftId", "草稿编号");
   const now = options.now ?? (() => new Date());
-  let providers: { at: number; result: ProvidersResult } | null = null;
+  const DEFAULT_AI_STATE: AiProvidersConfigState = { config: DEFAULT_AI_PROVIDERS_CONFIG, damaged: false };
+  const aiSettings = () => options.getAiConfig?.() ?? DEFAULT_AI_STATE;
+  /** What the last check found, per assistant, and the settings it was made with. */
+  const checks = new Map<AiProviderId, { at: number; key: string; found: ProviderDetection | null }>();
+  let checking: Promise<unknown> | null = null;
   /** Questions being answered right now, keyed by `${mode}:${clientId}` (or `${mode}:anon:${attemptId}`). */
   const asking = new Map<string, AbortController>();
   options.onRegisterCancelAsking?.((mode) => {
@@ -303,18 +334,70 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       }
     }
   });
-  const loadProviders = async (refresh: boolean): Promise<ProvidersResult> => {
-    if (!refresh && providers && Date.now() - providers.at < 5 * 60_000) return providers.result;
-    const detections = await (options.detect ?? detectProviders)({ stub: options.stubProviders });
-    providers = { at: Date.now(), result: toProviderViews(detections, now(), options.timeZone) };
-    return providers.result;
+  /**
+   * Looks at the assistants whose last check is older than five minutes, was made with other settings, or is asked for
+   * again (`refresh`, for all or for `only` one). One that is switched off is never started, only looked for.
+   */
+  const loadDetections = async (refresh: boolean, only?: AiProviderId): Promise<readonly ProviderDetection[]> => {
+    // Someone else is checking right now: their result will do.
+    if (!refresh && checking) await checking.catch(() => undefined);
+    const { config } = aiSettings();
+    const keyOf = (id: AiProviderId) => `${config.providers[id].enabled}:${config.providers[id].binaryPath}`;
+    const due = AI_PROVIDER_IDS.filter((id) => {
+      if (refresh && (only === undefined || only === id)) return true;
+      const last = checks.get(id);
+      return !last || last.key !== keyOf(id) || Date.now() - last.at >= 5 * 60_000;
+    });
+    if (due.length > 0) {
+      const run = (options.detect ?? detectProviders)({
+        stub: options.stubProviders,
+        providers: due,
+        disabled: due.filter((id) => !config.providers[id].enabled),
+        programPaths: chosenProgramPaths(config),
+      });
+      checking = run;
+      try {
+        const found = await run;
+        for (const id of due) {
+          checks.set(id, { at: Date.now(), key: keyOf(id), found: found.find((d) => d.provider === id) ?? null });
+        }
+      } finally {
+        if (checking === run) checking = null;
+      }
+    }
+    return (["claude", "codex", "copilot"] as const).flatMap((id) => checks.get(id)?.found ?? []);
   };
-  const readyAssistant = async (s: HostModeServices): Promise<AssistantBridge | null> => {
+  const checkedAt = () => new Date(Math.max(0, ...[...checks.values()].map((c) => c.at)));
+  const loadProviders = async (refresh: boolean): Promise<ProvidersResult> => {
+    const detections = await loadDetections(refresh);
+    const { config } = aiSettings();
+    const disabled = AI_PROVIDER_IDS.filter((id) => !config.providers[id].enabled);
+    return toProviderViews(detections, options.now ? now() : checkedAt(), options.timeZone, disabled);
+  };
+  const readyAssistant = async (s: HostModeServices, choice?: AssistantChoice): Promise<AssistantBridge | null> => {
     if (!s.assistant || options.stubProviders) return null;
     const result = await loadProviders(false).catch(() => null);
     const ready = (result?.providers ?? []).filter((v) => v.status === "logged_in").map((v) => v.provider);
-    return s.assistant.available(ready) ? s.assistant : null;
+    return s.assistant.available(ready, choice?.provider) ? s.assistant : null;
   };
+  /**
+   * The whole state of the 「AI 服务」 card. Not a feature command (no window channel leads here): host-entry offers it to
+   * main alone. It always describes this device, whichever ledger is open.
+   */
+  options.onRegisterAiState?.(async (params) => {
+    const p = paramsObject(params, ["provider", "refresh"]);
+    const only = optOneOf(p, "provider", AI_PROVIDER_IDS, "AI 服务");
+    const detections = await loadDetections(bool(p, "refresh", false), only);
+    const { assistant } = await options.getServices("live");
+    return buildAiProvidersState({
+      settings: aiSettings(),
+      detections,
+      installed: assistant && !options.stubProviders ? (id) => assistant.installed(id) : null,
+      reportedModels: (id) => assistant?.reportedModels(id) ?? [],
+      checkedAt: checkedAt(),
+      timeZone: options.timeZone,
+    });
+  });
   /** Formal ledger: the locked local assistant reads pictures when it is ready; otherwise the honest reason. */
   const pictureReader = async (s: HostModeServices, signal: AbortSignal): Promise<PictureReader | undefined> => {
     if (s.mode !== "live") return undefined;
@@ -339,12 +422,24 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     const hint = page
       ? `当前页面：${page}${symbol ? `；当前选中标的：${symbol}` : ""}${date ? `；正在查看历史记录 ${date}（当地时间截止 ${cutoff}）` : ""}。`
       : undefined;
+    const choice = choiceParam(p);
+    const picked = choice?.provider;
+    if (s.assistant && picked !== undefined && picked !== "auto") {
+      // A service picked for this very question is used or refused plainly, never quietly swapped for local rules.
+      if (picked === "codex") throw new HostCommandError("notice", "Codex 暂未开放对话，请换一个 AI 服务。");
+      const { error } = resolveProviderOrder(aiSettings().config, picked);
+      if (error !== null) throw new HostCommandError("notice", error);
+    }
     const offlineQuestion = symbol ? question.replace(/当前选中(?:的标的|标的)?|这只(?:股票|标的)?|这个标的/g, symbol) : question;
-    const assistant = await readyAssistant(s);
+    const assistant = await readyAssistant(s, choice);
+    if (!assistant && s.assistant && !options.stubProviders && picked !== undefined && picked !== "auto") {
+      const name = AI_PROVIDER_NAMES[picked];
+      throw new HostCommandError("notice", `${name} 现在不可用，请在设置的「AI 服务」里检测，或换一个服务。`);
+    }
     if (assistant) {
       try {
         return await withAssistantCancel("advisor.ask", context, options, (signal) =>
-          assistant.ask(question, signal, hint, history, progress),
+          assistant.ask(question, signal, hint, history, progress, choice),
         );
       } catch (err) {
         if (err instanceof HostCommandError) throw err;
@@ -352,7 +447,7 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
           throw new HostCommandError("notice", "已取消本次提问");
         }
         // Invalidate cached provider probe so logout/auth failures refresh on the next check.
-        providers = null;
+        checks.clear();
         const offline = await s.advisor.answerOffline(offlineQuestion, cutoff, progress);
         if (offline.answered) {
           return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
@@ -387,10 +482,12 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       const s = await svc(p);
       const result = await loadProviders(bool(p, "refresh", false));
       const ready = result.providers.filter((v) => v.status === "logged_in").map((v) => v.provider);
-      return { ledgerMode: s.mode, ...result, assistantReady: s.assistant?.available(ready) ?? false };
+      // Who answers first with the saved settings, among the ones signed in.
+      const preferred = resolveProviderOrder(aiSettings().config).order.find((id) => ready.includes(id)) ?? null;
+      return { ledgerMode: s.mode, ...result, preferred, assistantReady: s.assistant?.available(ready) ?? false };
     },
     "advisor.ask": async (params, context): Promise<QaAnswer> => {
-      const p = paramsObject(params, ["question", "view", "history", "clientId", "attemptId"]);
+      const p = paramsObject(params, ["question", "view", "history", "clientId", "attemptId", "provider", "model", "effort"]);
       const s = await svc(p);
       const clientId = p.clientId === undefined ? null : opaqueId(p, "clientId", "提问编号");
       const attemptId = p.attemptId === undefined ? clientId : opaqueId(p, "attemptId", "尝试编号");

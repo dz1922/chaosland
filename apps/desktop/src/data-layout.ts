@@ -86,6 +86,13 @@ export function networkProxyPath(dataDir: string): string {
   return join(dataDir, NETWORK_PROXY_FILE_NAME);
 }
 
+/** Device-level choice of the user's own assistants (never any key, password or sign-in data). */
+export const AI_PROVIDERS_FILE_NAME = "ai-providers.json";
+
+export function aiProvidersPath(dataDir: string): string {
+  return join(dataDir, AI_PROVIDERS_FILE_NAME);
+}
+
 export class DataLayoutError extends Error {
   constructor(message: string) {
     super(message);

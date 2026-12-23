@@ -8,6 +8,7 @@ import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@ch
 import type { MessagePortMain } from "electron";
 import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
+import { createAiProvidersConfigReader } from "./ai-providers-config.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
 import { ConnectorHostService, createRealProbeFactory, createSecretStoreForMode, demoProbeFactory } from "./connector-service.js";
@@ -52,6 +53,9 @@ const isSmoke = process.env.CHAOSLAND_SMOKE_TEST === "1";
 const liveProxyFetch = !isSmoke
   ? new NetworkProxyService({ dataDir, secretStore: createProxySecretStore(process.env) }).createFetch()
   : undefined;
+
+/** Which assistants may be used (saved by main); read again whenever the file changed, so a change counts at once. */
+const readAiSettings = createAiProvidersConfigReader(dataDir);
 
 // Blocker 1: NEVER seed demo data or overwrite settings in the real ledger `chaosland.db`.
 const liveLayout = ledgerLayout(dataDir, "live");
@@ -114,6 +118,7 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
             timeZone,
             displayCurrency: displayCurrencyOf(handle.db),
             sourceEnv: process.env,
+            getConfig: () => readAiSettings().config,
           })
         : null,
   };
@@ -248,6 +253,7 @@ function replyToMain(message: HostToMain): void {
   process.parentPort.postMessage(message);
 }
 
+let aiProvidersState: ((params: unknown) => Promise<unknown>) | null = null;
 let cancelAskingForMode: ((mode: LedgerMode) => void) | null = null;
 
 process.parentPort.on(
@@ -329,10 +335,14 @@ const featureHandlers = createHostFeatureHandlers({
     if (mode === "live") refreshLiveWriter();
   },
   stubProviders: isSmoke,
+  getAiConfig: readAiSettings,
   timeZone,
   onChatProgress: (message) => process.parentPort.postMessage(message),
   onRegisterCancelAsking: (fn) => {
     cancelAskingForMode = fn;
+  },
+  onRegisterAiState: (fn) => {
+    aiProvidersState = fn;
   },
 });
 const chatHandlers = createChatHostHandlers(dataDir, async (command, params, context) => {
@@ -389,6 +399,11 @@ hostServer = await startHostServer(
     ...featureHandlers,
     ...chatHandlers,
     "sync.trigger": (params) => triggerSync(validateModeOnlyParams(params).mode),
+    // Internal, for main's 「AI 服务」 settings: what is installed, signed in and switched on.
+    "aiProviders.state": (params) => {
+      if (!aiProvidersState) throw new HostCommandError("failed", "找不到这项操作");
+      return aiProvidersState(params);
+    },
     "system.wake": (params) => {
       validateEmptyParams(params);
       return handleWake();

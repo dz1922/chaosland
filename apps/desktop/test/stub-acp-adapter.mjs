@@ -49,7 +49,14 @@ rl.on("line", (line) => {
     return;
   }
   if (msg.method === "session/new") {
-    send({ id: msg.id, result: { sessionId: SESSION } });
+    // `--config-options <list>`: the choices this session offers.
+    const options = arg("--config-options");
+    send({ id: msg.id, result: { sessionId: SESSION, ...(options ? { configOptions: JSON.parse(options) } : {}) } });
+    return;
+  }
+  if (msg.method === "session/set_config_option" || msg.method === "session/set_model") {
+    log({ event: "choice", method: msg.method, params: msg.params });
+    if (arg("--config-options")) send({ id: msg.id, result: { configOptions: JSON.parse(arg("--config-options")) } });
     return;
   }
   if (msg.method === "session/prompt") {

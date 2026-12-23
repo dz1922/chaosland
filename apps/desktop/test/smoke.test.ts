@@ -1049,6 +1049,58 @@ describe("desktop shell", () => {
         )
         .toBe(true);
 
+      // ---- AI 服务：聊天栏选择器 → 设置卡片 → 保存立即生效 ----
+      const pill = page.locator("#chat-ai-pill-text");
+      await expect.poll(async () => (await pill.textContent()) ?? "", { timeout: 20_000 }).toBe("自动 · Claude");
+      await page.locator("#chat-ai-pill").click();
+      expect(await page.locator("#chat-ai-picker .ai-picker-service").allTextContents()).toEqual([
+        "自动选择优先 Claude",
+        "Claude已就绪",
+      ]);
+      await page.locator("#chat-ai-service-claude").click();
+      await page.locator("#chat-ai-model").selectOption("opus");
+      await page.locator("#chat-ai-effort-high").click();
+      expect(await page.locator("#chat-ai-picker").isVisible()).toBe(true);
+      expect(await pill.textContent()).toBe("Claude · Opus · 深度");
+      await visibleTextIsPlain();
+      await page.locator("#chat-ai-manage").click();
+      expect(await page.locator("#chat-ai-picker").isVisible()).toBe(false);
+      await expect.poll(async () => await page.locator("#ai-providers-card").isVisible(), { timeout: 5_000 }).toBe(true);
+      const service = (id: string) => page.locator(`.ai-service[data-provider="${id}"]`);
+      expect(await page.locator(".ai-service h3").allTextContents()).toEqual(["Claude", "Copilot", "Codex"]);
+      expect(await page.locator(".ai-service .health-badge").allTextContents()).toEqual(["已就绪", "未安装", "暂未开放"]);
+      expect(await service("codex").locator(".switch").isDisabled()).toBe(true);
+      expect(await service("claude").locator("details").getAttribute("open")).toBeNull();
+      const saved = () => JSON.parse(readFileSync(join(isolatedDir, "ai-providers.json"), "utf8"));
+      const enabled = () => page.locator("#ai-claude-check").isEnabled();
+      await page.locator("#ai-claude-effort-low").click();
+      await expect.poll(async () => existsSync(join(isolatedDir, "ai-providers.json")) && (await enabled())).toBe(true);
+      expect(saved().providers.claude.effort).toBe("low");
+      // A program place that leads nowhere is refused with a plain reason, and the settings stay as they were.
+      await service("claude").locator("summary").click();
+      await page.locator("#ai-claude-path").fill("/nowhere/claude");
+      await page.locator("#ai-claude-path-save").click();
+      await expect
+        .poll(async () => (await page.locator("#ai-providers-feedback").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("找不到可用的 Claude 程序");
+      expect(await page.locator("#ai-claude-path").inputValue()).toBe("/nowhere/claude");
+      expect(saved().providers.claude.binaryPath).toBe("");
+      // Switched off: the card, the chat and the older status list all say so at once.
+      await expect.poll(enabled).toBe(true);
+      await page.locator("#ai-claude-enabled").click();
+      await expect
+        .poll(async () => await service("claude").locator(".health-badge").textContent(), { timeout: 10_000 })
+        .toBe("已停用");
+      expect(saved().providers.claude.enabled).toBe(false);
+      await expect.poll(async () => await pill.textContent(), { timeout: 10_000 }).toBe("AI 未就绪");
+      await expect
+        .poll(async () => await page.locator("#system-ai .health-badge").allTextContents(), { timeout: 10_000 })
+        .toContain("Claude · 已停用");
+      await expect.poll(enabled).toBe(true);
+      await page.locator("#ai-claude-enabled").click();
+      await expect.poll(async () => await pill.textContent(), { timeout: 10_000 }).toBe("自动 · Claude · 深度");
+      await page.locator("#tab-portfolio").click();
+
       // Enter the isolated demo ledger.
       await page.locator("#ledger-mode-toggle-btn").click();
       await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 20_000 }).toBe(true);
