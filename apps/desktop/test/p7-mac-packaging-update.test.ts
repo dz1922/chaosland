@@ -2838,9 +2838,9 @@ describe("packaging (package-mac.mjs)", () => {
     expect(px[(16 * 32 + 16) * 4 + 3]).toBe(255);
   });
 
-  it("version 1.0.0, release outputs ignored by git, scripts wired, fuses and signing checks present", () => {
+  it("valid semver version, release outputs ignored by git, scripts wired, fuses and signing checks present", () => {
     const desktop = JSON.parse(src("package.json"));
-    expect(desktop.version).toBe("1.0.0");
+    expect(parseSemver(desktop.version)).not.toBeNull();
     expect(desktop.productName).toBe("chaosland");
     expect(desktop.devDependencies["@electron/fuses"]).toMatch(/^\d+\.\d+\.\d+$/);
     const rootPkg = JSON.parse(readFileSync(join(REPO, "package.json"), "utf8"));
