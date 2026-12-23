@@ -36,6 +36,7 @@ import {
   toFriendlyErrorMessage,
 } from "./desktop-protocol.js";
 import { FEATURE_CHANNELS, requestFeature } from "./feature-protocol.js";
+import { createGitHubReleaseFeed } from "./github-release-feed.js";
 import { readImageFileNoFollow } from "./image-file.js";
 import {
   checkWriteModeGuard,
@@ -624,7 +625,7 @@ async function boot(): Promise<void> {
     }
   });
 
-  // Version and update: new versions come only from this Mac (a release folder or a package the user picks).
+  // Version and update: checks local release folder first, then public GitHub Releases when packaged.
   const updates = new UpdateService({
     currentVersion: app.getVersion(),
     platform: process.platform,
@@ -632,6 +633,7 @@ async function boot(): Promise<void> {
     execPath: process.execPath,
     dataDir,
     updateDir: resolveUpdateDir(dataDir, process.env),
+    ...(app.isPackaged && !process.env.CHAOSLAND_UPDATE_DIR ? { remoteFeed: createGitHubReleaseFeed() } : {}),
     pid: process.pid,
     run: runSystemTool,
     launchHelper: launchUpdateHelper,
@@ -663,7 +665,7 @@ async function boot(): Promise<void> {
   ipcMain.handle("update:check", (event, ...args: unknown[]) => {
     assertTrustedSender(event);
     parseUpdateIpcArgs("update:check", args);
-    return updateCall(() => updates.check());
+    return updateCall(() => updates.checkWithRemote());
   });
   ipcMain.handle("update:install-feed", (event, ...args: unknown[]) => {
     assertTrustedSender(event);

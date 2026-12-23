@@ -255,7 +255,7 @@
   }
 
   el("update-check").addEventListener("click", () => void call(() => update.check(), "正在检查"));
-  el("update-install").addEventListener("click", () => void call(() => update.installFeed(), "正在准备升级"));
+  el("update-install").addEventListener("click", () => void call(() => update.installFeed(), "正在下载并准备升级，请稍候…"));
   el("update-pick").addEventListener("click", () => void call(() => update.pickAndInstall(), ""));
 
   document.addEventListener("chaosland:tab", (event) => {

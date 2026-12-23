@@ -172,7 +172,7 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Create or update private Draft GitHub Release
+      - name: Create or update GitHub Release
         if: github.event_name == 'push' || inputs.create_release == true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -187,10 +187,10 @@ jobs:
           ## chaosland ${VERSION} (macOS Apple Silicon arm64)
 
           - 构建状态：已通过 CI（lint、typecheck、单元测试、V1–V17、macOS Electron 冒烟测试）与打包签名完整性校验。
-          - 签名模式：\`${SIGNING_MODE}\`（私有内测 Draft Release；v1 不对外公开）。
+          - 签名模式：\`${SIGNING_MODE}\`。
           - 产物清单：
             - \`chaosland-${VERSION}-arm64.dmg\`（拖动至 Applications 安装）
-            - \`${ARCHIVE}\` + \`latest-mac.json\`（应用内离线更新包与清单）
+            - \`${ARCHIVE}\` + \`latest-mac.json\`（应用内自动更新与离线升级包）
             - \`SHA256SUMS.txt\`（SHA-256 校验值）
 
           > 若为 \`ad-hoc\` 签名，首次从浏览器下载打开时可能触发 macOS Gatekeeper 提示，需在系统设置「隐私与安全性」中放行。
@@ -223,7 +223,6 @@ jobs:
               "release/${ARCHIVE}" \
               release/latest-mac.json \
               release/SHA256SUMS.txt \
-              --draft \
               --target "${GITHUB_SHA}" \
               --title "chaosland ${VERSION} (macOS arm64)" \
               --notes-file "${NOTES_FILE}"

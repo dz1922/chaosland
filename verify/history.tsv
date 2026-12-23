@@ -151,3 +151,7 @@ ts	id	event	commit	hash	note	result
 2026-12-23T03:14:09Z	futu-openapi-cloud	add	6215978	45d77920edf3622c	Futu cloud OpenAPI OAuth 2.1 + PKCE adapter strictly enforces read-only allowlisted POSTs, rejects trade:write scopes, preserves uint64 account_id, auto-refreshes expired tokens, and integrates cleanly with desktop browser authorization	unchecked
 2026-12-23T03:14:15Z	futu-openapi-cloud	mutate	6215978	45d77920edf3622c	killed 3, survived 2, invalid 0. 5 planted of 2148 possible, seed 1. Report in verify/mutation/futu-openapi-cloud.txt	killed 3 of 5
 2026-12-23T03:14:25Z	futu-openapi-cloud	run	6215978	45d77920edf3622c	exit 0, 1.4 s	holds
+2026-12-23T03:42:10Z	desktop-host-services	run	6f414a1	14ebbf0013f072b1	exit 0, 10.9 s	holds
+2026-12-23T03:42:21Z	desktop-host-services	sync	6f414a1	14ebbf0013f072b1	Updated for public GitHub Releases auto-check and auto-download updater (v0.0.3)	holds
+2026-12-23T03:42:22Z	desktop-renderer-e2e	run	6f414a1	3ac0f8026b3a1fb3	exit 0, 10.1 s	holds
+2026-12-23T03:42:32Z	desktop-renderer-e2e	sync	6f414a1	3ac0f8026b3a1fb3	Updated for public GitHub Releases auto-check and auto-download updater (v0.0.3)	holds

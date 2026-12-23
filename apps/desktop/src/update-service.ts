@@ -119,11 +119,13 @@ export const UPDATE_TEXT = {
   updated: (version: string) => `已升级到 v${version}`,
   rolledBack: "升级未完成，已保留原版本",
   rollbackFailed: "升级未完成，请重新安装",
+  checkNetworkFailed: "暂时无法检查更新，请检查网络",
+  downloadFailed: "下载安装包失败，请检查网络",
   badRequest: "请求无效",
 } as const;
 
 export type UpdateRefusal =
-  "not-mac" | "not-packaged" | "not-writable" | "translocated" | "not-newer" | "bad-package" | "busy" | "failed";
+  "not-mac" | "not-packaged" | "not-writable" | "translocated" | "not-newer" | "bad-package" | "network" | "busy" | "failed";
 
 const REFUSAL_TEXT: Record<UpdateRefusal, string> = {
   "not-mac": UPDATE_TEXT.notMac,
@@ -132,6 +134,7 @@ const REFUSAL_TEXT: Record<UpdateRefusal, string> = {
   translocated: UPDATE_TEXT.translocated,
   "not-newer": UPDATE_TEXT.notNewer,
   "bad-package": UPDATE_TEXT.badPackage,
+  network: UPDATE_TEXT.downloadFailed,
   busy: UPDATE_TEXT.busy,
   failed: UPDATE_TEXT.failed,
 };
@@ -565,6 +568,11 @@ export type UpdateHelperHandle = { readonly pid: number | undefined; readonly ex
 /** Outcomes the helper writes into `update-result.json`. */
 export const UPDATE_OUTCOMES = ["updated", "rolled-back", "rollback-failed", "rollback-blocked", "aborted"] as const;
 
+export type RemoteUpdateFeed = {
+  readonly fetchManifest: () => Promise<UpdateManifest | null>;
+  readonly downloadArchive: (manifest: UpdateManifest, destPath: string) => Promise<void>;
+};
+
 export type UpdateServiceDeps = {
   readonly currentVersion: string;
   readonly platform: NodeJS.Platform;
@@ -574,6 +582,8 @@ export type UpdateServiceDeps = {
   readonly dataDir: string;
   /** Release folder holding `latest-mac.json` (on this Mac only). */
   readonly updateDir: string;
+  /** Optional public GitHub Releases feed used when no newer local package is present. */
+  readonly remoteFeed?: RemoteUpdateFeed;
   readonly pid: number;
   readonly run: ProcessRunner;
   /** Starts the replacing helper (detached) — the new app's own program in helper mode. */
@@ -857,16 +867,55 @@ export class UpdateService {
     return this.#state("available", UPDATE_TEXT.available(manifest.version));
   }
 
-  /** Installs the newer version described in the release folder (everything is checked again right now). */
+  /** Checks local release folder first, then the remote public release feed if configured. */
+  async checkWithRemote(): Promise<UpdateState> {
+    if (this.#restarting) return this.#state("restarting", UPDATE_TEXT.restarting);
+    if (this.#busy) return this.#state("busy", UPDATE_TEXT.busy);
+    const local = this.check();
+    if (local.status === "available" || local.status === "error" || !this.#d.remoteFeed) {
+      return local;
+    }
+    let manifest: UpdateManifest | null;
+    try {
+      manifest = await this.#d.remoteFeed.fetchManifest();
+    } catch (error) {
+      this.#available = null;
+      const msg =
+        error instanceof UpdateRefusedError && error.code === "bad-package"
+          ? UPDATE_TEXT.badPackage
+          : UPDATE_TEXT.checkNetworkFailed;
+      return this.#state("error", msg);
+    }
+    if (!manifest || !isNewerVersion(manifest.version, this.#d.currentVersion)) {
+      this.#available = null;
+      return this.#state("latest", UPDATE_TEXT.latest);
+    }
+    this.#available = manifest.version;
+    return this.#state("available", UPDATE_TEXT.available(manifest.version));
+  }
+
+  /** Installs the newer version described in the local release folder or remote GitHub Release feed. */
   async installFromFeed(): Promise<UpdateState> {
     return this.#exclusive(async (target) =>
       this.#install(target, async (stageDir) => {
-        const manifest = readUpdateManifest(this.#d.updateDir);
-        if (!manifest) throw new UpdateRefusedError("bad-package");
-        if (!isNewerVersion(manifest.version, this.#d.currentVersion)) throw new UpdateRefusedError("not-newer");
-        const copied = copyArchiveNoFollow(join(this.#d.updateDir, manifest.archive), join(stageDir, "package.zip"));
-        if (copied.size !== manifest.size || copied.sha256 !== manifest.sha256) throw new UpdateRefusedError("bad-package");
-        return manifest.version;
+        const localManifest = readUpdateManifest(this.#d.updateDir);
+        if (localManifest) {
+          if (!isNewerVersion(localManifest.version, this.#d.currentVersion)) {
+            if (!this.#d.remoteFeed) throw new UpdateRefusedError("not-newer");
+          } else {
+            const copied = copyArchiveNoFollow(join(this.#d.updateDir, localManifest.archive), join(stageDir, "package.zip"));
+            if (copied.size !== localManifest.size || copied.sha256 !== localManifest.sha256) {
+              throw new UpdateRefusedError("bad-package");
+            }
+            return localManifest.version;
+          }
+        }
+        if (!this.#d.remoteFeed) throw new UpdateRefusedError("bad-package");
+        const remoteManifest = await this.#d.remoteFeed.fetchManifest();
+        if (!remoteManifest) throw new UpdateRefusedError("bad-package");
+        if (!isNewerVersion(remoteManifest.version, this.#d.currentVersion)) throw new UpdateRefusedError("not-newer");
+        await this.#d.remoteFeed.downloadArchive(remoteManifest, join(stageDir, "package.zip"));
+        return remoteManifest.version;
       }),
     );
   }
