@@ -468,8 +468,10 @@ export function buildConnector(input: {
   readonly port: number | null;
   readonly store: SecretStore;
   readonly refs: Readonly<Record<string, string>>;
+  readonly fetchImpl?: typeof fetch;
 }): ReadOnlyConnector {
   const ref = (key: string) => input.refs[key] as string;
+  const fetchOpt = input.fetchImpl ? { fetchImpl: input.fetchImpl } : {};
   switch (input.kind) {
     case "okx":
       return createOkxConnector({
@@ -477,7 +479,7 @@ export function buildConnector(input: {
         name: input.name,
         secretStore: input.store,
         secretRefs: { apiKeyRef: ref("apiKey"), secretKeyRef: ref("secretKey"), passphraseRef: ref("passphrase") },
-        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://www.okx.com"] }),
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://www.okx.com"], ...fetchOpt }),
       });
     case "binance":
       return createBinanceConnector({
@@ -485,7 +487,7 @@ export function buildConnector(input: {
         name: input.name,
         secretStore: input.store,
         secretRefs: { apiKeyRef: ref("apiKey"), secretKeyRef: ref("secretKey") },
-        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.binance.com"] }),
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.binance.com"], ...fetchOpt }),
       });
     case "twelvedata":
       return createTwelveDataConnector({
@@ -493,7 +495,7 @@ export function buildConnector(input: {
         name: input.name,
         secretStore: input.store,
         secretRefs: { apiKeyRef: ref("apiKey") },
-        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.twelvedata.com"] }),
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.twelvedata.com"], ...fetchOpt }),
       });
     case "snaptrade":
       return createSnapTradeConnector({
@@ -501,7 +503,7 @@ export function buildConnector(input: {
         name: input.name,
         secretStore: input.store,
         secretRefs: { clientIdRef: ref("clientId"), consumerKeyRef: ref("consumerKey"), userSecretRef: ref("userSecret") },
-        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.snaptrade.com"] }),
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.snaptrade.com"], ...fetchOpt }),
       });
     case "futu-openapi":
       return createFutuOpenApiConnector({
@@ -514,7 +516,7 @@ export function buildConnector(input: {
           refreshTokenRef: ref("refreshToken"),
           ...(input.refs.meta ? { metaRef: input.refs.meta } : {}),
         },
-        networkGuard: new OutboundNetworkGuard({ allowedOrigins: [FUTU_OPENAPI_DEFAULT_ORIGIN] }),
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: [FUTU_OPENAPI_DEFAULT_ORIGIN], ...fetchOpt }),
       });
     case "futu-opend": {
       const host = input.host ?? "127.0.0.1";
@@ -533,7 +535,11 @@ export function buildConnector(input: {
   }
 }
 
-export const realProbeFactory: ProbeFactory = (input) => buildConnector(input).probe();
+export function createRealProbeFactory(fetchImpl?: typeof fetch): ProbeFactory {
+  return (input) => buildConnector({ ...input, ...(fetchImpl ? { fetchImpl } : {}) }).probe();
+}
+
+export const realProbeFactory: ProbeFactory = createRealProbeFactory();
 
 /** Demo probe: no network at all. A credential containing a trade / withdraw word simulates a dangerous key. */
 export const demoProbeFactory: ProbeFactory = async (input) => {
@@ -573,6 +579,8 @@ export type ConnectorHostOptions = {
   readonly probeFactory: ProbeFactory;
   readonly timeZone: string;
   readonly now?: () => Date;
+  /** Optional custom fetch (e.g. proxy-aware fetch) injected into every outbound connector request. */
+  readonly fetchImpl?: typeof fetch;
   /** Test-only override for Futu OpenAPI OAuth origin (defaults to `https://webapi.futunn.com`). */
   readonly futuOAuthBaseUrl?: string;
 };
@@ -785,6 +793,7 @@ export class ConnectorHostService {
     const guard = new OutboundNetworkGuard({
       allowedOrigins: [origin],
       allowLoopback: Boolean(this.#o.futuOAuthBaseUrl),
+      ...(this.#o.fetchImpl ? { fetchImpl: this.#o.fetchImpl } : {}),
     });
 
     let flow: FutuOAuthFlowHandle;
@@ -1258,6 +1267,7 @@ export class ConnectorHostService {
           port: s.port,
           store: this.#o.secretStore,
           refs: s.secretRefs,
+          ...(this.#o.fetchImpl ? { fetchImpl: this.#o.fetchImpl } : {}),
         }),
       ),
       fetchFundamentals: s.capabilities.includes("fundamentals"),

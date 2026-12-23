@@ -79,6 +79,13 @@ export function systemPrefsPath(dataDir: string): string {
   return join(dataDir, SYSTEM_PREFS_FILE_NAME);
 }
 
+/** Device-level network proxy settings (non-secret fields only; optional password lives in the system keychain). */
+export const NETWORK_PROXY_FILE_NAME = "network-proxy.json";
+
+export function networkProxyPath(dataDir: string): string {
+  return join(dataDir, NETWORK_PROXY_FILE_NAME);
+}
+
 export class DataLayoutError extends Error {
   constructor(message: string) {
     super(message);

@@ -156,6 +156,12 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     setHideDockOnClose: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-hide-dock", ...args),
     setOnboardingDismissed: (...args: unknown[]) => electron.ipcRenderer.invoke("system:set-onboarding-dismissed", ...args),
   },
+  // Network proxy settings (Telegram-style HTTP / SOCKS5 / system / direct).
+  proxy: {
+    get: (...args: unknown[]) => electron.ipcRenderer.invoke("proxy:get", ...args),
+    save: (...args: unknown[]) => electron.ipcRenderer.invoke("proxy:save", ...args),
+    test: (...args: unknown[]) => electron.ipcRenderer.invoke("proxy:test", ...args),
+  },
   // Version and update. No argument is accepted (and none is added here): main refuses anything passed.
   update: {
     getState: (...args: unknown[]) => electron.ipcRenderer.invoke("update:get-state", ...args),

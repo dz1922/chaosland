@@ -45,6 +45,7 @@ import {
   stripReadRoutingKeys,
   validateDroppedImage,
 } from "./mode-guard.js";
+import { createProxySecretStore, friendlyProxyErrorMessage, NetworkProxyService } from "./network-proxy.js";
 import {
   type AssistantStatus,
   createWakeDebouncer,
@@ -625,6 +626,33 @@ async function boot(): Promise<void> {
     }
   });
 
+  // Network proxy settings (Telegram-style): shared by update checks and live data-source connectors.
+  const proxy = new NetworkProxyService({
+    dataDir,
+    secretStore: createProxySecretStore(process.env),
+  });
+  ipcMain.handle("proxy:get", (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    if (args.length > 1 || (args.length === 1 && args[0] !== undefined && typeof args[0] !== "boolean")) {
+      throw new Error("参数格式不正确");
+    }
+    return proxy.getState(args[0] === true);
+  });
+  ipcMain.handle("proxy:save", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    if (args.length !== 1) throw new Error("参数格式不正确");
+    try {
+      return await proxy.saveConfig(args[0]);
+    } catch (error) {
+      throw new Error(friendlyProxyErrorMessage(error));
+    }
+  });
+  ipcMain.handle("proxy:test", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    if (args.length > 1) throw new Error("参数格式不正确");
+    return proxy.testConnection(args.length === 1 ? args[0] : undefined);
+  });
+
   // Version and update: checks local release folder first, then public GitHub Releases when packaged.
   const updates = new UpdateService({
     currentVersion: app.getVersion(),
@@ -633,7 +661,9 @@ async function boot(): Promise<void> {
     execPath: process.execPath,
     dataDir,
     updateDir: resolveUpdateDir(dataDir, process.env),
-    ...(app.isPackaged && !process.env.CHAOSLAND_UPDATE_DIR ? { remoteFeed: createGitHubReleaseFeed() } : {}),
+    ...(app.isPackaged && !process.env.CHAOSLAND_UPDATE_DIR
+      ? { remoteFeed: createGitHubReleaseFeed({ fetchImpl: proxy.createFetch() }) }
+      : {}),
     pid: process.pid,
     run: runSystemTool,
     launchHelper: launchUpdateHelper,

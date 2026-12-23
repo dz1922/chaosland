@@ -261,6 +261,9 @@
   document.addEventListener("chaosland:tab", (event) => {
     if (event.detail?.tab === "settings" && !ui.busy) void call(() => update.check(), "");
   });
+  document.addEventListener("chaosland:proxy-saved", () => {
+    if (ui.state?.status === "error" && !ui.busy) void call(() => update.check(), "");
+  });
   if (update) {
     update
       .getState()

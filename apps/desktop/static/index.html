@@ -636,6 +636,54 @@
                   <span id="update-feedback" class="save-feedback" role="status" aria-live="polite"></span>
                 </div>
               </section>
+
+              <form id="proxy-card" class="card settings-card system-card" aria-labelledby="proxy-title">
+                <div class="provider-head">
+                  <h2 id="proxy-title" class="section-title">网络代理</h2>
+                  <span id="proxy-status-badge" class="health-badge" data-status="ok">跟随系统</span>
+                </div>
+                <p class="section-desc">检查更新和同步外部数据来源时使用，本机地址始终直接连接</p>
+                <div class="proxy-mode-row">
+                  <div id="proxy-mode-group" class="segmented-control proxy-mode-group" role="group" aria-label="代理方式">
+                    <button type="button" class="seg-btn" data-proxy-mode="system" aria-pressed="true">跟随系统</button>
+                    <button type="button" class="seg-btn" data-proxy-mode="http" aria-pressed="false">HTTP</button>
+                    <button type="button" class="seg-btn" data-proxy-mode="socks5" aria-pressed="false">SOCKS5</button>
+                    <button type="button" class="seg-btn" data-proxy-mode="direct" aria-pressed="false">直接连接</button>
+                  </div>
+                </div>
+                <p id="proxy-mode-note" class="form-help"></p>
+                <div id="proxy-custom-fields" class="proxy-fields" hidden>
+                  <div class="proxy-grid proxy-grid-endpoint">
+                    <label class="control-field">
+                      <span class="control-label">服务器</span>
+                      <input id="proxy-host" class="form-control" maxlength="253" autocomplete="off" spellcheck="false" placeholder="例如 127.0.0.1" />
+                    </label>
+                    <label class="control-field">
+                      <span class="control-label">端口</span>
+                      <input id="proxy-port" type="number" min="1" max="65535" inputmode="numeric" class="form-control tabular" placeholder="7890" />
+                    </label>
+                  </div>
+                  <div class="proxy-grid proxy-grid-auth">
+                    <label class="control-field">
+                      <span class="control-label">账号（可选）</span>
+                      <input id="proxy-username" class="form-control" maxlength="256" autocomplete="off" spellcheck="false" placeholder="无需认证请留空" />
+                    </label>
+                    <label class="control-field">
+                      <span class="control-label proxy-password-label">
+                        <span>密码（可选）</span>
+                        <button type="button" id="proxy-clear-password" class="ghost-btn proxy-clear-btn" hidden>清除已存密码</button>
+                      </span>
+                      <input id="proxy-password" type="password" class="form-control" maxlength="256" autocomplete="new-password" placeholder="无需认证请留空" />
+                    </label>
+                  </div>
+                  <p class="form-help">密码仅保存在系统钥匙串中，不写入配置文件</p>
+                </div>
+                <div class="form-actions">
+                  <button type="submit" id="proxy-save-btn" class="primary-btn">保存</button>
+                  <button type="button" id="proxy-test-btn" class="secondary-btn">测试连接</button>
+                  <span id="proxy-feedback" class="save-feedback" role="status" aria-live="polite"></span>
+                </div>
+              </form>
             </div>
             <div class="settings-column">
               <section id="system-card" class="card settings-card system-card" aria-labelledby="system-title">
@@ -810,6 +858,7 @@
     <script src="advisor.js"></script>
     <script src="sources.js"></script>
     <script src="system.js"></script>
+    <script src="proxy.js"></script>
     <script src="workbench-routing.js"></script>
     <script src="workbench.js"></script>
   </body>

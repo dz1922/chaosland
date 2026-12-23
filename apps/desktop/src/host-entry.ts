@@ -10,7 +10,12 @@ import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
-import { ConnectorHostService, createSecretStoreForMode, demoProbeFactory, realProbeFactory } from "./connector-service.js";
+import {
+  ConnectorHostService,
+  createRealProbeFactory,
+  createSecretStoreForMode,
+  demoProbeFactory,
+} from "./connector-service.js";
 import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
@@ -18,6 +23,7 @@ import { createHostFeatureHandlers, type HostModeServices } from "./feature-hand
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
 import { closeLedgersCleanly } from "./ledger-shutdown.js";
 import { createLiveSyncGate, runWakeCheck } from "./live-sync-gate.js";
+import { createProxySecretStore, NetworkProxyService } from "./network-proxy.js";
 import {
   createPortfolioWriterService,
   ensureDemoLedgerSeeded,
@@ -48,6 +54,9 @@ assertSafeDataLayout(dataDir);
 
 const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 const isSmoke = process.env.CHAOSLAND_SMOKE_TEST === "1";
+const liveProxyFetch = !isSmoke
+  ? new NetworkProxyService({ dataDir, secretStore: createProxySecretStore(process.env) }).createFetch()
+  : undefined;
 
 // Blocker 1: NEVER seed demo data or overwrite settings in the real ledger `chaosland.db`.
 const liveLayout = ledgerLayout(dataDir, "live");
@@ -96,7 +105,8 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
       connectorsFile: layout.connectorsFile,
       ledgerDb: handle.db,
       secretStore: createSecretStoreForMode(mode, process.env),
-      probeFactory: mode === "demo" ? demoProbeFactory : realProbeFactory,
+      probeFactory: mode === "demo" ? demoProbeFactory : createRealProbeFactory(liveProxyFetch),
+      ...(mode === "live" && liveProxyFetch ? { fetchImpl: liveProxyFetch } : {}),
       timeZone,
     }),
     // The locked local assistant only ever reads the formal ledger; the demo ledger always uses the offline rules.
