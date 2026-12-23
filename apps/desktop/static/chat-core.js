@@ -135,7 +135,6 @@ function createActivityWatch({ timings, onSlow, onQuiet, later, cancel }) {
 
 const MARK_OPEN = "";
 const MARK_CLOSE = "";
-const SAFE_LINK = /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:[/?#][^\s]*)?$/;
 
 /** A mark right next to a digit is left alone: hiding it would join two digits into another number. */
 function touchesDigit(text, start, end) {
@@ -173,17 +172,10 @@ function readLine(segments) {
   for (const segment of segments) {
     text += segment.type === "text" ? segment.text.replace(/[]/g, "") : hold({ type: "segment", segment });
   }
-  text = text
-    .replace(/\x60([^\x60]+)\x60/g, (all, inner, at) =>
-      touchesDigit(text, at, at + all.length) ? all : hold({ type: "code", children: readInline(inner, held) }),
-    )
-    .replace(/\[([^\][]+)\]\((https:\/\/[^\s()]+)\)/g, (all, label, href) =>
-      SAFE_LINK.test(href) ? hold({ type: "link", href, text: label }) : all,
-    )
-    .replace(/https:\/\/[^\s<>()　-〿＀-￯一-鿿]+/g, (all) => {
-      const href = all.replace(/[*.,;:!?]+$/, "");
-      return SAFE_LINK.test(href) ? hold({ type: "link", href, text: href }) + all.slice(href.length) : all;
-    });
+  // Model replies never turn web addresses into clickable links (prevents non-numeric ledger exfiltration via URLs).
+  text = text.replace(/\x60([^\x60]+)\x60/g, (all, inner, at) =>
+    touchesDigit(text, at, at + all.length) ? all : hold({ type: "code", children: readInline(inner, held) }),
+  );
   return { text, held };
 }
 

@@ -282,15 +282,14 @@ describe("AI panel: showing a reply", () => {
     expect(show([[text("**12** 和 `34`")]]).textContent).toBe("12 和 34");
   });
 
-  it("links only to https, untouched by asterisks in the address", () => {
+  it("never turns web addresses in model replies into clickable links (prevents URL exfiltration)", () => {
     const body = show([
-      [text("见 https://example.com/a**b**c，或 [说明](https://example.com/d) **后面**")],
+      [text("见 https://example.com/a，或 [说明](https://evil.example/?q=secret) **后面**")],
       [text("http://example.com javascript:alert(1) [坏](javascript:alert(1)) https://user:pw@example.com/")],
     ]);
-    const links = body.all("a");
-    expect(links.map((a) => a.href)).toEqual(["https://example.com/a**b**c", "https://example.com/d"]);
-    expect(links.every((a) => a.rel === "noopener noreferrer" && a.target === "_blank")).toBe(true);
+    expect(body.all("a")).toHaveLength(0);
     expect(body.all("strong").map((s) => s.textContent)).toEqual(["后面"]);
+    expect(body.textContent).toContain("https://example.com/a");
   });
 
   it("ignores place marks hidden in the text itself", () => {
@@ -478,12 +477,19 @@ describe("AI panel: pictures", () => {
 });
 
 describe("AI panel: progress is shown, never trusted", () => {
-  it("blanks every number and source mark of unchecked text", () => {
+  it("blanks every number, numeral word, list-head figure, source mark, and technical term of unchecked text in linear time", () => {
     expect(maskDraft("总市值 34,650.00 美元[fact:f_1]，占比36.9%，约**三万四千**，百分之三十六[fact:f_")).toBe(
-      "总市值 ··· 美元，占比···，约···，百分之···",
+      "总市值 ··· 美元，占比···，约···，···",
     );
-    expect(maskDraft("1. 先看持仓\n2. 共 12 只")).toBe("1. 先看持仓\n2. 共 ··· 只");
-    expect(maskDraft("总数是 １２３ 和 ٣")).toBe("总数是 ··· 和 ···");
+    expect(maskDraft("1. 先看持仓\n20. 万美元")).toBe("··· 先看持仓\n··· ···美元");
+    expect(maskDraft("总数是 １２３ 和 ٣，约三成，约十倍，壹佰贰拾叁，廿五，three hundred dollars")).toBe(
+      "总数是 ··· 和 ···，约···成，约···倍，···，···，··· ··· dollars",
+    );
+    expect(maskDraft("正在检查 SQLite 和 MCP。")).toBe("正在检查 ··· 和 ···。");
+    const started = Date.now();
+    const adversarial = "[fact:".repeat(40_000);
+    expect(maskDraft(adversarial).length).toBeLessThanOrEqual(2000);
+    expect(Date.now() - started).toBeLessThan(200);
   });
 
   it("sends few messages, and none after the end", () => {
@@ -505,17 +511,23 @@ describe("AI panel: progress is shown, never trusted", () => {
     expect(seen).toHaveLength(3);
   });
 
-  it("passes progress on only for a question being waited for, in the ledger still shown", () => {
+  it("passes progress on only for one attempt being waited for, in the ledger still shown, and re-masks drafts", () => {
     const relay = new ChatProgressRelay();
     const message = {
       type: "chat.progress",
-      clientId: "q-1",
+      attemptId: "a-1",
       ledgerMode: "live",
       progress: { stage: "tool", label: "查看持仓" },
     };
     expect(relay.accept(message, 3)).toBeNull();
-    const end = relay.begin("q-1", "live", 3);
-    expect(relay.accept(message, 3)).toEqual({ clientId: "q-1", modeEpoch: 3, stage: "tool", label: "查看持仓" });
+    const end = relay.begin("a-1", "live", 3);
+    expect(relay.accept(message, 3)).toEqual({ attemptId: "a-1", modeEpoch: 3, stage: "tool", label: "查看持仓" });
+    expect(relay.accept({ ...message, progress: { stage: "writing", draft: "raw 123 SQLite" } }, 3)).toEqual({
+      attemptId: "a-1",
+      modeEpoch: 3,
+      stage: "writing",
+      draft: "raw ··· ···",
+    });
     expect(relay.accept({ ...message, ledgerMode: "demo" }, 3)).toBeNull();
     expect(relay.accept(message, 4)).toBeNull();
     expect(relay.accept({ ...message, progress: { stage: "tool", label: "holdings_get" } }, 3)).not.toHaveProperty("label");
@@ -549,9 +561,20 @@ describe("AI panel: progress is shown, never trusted", () => {
     expect(verificationTrace({ passed: true, cited: 0 })).toEqual([]);
   });
 
-  it("offers only plain https addresses to the browser", () => {
+  it("offers only plain public https addresses to the browser", () => {
     expect(safeExternalUrl("https://example.com/a?b=1")).toBe("https://example.com/a?b=1");
-    for (const bad of ["http://example.com", "file:///etc/passwd", "javascript:alert(1)", "https://u:p@example.com", "x", null]) {
+    for (const bad of [
+      "http://example.com",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "https://u:p@example.com",
+      "https://127.0.0.1/",
+      "https://localhost/admin",
+      "https://192.168.1.1/",
+      "https://[::1]/",
+      "x",
+      null,
+    ]) {
       expect(safeExternalUrl(bad), String(bad)).toBeNull();
     }
     expect(safeExternalUrl(`https://example.com/${"a".repeat(3000)}`)).toBeNull();

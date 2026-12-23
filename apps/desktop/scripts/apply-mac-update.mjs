@@ -42,7 +42,7 @@
 
 import { execFile, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { lstatSync, realpathSync, renameSync, rmSync, unlinkSync } from "node:fs";
+import { lstatSync, realpathSync, renameSync, rmSync, unlinkSync, utimesSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -818,6 +818,13 @@ export async function applyUpdate(authorized, owner, deps = {}) {
   }
 
   // 5. Open the new app; the backup is removed only once it reports ready.
+  // Refresh the bundle's root mtime so macOS Dock / LaunchServices invalidates any cached icon immediately.
+  try {
+    const now = new Date();
+    utimesSync(target, now, now);
+  } catch {
+    // best effort
+  }
   result("updated");
   const opened = await openApp(d, plan, true);
   const ready = opened && (await waitForReady(authorized, d));

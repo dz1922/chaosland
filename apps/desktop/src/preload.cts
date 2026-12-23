@@ -10,7 +10,7 @@ import electron = require("electron");
 const MODE_SWITCHED_MESSAGE = "账本模式刚刚切换，请刷新后再操作";
 const MAX_DROPPED_IMAGE_BYTES = 20 * 1024 * 1024;
 
-type ChatStatus = { clientId: string; stage: string; modeEpoch: number; label?: string; draft?: string };
+type ChatStatus = { attemptId: string; stage: string; modeEpoch: number; label?: string; draft?: string };
 type ModeState = { mode: "live" | "demo"; modeEpoch: number };
 
 let modeState: ModeState | null = null;
@@ -88,10 +88,10 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     // the result of the request.
     onStatus: (callback: (status: ChatStatus) => void) => {
       electron.ipcRenderer.on("chaosland:chat-status", (_event, status: ChatStatus) => {
-        if (typeof status?.clientId !== "string" || typeof status.stage !== "string" || typeof status.modeEpoch !== "number")
+        if (typeof status?.attemptId !== "string" || typeof status.stage !== "string" || typeof status.modeEpoch !== "number")
           return;
         callback({
-          clientId: status.clientId,
+          attemptId: status.attemptId,
           stage: status.stage,
           modeEpoch: status.modeEpoch,
           ...(typeof status.label === "string" ? { label: status.label } : {}),

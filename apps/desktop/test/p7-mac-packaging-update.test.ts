@@ -22,6 +22,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2836,6 +2837,10 @@ describe("packaging (package-mac.mjs)", () => {
     // transparent corner, opaque centre
     expect(px[3]).toBe(0);
     expect(px[(16 * 32 + 16) * 4 + 3]).toBe(255);
+    // static/app-icon.png stays byte-identical to mac-icon.mjs and is wired into main.ts dock icon fallback
+    const shippedPng = readFileSync(join(APP_DIR, "static", "app-icon.png"));
+    expect(shippedPng.equals(encodePng(512, 512, renderIcon(512)))).toBe(true);
+    expect(src("src", "main.ts")).toContain("app.dock.setIcon");
   });
 
   it("valid semver version, release outputs ignored by git, scripts wired, fuses and signing checks present", () => {
@@ -3041,7 +3046,9 @@ describe("packaging (package-mac.mjs)", () => {
       isRunning: () => false,
     };
     const program = (app: string) => readFileSync(join(app, "Contents", "MacOS", "chaosland"), "utf8");
-    // happy path
+    // happy path (even when the staged bundle has a stale 1980-01-01 mtime copied from Electron.app)
+    const stale = new Date("1980-01-01T00:00:00Z");
+    utimesSync(built, stale, stale);
     makeFakeApp(join(apps, "chaosland.app"), "1.0.0");
     let backupSeen = false;
     installApp(built, apps, {
@@ -3053,6 +3060,7 @@ describe("packaging (package-mac.mjs)", () => {
     });
     expect(backupSeen).toBe(true);
     expect(program(join(apps, "chaosland.app"))).toBe("program 1.0.1");
+    expect(statSync(join(apps, "chaosland.app")).mtimeMs).toBeGreaterThan(Date.UTC(2025, 0, 1));
     expect(readdirSync(apps)).toEqual(["chaosland.app"]);
     // the installed copy fails its check after the swap → the previous app is put back
     rmSync(apps, { recursive: true, force: true });

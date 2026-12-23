@@ -407,13 +407,15 @@ describe("asking through the app", () => {
       },
       (message) => messages.push(message),
     )["advisor.ask"] as (params: unknown) => Promise<unknown>;
-    const params = { mode: "live", question: "你好", clientId: "q-1" };
-    const first = ask(params).catch((err: unknown) => err);
+    const first = ask({ mode: "live", question: "你好", clientId: "q-1", attemptId: "a-1" }).catch((err: unknown) => err);
     await vi.waitFor(() => expect(signals).toHaveLength(1));
-    await expect(ask(params)).resolves.toMatchObject({ engine: "assistant" });
+    await expect(ask({ mode: "live", question: "你好", clientId: "q-1", attemptId: "a-2" })).resolves.toMatchObject({
+      engine: "assistant",
+    });
     expect(signals[0]?.aborted).toBe(true);
     expect(await first).toBeInstanceOf(Error);
-    expect(messages.every((m) => m.clientId === "q-1" && m.ledgerMode === "live")).toBe(true);
+    expect(messages.every((m) => (m.attemptId === "a-1" || m.attemptId === "a-2") && m.ledgerMode === "live")).toBe(true);
+    expect(messages.some((m) => m.attemptId === "a-2")).toBe(true);
     expect(messages.map((m) => m.progress)).toContainEqual({ stage: "tool", label: "查看持仓" });
     expect(messages.at(-1)?.progress.stage).toBe("idle");
     // Without a number nobody is listening, and nothing is sent.

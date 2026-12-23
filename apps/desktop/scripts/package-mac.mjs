@@ -55,6 +55,7 @@ import {
   statSync,
   symlinkSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -263,6 +264,7 @@ function exportProduction(stage, version) {
     "dist/reader-entry.js",
     "dist/update-service.js",
     "static/index.html",
+    "static/app-icon.png",
     "static/trayTemplate.png",
     ...SHIPPED_SCRIPTS.map((f) => `scripts/${f}`),
     "node_modules/@chaosland/mcp/dist/process.js",
@@ -382,6 +384,21 @@ function assembleApp({ appPath, stage, version, work }) {
     if (!m) fail(`unexpected helper ${helper}`);
     const id = m[1] ? `${BUNDLE_ID}.helper.${m[1].toLowerCase()}` : `${BUNDLE_ID}.helper`;
     plistSet(join(contents, "Frameworks", helper, "Contents", "Info.plist"), "CFBundleIdentifier", "string", id);
+  }
+
+  // `ditto` from Electron.app preserves its 1980-01-01 bundle mtime; refresh it so macOS LaunchServices / IconServices
+  // never keeps a stale Electron icon cache for the packaged app.
+  touchBundleMtime(appPath);
+}
+
+function touchBundleMtime(appPath) {
+  const now = new Date();
+  for (const dir of [appPath, join(appPath, "Contents"), join(appPath, "Contents", "Resources")]) {
+    try {
+      utimesSync(dir, now, now);
+    } catch {
+      // best effort
+    }
   }
 }
 
@@ -825,6 +842,7 @@ export function installApp(appPath, applicationsDir, deps = {}) {
     throw new Error("install: the installed copy failed its check; the previous app was restored");
   }
   if (backup) d.remove(backup);
+  touchBundleMtime(target);
   return target;
 }
 

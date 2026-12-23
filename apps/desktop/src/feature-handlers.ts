@@ -199,6 +199,8 @@ export type HostFeatureOptions = {
   readonly requestTimeoutMs?: (cmd: string) => number;
   /** Hears what is happening while a question is being answered (shown live, never saved). */
   readonly onChatProgress?: (message: ChatProgressMessage) => void;
+  /** Registers a hook so host-entry can cancel in-flight questions for one ledger when switching ledgers. */
+  readonly onRegisterCancelAsking?: (cancelForMode: (mode: LedgerMode) => void) => void;
 };
 
 /** Largest dropped picture accepted over the socket (base64 text of a 20 MB picture). */
@@ -290,8 +292,17 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
   const draftId = (p: Obj) => opaqueId(p, "draftId", "草稿编号");
   const now = options.now ?? (() => new Date());
   let providers: { at: number; result: ProvidersResult } | null = null;
-  /** Questions being answered right now, by the number the window gave them. */
+  /** Questions being answered right now, keyed by `${mode}:${clientId}` (or `${mode}:anon:${attemptId}`). */
   const asking = new Map<string, AbortController>();
+  options.onRegisterCancelAsking?.((mode) => {
+    const prefix = `${mode}:`;
+    for (const [key, controller] of asking) {
+      if (key.startsWith(prefix)) {
+        controller.abort();
+        asking.delete(key);
+      }
+    }
+  });
   const loadProviders = async (refresh: boolean): Promise<ProvidersResult> => {
     if (!refresh && providers && Date.now() - providers.at < 5 * 60_000) return providers.result;
     const detections = await (options.detect ?? detectProviders)({ stub: options.stubProviders });
@@ -379,19 +390,18 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       return { ledgerMode: s.mode, ...result, assistantReady: s.assistant?.available(ready) ?? false };
     },
     "advisor.ask": async (params, context): Promise<QaAnswer> => {
-      const p = paramsObject(params, ["question", "view", "history", "clientId"]);
+      const p = paramsObject(params, ["question", "view", "history", "clientId", "attemptId"]);
       const s = await svc(p);
       const clientId = p.clientId === undefined ? null : opaqueId(p, "clientId", "提问编号");
+      const attemptId = p.attemptId === undefined ? clientId : opaqueId(p, "attemptId", "尝试编号");
       const progress = createProgressReporter((update) => {
-        if (clientId) options.onChatProgress?.({ type: "chat.progress", clientId, ledgerMode: s.mode, progress: update });
+        if (attemptId) options.onChatProgress?.({ type: "chat.progress", attemptId, ledgerMode: s.mode, progress: update });
       });
-      // Asking again under the same number replaces the earlier attempt: that one is stopped, never finished for nobody.
-      const key = `${s.mode}:${clientId}`;
+      // Asking again under the same clientId replaces the earlier attempt; every attempt has its own progress key.
+      const key = clientId ? `${s.mode}:${clientId}` : `${s.mode}:anon:${attemptId ?? Math.random().toString(36).slice(2)}`;
       const attempt = new AbortController();
-      if (clientId) {
-        asking.get(key)?.abort();
-        asking.set(key, attempt);
-      }
+      if (clientId) asking.get(key)?.abort();
+      asking.set(key, attempt);
       const signal = context ? AbortSignal.any([context.signal, attempt.signal]) : attempt.signal;
       try {
         return await answerQuestion(p, s, { signal }, progress);

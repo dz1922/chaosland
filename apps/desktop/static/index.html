@@ -2,7 +2,10 @@
 <html lang="zh-CN">
   <head>
     <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'"
+    />
     <title>Chaosland</title>
     <script src="theme.js"></script>
     <link rel="stylesheet" href="index.css" />
@@ -52,10 +55,6 @@
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8.3a5 5 0 0 1-9 2.7M3 7.7A5 5 0 0 1 12 5M12.2 2.4V5H9.6M3.8 13.6V11h2.6" /></svg>
               <span>同步</span>
             </button>
-            <button type="button" role="tab" id="tab-settings" class="nav-tab" data-tab="settings" aria-selected="false" aria-controls="page-settings">
-              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h5M10.9 5h2.6M2.5 11h2.6M8.5 11h5" /><circle cx="9.2" cy="5" r="1.7" /><circle cx="6.8" cy="11" r="1.7" /></svg>
-              <span>设置</span>
-            </button>
           </div>
         </div>
         <section class="sidebar-threads" aria-labelledby="chat-list-title">
@@ -69,6 +68,12 @@
           <div id="chat-list"></div>
         </section>
         <footer class="sidebar-footer">
+          <div class="sidebar-footer-nav">
+            <button type="button" id="tab-settings" class="nav-tab sidebar-settings-tab" data-tab="settings" aria-controls="page-settings">
+              <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h5M10.9 5h2.6M2.5 11h2.6M8.5 11h5" /><circle cx="9.2" cy="5" r="1.7" /><circle cx="6.8" cy="11" r="1.7" /></svg>
+              <span>设置</span>
+            </button>
+          </div>
           <div class="sidebar-footer-row">
             <span id="ledger-current" class="sidebar-label">正式账本</span>
             <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">试试演示</button>

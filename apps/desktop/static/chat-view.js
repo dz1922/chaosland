@@ -50,13 +50,7 @@ function appendInline(parent, nodes, factDetails) {
   for (const node of nodes) {
     if (node.type === "text") parent.append(document.createTextNode(node.text));
     else if (node.type === "segment") renderSegments(parent, [node.segment], factDetails);
-    else if (node.type === "link") {
-      const link = create("a", "ai-link", node.text);
-      link.href = node.href;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      parent.append(link);
-    } else {
+    else {
       const wrap = create(node.type === "code" ? "code" : "strong");
       appendInline(wrap, node.children, factDetails);
       parent.append(wrap);

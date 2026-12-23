@@ -327,8 +327,8 @@ function createWindow(): BrowserWindow {
     show: false,
     title: "Chaosland",
     backgroundColor: backgroundColor(),
-    // The window buttons sit centered in the 52px top bar (apps/desktop/static/index.css, --bar).
-    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 18 } } : {}),
+    // The window buttons sit inside the dedicated 34px top strip above the left-aligned Chaosland header.
+    ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 12 } } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
       sandbox: true,
@@ -375,8 +375,15 @@ async function offerExternalLink(owner: BrowserWindow, url: string): Promise<voi
   }
 }
 
+function applyDockIcon(): void {
+  if (!isMac || !app.dock) return;
+  const icon = nativeImage.createFromPath(join(STATIC, "app-icon.png"));
+  if (!icon.isEmpty()) app.dock.setIcon(icon);
+}
+
 async function showWindow(): Promise<void> {
   if (isMac && app.dock && !app.dock.isVisible()) await app.dock.show();
+  applyDockIcon();
   if (!window || window.isDestroyed()) {
     window = createWindow();
     await window.loadURL(INDEX_URL);
@@ -592,6 +599,7 @@ function scheduleUpdateCleanup(updates: UpdateService): void {
 }
 
 async function boot(): Promise<void> {
+  applyDockIcon();
   const dataDir = app.getPath("userData");
   // Per-launch ephemeral IPC auth token: lives only in main + host/reader child env, never persisted or exposed to renderer/MCP.
   const ipcAuthToken = randomBytes(32).toString("hex");
@@ -853,8 +861,11 @@ async function boot(): Promise<void> {
     assertTrustedSender(event);
     if (modeSwitchInFlight) throw new Error("正在切换账本，请稍候");
     modeSwitchInFlight = true;
+    const previousMode = activeMode;
     // Every page of the previous epoch is invalid from now on, even if the switch fails half-way.
     activeModeEpoch += 1;
+    chatProgress.clear();
+    roles.host?.postMessage({ type: "chat.cancel", mode: previousMode });
     try {
       await requestDesktopWriter(hostSocket, "demo.activate", undefined, 10_000, ipcAuthToken);
       activeMode = "demo";
@@ -871,8 +882,11 @@ async function boot(): Promise<void> {
   ipcMain.handle("host:demo-exit", async (event): Promise<AppModeResult> => {
     assertTrustedSender(event);
     if (modeSwitchInFlight) throw new Error("正在切换账本，请稍候");
+    const previousMode = activeMode;
     activeMode = "live";
     activeModeEpoch += 1;
+    chatProgress.clear();
+    roles.host?.postMessage({ type: "chat.cancel", mode: previousMode });
     pickedFiles.clear();
     return modeResult();
   });
@@ -934,7 +948,9 @@ async function boot(): Promise<void> {
         return result;
       };
       const endProgress =
-        route.cmd === "advisor.ask" ? chatProgress.begin(params.clientId, activeMode, activeModeEpoch) : undefined;
+        route.cmd === "advisor.ask"
+          ? chatProgress.begin(params.attemptId ?? params.clientId, activeMode, activeModeEpoch)
+          : undefined;
       try {
         return route.target === "host" || route.cmd.startsWith("chat.") ? await forActiveEpoch(send) : await send(activeMode);
       } catch (error) {

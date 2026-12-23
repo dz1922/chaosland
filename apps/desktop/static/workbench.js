@@ -679,17 +679,27 @@
     return out;
   }
 
-  async function ask(question, clientId, guard) {
+  function captureAskView() {
     const selected = scope().holding;
     const date =
       state.activeTab === "portfolio" && state.overview?.availableDates.at(-1) !== state.selectedDate ? state.selectedDate : null;
-    const view = {
+    return {
       page: WORKBENCH_PAGES[state.activeTab],
       ...(selected?.symbol ? { symbol: selected.symbol } : {}),
       ...(date && !state.overview?.isEmpty ? { date } : {}),
     };
+  }
+
+  async function ask(question, clientId, attemptId, view, guard) {
     const history = recentHistory();
-    const answer = await api.advisor.ask({ question, view, clientId, ...(history.length > 0 ? { history } : {}), ...guard });
+    const answer = await api.advisor.ask({
+      question,
+      view,
+      clientId,
+      attemptId,
+      ...(history.length > 0 ? { history } : {}),
+      ...guard,
+    });
     if (!live(guard) || answer.ledgerMode !== guard.expectedMode) return null;
     const toolTraces = answer.toolTraces ?? [];
     if (!answer.verified || answer.failed) {
@@ -880,7 +890,7 @@
   }
 
   /** Carries out the request. Returns its reply (and how to undo it), or nothing once it waits for a decision. */
-  async function answerTo({ question, clientId }, guard) {
+  async function answerTo({ question, clientId, attemptId, view }, guard) {
     const route = routeWorkbenchPrompt(question);
     switch (route.type) {
       case "refuse": {
@@ -896,7 +906,7 @@
       case "action":
         return { reply: await propose(route, question, guard) };
       default:
-        return { reply: await ask(question, clientId, guard) };
+        return { reply: await ask(question, clientId, attemptId, view, guard) };
     }
   }
 
@@ -910,7 +920,17 @@
     const turn = {};
     const current = () => live(guard) && chat.attempt === attempt && attempt.turn === turn;
     attempt.watch?.stop();
-    Object.assign(attempt, { turn, phase: "working", stage: "", label: "", draft: "", slow: false, problem: "" });
+    // Every run gets a fresh attemptId for live progress routing while keeping clientId stable for dedup.
+    Object.assign(attempt, {
+      turn,
+      attemptId: crypto.randomUUID(),
+      phase: "working",
+      stage: "",
+      label: "",
+      draft: "",
+      slow: false,
+      problem: "",
+    });
     attempt.lastSign = Date.now();
     attempt.watch = createActivityWatch({
       timings: CHAT_TIMINGS,
@@ -1000,6 +1020,7 @@
       question,
       typed: suggested === undefined,
       clientId: crypto.randomUUID(),
+      view: captureAskView(),
       askedAt: new Date().toISOString(),
     });
   }
@@ -1012,7 +1033,7 @@
   /** Live progress of the question on screen; it changes only what is shown and is never saved. */
   function onStatus(status) {
     const attempt = chat.attempt;
-    if (!attempt || attempt.clientId !== status.clientId || status.modeEpoch !== chat.guard?.modeEpoch) return;
+    if (!attempt || attempt.attemptId !== status.attemptId || status.modeEpoch !== chat.guard?.modeEpoch) return;
     if (attempt.phase === "failed" || attempt.reply || status.stage === "idle") return;
     attempt.watch.touch();
     attempt.lastSign = Date.now();

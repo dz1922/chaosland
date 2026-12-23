@@ -53,6 +53,7 @@ export type SystemProxySnapshot = {
   readonly http?: DetectedProxyEndpoint | undefined;
   readonly https?: DetectedProxyEndpoint | undefined;
   readonly socks?: DetectedProxyEndpoint | undefined;
+  readonly exceptions?: readonly string[] | undefined;
 };
 
 export const PROXY_PASSWORD_SECRET_KEY = "proxy.password";
@@ -92,21 +93,40 @@ export function createProxySecretStore(env: Readonly<Record<string, string | und
   return new MacKeychainSecretStore({ service: PROXY_KEYCHAIN_SERVICE });
 }
 
-/** Strips bracket notation from IPv6 literals and checks whether a host is local loopback. */
+/** Strips bracket notation / trailing dots and checks whether a host is local loopback or unspecified. */
 export function isLoopbackHost(rawHost: string): boolean {
   const host = rawHost
     .trim()
     .toLowerCase()
-    .replace(/^\[|\]$/g, "");
-  return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "0:0:0:0:0:0:0:1";
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (net.isIPv4(host)) {
+    const firstOctet = Number(host.split(".", 1)[0]);
+    return firstOctet === 127 || host === "0.0.0.0";
+  }
+  if (net.isIPv6(host)) {
+    if (host === "::1" || host === "0:0:0:0:0:0:0:1" || host === "::" || host === "0:0:0:0:0:0:0:0") return true;
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(host);
+    if (mapped?.[1]) return isLoopbackHost(mapped[1]);
+    const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
+    if (mappedHex?.[1] && mappedHex[2]) {
+      const hi = Number.parseInt(mappedHex[1], 16);
+      const lo = Number.parseInt(mappedHex[2], 16);
+      return isLoopbackHost(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+  }
+  return false;
 }
 
 function isSafeHost(host: string): boolean {
   if (!host || host.length > MAX_HOST_LENGTH) return false;
-  if (/[\s\r\n/\\:@?#"']/.test(host)) return false;
-  // Bracketed IPv6 literal, plain IPv6 literal, IPv4 literal, or DNS hostname.
+  if (/[\s\r\n/\\@?#"']/.test(host)) return false;
+  // Bracketed or plain IPv6 / IPv4 literal first (IPv6 legitimately contains colons).
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   if (net.isIP(bare) !== 0) return true;
+  if (host.includes(":")) return false;
   return /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/.test(host);
 }
 
@@ -201,10 +221,25 @@ export function validateProxySaveInput(raw: unknown): NetworkProxySaveInput {
   };
 }
 
-/** Parses `scutil --proxy` output from macOS into HTTP / HTTPS / SOCKS5 proxy endpoints. */
+/** Parses `scutil --proxy` output from macOS into HTTP / HTTPS / SOCKS5 proxy endpoints and exception rules. */
 export function parseScutilProxyOutput(output: string): SystemProxySnapshot {
   const values = new Map<string, string>();
+  const exceptions: string[] = [];
+  let inExceptions = false;
   for (const rawLine of output.split(/\r?\n/)) {
+    if (inExceptions) {
+      if (/^\s*\}/.test(rawLine)) {
+        inExceptions = false;
+        continue;
+      }
+      const item = /^\s*\d+\s*:\s*(.+?)\s*$/.exec(rawLine);
+      if (item?.[1]) exceptions.push(item[1]);
+      continue;
+    }
+    if (/^\s*ExceptionsList\s*:\s*<array>\s*\{/.test(rawLine)) {
+      inExceptions = true;
+      continue;
+    }
     const match = /^\s*([A-Za-z0-9_]+)\s*:\s*(.+?)\s*$/.exec(rawLine);
     if (match?.[1] && match[2] !== undefined) {
       values.set(match[1], match[2]);
@@ -227,7 +262,40 @@ export function parseScutilProxyOutput(output: string): SystemProxySnapshot {
     http: readEndpoint("HTTPEnable", "HTTPProxy", "HTTPPort", "http"),
     https: readEndpoint("HTTPSEnable", "HTTPSProxy", "HTTPSPort", "http"),
     socks: readEndpoint("SOCKSEnable", "SOCKSProxy", "SOCKSPort", "socks5"),
+    ...(exceptions.length > 0 ? { exceptions } : {}),
   };
+}
+
+/** Checks whether a target hostname matches a NO_PROXY / macOS ExceptionsList rule list. */
+export function matchesProxyBypass(rawHost: string, rules: readonly string[]): boolean {
+  const host = rawHost
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
+  if (!host) return false;
+  for (const rawRule of rules) {
+    const rule = rawRule.trim().toLowerCase();
+    if (!rule) continue;
+    if (rule === "*") return true;
+    const stripped = rule.replace(/^\*\./, ".").replace(/:\d+$/, "");
+    if (!stripped) continue;
+    if (stripped.startsWith(".")) {
+      const suffix = stripped.slice(1);
+      if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+    } else if (host === stripped || host.endsWith(`.${stripped}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseNoProxyEnv(env: Readonly<Record<string, string | undefined>>): string[] {
+  const raw = env.NO_PROXY ?? env.no_proxy ?? "";
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
 }
 
 /** Parses an environment proxy URL such as `http://127.0.0.1:7890` or `socks5://user:pass@127.0.0.1:1080`. */
@@ -251,7 +319,12 @@ export function parseProxyUrl(rawUrl: string): ResolvedProxyTarget | null {
   if (!protocol) return null;
   const host = normalizeHost(parsed.hostname);
   if (!host || !isSafeHost(host)) return null;
-  const port = parsed.port ? parsePort(parsed.port) : protocol === "socks5" ? 1080 : 8080;
+  // WHATWG URL drops explicit default ports (:80 for http:, :443 for https:); inspect raw authority so :80 stays 80.
+  const authority = withScheme.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//, "").split(/[/?#]/, 1)[0] ?? "";
+  const hostPortPart = authority.includes("@") ? (authority.split("@").at(-1) ?? "") : authority;
+  const explicitPortMatch = hostPortPart.startsWith("[") ? /\]:(\d+)$/.exec(hostPortPart) : /:(\d+)$/.exec(hostPortPart);
+  const rawPort = parsed.port || explicitPortMatch?.[1] || "";
+  const port = rawPort ? parsePort(rawPort) : protocol === "socks5" ? 1080 : 8080;
   if (port === null || Number.isNaN(port)) return null;
   const username = parsed.username ? decodeURIComponent(parsed.username) : undefined;
   const password = parsed.password ? decodeURIComponent(parsed.password) : undefined;
@@ -521,11 +594,47 @@ export async function openHttpConnectTunnel(
   }
 }
 
+function encodeIpv6Bytes(address: string): Buffer | null {
+  const lower = address.toLowerCase();
+  const halves = lower.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i] ?? "";
+      if (token.includes(".") && i === tokens.length - 1 && net.isIPv4(token)) {
+        const octets = token.split(".").map((n) => Number(n));
+        groups.push(((octets[0] ?? 0) << 8) | (octets[1] ?? 0), ((octets[2] ?? 0) << 8) | (octets[3] ?? 0));
+      } else if (/^[0-9a-f]{1,4}$/.test(token)) {
+        groups.push(Number.parseInt(token, 16));
+      } else {
+        return null;
+      }
+    }
+    return groups;
+  };
+  const left = parsePart(halves[0] ?? "");
+  const right = halves.length === 2 ? parsePart(halves[1] ?? "") : [];
+  if (!left || !right) return null;
+  const fill = 8 - left.length - right.length;
+  if ((halves.length === 1 && fill !== 0) || (halves.length === 2 && fill < 0)) return null;
+  const words = halves.length === 2 ? [...left, ...new Array<number>(fill).fill(0), ...right] : left;
+  const buf = Buffer.alloc(16);
+  for (let i = 0; i < 8; i += 1) buf.writeUInt16BE(words[i] ?? 0, i * 2);
+  return buf;
+}
+
 function encodeSocks5Address(host: string): Buffer {
   const bare = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
   if (net.isIPv4(bare)) {
     const parts = bare.split(".").map((n) => Number(n));
     return Buffer.from([0x01, parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0, parts[3] ?? 0]);
+  }
+  if (net.isIPv6(bare)) {
+    const bytes = encodeIpv6Bytes(bare);
+    if (bytes) return Buffer.concat([Buffer.from([0x04]), bytes]);
   }
   const hostBuf = Buffer.from(bare, "utf8");
   if (hostBuf.length === 0 || hostBuf.length > 255) throw new Error("PROXY_BAD_HOST");
@@ -600,7 +709,7 @@ function upgradeSocketToTls(socket: net.Socket, servername: string, signal?: Abo
     const bare = servername.startsWith("[") && servername.endsWith("]") ? servername.slice(1, -1) : servername;
     const tlsSocket = tls.connect({
       socket,
-      ...(net.isIP(bare) === 0 ? { servername: bare } : {}),
+      ...(net.isIP(bare) === 0 ? { servername: bare } : { host: bare }),
       rejectUnauthorized: true,
     });
     let settled = false;
@@ -748,24 +857,31 @@ function executeSingleProxiedRequest(
       req.on("response", (res) => {
         if (settled) return;
         settled = true;
-        const status = res.statusCode ?? 502;
-        const webHeaders = incomingHeadersToWebHeaders(res.headers);
-        const nullBody = options.method === "HEAD" || status === 204 || status === 205 || status === 304;
-        if (nullBody) {
-          res.resume();
+        try {
+          const status = res.statusCode ?? 502;
+          const webHeaders = incomingHeadersToWebHeaders(res.headers);
+          const nullBody = options.method === "HEAD" || status === 204 || status === 205 || status === 304;
+          if (nullBody) {
+            res.resume();
+            options.signal?.removeEventListener("abort", onAbort);
+            resolve(new Response(null, { status, statusText: res.statusMessage ?? "", headers: webHeaders }));
+            return;
+          }
+          const onStreamAbort = () => res.destroy(abortError());
+          options.signal?.addEventListener("abort", onStreamAbort, { once: true });
+          res.once("end", () => options.signal?.removeEventListener("abort", onStreamAbort));
+          res.once("close", () => options.signal?.removeEventListener("abort", onStreamAbort));
+          res.once("error", () => options.signal?.removeEventListener("abort", onStreamAbort));
           options.signal?.removeEventListener("abort", onAbort);
-          resolve(new Response(null, { status, statusText: res.statusMessage ?? "", headers: webHeaders }));
-          return;
-        }
-        const onStreamAbort = () => res.destroy(abortError());
-        options.signal?.addEventListener("abort", onStreamAbort, { once: true });
-        res.once("end", () => options.signal?.removeEventListener("abort", onStreamAbort));
-        res.once("close", () => options.signal?.removeEventListener("abort", onStreamAbort));
-        res.once("error", () => options.signal?.removeEventListener("abort", onStreamAbort));
-        options.signal?.removeEventListener("abort", onAbort);
 
-        const bodyStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
-        resolve(new Response(bodyStream, { status, statusText: res.statusMessage ?? "", headers: webHeaders }));
+          const bodyStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
+          resolve(new Response(bodyStream, { status, statusText: res.statusMessage ?? "", headers: webHeaders }));
+        } catch (err) {
+          res.destroy();
+          options.signal?.removeEventListener("abort", onAbort);
+          tunnelSocket?.destroy();
+          reject(err);
+        }
       });
 
       if (options.body !== undefined) req.end(options.body);
@@ -856,7 +972,13 @@ export function createProxyAwareFetch(
       const nextUrl = new URL(location, currentUrl);
       if (nextUrl.origin !== currentUrl.origin) {
         headers.delete("authorization");
+        headers.delete("proxy-authorization");
         headers.delete("cookie");
+        headers.delete("x-api-key");
+        headers.delete("x-mbx-apikey");
+        for (const key of [...headers.keys()]) {
+          if (key.toLowerCase().startsWith("ok-access-")) headers.delete(key);
+        }
       }
       if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === "POST")) {
         method = "GET";
@@ -986,28 +1108,57 @@ export class NetworkProxyService {
   async saveConfig(rawInput: unknown): Promise<NetworkProxyState> {
     const input = validateProxySaveInput(rawInput);
     const prev = this.readConfig();
-
-    let hasPassword = prev.hasPassword;
-    if (input.clearPassword || input.password === "") {
-      if (prev.hasPassword || input.clearPassword) {
-        await this.#secretStore.delete(PROXY_PASSWORD_SECRET_KEY).catch(() => {});
-      }
-      hasPassword = false;
-    } else if (input.password !== undefined) {
-      await this.#secretStore.set(PROXY_PASSWORD_SECRET_KEY, input.password);
-      hasPassword = true;
-    }
+    const nextHost = input.host ?? "";
+    const nextPort = input.port ?? null;
+    const nextUsername = input.username ?? "";
+    const endpointChanged =
+      prev.mode !== input.mode || prev.host !== nextHost || prev.port !== nextPort || prev.username !== nextUsername;
+    const wantsClear = input.clearPassword === true || input.password === "" || (endpointChanged && input.password === undefined);
+    const wantsSet = !wantsClear && input.password !== undefined;
 
     const next: NetworkProxyConfig = {
       version: 1,
       mode: input.mode,
-      host: input.host ?? "",
-      port: input.port ?? null,
-      username: input.username ?? "",
-      hasPassword,
+      host: nextHost,
+      port: nextPort,
+      username: nextUsername,
+      hasPassword: wantsClear ? false : wantsSet ? true : prev.hasPassword,
     };
 
-    writeStructuredFileInside(this.#dataDir, this.#configPath, next);
+    if (wantsClear) {
+      // Clear persisted reference first so the old secret is never reused even if keychain removal fails.
+      writeStructuredFileInside(this.#dataDir, this.#configPath, next);
+      this.#cachedConfig = next;
+      try {
+        this.#cachedMtimeMs = statSync(this.#configPath).mtimeMs;
+      } catch {
+        this.#cachedMtimeMs = -1;
+      }
+      if (prev.hasPassword || input.clearPassword) {
+        try {
+          await this.#secretStore.delete(PROXY_PASSWORD_SECRET_KEY);
+        } catch {
+          throw new ProxyConfigError("配置已保存，但无法从系统钥匙串删除旧密码");
+        }
+      }
+      return this.getState(true);
+    }
+
+    if (wantsSet && input.password !== undefined) {
+      const prevSecret = prev.hasPassword ? await this.#secretStore.get(PROXY_PASSWORD_SECRET_KEY).catch(() => null) : null;
+      await this.#secretStore.set(PROXY_PASSWORD_SECRET_KEY, input.password);
+      try {
+        writeStructuredFileInside(this.#dataDir, this.#configPath, next);
+      } catch (error) {
+        // Roll back the keychain entry so an untouched config file never pairs with a mismatched password.
+        if (prevSecret !== null) await this.#secretStore.set(PROXY_PASSWORD_SECRET_KEY, prevSecret).catch(() => {});
+        else await this.#secretStore.delete(PROXY_PASSWORD_SECRET_KEY).catch(() => {});
+        throw error;
+      }
+    } else {
+      writeStructuredFileInside(this.#dataDir, this.#configPath, next);
+    }
+
     this.#cachedConfig = next;
     try {
       this.#cachedMtimeMs = statSync(this.#configPath).mtimeMs;
@@ -1021,25 +1172,36 @@ export class NetworkProxyService {
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     if (isLoopbackHost(url.hostname)) return null;
     const scheme = url.protocol as "http:" | "https:";
+    const resolveSystem = async (refresh: boolean): Promise<ResolvedProxyTarget | null> => {
+      const envBypass = parseNoProxyEnv(this.#env);
+      if (envBypass.length > 0 && matchesProxyBypass(url.hostname, envBypass)) return null;
+      const envProxy = resolveEnvProxyForScheme(scheme, this.#env);
+      if (envProxy) return envProxy;
+      const snapshot = await this.#getSystemProxySnapshot(refresh);
+      if (snapshot.exceptions && matchesProxyBypass(url.hostname, snapshot.exceptions)) return null;
+      return pickSystemProxyForScheme(snapshot, scheme);
+    };
 
     if (override) {
       if (override.mode === "direct") return null;
-      if (override.mode === "system") {
-        const envProxy = resolveEnvProxyForScheme(scheme, this.#env);
-        if (envProxy) return envProxy;
-        const snapshot = await this.#getSystemProxySnapshot(true);
-        return pickSystemProxyForScheme(snapshot, scheme);
-      }
+      if (override.mode === "system") return resolveSystem(true);
       const host = override.host ?? "";
       const port = override.port ?? null;
       if (!host || port === null) return null;
       const username = override.username || undefined;
+      const saved = this.readConfig();
+      const sameEndpoint =
+        saved.mode === override.mode &&
+        saved.host === host &&
+        saved.port === port &&
+        saved.username === (override.username ?? "");
       let password: string | undefined;
       if (override.clearPassword || override.password === "") {
         password = undefined;
       } else if (override.password !== undefined) {
         password = override.password;
-      } else if (this.readConfig().hasPassword) {
+      } else if (saved.hasPassword && sameEndpoint) {
+        // Stored password is strictly bound to its saved (mode, host, port, username) tuple.
         password = (await this.#secretStore.get(PROXY_PASSWORD_SECRET_KEY).catch(() => null)) ?? undefined;
       }
       return {
@@ -1053,12 +1215,7 @@ export class NetworkProxyService {
 
     const config = this.readConfig();
     if (config.mode === "direct") return null;
-    if (config.mode === "system") {
-      const envProxy = resolveEnvProxyForScheme(scheme, this.#env);
-      if (envProxy) return envProxy;
-      const snapshot = await this.#getSystemProxySnapshot(false);
-      return pickSystemProxyForScheme(snapshot, scheme);
-    }
+    if (config.mode === "system") return resolveSystem(false);
     if (!config.host || config.port === null) return null;
     const username = config.username || undefined;
     const password = config.hasPassword

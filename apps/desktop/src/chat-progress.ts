@@ -42,13 +42,13 @@ export type ChatProgress = {
 /** What the writer process tells the main process while a question is being answered. */
 export type ChatProgressMessage = {
   readonly type: "chat.progress";
-  readonly clientId: string;
+  readonly attemptId: string;
   readonly ledgerMode: LedgerMode;
   readonly progress: ChatProgress;
 };
 
-/** What the window receives: the question it belongs to, and the ledger generation it was asked in. */
-export type ChatStatusForPage = ChatProgress & { readonly clientId: string; readonly modeEpoch: number };
+/** What the window receives: the specific attempt it belongs to, and the ledger generation it was asked in. */
+export type ChatStatusForPage = ChatProgress & { readonly attemptId: string; readonly modeEpoch: number };
 
 export type ProgressSink = {
   stage(stage: ChatStage, label?: string): void;
@@ -57,36 +57,38 @@ export type ProgressSink = {
 };
 
 const MAX_DRAFT_LENGTH = 2000;
+const MAX_RAW_DRAFT_WINDOW = 4096;
 const BLANK = "···";
-const CN_NUMERAL = "〇零一二两三四五六七八九十百千万亿";
-const LIST_NUMBER = /^(\s*)(\d{1,2})(?=[.)]\s|、)/;
+const CN_NUMERAL = "〇零一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億廿卅半";
+const CN_NUMERAL_RUN = new RegExp(`百分之[${CN_NUMERAL}点]+|[${CN_NUMERAL}][${CN_NUMERAL}点]*`, "g");
+const EN_NUMERAL_WORD =
+  /\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion|percent|percentage|half|quarter|double|triple|dozen)\b/gi;
+const TECH_TERM_MASK =
+  /\b(?:sqlite|wal|mcp|acp|json|api|rpc|ipc|http|https|tcp|udp|dns|cli|sdk|oauth|keychain|stdout|stderr|localhost|git|github|markdown|bash|shell|typescript|javascript|node\.?js|electron)\b/gi;
 
 /**
- * Text that was not checked yet, made safe to show: source marks removed, every number (also one spelled out in
- * Chinese) blanked out, and a mark or number still being written cut off at the end.
+ * Text that was not checked yet, made safe to show: cut to a bounded tail first (O(n) worst case), normalized, source
+ * marks removed, every number (Arabic, Unicode, Chinese single/multi/capital numerals, English number words, and
+ * list-head numbers) and any technical jargon blanked out before anything reaches the screen.
  */
 export function maskDraft(text: string): string {
-  return text
-    .replace(/\[(?:fact|method):[^\]]*\]/g, "")
+  const tail = text.length > MAX_RAW_DRAFT_WINDOW ? text.slice(-MAX_RAW_DRAFT_WINDOW) : text;
+  let cleaned = tail
+    .replace(/[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g, (ch) => ch.normalize("NFKC"))
+    .replace(/\[(?:fact|method):[^\][]{0,200}\]/gi, "")
     .replace(/\[[^\]\n]{0,200}$/, "")
     .replace(/\*+|\x60+/g, "")
-    .split("\n")
-    .map((line) => {
-      const list = LIST_NUMBER.exec(line);
-      const head = list ? list[0] : "";
-      return (
-        head +
-        line
-          .slice(head.length)
-          .replace(/\p{N}[\p{N}.,，．]*(?:\s*[%％‰])?/gu, BLANK)
-          .replace(new RegExp(`百分之[${CN_NUMERAL}点]+`, "g"), `百分之${BLANK}`)
-          .replace(new RegExp(`[${CN_NUMERAL}][${CN_NUMERAL}点]+`, "g"), BLANK)
-      );
-    })
-    .join("\n")
-    .replace(new RegExp(`[${CN_NUMERAL}]$`), "")
-    .trim()
-    .slice(-MAX_DRAFT_LENGTH);
+    .replace(/\p{N}(?:[.,，．]\p{N}|\p{N})*(?:\.(?!\p{N})|\s*[%％‰])?/gu, BLANK)
+    .replace(CN_NUMERAL_RUN, BLANK)
+    .replace(EN_NUMERAL_WORD, BLANK)
+    .replace(TECH_TERM_MASK, BLANK);
+
+  for (const term of findP7ForbiddenTerms(cleaned)) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(escaped, "gi"), BLANK);
+  }
+
+  return cleaned.trim().slice(-MAX_DRAFT_LENGTH);
 }
 
 export type ProgressReporterOptions = {
@@ -231,14 +233,15 @@ export function toolTracesArePlain(traces: readonly ToolTrace[]): boolean {
   return findP7ForbiddenTerms(traces.map((t) => `${t.label}\n${t.summary ?? ""}`).join("\n")).length === 0;
 }
 
-const CLIENT_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const ATTEMPT_ID = /^[A-Za-z0-9_-]{1,80}$/;
 
 function parseProgress(value: unknown): ChatProgress | null {
   if (!isPlainObject(value)) return null;
   const stage = CHAT_STAGES.find((s) => s === value.stage);
   if (!stage) return null;
   const label = typeof value.label === "string" && Object.values(LEDGER_TOOL_LABELS).includes(value.label) ? value.label : null;
-  const draft = typeof value.draft === "string" ? value.draft.slice(-MAX_DRAFT_LENGTH) : null;
+  // Defense in depth: mask the draft again in the main process before anything can reach the renderer.
+  const draft = typeof value.draft === "string" ? maskDraft(value.draft) : null;
   return {
     stage,
     ...(stage === "tool" && label ? { label } : {}),
@@ -247,30 +250,34 @@ function parseProgress(value: unknown): ChatProgress | null {
 }
 
 /**
- * Main process side: passes progress on only for a question the window is waiting for right now, and only while the
- * ledger it was asked in is still the one shown. Everything else is dropped.
+ * Main process side: passes progress on only for one specific in-flight attempt the window is waiting for right now,
+ * and only while the ledger it was asked in is still the one shown. Everything else is dropped.
  */
 export class ChatProgressRelay {
   readonly #waiting = new Map<string, { readonly mode: LedgerMode; readonly epoch: number }>();
 
-  /** Registers a question on its way; call the returned function once its result is back. */
-  begin(clientId: unknown, mode: LedgerMode, epoch: number): () => void {
-    if (typeof clientId !== "string" || !CLIENT_ID.test(clientId)) return () => undefined;
+  /** Registers one attempt on its way; call the returned function once its result is back. */
+  begin(attemptId: unknown, mode: LedgerMode, epoch: number): () => void {
+    if (typeof attemptId !== "string" || !ATTEMPT_ID.test(attemptId)) return () => undefined;
     const entry = { mode, epoch };
-    this.#waiting.set(clientId, entry);
+    this.#waiting.set(attemptId, entry);
     return () => {
-      // Asked again under the same number meanwhile: the newer question keeps its place.
-      if (this.#waiting.get(clientId) === entry) this.#waiting.delete(clientId);
+      if (this.#waiting.get(attemptId) === entry) this.#waiting.delete(attemptId);
     };
+  }
+
+  /** Drops all tracked attempts (for example right when switching ledgers). */
+  clear(): void {
+    this.#waiting.clear();
   }
 
   accept(message: unknown, activeEpoch: number): ChatStatusForPage | null {
     if (typeof message !== "object" || message === null) return null;
     const m = message as Partial<ChatProgressMessage>;
-    if (m.type !== "chat.progress" || typeof m.clientId !== "string") return null;
-    const entry = this.#waiting.get(m.clientId);
+    if (m.type !== "chat.progress" || typeof m.attemptId !== "string") return null;
+    const entry = this.#waiting.get(m.attemptId);
     if (!entry || entry.epoch !== activeEpoch || entry.mode !== m.ledgerMode) return null;
     const progress = parseProgress(m.progress);
-    return progress && { ...progress, clientId: m.clientId, modeEpoch: entry.epoch };
+    return progress && { ...progress, attemptId: m.attemptId, modeEpoch: entry.epoch };
   }
 }

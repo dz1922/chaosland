@@ -248,48 +248,58 @@ function replyToMain(message: HostToMain): void {
   process.parentPort.postMessage(message);
 }
 
-process.parentPort.on("message", ({ data, ports }: { data: MainToHost; ports: MessagePortMain[] }) => {
-  if (data.type === "mcp.attach") {
-    const [port] = ports;
-    if (!port) return;
-    port.on("message", ({ data: reply }: { data: McpToHost }) => sessions.handleMcpMessage(reply));
-    port.start();
-    sessions.attach(data.url, port);
-    return;
-  }
+let cancelAskingForMode: ((mode: LedgerMode) => void) | null = null;
 
-  if (data.type === "session.open") {
-    void sessions
-      .openSession(data.ttlMs === undefined ? { requestId: data.requestId } : { requestId: data.requestId, ttlMs: data.ttlMs })
-      .then((session) => replyToMain({ type: "session.opened", requestId: data.requestId, session }))
-      .catch((error: unknown) =>
-        replyToMain({
-          type: "session.error",
-          requestId: data.requestId,
-          message: error instanceof Error ? error.message : String(error),
-        }),
-      );
-    return;
-  }
+process.parentPort.on(
+  "message",
+  ({ data, ports }: { data: MainToHost | { type: "chat.cancel"; mode?: unknown }; ports: MessagePortMain[] }) => {
+    if (data.type === "chat.cancel") {
+      if (data.mode === "live" || data.mode === "demo") cancelAskingForMode?.(data.mode);
+      return;
+    }
 
-  if (data.type === "session.cancel") {
-    sessions.cancelOpen(data.requestId);
-    return;
-  }
+    if (data.type === "mcp.attach") {
+      const [port] = ports;
+      if (!port) return;
+      port.on("message", ({ data: reply }: { data: McpToHost }) => sessions.handleMcpMessage(reply));
+      port.start();
+      sessions.attach(data.url, port);
+      return;
+    }
 
-  if (data.type === "session.close") {
-    void sessions
-      .closeSession(data.sessionId)
-      .then(() => replyToMain({ type: "session.closed", requestId: data.requestId, sessionId: data.sessionId }))
-      .catch((error: unknown) =>
-        replyToMain({
-          type: "session.error",
-          requestId: data.requestId,
-          message: error instanceof Error ? error.message : String(error),
-        }),
-      );
-  }
-});
+    if (data.type === "session.open") {
+      void sessions
+        .openSession(data.ttlMs === undefined ? { requestId: data.requestId } : { requestId: data.requestId, ttlMs: data.ttlMs })
+        .then((session) => replyToMain({ type: "session.opened", requestId: data.requestId, session }))
+        .catch((error: unknown) =>
+          replyToMain({
+            type: "session.error",
+            requestId: data.requestId,
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      return;
+    }
+
+    if (data.type === "session.cancel") {
+      sessions.cancelOpen(data.requestId);
+      return;
+    }
+
+    if (data.type === "session.close") {
+      void sessions
+        .closeSession(data.sessionId)
+        .then(() => replyToMain({ type: "session.closed", requestId: data.requestId, sessionId: data.sessionId }))
+        .catch((error: unknown) =>
+          replyToMain({
+            type: "session.error",
+            requestId: data.requestId,
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+    }
+  },
+);
 
 function health(): Health {
   return {
@@ -321,6 +331,9 @@ const featureHandlers = createHostFeatureHandlers({
   stubProviders: isSmoke,
   timeZone,
   onChatProgress: (message) => process.parentPort.postMessage(message),
+  onRegisterCancelAsking: (fn) => {
+    cancelAskingForMode = fn;
+  },
 });
 const chatHandlers = createChatHostHandlers(dataDir, async (command, params, context) => {
   if (command === "sync.trigger") return triggerSync(validateModeOnlyParams(params).mode);

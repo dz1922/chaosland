@@ -215,12 +215,13 @@ body {
 
 .sidebar-header {
   justify-content: space-between;
-  padding: 0 12px 0 16px;
+  padding: 0 12px 0 19px;
 }
 
-/* Room for the three window buttons (they end at 68px). */
+/* Dedicated top drag strip for macOS traffic lights so the Chaosland logo stays on the 19px left sidebar axis. */
 [data-mac-titlebar] .sidebar-header {
-  padding-left: 78px;
+  flex: 0 0 auto;
+  padding: 36px 12px 10px 19px;
 }
 
 .topbar {
@@ -450,8 +451,18 @@ body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 14px 12px 19px;
+  padding: 8px 14px 12px 19px;
   border-top: 1px solid var(--border);
+}
+
+.sidebar-footer-nav {
+  margin: 0 -4px 4px -9px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.sidebar-settings-tab {
+  width: 100%;
 }
 
 .sidebar-footer-row {

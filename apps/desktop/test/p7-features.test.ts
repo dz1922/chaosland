@@ -368,7 +368,9 @@ describe("[P7] desktop feature wiring", () => {
     expect(main).toContain("nodeIntegration: false");
     const html = readFileSync(join(APP_DIR, "static", "index.html"), "utf8");
     // Only the screenshot preview may show pictures, and only from in-memory data (never a file or a web address).
-    expect(html).toContain(`content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:"`);
+    expect(html).toContain(
+      `content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'"`,
+    );
   });
 
   it("validates every command against a strict allow-list", async () => {

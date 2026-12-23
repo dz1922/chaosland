@@ -752,18 +752,23 @@ class TurnFollower {
   }
 
   onUpdate(update: AcpSessionUpdateEvent): void {
-    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-      const { toolCallId, status } = update.raw;
-      if (typeof toolCallId !== "string") return;
-      const ended = status === "completed" ? true : status === "failed" ? false : null;
-      const label = this.tools.note(toolCallId, ledgerToolOf(update), ended);
-      if (ended !== null) this.#progress?.stage("thinking");
-      else if (label) this.#progress?.stage("tool", label);
-    } else if (update.sessionUpdate === "agent_thought_chunk") {
-      this.#progress?.stage("thinking");
-    } else if (isAnswerChunk(this.#provider, update)) {
-      this.#draft += update.text ?? "";
-      this.#progress?.draft(this.#draft);
+    try {
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        const { toolCallId, status } = update.raw;
+        if (typeof toolCallId !== "string") return;
+        const ended = status === "completed" ? true : status === "failed" ? false : null;
+        const label = this.tools.note(toolCallId, ledgerToolOf(update), ended);
+        if (ended !== null) this.#progress?.stage("thinking");
+        else if (label) this.#progress?.stage("tool", label);
+      } else if (update.sessionUpdate === "agent_thought_chunk") {
+        this.#progress?.stage("thinking");
+      } else if (isAnswerChunk(this.#provider, update)) {
+        const next = this.#draft + (update.text ?? "");
+        this.#draft = next.length > 4096 ? next.slice(-4096) : next;
+        this.#progress?.draft(this.#draft);
+      }
+    } catch {
+      // Progress tracking is strictly best-effort and must never disturb the ACP session.
     }
   }
 }
@@ -1076,6 +1081,7 @@ export class AssistantBridge {
           ledgerMode: this.#o.mode,
           question,
           answered: false,
+          ...(text.length === 0 ? { failed: true } : {}),
           paragraphs: [[{ type: "text", text: text.length === 0 ? "本机 AI 没有回答，请重试。" : WITHHELD_TEXT }]],
           factDetails: {},
           footer,

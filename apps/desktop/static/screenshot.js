@@ -442,6 +442,8 @@ async function importShotPictures(files, ctx) {
   await addShotFiles(tokens, ctx);
 }
 
+const MAX_QUEUED_SHOTS = 20;
+
 /**
  * Takes pictures from the AI panel: straight into the open draft, or kept until an account is chosen. They go through
  * exactly the same checks as pictures dropped on this page. Returns whether they were taken.
@@ -452,8 +454,19 @@ async function bringShotPictures(files) {
   if (!guard) return false;
   switchTab("screenshot");
   const ctx = shotContext();
-  if (shotStillOwns(ctx)) await importShotPictures(files, ctx);
-  else setShotQueue([...shot.queue, ...files], guard);
+  if (shotStillOwns(ctx)) {
+    await importShotPictures(files, ctx);
+    return true;
+  }
+  const remaining = Math.max(0, MAX_QUEUED_SHOTS - shot.queue.length);
+  if (remaining === 0) {
+    showErrorBanner(`待导入截图已满（最多 ${MAX_QUEUED_SHOTS} 张），请先选择账户开始导入`);
+    return false;
+  }
+  if (files.length > remaining) {
+    showErrorBanner(`最多可暂存 ${MAX_QUEUED_SHOTS} 张截图，已保留前 ${remaining} 张，请先选择账户导入`);
+  }
+  setShotQueue([...shot.queue, ...files.slice(0, remaining)], guard);
   return true;
 }
 

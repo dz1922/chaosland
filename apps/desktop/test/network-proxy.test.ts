@@ -244,11 +244,11 @@ describe("network-proxy", () => {
     expect(diskRaw).not.toContain("top-secret-password");
     expect(await store.get(PROXY_PASSWORD_SECRET_KEY)).toBe("top-secret-password");
 
-    // Saving again without password field keeps the stored password intact.
+    // Saving again for the same endpoint without password field keeps the stored password intact.
     const kept = await service.saveConfig({
       mode: "socks5",
       host: "127.0.0.1",
-      port: 1081,
+      port: 1080,
       username: "demo-user",
     });
     expect(kept.hasPassword).toBe(true);
@@ -258,7 +258,7 @@ describe("network-proxy", () => {
     const cleared = await service.saveConfig({
       mode: "socks5",
       host: "127.0.0.1",
-      port: 1081,
+      port: 1080,
       username: "demo-user",
       clearPassword: true,
     });
@@ -277,11 +277,16 @@ describe("network-proxy", () => {
     expect(() => validateProxySaveInput({ mode: "direct", extra: 1 })).toThrow("代理配置包含不支持的字段");
   });
 
-  it("always bypasses loopback hosts by default", async () => {
+  it("always bypasses loopback hosts by default (including 127/8, 0.0.0.0, localhost., *.localhost)", async () => {
     expect(isLoopbackHost("localhost")).toBe(true);
+    expect(isLoopbackHost("localhost.")).toBe(true);
+    expect(isLoopbackHost("foo.localhost")).toBe(true);
     expect(isLoopbackHost("127.0.0.1")).toBe(true);
+    expect(isLoopbackHost("127.0.0.2")).toBe(true);
+    expect(isLoopbackHost("0.0.0.0")).toBe(true);
     expect(isLoopbackHost("::1")).toBe(true);
     expect(isLoopbackHost("[::1]")).toBe(true);
+    expect(isLoopbackHost("[::ffff:127.0.0.1]")).toBe(true);
     expect(isLoopbackHost("api.binance.com")).toBe(false);
 
     let proxyResolverCalled = false;
@@ -300,6 +305,122 @@ describe("network-proxy", () => {
     expect(await res.text()).toBe("direct-ok");
     expect(directCalled).toBe(true);
     expect(proxyResolverCalled).toBe(false);
+  });
+
+  it("never sends a saved Keychain password to a different host/port/username in testConnection or saveConfig (M3)", async () => {
+    const dataDir = makeTempDir();
+    const store = new InMemorySecretStore();
+    let seenAuthOnOtherHost: string | undefined;
+    const otherProxy = await listenHttp((req, res) => {
+      seenAuthOnOtherHost = req.headers["proxy-authorization"];
+      res.writeHead(200).end("ok");
+    });
+
+    const service = new NetworkProxyService({
+      dataDir,
+      secretStore: store,
+      env: {},
+      readSystemProxy: async () => ({}),
+      testUrl: "http://example.test/health",
+    });
+
+    await service.saveConfig({
+      mode: "http",
+      host: "127.0.0.1",
+      port: 7890,
+      username: "alice",
+      password: "super-secret-password",
+    });
+    expect(await store.get(PROXY_PASSWORD_SECRET_KEY)).toBe("super-secret-password");
+
+    // Draft with a different port/username must NOT inherit the saved password.
+    await service.testConnection({
+      mode: "http",
+      host: "127.0.0.1",
+      port: otherProxy.port,
+      username: "alice",
+    });
+    const decodedAuth = seenAuthOnOtherHost?.startsWith("Basic ")
+      ? Buffer.from(seenAuthOnOtherHost.slice(6), "base64").toString("utf8")
+      : "";
+    expect(decodedAuth).not.toContain("super-secret-password");
+    expect(decodedAuth).toBe("alice:");
+
+    // Changing host/port on saveConfig without providing a new password clears the old password.
+    const updated = await service.saveConfig({
+      mode: "http",
+      host: "127.0.0.1",
+      port: otherProxy.port,
+      username: "alice",
+    });
+    expect(updated.hasPassword).toBe(false);
+    expect(await store.get(PROXY_PASSWORD_SECRET_KEY)).toBeNull();
+  });
+
+  it("respects NO_PROXY, scutil ExceptionsList, explicit :80 ports, and IPv6 proxy hosts", async () => {
+    const sysService = new NetworkProxyService({
+      dataDir: makeTempDir(),
+      secretStore: new InMemorySecretStore(),
+      env: {},
+      readSystemProxy: async () => ({
+        https: { protocol: "http", host: "sys-proxy.local", port: 8888 },
+        exceptions: ["*.apple.com", "direct.example"],
+      }),
+    });
+    expect(await sysService.resolveForUrl(new URL("https://api.apple.com/v1"))).toBeNull();
+    expect(await sysService.resolveForUrl(new URL("https://direct.example/v1"))).toBeNull();
+    expect(await sysService.resolveForUrl(new URL("https://api.binance.com/v1"))).toEqual({
+      protocol: "http",
+      host: "sys-proxy.local",
+      port: 8888,
+    });
+
+    const envService = new NetworkProxyService({
+      dataDir: makeTempDir(),
+      secretStore: new InMemorySecretStore(),
+      env: {
+        HTTP_PROXY: "http://proxy.example:80",
+        NO_PROXY: "internal.example, .corp.local",
+      },
+      readSystemProxy: async () => ({}),
+    });
+    expect(await envService.resolveForUrl(new URL("http://internal.example/v1"))).toBeNull();
+    expect(await envService.resolveForUrl(new URL("http://a.corp.local/v1"))).toBeNull();
+    expect(await envService.resolveForUrl(new URL("http://public.example/v1"))).toEqual({
+      protocol: "http",
+      host: "proxy.example",
+      port: 80,
+    });
+
+    // IPv6 proxy host passes validation cleanly.
+    const ipv6 = validateProxySaveInput({ mode: "socks5", host: "::1", port: 1080 });
+    expect(ipv6.host).toBe("::1");
+  });
+
+  it("does not swallow Keychain delete errors when clearing a stored password", async () => {
+    const dataDir = makeTempDir();
+    const failingStore = {
+      async get() {
+        return "secret";
+      },
+      async set() {},
+      async delete() {
+        throw new Error("keychain locked");
+      },
+      async listRefs() {
+        return [];
+      },
+    };
+    const service = new NetworkProxyService({
+      dataDir,
+      secretStore: failingStore,
+      env: {},
+      readSystemProxy: async () => ({}),
+    });
+    await service.saveConfig({ mode: "http", host: "127.0.0.1", port: 7890, username: "u", password: "secret" });
+    await expect(service.saveConfig({ mode: "direct", clearPassword: true })).rejects.toThrow(
+      "配置已保存，但无法从系统钥匙串删除旧密码",
+    );
   });
 
   it("routes HTTP requests through an authenticated HTTP proxy", async () => {

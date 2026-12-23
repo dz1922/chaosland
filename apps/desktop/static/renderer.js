@@ -1280,7 +1280,13 @@ function switchTab(tab) {
   for (const btn of document.querySelectorAll(".nav-tab[data-tab]")) {
     const active = btn.dataset.tab === tab;
     btn.classList.toggle("is-active", active);
-    btn.setAttribute("aria-selected", active ? "true" : "false");
+    if (btn.getAttribute("role") === "tab") {
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    } else if (active) {
+      btn.setAttribute("aria-current", "page");
+    } else {
+      btn.removeAttribute("aria-current");
+    }
   }
   for (const panel of document.querySelectorAll(".page-panel[data-page]")) {
     const active = panel.dataset.page === tab;

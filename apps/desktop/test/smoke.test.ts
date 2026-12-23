@@ -636,7 +636,7 @@ describe("desktop shell", () => {
 
       // ---- A scripted assistant: the test decides when and how each question ends ----
       await isolatedApp.evaluate(({ ipcMain, BrowserWindow }) => {
-        type Asked = { clientId: string; modeEpoch: number; question: string; view: object };
+        type Asked = { clientId: string; attemptId: string; modeEpoch: number; question: string; view: object };
         type Scripted = {
           asked: Asked[];
           settle: ((v: { answer?: object; error?: string }) => void)[];
@@ -648,7 +648,11 @@ describe("desktop shell", () => {
           say: (status) => {
             const last = scripted.asked.at(-1);
             for (const w of BrowserWindow.getAllWindows())
-              w.webContents.send("chaosland:chat-status", { clientId: last?.clientId, modeEpoch: last?.modeEpoch, ...status });
+              w.webContents.send("chaosland:chat-status", {
+                attemptId: last?.attemptId,
+                modeEpoch: last?.modeEpoch,
+                ...status,
+              });
           },
         };
         (globalThis as Record<string, unknown>).scripted = scripted;
@@ -699,10 +703,14 @@ describe("desktop shell", () => {
       expect(await input.inputValue()).toBe(question);
       expect(await input.evaluate((n: HTMLTextAreaElement) => n.readOnly)).toBe(false);
       expect(existsSync(demoFile)).toBe(false);
+      // Switching selection before clicking Retry must keep the original question context (AAPL) and use a new attemptId.
+      await page.locator('tr[data-holding-symbol="MSFT"] .holding-select').click();
       await live.getByRole("button", { name: "再试一次" }).click();
       await expect.poll(async () => (await asked()).length).toBe(2);
       const [first, second] = await asked();
       expect(second?.clientId).toBe(first?.clientId);
+      expect(second?.attemptId).not.toBe(first?.attemptId);
+      expect(second?.view).toMatchObject({ symbol: "AAPL" });
       const { ledgerMode } = await page.evaluate(() =>
         (window as unknown as { chaosland: { chat: { list(): Promise<{ ledgerMode: string }> } } }).chaosland.chat.list(),
       );
@@ -731,8 +739,7 @@ describe("desktop shell", () => {
       expect(await live.locator(".ai-card").count()).toBe(0);
       expect(await saved.locator(".ai-reply strong").first().textContent()).toBe("重点");
       expect(await saved.locator(".ai-reply img").count()).toBe(0);
-      expect(await saved.locator("a.ai-link").getAttribute("href")).toBe("https://example.com/a**b");
-      expect(await saved.locator("a.ai-link").getAttribute("rel")).toBe("noopener noreferrer");
+      expect(await saved.locator("a.ai-link").count()).toBe(0);
       expect(await saved.locator(".ai-trace").allTextContents()).toEqual(["✓ 查看持仓", "× 未执行：精确计算"]);
       expect(await saved.locator(".ai-day").allTextContents()).toEqual(["今天"]);
       const file = readFileSync(demoFile, "utf8");
