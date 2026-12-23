@@ -23,6 +23,7 @@ import {
 } from "electron";
 import { ApplyError, type AuthorizedPlan, authorizePlan, runAuthorizedApply } from "../scripts/apply-mac-update.mjs";
 import { probeProcess, requireDeveloperIdFromEnv } from "../scripts/mac-update-core.mjs";
+import { ChatProgressRelay } from "./chat-progress.js";
 import { stopChildrenForQuit } from "./child-shutdown.js";
 import {
   type AppModeResult,
@@ -35,6 +36,7 @@ import {
   type SyncTriggerResult,
   toFriendlyErrorMessage,
 } from "./desktop-protocol.js";
+import { safeExternalUrl } from "./external-link.js";
 import { FEATURE_CHANNELS, requestFeature } from "./feature-protocol.js";
 import { createGitHubReleaseFeed } from "./github-release-feed.js";
 import { readImageFileNoFollow } from "./image-file.js";
@@ -148,6 +150,10 @@ let activeMode: LedgerMode = process.env.CHAOSLAND_DEMO_MODE === "1" ? "demo" : 
 /** Strictly increasing; bumped on every ledger switch. Writes from a page of an older epoch are refused. */
 let activeModeEpoch = 1;
 let modeSwitchInFlight = false;
+/** Live progress of questions on their way (only shown, never saved). */
+const chatProgress = new ChatProgressRelay();
+/** One question at a time about opening a web page from an answer. */
+let externalLinkAsked = false;
 let systemService: SystemService | undefined;
 let wakeDebouncer: ReturnType<typeof createWakeDebouncer> | undefined;
 let onWake: (() => void) | undefined;
@@ -333,7 +339,12 @@ function createWindow(): BrowserWindow {
   const updateBackground = () => created.setBackgroundColor(backgroundColor());
   nativeTheme.on("updated", updateBackground);
   created.once("closed", () => nativeTheme.removeListener("updated", updateBackground));
-  created.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  // Nothing ever opens inside the app. A web link in an answer is offered to the default browser, after the user has
+  // seen the full address (an address can carry text, so it is never opened silently).
+  created.webContents.setWindowOpenHandler(({ url }) => {
+    void offerExternalLink(created, url).catch(() => undefined);
+    return { action: "deny" };
+  });
   created.webContents.on("will-navigate", (event) => event.preventDefault());
   created.on("close", (event) => {
     if (quitting) return;
@@ -343,6 +354,25 @@ function createWindow(): BrowserWindow {
     if (systemService?.shouldHideDockOnClose()) app.dock?.hide();
   });
   return created;
+}
+
+async function offerExternalLink(owner: BrowserWindow, url: string): Promise<void> {
+  const target = safeExternalUrl(url);
+  if (!target || externalLinkAsked) return;
+  externalLinkAsked = true;
+  try {
+    const { response } = await dialog.showMessageBox(owner, {
+      type: "question",
+      message: "用浏览器打开这个网页？",
+      detail: target,
+      buttons: ["打开", "取消"],
+      defaultId: 1,
+      cancelId: 1,
+    });
+    if (response === 0) await shell.openExternal(target);
+  } finally {
+    externalLinkAsked = false;
+  }
 }
 
 async function showWindow(): Promise<void> {
@@ -569,6 +599,11 @@ async function boot(): Promise<void> {
 
   const host = await start<{ socketPath: string }>("chaosland-host", HOST_ENTRY, [dataDir], { extraEnv: childAuthEnv });
   roles.host = host.proc;
+  host.proc.on("message", (message: unknown) => {
+    if (modeSwitchInFlight || !window || window.isDestroyed()) return;
+    const status = chatProgress.accept(message, activeModeEpoch);
+    if (status) window.webContents.send("chaosland:chat-status", status);
+  });
   const reader = await start<{ socketPath: string }>("chaosland-reader", READER_ENTRY, [dataDir], { extraEnv: childAuthEnv });
   roles.reader = reader.proc;
   const mcp = await start<{ url: string }>("chaosland-mcp", fileURLToPath(import.meta.resolve("@chaosland/mcp/process")), [
@@ -898,11 +933,15 @@ async function boot(): Promise<void> {
         }
         return result;
       };
+      const endProgress =
+        route.cmd === "advisor.ask" ? chatProgress.begin(params.clientId, activeMode, activeModeEpoch) : undefined;
       try {
         return route.target === "host" || route.cmd.startsWith("chat.") ? await forActiveEpoch(send) : await send(activeMode);
       } catch (error) {
         if (error instanceof ModeSwitchedError) throw error;
         wrapIpcError(error, route.target === "reader" ? "reader-unavailable" : "host-unavailable");
+      } finally {
+        endProgress?.();
       }
     });
   }

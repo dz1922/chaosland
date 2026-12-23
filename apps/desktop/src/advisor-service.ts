@@ -15,6 +15,7 @@ import {
   type QaAnswer,
   QaEngine,
 } from "./advisor-engine.js";
+import type { ProgressSink } from "./chat-progress.js";
 import { formatLocalTime, localDate } from "./cognition-service.js";
 import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
@@ -657,14 +658,14 @@ export class AdvisorHostService {
   }
 
   /** The local fixed-rule answer (read-only handle; never any outside service). */
-  answerOffline(question: string, cutoff?: Instant): Promise<QaAnswer> {
+  answerOffline(question: string, cutoff?: Instant, progress?: ProgressSink): Promise<QaAnswer> {
     const engine = new QaEngine({
       db: this.#ro(),
       mode: this.#o.mode,
       timeZone: this.#o.timeZone,
       displayCurrency: this.#o.displayCurrency(),
     });
-    return engine.answer(question, this.#nowInstant(), cutoff);
+    return engine.answer(question, this.#nowInstant(), cutoff, progress);
   }
 
   async saveQuestionReport(

@@ -75,7 +75,7 @@ export type FeatureRoute = {
 };
 
 /** Largest question length accepted by chat composer, advisor.ask, chat history, and AI bridge. */
-export const MAX_CHAT_QUESTION_LENGTH = 500;
+export const MAX_CHAT_QUESTION_LENGTH = 4000;
 
 /** Largest answer a command may send back (a screenshot preview carries the picture itself). */
 export const MAX_IMAGE_RESPONSE_BYTES = 30 * 1024 * 1024;

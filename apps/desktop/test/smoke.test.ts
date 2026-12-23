@@ -419,8 +419,9 @@ describe("desktop shell", () => {
       await page.locator('#health[data-status="ok"]').waitFor();
       expect(await page.locator("#chat-ready").isVisible()).toBe(true);
       await expect
-        .poll(async () => (await page.locator("#chat-ready").getAttribute("data-status")) ?? "", { timeout: 10_000 })
-        .toMatch(/^(ready|offline)$/);
+        // "ok" when an assistant is signed in on this machine, "offline" otherwise. The check itself may take up to 20 s.
+        .poll(async () => (await page.locator("#chat-ready").getAttribute("data-status")) ?? "", { timeout: 30_000 })
+        .toMatch(/^(ok|offline)$/);
       expect(await page.locator(".workbench-sidebar").evaluate((node) => node.clientWidth)).toBe(243);
       expect(await page.locator("#ai-panel").evaluate((node) => node.clientWidth)).toBe(359);
       expect(await page.locator(".workbench-workspace").isVisible()).toBe(true);
@@ -592,7 +593,263 @@ describe("desktop shell", () => {
       await isolatedApp?.close();
       rmSync(isolatedDir, { recursive: true, force: true });
     }
-  }, 45_000);
+  }, 90_000);
+
+  it("AI panel: drafts survive failures, live progress is never saved, scope, width, unread mark and pictures", async () => {
+    const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-ai-panel-"));
+    let isolatedApp: ElectronApplication | undefined;
+    try {
+      const args =
+        isLinux && (process.env.CI || process.env.CHAOSLAND_ELECTRON_NO_SANDBOX === "1") ? ["--no-sandbox", APP_DIR] : [APP_DIR];
+      isolatedApp = await _electron.launch({
+        executablePath: electronPath,
+        args,
+        env: { ...process.env, CHAOSLAND_DATA_DIR: isolatedDir, CHAOSLAND_SMOKE_TEST: "1" },
+      });
+      const page = await isolatedApp.firstWindow();
+      await page.locator('#health[data-status="ok"]').waitFor();
+      await page.locator("#ledger-mode-toggle-btn").click();
+      await page.locator("#demo-mode-banner").waitFor();
+      await page.locator('button[data-tab="portfolio"]').click();
+      await page.locator('tr[data-holding-symbol="AAPL"]').waitFor();
+      const demoFile = join(isolatedDir, "demo-chat-threads.json");
+      const input = page.locator("#chat-input");
+      const live = page.locator("#chat-live-slot");
+      const saved = page.locator("#chat-msgs");
+      const context = async () => (await page.locator("#chat-context").textContent()) ?? "";
+
+      // ---- What the question is about ----
+      expect(await page.locator("#chat-scope").isVisible()).toBe(false);
+      await page.locator('tr[data-holding-symbol="AAPL"] .holding-select').click();
+      expect(await context()).toContain("当前：持仓与变化 · ");
+      expect(await context()).toContain("苹果");
+      expect(await page.locator(".ai-scope-name").textContent()).toContain("关于 ");
+      expect(await input.getAttribute("placeholder")).toContain("苹果");
+      expect((await page.locator(".suggestion-btn").allTextContents()).join()).toContain("占我总资产多少");
+      await page.locator(".ai-scope-clear").click();
+      expect(await page.locator(".ai-scope-name").textContent()).toBe("全局（全部持仓）");
+      expect(await context()).toBe("当前：持仓与变化 · 全部持仓");
+      expect(await input.getAttribute("placeholder")).toBe("提问或下指令...");
+      await page.locator('button[data-tab="settings"]').click();
+      await page.locator('button[data-tab="portfolio"]').click();
+      expect(await context()).toContain("苹果");
+
+      // ---- A scripted assistant: the test decides when and how each question ends ----
+      await isolatedApp.evaluate(({ ipcMain, BrowserWindow }) => {
+        type Asked = { clientId: string; modeEpoch: number; question: string; view: object };
+        type Scripted = {
+          asked: Asked[];
+          settle: ((v: { answer?: object; error?: string }) => void)[];
+          say: (s: object) => void;
+        };
+        const scripted: Scripted = {
+          asked: [],
+          settle: [],
+          say: (status) => {
+            const last = scripted.asked.at(-1);
+            for (const w of BrowserWindow.getAllWindows())
+              w.webContents.send("chaosland:chat-status", { clientId: last?.clientId, modeEpoch: last?.modeEpoch, ...status });
+          },
+        };
+        (globalThis as Record<string, unknown>).scripted = scripted;
+        ipcMain.removeHandler("feature:host:advisor.ask");
+        ipcMain.handle("feature:host:advisor.ask", (_event, params: Asked) => {
+          scripted.asked.push(params);
+          return new Promise((resolve, reject) => {
+            scripted.settle.push((v) => (v.error ? reject(new Error(v.error)) : resolve(v.answer)));
+          });
+        });
+      });
+      type Bridge = { asked: Record<string, unknown>[]; settle: ((v: object) => void)[]; say: (s: object) => void };
+      const electron = isolatedApp;
+      const asked = () => electron.evaluate(() => (globalThis as unknown as { scripted: Bridge }).scripted.asked);
+      const say = (status: object) =>
+        electron.evaluate((_e, s) => (globalThis as unknown as { scripted: Bridge }).scripted.say(s), status);
+      const settle = (i: number, value: object) =>
+        electron.evaluate((_e, v) => (globalThis as unknown as { scripted: Bridge }).scripted.settle[v.i]?.(v.value), {
+          i,
+          value,
+        });
+
+      // ---- Working: text kept and locked, progress shown, nothing saved ----
+      const question = "这只标的\n最近怎么样？";
+      await input.fill(question);
+      await input.press("Enter");
+      await expect.poll(async () => (await asked()).length).toBe(1);
+      expect((await asked())[0]?.view).toMatchObject({ symbol: "AAPL" });
+      expect(await input.inputValue()).toBe(question);
+      expect(await input.evaluate((n: HTMLTextAreaElement) => ({ readOnly: n.readOnly, disabled: n.disabled }))).toEqual({
+        readOnly: true,
+        disabled: false,
+      });
+      expect(await page.locator("#chat-send").getAttribute("aria-busy")).toBe("true");
+      await live.locator(".ai-card.is-live").evaluate((n) => n.setAttribute("data-same", "1"));
+      await say({ stage: "tool", label: "查看持仓" });
+      await expect.poll(() => live.textContent()).toContain("正在使用「查看持仓」");
+      await say({ stage: "writing", draft: "占比约 ···" });
+      await expect.poll(() => live.textContent()).toContain("整理中，即将核对数字出处");
+      expect(await live.locator('[data-same="1"]').count()).toBe(1);
+      await live.getByText("正在整理回复，请稍候…").waitFor({ timeout: 8_000 });
+      expect(existsSync(demoFile)).toBe(false);
+
+      // ---- Failure: reason shown, text still there, sent again with one click under the same number ----
+      await settle(0, { error: "暂时没有完成，请稍后再试。" });
+      await live.locator(".ai-card.is-failed").waitFor();
+      expect(await live.textContent()).toContain("暂时没有完成，请稍后再试。");
+      expect(await input.inputValue()).toBe(question);
+      expect(await input.evaluate((n: HTMLTextAreaElement) => n.readOnly)).toBe(false);
+      expect(existsSync(demoFile)).toBe(false);
+      await live.getByRole("button", { name: "再试一次" }).click();
+      await expect.poll(async () => (await asked()).length).toBe(2);
+      const [first, second] = await asked();
+      expect(second?.clientId).toBe(first?.clientId);
+      const { ledgerMode } = await page.evaluate(() =>
+        (window as unknown as { chaosland: { chat: { list(): Promise<{ ledgerMode: string }> } } }).chaosland.chat.list(),
+      );
+      const answer = {
+        ledgerMode,
+        answered: true,
+        verified: true,
+        paragraphs: [
+          [{ type: "text", text: "**重点**如下：" }],
+          [{ type: "text", text: "1. 先看基本面" }],
+          [{ type: "text", text: "2. 再看 https://example.com/a**b 的说明" }],
+          [{ type: "text", text: "<img src=x onerror=alert(1)>" }],
+        ],
+        factDetails: {},
+        footer: "数据截止至测试时间",
+        modeLabel: "演示账本",
+        usage: "测试",
+        toolTraces: [
+          { tool: "holdings_get", label: "查看持仓", ok: true },
+          { tool: "calc", label: "精确计算", ok: false },
+        ],
+      };
+      await settle(1, { answer });
+      await saved.locator(".ai-reply ol li").nth(1).waitFor();
+      expect(await input.inputValue()).toBe("");
+      expect(await live.locator(".ai-card").count()).toBe(0);
+      expect(await saved.locator(".ai-reply strong").first().textContent()).toBe("重点");
+      expect(await saved.locator(".ai-reply img").count()).toBe(0);
+      expect(await saved.locator("a.ai-link").getAttribute("href")).toBe("https://example.com/a**b");
+      expect(await saved.locator("a.ai-link").getAttribute("rel")).toBe("noopener noreferrer");
+      expect(await saved.locator(".ai-trace").allTextContents()).toEqual(["✓ 查看持仓", "× 未执行：精确计算"]);
+      expect(await saved.locator(".ai-day").allTextContents()).toEqual(["今天"]);
+      const file = readFileSync(demoFile, "utf8");
+      expect(file).not.toContain("占比约");
+      expect(file).not.toContain("暂时没有完成");
+      expect(JSON.parse(file).threads[0].turns).toHaveLength(1);
+
+      // ---- The log is only added to; a reply while the panel is folded leaves a mark ----
+      await saved
+        .locator(".ai-card")
+        .first()
+        .evaluate((n) => n.setAttribute("data-kept", "1"));
+      await input.fill("再说一点");
+      await input.press("Enter");
+      await expect.poll(async () => (await asked()).length).toBe(3);
+      await page.locator("#chat-collapse").click();
+      expect(await page.locator("#chat-unread").isVisible()).toBe(false);
+      await settle(2, {
+        answer: {
+          ...answer,
+          paragraphs: Array.from({ length: 40 }, (_, i) => [{ type: "text", text: `段落${"甲乙丙丁"[i % 4]}` }]),
+        },
+      });
+      await page.locator("#chat-unread").waitFor();
+      expect(await page.locator("#chat-expand").textContent()).toContain("有新回复");
+      await page.locator("#chat-expand").click();
+      expect(await page.locator("#chat-unread").isVisible()).toBe(false);
+      expect(await saved.locator('[data-kept="1"]').count()).toBe(1);
+      expect(await saved.locator(".ai-card").count()).toBe(4);
+
+      // ---- A reader who scrolled up stays there ----
+      const box = page.locator("#chat-messages");
+      const gap = () => box.evaluate((n) => n.scrollHeight - n.scrollTop - n.clientHeight);
+      await expect.poll(gap).toBeLessThan(40);
+      await box.evaluate((n) => {
+        n.scrollTop = 0;
+      });
+      await page.locator("#chat-bottom").waitFor();
+      await page.locator("#chat-bottom").click();
+      await expect.poll(gap).toBeLessThan(40);
+      expect(await page.locator("#chat-bottom").isVisible()).toBe(false);
+
+      // ---- Long silence: says when it last moved; asking again wins over the late answer ----
+      await page.evaluate("CHAT_TIMINGS.quietMs = 300");
+      await input.fill("还在吗");
+      await input.press("Enter");
+      await live.getByText(/暂时还没有回复，最后一次动静在 \d{2}:\d{2}/).waitFor();
+      await page.evaluate("CHAT_TIMINGS.quietMs = 120000");
+      await live.getByRole("button", { name: "再试一次" }).click();
+      await expect.poll(async () => (await asked()).length).toBe(5);
+      await settle(3, { answer: { ...answer, paragraphs: [[{ type: "text", text: "迟到的回复" }]] } });
+      await settle(4, { answer: { ...answer, paragraphs: [[{ type: "text", text: "新的回复" }]] } });
+      await expect.poll(() => saved.textContent()).toContain("新的回复");
+      expect(await saved.textContent()).not.toContain("迟到的回复");
+
+      // ---- Width: dragged, by keyboard, kept in range, remembered, reset by a double click ----
+      const width = () => page.locator("#ai-panel").evaluate((n) => n.clientWidth);
+      const handle = page.locator("#ai-resizer");
+      expect(await width()).toBe(359);
+      await handle.focus();
+      await handle.press("ArrowLeft");
+      expect(await width()).toBe(383);
+      await handle.press("Shift+ArrowRight");
+      expect(await width()).toBe(300);
+      const at = await handle.boundingBox();
+      if (!at) throw new Error("no divider");
+      await page.mouse.move(at.x + 4, 400);
+      await page.mouse.down();
+      await page.mouse.move(at.x + 4 - 60, 400, { steps: 4 });
+      await page.mouse.up();
+      expect(await width()).toBe(360);
+      await handle.press("Home");
+      expect(await page.locator(".workbench-workspace").evaluate((n) => n.clientWidth)).toBeGreaterThanOrEqual(480);
+      expect(await handle.getAttribute("aria-valuenow")).toBe(String(await width()));
+      expect(await page.evaluate(() => localStorage.getItem("chaosland.ai-panel-width"))).toBe(String(await width()));
+      await handle.dblclick();
+      expect(await width()).toBe(359);
+
+      // ---- Pictures: a real one waits for an account, a disguised one is refused ----
+      await input.evaluate((node) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = canvas.height = 8;
+        const bytes = Uint8Array.from(atob(canvas.toDataURL("image/png").split(",")[1] ?? ""), (c) => c.charCodeAt(0));
+        const data = new DataTransfer();
+        data.items.add(new File([bytes], "holding.png", { type: "image/png" }));
+        data.items.add(new File(["plain words"], "fake.png", { type: "image/png" }));
+        node.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      });
+      await expect.poll(async () => (await page.locator("#chat-feedback").textContent()) ?? "").toContain("fake.png");
+      expect(await page.locator(".ai-file").count()).toBe(1);
+      expect(await page.locator(".ai-file img").getAttribute("src")).toMatch(/^data:image\/png/);
+      await page.locator("#chat-files-import").click();
+      await expect.poll(() => page.locator("#shot-queue-note").textContent()).toContain("已带入 1 张截图");
+      expect(await page.locator("#chat-files").isVisible()).toBe(false);
+      await page.locator("#shot-new-account").fill("示例账户");
+      await page.locator("#shot-start-btn").click();
+      await expect.poll(() => page.locator("#shot-pending-list [data-image-id]").count(), { timeout: 10_000 }).toBe(1);
+      expect(await page.locator("#shot-queue-note").isVisible()).toBe(false);
+
+      // ---- Nothing typed, picked or half-answered follows into the other ledger ----
+      await page.locator('button[data-tab="portfolio"]').click();
+      await input.fill("还没发出去的问题");
+      await input.press("Enter");
+      await live.locator(".ai-card.is-live").waitFor();
+      await page.locator("#ledger-mode-toggle-btn").click();
+      await page.locator("#demo-mode-banner").waitFor({ state: "hidden" });
+      await settle(5, { answer });
+      await expect.poll(() => input.isEditable()).toBe(true);
+      expect(await input.inputValue()).toBe("");
+      expect(await live.locator(".ai-card").count()).toBe(0);
+      expect(await saved.locator(".ai-card").count()).toBe(0);
+      expect(readFileSync(demoFile, "utf8")).not.toContain("还没发出去的问题");
+    } finally {
+      await isolatedApp?.close();
+      rmSync(isolatedDir, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   it("Blocker regression: corrupted demo-ledger.db never blocks healthy chaosland.db startup or crashes reader/host", async () => {
     const isolatedDir = mkdtempSync(join(tmpdir(), "chaosland-corrupt-demo-"));

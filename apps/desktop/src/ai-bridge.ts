@@ -33,6 +33,7 @@ import {
   type TranscribedPosition,
 } from "@chaosland/screenshot";
 import { ASSISTANT_QA_LABEL, citedFactIds, collectFactDetails, type QaAnswer, segmentize } from "./advisor-engine.js";
+import { type ProgressSink, type ToolTrace, ToolTraceLog, verificationTrace } from "./chat-progress.js";
 import { formatLocalTime } from "./cognition-service.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 import { ASSISTANT_OUTER_MARGIN_MS, ASSISTANT_TURN_BUDGET_MS } from "./feature-protocol.js";
@@ -435,6 +436,8 @@ export type AssistantTurnResult = {
   readonly sessionId: string;
   readonly turn: { readonly turnId: string; readonly turnIndex: number; readonly turnSeq: number; readonly knownAt: Instant };
   readonly toolCalls: number;
+  /** The ledger tools used, in plain words (shown under the answer). */
+  readonly toolTraces: readonly ToolTrace[];
 };
 
 function knownIdentifiersOf(runtime: ReadOnlyMcpRuntime): {
@@ -526,7 +529,7 @@ function questionPrompt(input: {
     "· 列表编号（如 1、2、 或 （1）（2））、证券代码（如 0700.HK）、账户名称与尾号（如 尾号 8821、美股 8821）以及指数名称（如标普500、沪深300）属于标识而非账本数字，照常直接写即可，不要给它们加 [fact:...] 标记。",
     "· 没有出处的其他数字一律不要写，也不要改写成中文数字；解释概念时用文字说明，不要举带数字的例子。",
     "· 金额四舍五入到两位小数，并写上币种；若某标的缺少汇率导致美元估值为空，可说明缺少汇率并按工具里的原币种价格或市值引用。",
-    "· 只写普通文字和换行，不要用星号、井号、表格等排版符号，不要提到工具名称或其他技术名词。",
+    "· 只写普通文字和换行；需要列举时每行以「· 」开头，个别重点词可以用两对星号包住（如 **重点**）；不要用井号标题、表格或代码，不要提到工具名称或其他技术名词。",
     ...(input.emptyLedger
       ? [
           "用户的账本现在是空的，还没有任何持仓。问到持仓时，友好地告诉用户：可以在「同步」页面连接来源，或在「截图导入」页面导入持仓截图。",
@@ -568,9 +571,34 @@ const NAMES_WITH_DIGITS: readonly string[] = [
 const SPELLED_AMOUNT_RE =
   /百分之(?!百)[〇零一二两三四五六七八九十]|[〇零一二两三四五六七八九十百千万亿点]{2,}(?:多|余)?(?:美元|港元|港币|人民币|欧元|日元|英镑|元|块|股(?![价市权息东票本])|倍)/;
 
-/** The assistant's text as it will be shown (emphasis marks have no meaning on screen). */
+/** The assistant's text without emphasis marks: this is what the number check reads. */
 function plainAnswer(text: string): string {
   return text.replace(/\*\*/g, "").trim();
+}
+
+/**
+ * The same text for the screen. Only complete emphasis pairs within one line are kept, and none that touches a digit
+ * on its outside, so what is shown always reads exactly like the text that was checked; every other mark is dropped.
+ */
+export function displayAnswer(text: string): string {
+  const plain = plainAnswer(text);
+  const shown = text
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const parts = line.split("**");
+      if (parts.length % 2 === 0) return parts.join("");
+      let out = parts[0] ?? "";
+      for (let i = 1; i < parts.length; i += 2) {
+        const inner = parts[i] ?? "";
+        const next = parts[i + 1] ?? "";
+        const keep = inner.trim() === inner && inner.length > 0 && !/\p{N}$/u.test(out) && !/^\p{N}/u.test(next);
+        out += `${keep ? `**${inner}**` : inner}${next}`;
+      }
+      return out;
+    })
+    .join("\n");
+  return shown.replace(/\*\*/g, "") === plain && citedFactIds(shown).join() === citedFactIds(plain).join() ? shown : plain;
 }
 
 function suggestionPrompt(notePath: string, content: string): string {
@@ -611,6 +639,8 @@ type TurnOptions = {
   /** Absolute time (ms) by which the whole turn must be finished; the process is stopped then. */
   readonly deadline: number;
   readonly signal?: AbortSignal;
+  /** Where to report what is happening right now (never part of the answer). */
+  readonly progress?: ProgressSink;
 };
 
 /** A correction is only asked for when at least this much time is left. */
@@ -690,6 +720,52 @@ function isBlockedNotice(provider: BridgedProvider, update: AcpSessionUpdateEven
     (update.text ?? "").includes(LOCKED_MCP_SERVER_NAME) &&
     /blocked by policy/i.test(update.text ?? "")
   );
+}
+
+/** The ledger tool an update is about, or null when the update does not name one. */
+function ledgerToolOf(update: AcpSessionUpdateEvent): string | null {
+  const meta = update.raw._meta as { claudeCode?: { toolName?: unknown } } | null | undefined;
+  for (const value of [meta?.claudeCode?.toolName, update.raw.title, update.raw.name, update.raw.toolName]) {
+    if (typeof value !== "string") continue;
+    const tool = ASSISTANT_ALLOWED_TOOLS.find((name) => value === name || new RegExp(`(?:__|-|: )${name}$`).test(value));
+    if (tool) return tool;
+  }
+  return null;
+}
+
+/** Follows one assistant session: collects the tools it used and reports what it is doing. */
+class TurnFollower {
+  readonly tools = new ToolTraceLog();
+  readonly #provider: BridgedProvider;
+  readonly #progress: ProgressSink | undefined;
+  #draft = "";
+
+  constructor(provider: BridgedProvider, progress: ProgressSink | undefined) {
+    this.#provider = provider;
+    this.#progress = progress;
+  }
+
+  /** A new request in the same session starts with an empty page. */
+  restart(): void {
+    this.#draft = "";
+    this.#progress?.stage("thinking");
+  }
+
+  onUpdate(update: AcpSessionUpdateEvent): void {
+    if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      const { toolCallId, status } = update.raw;
+      if (typeof toolCallId !== "string") return;
+      const ended = status === "completed" ? true : status === "failed" ? false : null;
+      const label = this.tools.note(toolCallId, ledgerToolOf(update), ended);
+      if (ended !== null) this.#progress?.stage("thinking");
+      else if (label) this.#progress?.stage("tool", label);
+    } else if (update.sessionUpdate === "agent_thought_chunk") {
+      this.#progress?.stage("thinking");
+    } else if (isAnswerChunk(this.#provider, update)) {
+      this.#draft += update.text ?? "";
+      this.#progress?.draft(this.#draft);
+    }
+  }
 }
 
 /** Stops the assistant process: polite stop first, then a forced stop if it is still running. */
@@ -802,14 +878,26 @@ export class AssistantBridge {
    * Requests run one at a time (each starts its own locked assistant process). The time budget starts when the
    * request arrives (not when it gets its turn), so a request waiting in line can never outlive the window's wait.
    */
-  #serial<T>(kind: TurnKind, signal: AbortSignal | undefined, fn: (turn: TurnOptions) => Promise<T>): Promise<T> {
-    const turn: TurnOptions = { kind, deadline: Date.now() + this.#budget(kind), ...(signal ? { signal } : {}) };
+  #serial<T>(
+    kind: TurnKind,
+    signal: AbortSignal | undefined,
+    fn: (turn: TurnOptions) => Promise<T>,
+    progress?: ProgressSink,
+  ): Promise<T> {
+    const turn: TurnOptions = {
+      kind,
+      deadline: Date.now() + this.#budget(kind),
+      ...(signal ? { signal } : {}),
+      ...(progress ? { progress } : {}),
+    };
+    progress?.stage("queued");
     const job = () =>
       withinBudget(
         Promise.resolve().then(() => {
           // Waited in line past the budget (or cancelled meanwhile): never start a process for it.
           if (signal?.aborted) throw new AssistantUserError(CANCELLED_MESSAGE, "cancelled");
           if (Date.now() >= turn.deadline) throw new AssistantUserError(TIMED_OUT_MESSAGE, "timed out");
+          progress?.stage("thinking");
           return fn(turn);
         }),
         turn.deadline,
@@ -850,6 +938,7 @@ export class AssistantBridge {
     });
     blocked.catch(() => undefined);
     const step = <T>(p: Promise<T>) => withinBudget(Promise.race([p, blocked]), opts.deadline, opts.signal);
+    const follower = new TurnFollower(provider, opts.progress);
     const remaining = () => Math.max(1, opts.deadline - Date.now());
     try {
       const handle = runtime.coordinator.beginTurn(sessionId);
@@ -873,6 +962,7 @@ export class AssistantBridge {
           if (allowedTools.length > 0 && isBlockedNotice(provider, update)) {
             blockTurn(new LedgerToolsBlockedError("assistant blocked the ledger data service"));
           }
+          follower.onUpdate(update);
         },
       });
       this.#active.add(acp);
@@ -892,9 +982,15 @@ export class AssistantBridge {
         turn,
         provider,
         toolCalls: acp?.getSessionUpdates().filter((u) => u.sessionUpdate === "tool_call").length ?? 0,
+        toolTraces: follower.tools.list(),
       });
+      if (review) opts.progress?.stage("verifying");
       const followUp = remaining() > MIN_REVISE_MS ? (review?.(answer()) ?? null) : null;
-      if (followUp !== null) result = await this.#promptOnce(acp, provider, acpSessionId, followUp, step, remaining);
+      if (followUp !== null) {
+        follower.restart();
+        result = await this.#promptOnce(acp, provider, acpSessionId, followUp, step, remaining);
+        opts.progress?.stage("verifying");
+      }
       finished = true;
       return answer();
     } finally {
@@ -939,15 +1035,17 @@ export class AssistantBridge {
 
   /**
    * Answers one message of a conversation with the locked assistant. Every number is checked against its ledger source;
-   * an answer that fails gets one correction, and is withheld when it still fails.
+   * an answer that fails gets one correction, and is withheld when it still fails. `progress` only hears what is
+   * happening meanwhile; nothing reported there is ever part of the answer.
    */
   ask(
     question: string,
     signal?: AbortSignal,
     viewHint?: string,
     history: readonly AssistantHistoryTurn[] = [],
+    progress?: ProgressSink,
   ): Promise<QaAnswer> {
-    return this.#serial("ask", signal, async (serialTurn) => {
+    const answer = async (serialTurn: TurnOptions): Promise<QaAnswer> => {
       const runtime = await this.#ensureRuntime();
       const ids = knownIdentifiersOf(runtime);
       const knownTickers = [...ids.knownTickers, ...NAMES_WITH_DIGITS];
@@ -985,6 +1083,7 @@ export class AssistantBridge {
           modeLabel: ASSISTANT_QA_LABEL,
           engine: "assistant",
           verified: false,
+          toolTraces: [...result.toolTraces, ...(text.length === 0 ? [] : verificationTrace({ passed: false, cited: 0 }))],
         };
       }
       const cited = citedFactIds(text);
@@ -992,7 +1091,7 @@ export class AssistantBridge {
         ledgerMode: this.#o.mode,
         question,
         answered: true,
-        paragraphs: text
+        paragraphs: displayAnswer(result.text)
           .split(/\n+/)
           .filter((line) => line.trim().length > 0)
           .map((line) => segmentize(line)),
@@ -1002,8 +1101,10 @@ export class AssistantBridge {
         modeLabel: ASSISTANT_QA_LABEL,
         engine: "assistant",
         verified: true,
+        toolTraces: [...result.toolTraces, ...verificationTrace({ passed: true, cited: cited.length })],
       };
-    });
+    };
+    return this.#serial("ask", signal, answer, progress);
   }
 
   /**

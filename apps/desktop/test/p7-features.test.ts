@@ -731,6 +731,8 @@ describe("[P7] desktop feature wiring", () => {
       "image-file.ts",
       "data-layout.ts",
       "chat-service.ts",
+      "chat-progress.ts",
+      "external-link.ts",
     ]) {
       const source = readFileSync(join(APP_DIR, "src", file), "utf8");
       const literals = Array.from(source.matchAll(/"([^"\n]*)"|`([^`]*)`/g), (m) => m[1] ?? m[2] ?? "").filter((s) =>

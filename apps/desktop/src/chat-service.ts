@@ -3,6 +3,7 @@ import { HostCommandError } from "@chaosland/host/protocol";
 import type { SocketCommandContext, SocketHandlers } from "@chaosland/host/server";
 import { LYNCH_CATEGORIES } from "@chaosland/lynch";
 import type { FactDrawerDetail, ReportSegment } from "./advisor-engine.js";
+import { isToolTraceList, type ToolTrace, toolTracesArePlain } from "./chat-progress.js";
 import { ledgerLayout, readStructuredFileInside, writeStructuredFileInside } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 import { MAX_CHAT_QUESTION_LENGTH } from "./feature-protocol.js";
@@ -21,7 +22,13 @@ import {
 import { findP7ForbiddenTerms } from "./ui-terms.js";
 
 type Reply =
-  | { readonly kind: "text"; readonly text: string }
+  | {
+      readonly kind: "text";
+      readonly text: string;
+      /** The question was not answered (shown with a warning border). */
+      readonly failed?: boolean;
+      readonly toolTraces?: readonly ToolTrace[];
+    }
   | { readonly kind: "view"; readonly text: string }
   | {
       readonly kind: "answer";
@@ -35,6 +42,8 @@ type Reply =
         readonly knownAt: string;
         readonly name: string;
       };
+      /** What was looked up for this answer, in plain words (missing in older conversations). */
+      readonly toolTraces?: readonly ToolTrace[];
     };
 
 type ActionResult = {
@@ -44,16 +53,28 @@ type ActionResult = {
   readonly detail: string;
   readonly message: string;
 };
-type Turn = { readonly question: string; readonly reply: Reply | { readonly kind: "action"; readonly action: ActionResult } };
+type Turn = {
+  readonly question: string;
+  readonly reply: Reply | { readonly kind: "action"; readonly action: ActionResult };
+  /** When it was saved, and when the question was sent (missing in older conversations). */
+  readonly at?: string;
+  readonly askedAt?: string;
+};
 type Thread = { readonly id: string; readonly title: string; readonly updatedAt: string; readonly turns: readonly Turn[] };
 type Store = {
   readonly version: 1;
   readonly threads: readonly Thread[];
   readonly resolvedActionIds?: readonly string[];
+  /** The latest saved questions by the number the window gave them: sending one again never saves it twice. */
+  readonly recentRequests?: readonly RecentRequest[];
 };
+type RecentRequest = { readonly id: string; readonly threadId: string };
 
 const MAX_THREADS = 200;
 const MAX_RESOLVED_ACTION_IDS = 1000;
+export const MAX_RECENT_REQUESTS = 500;
+/** How far back the window may date a question (an answer takes a few minutes at most). */
+const MAX_ASKED_AGO_MS = 60 * 60_000;
 const MAX_THREAD_BYTES = 950 * 1024;
 const MAX_STORE_BYTES = 16 * 1024 * 1024;
 const EMPTY: Store = { version: 1, threads: [], resolvedActionIds: [] };
@@ -121,6 +142,8 @@ function fact(value: unknown): value is FactDrawerDetail {
 
 function isReply(value: unknown): value is Reply {
   if (!object(value)) return false;
+  if (value.toolTraces !== undefined && (value.kind === "view" || !isToolTraceList(value.toolTraces))) return false;
+  if (value.failed !== undefined && (value.kind !== "text" || typeof value.failed !== "boolean")) return false;
   if (value.kind === "text" || value.kind === "view") return typeof value.text === "string";
   if (value.kind !== "answer" || typeof value.footer !== "string" || !object(value.factDetails)) return false;
   if (
@@ -162,6 +185,10 @@ function isStore(value: unknown): value is Store {
       (Array.isArray(value.resolvedActionIds) &&
         value.resolvedActionIds.length <= MAX_RESOLVED_ACTION_IDS &&
         value.resolvedActionIds.every((id: unknown) => typeof id === "string"))) &&
+    (value.recentRequests === undefined ||
+      (Array.isArray(value.recentRequests) &&
+        value.recentRequests.length <= MAX_RECENT_REQUESTS &&
+        value.recentRequests.every((r: unknown) => object(r) && strings(r, ["id", "threadId"])))) &&
     Array.isArray(value.threads) &&
     value.threads.every(
       (t: unknown) =>
@@ -172,6 +199,8 @@ function isStore(value: unknown): value is Store {
           (v: unknown) =>
             object(v) &&
             typeof v.question === "string" &&
+            (v.at === undefined || typeof v.at === "string") &&
+            (v.askedAt === undefined || typeof v.askedAt === "string") &&
             (isReply(v.reply) || (object(v.reply) && v.reply.kind === "action" && isActionResult(v.reply.action))),
         ),
     ) &&
@@ -196,8 +225,20 @@ function mergeResolvedIds(store: Store, addId?: string): readonly string[] {
   return next.slice(-MAX_RESOLVED_ACTION_IDS);
 }
 
-function write(root: string, mode: LedgerMode, threads: readonly Thread[], resolvedActionIds: readonly string[]): void {
-  const store: Store = { version: 1, threads, resolvedActionIds };
+type Bookkeeping = { readonly resolvedActionIds: readonly string[]; readonly recentRequests: readonly RecentRequest[] };
+
+function write(
+  root: string,
+  mode: LedgerMode,
+  threads: readonly Thread[],
+  { resolvedActionIds, recentRequests }: Bookkeeping,
+): void {
+  const store: Store = {
+    version: 1,
+    threads,
+    resolvedActionIds,
+    ...(recentRequests.length > 0 ? { recentRequests } : {}),
+  };
   if (threads.length > MAX_THREADS || Buffer.byteLength(JSON.stringify(store, null, 2)) + 1 > MAX_STORE_BYTES) {
     throw new HostCommandError("notice", "对话已满，请先删除旧对话。");
   }
@@ -214,11 +255,24 @@ function find(store: Store, id: string): Thread {
   return thread;
 }
 
-function put(root: string, mode: LedgerMode, store: Store, thread: Thread, addResolvedId?: string): Thread {
+function put(
+  root: string,
+  mode: LedgerMode,
+  store: Store,
+  thread: Thread,
+  add: { readonly resolvedId?: string; readonly requestId?: string } = {},
+): Thread {
   if (Buffer.byteLength(JSON.stringify(thread)) > MAX_THREAD_BYTES) {
     throw new HostCommandError("notice", "这段对话已满，请新建对话。");
   }
-  write(root, mode, [thread, ...store.threads.filter((t) => t.id !== thread.id)], mergeResolvedIds(store, addResolvedId));
+  const recent = store.recentRequests ?? [];
+  write(root, mode, [thread, ...store.threads.filter((t) => t.id !== thread.id)], {
+    resolvedActionIds: mergeResolvedIds(store, add.resolvedId),
+    // Saved together with the message itself, so the two can never disagree.
+    recentRequests: (add.requestId ? [...recent, { id: add.requestId, threadId: thread.id }] : recent).slice(
+      -MAX_RECENT_REQUESTS,
+    ),
+  });
   return thread;
 }
 
@@ -226,9 +280,11 @@ function newThread(): Thread {
   return { id: randomUUID(), title: "新对话", updatedAt: new Date().toISOString(), turns: [] };
 }
 
-function addTurn(thread: Thread, turn: Turn): Thread {
+function addTurn(thread: Thread, question: string, reply: Turn["reply"], askedAt?: string): Thread {
+  const at = new Date().toISOString();
+  const turn: Turn = { question, reply, at, ...(askedAt ? { askedAt } : {}) };
   const title = thread.turns.length ? thread.title : Array.from(turn.question.replace(/\s+/g, " ")).slice(0, 28).join("");
-  return { ...thread, title, updatedAt: new Date().toISOString(), turns: [...thread.turns, turn] };
+  return { ...thread, title, updatedAt: at, turns: [...thread.turns, turn] };
 }
 
 function readId(p: Record<string, unknown>): string | null {
@@ -237,6 +293,14 @@ function readId(p: Record<string, unknown>): string | null {
 
 function readQuestion(p: Record<string, unknown>): string {
   return str(p, "question", { max: MAX_CHAT_QUESTION_LENGTH, multiline: true, label: "问题" });
+}
+
+/** When the question was sent, if the window said so and it is plausible (the answer's own time is set here). */
+function readAskedAt(p: Record<string, unknown>): string | undefined {
+  if (p.askedAt === undefined) return undefined;
+  const askedAt = instantParam(p, "askedAt");
+  const ago = Date.now() - Date.parse(askedAt);
+  return ago >= 0 && ago <= MAX_ASKED_AGO_MS ? askedAt : undefined;
 }
 
 export function createChatReaderHandlers(root: string) {
@@ -320,14 +384,26 @@ export function createChatHostHandlers(
       return { ledgerMode: mode, thread: put(root, mode, read(root, mode), newThread()) };
     },
     "chat.append": (params: unknown) => {
-      const p = paramsObject(params, ["threadId", "question", "reply"]);
+      const p = paramsObject(params, ["threadId", "question", "reply", "clientId", "askedAt"]);
       const mode = modeOf(p);
       const id = readId(p);
       const question = readQuestion(p);
-      if (!isReply(p.reply)) throw new HostCommandError("bad-request", "对话内容格式不正确。");
+      const reply = p.reply;
+      if (!isReply(reply) || ("toolTraces" in reply && !toolTracesArePlain(reply.toolTraces ?? []))) {
+        throw new HostCommandError("bad-request", "对话内容格式不正确。");
+      }
+      const requestId = p.clientId === undefined ? undefined : opaqueId(p, "clientId", "提问编号");
+      const askedAt = readAskedAt(p);
       const store = read(root, mode);
-      const thread = addTurn(id === null ? newThread() : find(store, id), { question, reply: p.reply });
-      return { ledgerMode: mode, thread: put(root, mode, store, thread) };
+      const saved = requestId === undefined ? undefined : store.recentRequests?.find((r) => r.id === requestId);
+      if (saved) {
+        // Sent again after a lost reply: it is already there, so nothing is added.
+        const existing = store.threads.find((t) => t.id === saved.threadId);
+        if (!existing) throw new HostCommandError("notice", "这条提问已经保存过，对应的对话已删除。");
+        return { ledgerMode: mode, thread: existing };
+      }
+      const thread = addTurn(id === null ? newThread() : find(store, id), question, reply, askedAt);
+      return { ledgerMode: mode, thread: put(root, mode, store, thread, requestId ? { requestId } : {}) };
     },
     "chat.delete": (params: unknown) => {
       const p = paramsObject(params, ["threadId"]);
@@ -340,7 +416,7 @@ export function createChatHostHandlers(
         root,
         mode,
         store.threads.filter((t) => t.id !== id),
-        mergeResolvedIds(store),
+        { resolvedActionIds: mergeResolvedIds(store), recentRequests: store.recentRequests ?? [] },
       );
       return { ledgerMode: mode };
     },
@@ -369,7 +445,7 @@ export function createChatHostHandlers(
         message: decision === "cancel" ? "已取消，账本未变。" : "结果未确认，请到对应页面查看。",
       };
       // Persist a non-retryable record before invoking a write so an interrupted response cannot replay the action.
-      const initial = put(root, mode, store, addTurn(base, { question, reply: { kind: "action", action } }), actionId);
+      const initial = put(root, mode, store, addTurn(base, question, { kind: "action", action }), { resolvedId: actionId });
       if (decision === "cancel") return { ledgerMode: mode, thread: initial };
       const key = `${mode}:${initial.id}`;
       running.add(key);

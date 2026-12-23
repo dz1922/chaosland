@@ -33,6 +33,7 @@ import {
   type ThesisLine,
   verifyLynchReport,
 } from "@chaosland/lynch";
+import { type ProgressSink, type ToolTrace, ToolTraceLog, verificationTrace } from "./chat-progress.js";
 import { formatLocalTime } from "./cognition-service.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 
@@ -921,6 +922,10 @@ export type QaAnswer = {
   /** "offline" = local fixed rules; "assistant" = the locked, read-only local assistant. */
   readonly engine: "offline" | "assistant";
   readonly verified: boolean;
+  /** The assistant could not answer at all (the text says why): nothing to keep, the question can be sent again. */
+  readonly failed?: true;
+  /** What was looked up for this answer, in plain words. */
+  readonly toolTraces?: readonly ToolTrace[];
 };
 
 export const OFFLINE_QA_LABEL = "本地问答（只读）";
@@ -988,7 +993,7 @@ export class QaEngine {
     this.#displayCurrency = options.displayCurrency;
   }
 
-  async answer(question: string, knownAt: Instant, cutoff?: Instant): Promise<QaAnswer> {
+  async answer(question: string, knownAt: Instant, cutoff?: Instant, progress?: ProgressSink): Promise<QaAnswer> {
     const registry = new SessionFactRegistry();
     const { tools } = createReadOnlyMcpTools({
       db: this.#db,
@@ -999,10 +1004,19 @@ export class QaEngine {
     const sessionId = `qa-${randomUUID()}`;
     const turn = { turnId: `${sessionId}-t1`, turnIndex: 1, turnSeq: 1, knownAt };
     let callNo = 0;
+    const traces = new ToolTraceLog();
     const call = async (name: string, args: Record<string, unknown>): Promise<ToolPayload | null> => {
       const tool = tools.find((t) => t.name === name);
       if (!tool) return null;
       callNo += 1;
+      const callId = `c${callNo}`;
+      const label = traces.note(callId, name, null);
+      if (label) progress?.stage("tool", label);
+      const payload = await run(tool, args);
+      traces.note(callId, name, payload !== null);
+      return payload;
+    };
+    const run = async (tool: (typeof tools)[number], args: Record<string, unknown>): Promise<ToolPayload | null> => {
       const result = await tool.handler(args, {
         sessionId,
         knownAt,
@@ -1129,7 +1143,12 @@ export class QaEngine {
     // "一共 N 个持仓标的" is a count, not a ledger number: drop it rather than show an unsourced figure.
     const text = lines.filter((l) => !/^一共 \d+ 个持仓标的/.test(l)).join("\n");
     const knownTickers = holdings.map((h) => h.symbol).filter((s): s is string => typeof s === "string");
+    progress?.stage("verifying");
     const verdict = verifyNumericProvenance(text, registry, { sessionId, turn, knownTickers });
+    const toolTraces = [
+      ...traces.list(),
+      ...verificationTrace({ passed: verdict.valid, cited: verdict.valid ? citedFactIds(text).length : 0 }),
+    ];
     const answered = smallTalk || emptyNotice || citedFactIds(text).length > 0;
     const footer = `数据截止至 ${formatLocalTime(knownAt, this.#timeZone)}`;
     const modeLabel = OFFLINE_QA_LABEL;
@@ -1145,6 +1164,7 @@ export class QaEngine {
         modeLabel,
         engine: "offline",
         verified: false,
+        toolTraces,
       };
     }
     return {
@@ -1158,6 +1178,7 @@ export class QaEngine {
       modeLabel,
       engine: "offline",
       verified: true,
+      toolTraces,
     };
   }
 

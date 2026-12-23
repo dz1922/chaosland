@@ -29,6 +29,7 @@ const READ_METHODS = new Set([
   "reports",
   "report",
   "tasks",
+  "onStatus",
 ]);
 
 function guardNamespace(ns) {
@@ -1017,6 +1018,7 @@ function setAiCollapsed(collapsed) {
   el("workbench").classList.toggle("ai-collapsed", collapsed);
   el("ai-panel").hidden = collapsed;
   el("chat-expand").hidden = !collapsed;
+  document.dispatchEvent(new CustomEvent("chaosland:ai-collapsed", { detail: { collapsed } }));
 }
 
 function formatSidebarSync(summary) {

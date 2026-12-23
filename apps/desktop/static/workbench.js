@@ -4,30 +4,40 @@
     guard: null,
     threads: [],
     thread: null,
+    /** An operation waiting for 「执行」 or 「取消」; never saved before one of them is chosen. */
     pending: null,
-    preview: null,
+    /** The question being answered (or the one that failed). It lives only here until its checked reply is saved. */
+    attempt: null,
     undos: new Map(),
     busy: false,
+    loading: false,
     deleteId: null,
+    /** The user chose to talk about everything instead of the holding picked on the page. */
+    everything: false,
+    tab: state.activeTab,
   };
   const input = el("chat-input");
   const list = el("chat-list");
   const messages = el("chat-messages");
   const feedback = el("chat-feedback");
-  const SUGGESTIONS = ["我一共有多少钱？", "最大的持仓是什么？", "按市场分组"];
+  const top = el("chat-top");
+  const liveSlot = el("chat-live-slot");
+  const toBottom = el("chat-bottom");
   const live = (guard) => formGuardCurrent(guard);
   const ledgerName = () => (chat.guard?.expectedMode === "demo" ? "演示账本" : "正式账本");
   const failure = (err) => {
     feedback.textContent = extractFriendlyError(err);
   };
-
-  function button(className, label, onClick, disabled = false) {
-    const node = create("button", className, label);
-    node.type = "button";
-    node.disabled = disabled;
-    node.addEventListener("click", onClick);
-    return node;
-  }
+  const announce = (words) => {
+    el("chat-announce").textContent = words;
+  };
+  const pictures = createChatPictures({
+    guard: () => chat.guard,
+    say: (words) => {
+      feedback.textContent = words;
+    },
+    changed: () => renderControls(),
+  });
 
   /** Shows which assistant answers (Copilot first, then Claude when both are signed in). */
   function renderReady(result) {
@@ -124,13 +134,26 @@
     return null;
   }
 
+  function isCash(symbol) {
+    return (state.overview?.groups ?? []).some((group) =>
+      group.rows.some((row) => row.symbol === symbol && row.assetClassLabel === "现金"),
+    );
+  }
+
+  /** What the next question is about: the holding picked on the page, or everything. */
+  function scope() {
+    const followed = activeContextHolding();
+    return chatScope(followed && { ...followed, isCash: isCash(followed.symbol) }, chat.everything);
+  }
+
   function updateContext() {
-    const contextHolding = activeContextHolding();
+    const { holding: contextHolding, followed } = scope();
     const page = WORKBENCH_PAGES[state.activeTab];
     const date =
       state.activeTab === "portfolio" && !state.modeSwitching && state.overview?.isEmpty === false ? state.selectedDate : null;
-    el("chat-context").textContent = `当前：${page}${contextHolding ? ` · ${contextHolding.name}` : date ? ` · ${date}` : ""}`;
-    const referenced = (chat.preview?.reply ?? chat.thread?.turns.at(-1)?.reply)?.symbols ?? [];
+    el("chat-context").textContent =
+      `当前：${page}${contextHolding ? ` · ${contextHolding.name}` : followed ? " · 全部持仓" : date ? ` · ${date}` : ""}`;
+    const referenced = (chat.attempt?.reply ?? chat.thread?.turns.at(-1)?.reply)?.symbols ?? [];
     const rows = el("holdings-groups");
     for (const row of rows.querySelectorAll(".is-current-holding, .is-ai-referenced")) {
       row.classList.remove("is-current-holding", "is-ai-referenced");
@@ -146,7 +169,43 @@
       for (const row of rows.querySelectorAll(`tr[data-holding-symbol="${CSS.escape(symbol)}"]`))
         row.classList.add("is-ai-referenced");
     }
-    el("chat-current").disabled = !contextHolding || !live(chat.guard) || chat.busy || Boolean(chat.pending);
+    el("chat-current").disabled = !followed || !live(chat.guard) || chat.busy || Boolean(chat.pending);
+    input.placeholder = chatPlaceholder(contextHolding);
+    renderScope(contextHolding, followed);
+    renderTop(contextHolding);
+  }
+
+  function setEverything(everything) {
+    chat.everything = everything;
+    updateContext();
+    if (!input.disabled) input.focus();
+  }
+
+  let scopeKey = "";
+  function renderScope(holding, followed) {
+    const row = el("chat-scope");
+    row.hidden = !followed;
+    const key = followed ? `${Boolean(holding)}:${followed.name}` : "";
+    if (key === scopeKey) return;
+    scopeKey = key;
+    clear(row);
+    if (!followed) return;
+    const chip = create("span", "ai-scope-chip");
+    if (holding) {
+      const name = create("span", "ai-scope-name", `关于 ${holding.name}`);
+      name.title = holding.name;
+      const all = chatButton("ai-scope-clear", "×", () => setEverything(true));
+      all.setAttribute("aria-label", `不只谈${holding.name}，改谈全部持仓`);
+      all.title = "改谈全部持仓";
+      chip.append(name, all);
+      row.append(chip);
+    } else {
+      chip.classList.add("is-everything");
+      chip.append(create("span", "ai-scope-name", "全局（全部持仓）"));
+      const back = chatButton("link-btn ai-scope-back", `改谈 ${followed.name}`, () => setEverything(false));
+      back.title = followed.name;
+      row.append(chip, back);
+    }
   }
 
   function localDay(value) {
@@ -171,14 +230,14 @@
         const current = t.id === chat.thread?.id;
         const locked = chat.busy || Boolean(chat.pending);
         const row = create("div", current ? "thread-row is-active" : "thread-row");
-        const open = button("thread-open", t.title, () => void select(t.id), locked);
+        const open = chatButton("thread-open", t.title, () => void select(t.id), locked);
         open.dataset.threadId = t.id;
         open.setAttribute("aria-current", String(current));
         open.title = t.title;
         row.append(open);
         if (chat.deleteId === t.id) {
-          row.append(button("thread-delete", "删除", () => void remove(t.id), locked));
-          const cancel = button(
+          row.append(chatButton("thread-delete", "删除", () => void remove(t.id), locked));
+          const cancel = chatButton(
             "thread-delete",
             "取消",
             () => {
@@ -189,7 +248,7 @@
           );
           row.append(cancel);
         } else {
-          const removeButton = button(
+          const removeButton = chatButton(
             "thread-delete",
             "×",
             () => {
@@ -213,9 +272,19 @@
     card.append(create("strong", "", action.title), create("p", "", `${ledgerName()} · ${action.detail}`));
     if (action.status === "pending") {
       const actions = create("div", "form-actions");
+      const confirm = chatButton(
+        "primary-btn small-btn",
+        chat.busy ? "处理中…" : "执行",
+        () => void decide(turn, "confirm"),
+        chat.busy,
+      );
+      // Enter still held down from sending the question must never confirm the operation it asked for.
+      confirm.addEventListener("keydown", (event) => {
+        if (event.repeat) event.preventDefault();
+      });
       actions.append(
-        button("primary-btn small-btn", chat.busy ? "处理中…" : "执行", () => void decide(turn, "confirm"), chat.busy),
-        button("secondary-btn small-btn", "取消", () => void decide(turn, "cancel"), chat.busy),
+        confirm,
+        chatButton("secondary-btn small-btn", "取消", () => void decide(turn, "cancel"), chat.busy),
       );
       card.append(actions);
     } else {
@@ -225,70 +294,144 @@
     return card;
   }
 
-  function renderTurn(turn, index) {
-    const wrapper = create("article", "ai-turn");
-    wrapper.append(create("p", "ai-question", turn.question));
-    const reply = turn.reply;
-    if (!reply) {
-      const waiting = create("p", "ai-reply ai-waiting", "处理中");
-      const dots = create("span", "ai-dots");
-      dots.append(create("i"), create("i"), create("i"));
-      waiting.append(dots);
-      wrapper.append(waiting);
-    } else if (reply.kind === "action") {
-      wrapper.append(renderAction(reply.action, turn));
-    } else if (reply.kind === "view") {
-      const strip = create("div", "ai-execution");
-      strip.append(create("span", "", `✓ ${reply.text}`));
-      if (chat.undos.has(index) && live(chat.guard)) {
-        strip.append(button("link-btn", "撤销", () => void undoFromButton(index), chat.busy || Boolean(chat.pending)));
-      }
-      wrapper.append(strip);
-    } else if (reply.kind === "answer") {
-      const body = create("div", "ai-reply");
-      for (const segments of reply.paragraphs) {
-        const paragraph = create("p");
-        renderSegments(paragraph, segments, reply.factDetails);
-        body.append(paragraph);
-      }
-      if (reply.footer) body.append(create("p", "hint-text", reply.footer));
-      wrapper.append(body);
-    } else {
-      wrapper.append(create("p", "ai-reply", reply.text));
+  // ---- The three parts of the message area -------------------------------------------------------------------------
+  // top:  loading placeholder, or the welcome text with suggested questions
+  // log:  saved messages; only ever added to (a new list replaces it when the conversation or the ledger changes)
+  // live: the question being worked on, or the operation waiting for a decision (outside the log, updated in place)
+
+  let topKey = "";
+  function renderTop(holding) {
+    const empty = !chat.thread?.turns.length && !chat.attempt && !chat.pending;
+    const kind = chat.loading ? "loading" : empty ? "welcome" : "";
+    const locked = !live(chat.guard) || chat.busy;
+    const prompts = kind === "welcome" ? chatSuggestions(holding) : [];
+    const key = [kind, locked, ...prompts].join("|");
+    if (key === topKey) return;
+    topKey = key;
+    clear(top);
+    if (kind === "loading") {
+      const box = create("div", "ai-skeleton");
+      box.setAttribute("aria-label", "正在载入对话");
+      box.append(create("i"), create("i"), create("i"));
+      top.append(box);
+    } else if (kind === "welcome") {
+      const box = create("div", "ai-welcome");
+      box.append(
+        create("p", "ai-welcome-title", "想了解什么？"),
+        create("p", "ai-welcome-desc", "直接提问，或让我切换视图、同步数据"),
+      );
+      const chips = create("div", "ai-suggestions");
+      for (const prompt of prompts) chips.append(chatButton("suggestion-btn", prompt, () => void send(prompt), locked));
+      box.append(chips);
+      top.append(box);
     }
-    return wrapper;
   }
 
-  function renderWelcome() {
-    const box = create("div", "ai-welcome");
-    box.append(
-      create("p", "ai-welcome-title", "想了解什么？"),
-      create("p", "ai-welcome-desc", "直接提问，或让我切换视图、同步数据"),
-    );
-    const chips = create("div", "ai-suggestions");
-    const locked = !live(chat.guard) || chat.busy;
-    for (const prompt of SUGGESTIONS) chips.append(button("suggestion-btn", prompt, () => void send(prompt), locked));
-    box.append(chips);
-    return box;
+  const log = { node: el("chat-msgs"), epoch: 0, id: null, count: 0, day: "", days: [], undoRows: new Map() };
+
+  function appendTurn(turn, index, fresh) {
+    const asked = turn.askedAt ?? turn.at;
+    const day = chatDay(asked);
+    if (day && day !== log.day) {
+      const line = create("div", "ai-day");
+      const label = create("span");
+      line.append(label);
+      log.days.push({ day, label });
+      log.node.append(line);
+      log.day = day;
+    }
+    const { card, body } = chatCard("assistant", turn.at);
+    if (fresh) card.classList.add("is-new");
+    if (turn.reply.kind === "action") body.append(renderAction(turn.reply.action, turn));
+    else fillReply(card, body, turn.reply);
+    if (turn.reply.kind === "view") {
+      const undo = chatButton("link-btn", "撤销", () => void undoFromButton(index));
+      body.querySelector(".ai-execution").append(undo);
+      log.undoRows.set(index, undo);
+    }
+    log.node.append(questionCard(turn.question, asked), card);
+  }
+
+  function renderLog() {
+    const id = chat.thread?.id ?? null;
+    const turns = chat.thread?.turns ?? [];
+    const same = log.epoch === chat.epoch && log.id === id && turns.length >= log.count;
+    if (!same) {
+      const next = log.node.cloneNode(false);
+      log.node.replaceWith(next);
+      Object.assign(log, { node: next, epoch: chat.epoch, id, count: 0, day: "", days: [], undoRows: new Map() });
+    }
+    for (let i = log.count; i < turns.length; i += 1) appendTurn(turns[i], i, same);
+    log.count = turns.length;
+    for (const [index, undo] of log.undoRows) {
+      undo.hidden = !chat.undos.has(index) || !live(chat.guard);
+      undo.disabled = chat.busy || Boolean(chat.pending);
+    }
+    const now = Date.now();
+    for (const { day, label } of log.days) {
+      const words = chatDayLabel(day, now);
+      if (label.textContent !== words) label.textContent = words;
+    }
+    return !same;
+  }
+
+  let liveCard = { of: null, update: () => {} };
+  function renderLive() {
+    const of = chat.pending ?? chat.attempt;
+    if (liveCard.of !== of) {
+      clear(liveSlot);
+      liveCard = { of, update: () => {} };
+      if (of) {
+        const asked = questionCard(of.question, of.askedAt);
+        if (of === chat.pending) {
+          const { card, body } = chatCard("assistant", of.askedAt);
+          liveCard.update = () => {
+            const next = renderAction(of.reply.action, of);
+            const focused = body.contains(document.activeElement);
+            body.replaceChildren(next);
+            if (focused && !chat.busy) next.querySelector(".primary-btn")?.focus();
+          };
+          liveSlot.append(asked, card);
+        } else {
+          const progress = createProgressCard({ onRetry: () => void retry(of) });
+          liveCard.update = () => progress.update(of);
+          liveSlot.append(asked, progress.card);
+        }
+      }
+    }
+    liveCard.update();
+  }
+
+  /** True while the reader is at the end of the conversation; only then does new text move the view along. */
+  let following = true;
+  function followEnd(force = false) {
+    if (force) following = true;
+    if (following) messages.scrollTop = messages.scrollHeight;
+    toBottom.hidden = following;
+  }
+
+  function renderControls() {
+    const usable = live(chat.guard);
+    const locked = !usable || chat.busy || Boolean(chat.pending);
+    const working = chat.attempt !== null && chat.attempt.phase !== "failed";
+    el("chat-form").setAttribute("aria-busy", String(chat.busy));
+    el("chat-form").classList.toggle("has-files", pictures.count() > 0);
+    el("chat-send").setAttribute("aria-busy", String(working));
+    for (const id of ["chat-new", "chat-send", "chat-lynch", "chat-currency"]) el(id).disabled = locked;
+    el("chat-screenshot").disabled = !usable || chat.busy;
+    // Read-only rather than disabled: the text stays readable, selectable and focused while a question is answered.
+    input.disabled = !usable;
+    input.readOnly = locked;
   }
 
   function render() {
     el("chat-title").textContent = chat.thread?.title ?? "新对话";
     renderList();
-    clear(messages);
-    const turns = chat.thread?.turns ?? [];
-    if (turns.length === 0 && !chat.pending && !chat.preview) messages.append(renderWelcome());
-    for (const [index, turn] of turns.entries()) messages.append(renderTurn(turn, index));
-    if (chat.pending) messages.append(renderTurn(chat.pending, turns.length));
-    if (chat.preview) messages.append(renderTurn(chat.preview, turns.length));
-    messages.scrollTop = messages.scrollHeight;
-    const disabled = !live(chat.guard) || chat.busy;
-    el("chat-form").setAttribute("aria-busy", String(chat.busy));
-    el("chat-new").disabled = disabled || Boolean(chat.pending);
-    for (const id of ["chat-send", "chat-lynch", "chat-currency"]) el(id).disabled = disabled || Boolean(chat.pending);
-    el("chat-screenshot").disabled = disabled;
-    input.disabled = disabled || Boolean(chat.pending);
+    const replaced = renderLog();
+    renderLive();
+    renderControls();
     updateContext();
+    followEnd(replaced);
   }
 
   function setThread(thread) {
@@ -297,10 +440,16 @@
     chat.threads = [{ id, title, updatedAt }, ...chat.threads.filter((t) => t.id !== id)];
   }
 
+  function dropAttempt() {
+    chat.attempt?.watch?.stop();
+    chat.attempt = null;
+  }
+
   function clearComposer() {
     input.value = "";
     feedback.textContent = "";
-    chat.preview = null;
+    announce("");
+    dropAttempt();
     chat.pending = null;
     chat.undos.clear();
     chat.deleteId = null;
@@ -312,7 +461,10 @@
     chat.threads = [];
     chat.thread = null;
     chat.busy = false;
+    chat.loading = false;
+    chat.everything = false;
     clearComposer();
+    pictures.wipe();
     const ready = el("chat-ready");
     ready.dataset.status = "pending";
     ready.textContent = "检查中…";
@@ -354,6 +506,7 @@
     chat.guard = guard;
     chat.epoch = guard.modeEpoch;
     chat.busy = true;
+    chat.loading = true;
     render();
     void connected(guard);
     try {
@@ -371,6 +524,7 @@
     } finally {
       if (live(guard)) {
         chat.busy = false;
+        chat.loading = false;
         render();
       }
     }
@@ -429,16 +583,23 @@
     return { kind: "text", text: value };
   }
 
-  async function saveTurn(question, reply, guard) {
-    chat.preview = { question, reply };
-    const result = await api.chat.append({ threadId: chat.thread?.id ?? null, question, reply, ...guard });
-    if (!live(guard) || result.ledgerMode !== guard.expectedMode) return;
-    setThread(result.thread);
-    chat.preview = null;
+  /** Saves a finished exchange. The number keeps a repeated save of the same exchange from being stored twice. */
+  async function saveTurn({ question, reply, clientId, askedAt }, guard, stillWanted = () => live(guard)) {
+    const result = await api.chat.append({ threadId: chat.thread?.id ?? null, question, reply, clientId, askedAt, ...guard });
+    if (!stillWanted() || result.ledgerMode !== guard.expectedMode) return false;
+    adoptThread(result.thread);
+    document.dispatchEvent(new Event("chaosland:chat-reply"));
+    return true;
+  }
+
+  /** The first message of a new conversation gives it its number; the messages on screen stay as they are. */
+  function adoptThread(thread) {
+    if (chat.thread === null && log.id === null && log.epoch === chat.epoch) log.id = thread.id;
+    setThread(thread);
   }
 
   async function targetFor(raw, guard, allowOtherHoldings = false) {
-    const selection = activeContextHolding();
+    const selection = scope().holding;
     const requested = raw?.trim() ?? "";
     const key =
       !requested || /^(?:当前|目前)?选中(?:的标的|标的)?$|^这只(?:股票|标的)?$/.test(requested) ? selection?.symbol : requested;
@@ -470,22 +631,24 @@
     const view = await api.advisor.lynch({ instrumentId: picked.instrumentId });
     if (!live(guard) || view.ledgerMode !== guard.expectedMode) return null;
     if (view.blocked || !view.verified || !view.scoreFactId || !Object.hasOwn(view.factDetails, view.scoreFactId)) {
-      return text(view.blockedReason ?? "数字出处核对未通过，未显示。");
+      return { ...text(view.blockedReason ?? "数字出处核对未通过，未显示。"), failed: true };
     }
+    const paragraphs = [
+      [
+        { type: "text", text: `${view.displayName} · 林奇评估：${view.scoreText} ${view.scoreUnit} ` },
+        { type: "fact", factId: view.scoreFactId },
+      ],
+      [{ type: "text", text: view.verdictLabel }],
+      ...view.sections.map((s) => s.segments),
+    ];
     return {
       kind: "answer",
       symbols: [view.symbol],
       evaluation: { instrumentId: view.instrumentId, category: view.category, knownAt: view.knownAt, name: view.displayName },
-      paragraphs: [
-        [
-          { type: "text", text: `${view.displayName} · 林奇评估：${view.scoreText} ${view.scoreUnit} ` },
-          { type: "fact", factId: view.scoreFactId },
-        ],
-        [{ type: "text", text: view.verdictLabel }],
-        ...view.sections.map((s) => s.segments),
-      ],
+      paragraphs,
       factDetails: view.factDetails,
       footer: view.footer,
+      toolTraces: [{ tool: "lynch", label: "林奇评估", ok: true }, ...checkedNumbersTrace(paragraphs)],
     };
   }
 
@@ -509,15 +672,15 @@
     const turns = chat.thread?.turns ?? [];
     const out = [];
     for (const turn of turns.slice(-6)) {
-      const q = typeof turn.question === "string" ? turn.question.trim().slice(0, 500) : "";
+      const q = typeof turn.question === "string" ? turn.question.trim().slice(0, input.maxLength) : "";
       const a = replyPlainText(turn.reply).trim().slice(0, 4000);
       if (q) out.push({ question: q, answer: a });
     }
     return out;
   }
 
-  async function ask(question, guard) {
-    const selected = activeContextHolding();
+  async function ask(question, clientId, guard) {
+    const selected = scope().holding;
     const date =
       state.activeTab === "portfolio" && state.overview?.availableDates.at(-1) !== state.selectedDate ? state.selectedDate : null;
     const view = {
@@ -526,9 +689,10 @@
       ...(date && !state.overview?.isEmpty ? { date } : {}),
     };
     const history = recentHistory();
-    const answer = await api.advisor.ask({ question, view, ...(history.length > 0 ? { history } : {}), ...guard });
+    const answer = await api.advisor.ask({ question, view, clientId, ...(history.length > 0 ? { history } : {}), ...guard });
     if (!live(guard) || answer.ledgerMode !== guard.expectedMode) return null;
-    if (!answer.verified) {
+    const toolTraces = answer.toolTraces ?? [];
+    if (!answer.verified || answer.failed) {
       const reason = Array.isArray(answer.paragraphs)
         ? answer.paragraphs
             .map((p) => (Array.isArray(p) ? p.map((s) => (s && typeof s.text === "string" ? s.text : "")).join("") : ""))
@@ -536,7 +700,9 @@
             .join("\n")
             .trim()
         : "";
-      return text(reason || "数字出处核对未通过，未显示。");
+      // The assistant could not answer at all: nothing is saved and the question can be sent again.
+      if (answer.failed) throw new Error(reason);
+      return { ...text(reason || "数字出处核对未通过，未显示。"), failed: true, toolTraces };
     }
     const symbols = [
       ...new Set(
@@ -552,6 +718,7 @@
       paragraphs: answer.paragraphs,
       factDetails: answer.factDetails,
       footer: footerParts.join(" · "),
+      toolTraces,
     };
   }
 
@@ -593,9 +760,9 @@
         return text("对话里不能执行这项操作。");
     }
     if (!live(guard)) return null;
-    chat.preview = null;
     chat.pending = {
       question,
+      askedAt: new Date().toISOString(),
       threadId: chat.thread?.id ?? null,
       guard,
       reply: {
@@ -626,7 +793,7 @@
       });
       if (!live(guard) || result.ledgerMode !== guard.expectedMode) return;
       chat.pending = null;
-      setThread(result.thread);
+      adoptThread(result.thread);
       if (decision === "confirm" && command === "sync.trigger") {
         void refreshSyncHistory();
         void refreshPortfolio();
@@ -648,14 +815,21 @@
     } catch (err) {
       if (live(guard)) {
         chat.pending = null;
-        chat.preview = { question: turn.question, reply: text("结果未确认，请到对应页面查看，勿重复执行。") };
+        // Not offered again: it may have been carried out although the answer got lost.
+        chat.attempt = {
+          question: turn.question,
+          askedAt: turn.askedAt,
+          phase: "failed",
+          noRetry: true,
+          problem: "结果未确认，请到对应页面查看，勿重复执行。",
+        };
         failure(err);
       }
     } finally {
       if (live(guard)) {
         chat.busy = false;
         render();
-        if (!chat.pending) input.focus();
+        if (!chat.pending) focusInput();
       }
     }
   }
@@ -693,69 +867,180 @@
   function undoFromButton(index) {
     return change(async (guard) => {
       const reply = undoReply(await performUndo(index));
-      if (live(guard)) await saveTurn("撤销刚才的操作", reply, guard);
+      if (!live(guard)) return;
+      const exchange = { question: "撤销刚才的操作", reply, clientId: crypto.randomUUID(), askedAt: new Date().toISOString() };
+      await saveTurn(exchange, guard);
     }, true);
   }
 
-  /** Sends the typed text, or one of the suggested questions as it is (a typed draft then stays in the box). */
-  async function send(suggested) {
-    const question = suggested ?? input.value.trim();
+  /** Back to the question box, unless the user went on to something else on the page meanwhile. */
+  function focusInput() {
+    const active = document.activeElement;
+    if (!active || active === document.body || el("chat-panel").contains(active)) input.focus();
+  }
+
+  /** Carries out the request. Returns its reply (and how to undo it), or nothing once it waits for a decision. */
+  async function answerTo({ question, clientId }, guard) {
+    const route = routeWorkbenchPrompt(question);
+    switch (route.type) {
+      case "refuse": {
+        const refused = { tool: "trade", label: "交易指令", ok: false, summary: "只用于研究和记账，不能买卖" };
+        return { reply: { ...text(route.message), toolTraces: [refused] } };
+      }
+      case "undo":
+        return { reply: undoReply(await performUndo()) };
+      case "view":
+        return applyView(route, guard);
+      case "lynch":
+        return { reply: await evaluate(route, guard) };
+      case "action":
+        return { reply: await propose(route, question, guard) };
+      default:
+        return { reply: await ask(question, clientId, guard) };
+    }
+  }
+
+  /**
+   * Works on one question until its checked reply is saved. Until then nothing is written and the typed text stays in
+   * the box, so a failure never loses it. A newer run of the same question makes an older one that still comes back
+   * count for nothing.
+   */
+  async function run(attempt) {
     const guard = chat.guard;
-    if (!question || !live(guard) || chat.busy || chat.pending) return;
+    const turn = {};
+    const current = () => live(guard) && chat.attempt === attempt && attempt.turn === turn;
+    attempt.watch?.stop();
+    Object.assign(attempt, { turn, phase: "working", stage: "", label: "", draft: "", slow: false, problem: "" });
+    attempt.lastSign = Date.now();
+    attempt.watch = createActivityWatch({
+      timings: CHAT_TIMINGS,
+      later: (fn, ms) => setTimeout(fn, ms),
+      cancel: (id) => clearTimeout(id),
+      onSlow: () => {
+        if (!current() || attempt.phase !== "working") return;
+        attempt.slow = true;
+        announce("正在整理回复，请稍候…");
+        refreshLive();
+      },
+      onQuiet: () => {
+        if (!current()) return;
+        attempt.phase = "quiet";
+        attempt.problem = `暂时还没有回复，最后一次动静在 ${chatClock(attempt.lastSign)}`;
+        announce(attempt.problem);
+        refreshLive();
+      },
+    });
+    chat.attempt = attempt;
     chat.busy = true;
     feedback.textContent = "";
-    if (!suggested) input.value = "";
-    chat.preview = { question };
+    announce("已发送，正在处理");
     render();
+    followEnd(true);
     try {
-      const route = routeWorkbenchPrompt(question);
-      let reply;
-      let undo;
-      switch (route.type) {
-        case "refuse":
-          reply = text(route.message);
-          break;
-        case "undo":
-          reply = undoReply(await performUndo());
-          break;
-        case "view":
-          ({ reply, undo } = await applyView(route, guard));
-          break;
-        case "lynch":
-          reply = await evaluate(route, guard);
-          break;
-        case "action":
-          reply = await propose(route, question, guard);
-          break;
-        default:
-          reply = await ask(question, guard);
+      if (!attempt.reply) {
+        const { reply, undo } = await answerTo(attempt, guard);
+        if (!current()) return;
+        if (chat.pending) {
+          dropAttempt();
+          clearSent(attempt);
+          announce("请确认是否执行");
+          document.dispatchEvent(new Event("chaosland:chat-reply"));
+          return;
+        }
+        if (!reply) throw new Error("没有完成，请重试。");
+        attempt.reply = reply;
+        if (undo) chat.undos.set(chat.thread?.turns.length ?? 0, undo);
       }
-      if (!live(guard) || !reply) return;
-      if (undo) chat.undos.set(chat.thread?.turns.length ?? 0, undo);
-      await saveTurn(question, reply, guard);
+      if (!(await saveTurn(attempt, guard, current))) {
+        if (current()) throw new Error("没有完成，请重试。");
+        return;
+      }
+      dropAttempt();
+      clearSent(attempt);
+      announce("");
     } catch (err) {
-      if (live(guard)) {
-        if (!chat.preview?.reply) chat.preview = { question, reply: text("没有完成，请重试。") };
-        failure(err);
-      }
+      if (!current()) return;
+      attempt.watch.stop();
+      attempt.phase = "failed";
+      const reason = extractFriendlyError(err);
+      attempt.problem = attempt.reply ? `这条回复还没有保存：${reason}` : reason;
+      announce(`没有完成：${attempt.problem}`);
+      document.dispatchEvent(new Event("chaosland:chat-reply"));
     } finally {
-      if (live(guard)) {
+      // Still this run's turn: finished, waiting for a decision, or failed (never taken over by a newer one).
+      if (live(guard) && attempt.turn === turn) {
         chat.busy = false;
         render();
-        if (chat.pending) messages.querySelector('.ai-action[data-status="pending"] .primary-btn')?.focus();
-        else input.focus();
+        if (!chat.pending) focusInput();
+        else if (el("chat-panel").contains(document.activeElement) || document.activeElement === document.body)
+          liveSlot.querySelector('.ai-action[data-status="pending"] .primary-btn')?.focus();
       }
     }
   }
 
+  function refreshLive() {
+    renderLive();
+    followEnd();
+  }
+
+  /** Empties the box once its question is safely saved (or waits for a decision); another draft is left alone. */
+  function clearSent(attempt) {
+    if (attempt.typed && input.value.trim() === attempt.question) input.value = "";
+  }
+
+  /** Sends the typed text, or one of the suggested questions as it is (a typed draft then stays in the box). */
+  function send(suggested) {
+    const question = suggested ?? input.value.trim();
+    if (!live(chat.guard) || chat.busy || chat.pending) return undefined;
+    if (!question) return pictures.send();
+    const failed = chat.attempt;
+    // The same question again after a failure keeps its number, so it can never be saved twice.
+    if (failed?.phase === "failed" && !failed.noRetry && failed.question === question) return run(failed);
+    return run({
+      question,
+      typed: suggested === undefined,
+      clientId: crypto.randomUUID(),
+      askedAt: new Date().toISOString(),
+    });
+  }
+
+  function retry(attempt) {
+    if (!live(chat.guard) || chat.attempt !== attempt || attempt.phase === "working" || attempt.noRetry) return undefined;
+    return run(attempt);
+  }
+
+  /** Live progress of the question on screen; it changes only what is shown and is never saved. */
+  function onStatus(status) {
+    const attempt = chat.attempt;
+    if (!attempt || attempt.clientId !== status.clientId || status.modeEpoch !== chat.guard?.modeEpoch) return;
+    if (attempt.phase === "failed" || attempt.reply || status.stage === "idle") return;
+    attempt.watch.touch();
+    attempt.lastSign = Date.now();
+    if (attempt.phase === "quiet") {
+      attempt.phase = "working";
+      attempt.problem = "";
+    }
+    attempt.stage = status.stage;
+    attempt.label = status.label ?? "";
+    if (status.stage === "writing") attempt.draft = status.draft ?? attempt.draft;
+    else if (status.stage !== "verifying") attempt.draft = "";
+    refreshLive();
+  }
+
   function insertPrompt(value, replace = false) {
     openChat(true);
-    if (!input.disabled) input.value = (replace ? value : `${input.value}${value}`).slice(0, input.maxLength);
+    if (!input.disabled && !input.readOnly) input.value = (replace ? value : `${input.value}${value}`).slice(0, input.maxLength);
   }
 
   registerDraftWiper(reset);
   document.addEventListener("chaosland:mode", () => void load(captureFormGuard()));
   document.addEventListener("chaosland:view", updateContext);
+  document.addEventListener("chaosland:tab", (event) => {
+    // Another page starts by following what is picked there.
+    if (event.detail.tab !== chat.tab) chat.everything = false;
+    chat.tab = event.detail.tab;
+  });
+  api.chat.onStatus(onStatus);
   document.addEventListener("chaosland:providers-refresh", () => void checkProviders(true));
   el("chat-new").addEventListener("click", () => void add());
   el("chat-form").addEventListener("submit", (event) => {
@@ -763,10 +1048,50 @@
     void send();
   });
   input.addEventListener("keydown", (event) => {
-    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    if (!isChatSendKey(event)) return;
     event.preventDefault();
-    void send();
+    if (!event.repeat) void send();
   });
+  input.addEventListener("paste", (event) => {
+    const files = Array.from(event.clipboardData?.files ?? []);
+    // Text copied together with a picture of itself (from a table, say) is pasted as text.
+    if (files.length === 0 || event.clipboardData.getData("text/plain")) return;
+    event.preventDefault();
+    pictures.add(files);
+  });
+
+  const panel = el("ai-panel");
+  const holdsFiles = (event) => event.dataTransfer?.types.includes("Files") === true;
+  const showDrop = (shown) => {
+    el("chat-drop").hidden = !shown;
+  };
+  panel.addEventListener("dragover", (event) => {
+    if (!holdsFiles(event)) return;
+    event.preventDefault();
+    showDrop(live(chat.guard));
+  });
+  panel.addEventListener("dragleave", (event) => {
+    if (!(event.relatedTarget instanceof Node) || !panel.contains(event.relatedTarget)) showDrop(false);
+  });
+  panel.addEventListener("drop", (event) => {
+    if (!holdsFiles(event)) return;
+    event.preventDefault();
+    showDrop(false);
+    if (!live(chat.guard)) return;
+    setAiTab("chat");
+    pictures.add(Array.from(event.dataTransfer.files));
+  });
+
+  messages.addEventListener("scroll", () => {
+    following = isChatAtEnd(messages);
+    toBottom.hidden = following;
+  });
+  toBottom.addEventListener("click", () => {
+    followEnd(true);
+    messages.focus();
+  });
+  // A growing question box, a wider panel or a reopened one keeps the end in view for a reader who was there.
+  new ResizeObserver(() => followEnd()).observe(messages);
   el("chat-ai-status").addEventListener("click", () => showStatus(el("ai-status-popover").hidden));
   el("advisor-providers-refresh").addEventListener("click", () => void checkProviders(true));
   el("ai-status-settings").addEventListener("click", () => {

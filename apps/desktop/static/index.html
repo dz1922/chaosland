@@ -98,7 +98,7 @@
             <select id="currency-select" aria-label="选择显示币种"></select>
           </label>
           <button type="button" id="top-sync-btn" class="secondary-btn">立即同步</button>
-          <button type="button" id="chat-expand" class="secondary-btn" aria-controls="ai-panel" hidden>展开 AI</button>
+          <button type="button" id="chat-expand" class="secondary-btn" aria-controls="ai-panel" hidden>展开 AI<span id="chat-unread" class="unread-dot" hidden><span class="sr-only">有新回复</span></span></button>
         </div>
       </header>
 
@@ -267,6 +267,7 @@
               </label>
               <button type="button" id="shot-start-btn" class="primary-btn">开始导入</button>
             </div>
+            <p id="shot-queue-note" class="hint-text" role="status" hidden></p>
           </section>
 
           <section id="shot-workspace" class="section-block" hidden>
@@ -644,12 +645,12 @@
                 </div>
                 <p class="section-desc">检查更新和同步外部数据来源时使用，本机地址始终直接连接</p>
                 <div class="proxy-mode-row">
-                  <div id="proxy-mode-group" class="segmented-control proxy-mode-group" role="group" aria-label="代理方式">
+                  <fieldset id="proxy-mode-group" class="segmented-control proxy-mode-group" aria-label="代理方式">
                     <button type="button" class="seg-btn" data-proxy-mode="system" aria-pressed="true">跟随系统</button>
                     <button type="button" class="seg-btn" data-proxy-mode="http" aria-pressed="false">HTTP</button>
                     <button type="button" class="seg-btn" data-proxy-mode="socks5" aria-pressed="false">SOCKS5</button>
                     <button type="button" class="seg-btn" data-proxy-mode="direct" aria-pressed="false">直接连接</button>
-                  </div>
+                  </fieldset>
                 </div>
                 <p id="proxy-mode-note" class="form-help"></p>
                 <div id="proxy-custom-fields" class="proxy-fields" hidden>
@@ -740,6 +741,7 @@
       </div>
 
     <aside id="ai-panel" class="workbench-ai" aria-label="AI 对话与数字出处">
+      <hr id="ai-resizer" class="ai-resizer" tabindex="0" aria-orientation="vertical" aria-controls="ai-panel" aria-label="调整对话栏宽度" aria-valuemin="300" aria-valuemax="720" aria-valuenow="359" title="拖动调整宽度，双击恢复" />
       <header class="ai-header">
         <div class="segmented-control ai-tabs" role="tablist" aria-label="右侧面板">
           <button type="button" id="chat-tab" class="seg-btn" role="tab" aria-controls="chat-panel" aria-selected="true">AI 对话</button>
@@ -767,10 +769,24 @@
           <h2 id="chat-title">新对话</h2>
           <div id="chat-context" class="ai-context">当前：持仓与变化</div>
         </div>
-        <div id="chat-messages" class="ai-messages" aria-live="polite"></div>
+        <div class="ai-messages-wrap">
+          <!-- biome-ignore lint/a11y/noNoninteractiveTabindex: a scrolling area must be reachable with the keyboard -->
+          <section id="chat-messages" class="ai-messages" tabindex="0" aria-label="对话记录">
+            <div id="chat-top"></div>
+            <div id="chat-msgs" class="ai-log" role="log" aria-live="polite" aria-relevant="additions" aria-label="消息"></div>
+            <div id="chat-live-slot"></div>
+          </section>
+          <button type="button" id="chat-bottom" class="ai-bottom" hidden>回到底部</button>
+        </div>
+        <p id="chat-announce" class="sr-only" role="status"></p>
         <p id="chat-feedback" class="ai-feedback" role="status"></p>
         <form id="chat-form" class="ai-composer" aria-busy="false">
-          <textarea id="chat-input" rows="2" maxlength="500" aria-label="对话内容" placeholder="提问或下指令..."></textarea>
+          <div id="chat-scope" class="ai-scope" hidden></div>
+          <div id="chat-files" class="ai-files" hidden>
+            <ul id="chat-files-list" class="ai-files-list" aria-label="待导入的截图"></ul>
+            <button type="button" id="chat-files-import" class="link-btn">去导入</button>
+          </div>
+          <textarea id="chat-input" rows="2" maxlength="4000" aria-label="对话内容" placeholder="提问或下指令..."></textarea>
           <div class="ai-composer-footer">
             <div class="ai-shortcuts">
               <button type="button" id="chat-current" class="ghost-btn" title="填入选中的持仓" disabled>选中项</button>
@@ -784,6 +800,7 @@
           </div>
         </form>
         <p class="ai-composer-hint">回车发送，Shift + 回车换行</p>
+        <div id="chat-drop" class="ai-drop" aria-hidden="true" hidden>松手放入截图</div>
       </section>
       <section id="source-panel" class="ai-content" role="tabpanel" aria-labelledby="source-tab" hidden>
         <p id="source-empty" class="ai-empty">点击数字或「出处」查看来源</p>
@@ -860,6 +877,10 @@
     <script src="system.js"></script>
     <script src="proxy.js"></script>
     <script src="workbench-routing.js"></script>
+    <script src="chat-core.js"></script>
+    <script src="chat-view.js"></script>
+    <script src="chat-files.js"></script>
+    <script src="chat-panel.js"></script>
     <script src="workbench.js"></script>
   </body>
 </html>

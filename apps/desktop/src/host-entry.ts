@@ -10,12 +10,7 @@ import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
-import {
-  ConnectorHostService,
-  createRealProbeFactory,
-  createSecretStoreForMode,
-  demoProbeFactory,
-} from "./connector-service.js";
+import { ConnectorHostService, createRealProbeFactory, createSecretStoreForMode, demoProbeFactory } from "./connector-service.js";
 import { assertSafeDataLayout, ledgerLayout } from "./data-layout.js";
 import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
@@ -325,6 +320,7 @@ const featureHandlers = createHostFeatureHandlers({
   },
   stubProviders: isSmoke,
   timeZone,
+  onChatProgress: (message) => process.parentPort.postMessage(message),
 });
 const chatHandlers = createChatHostHandlers(dataDir, async (command, params, context) => {
   if (command === "sync.trigger") return triggerSync(validateModeOnlyParams(params).mode);

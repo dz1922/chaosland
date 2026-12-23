@@ -11,6 +11,9 @@ const shot = {
   formGuard: null,
   /** imageId -> picture shown as a small preview (only data the writer process returned for this draft). */
   previews: new Map(),
+  /** Pictures brought over from the AI panel, waiting until an account is chosen (and the ledger they belong to). */
+  queue: [],
+  queueGuard: null,
 };
 
 const MAX_DROPPED_BYTES = 20 * 1024 * 1024;
@@ -84,6 +87,15 @@ function wipeShotDrafts() {
     if (input) input.value = "";
   }
   setHidden("shot-result", true);
+  setShotQueue([], null);
+}
+
+/** Pictures waiting for an account; the note says so in plain sight. */
+function setShotQueue(files, guard) {
+  shot.queue = files;
+  shot.queueGuard = guard;
+  el("shot-queue-note").textContent = files.length > 0 ? `已带入 ${files.length} 张截图，选好账户后自动导入` : "";
+  setHidden("shot-queue-note", files.length === 0);
 }
 
 registerDraftWiper(wipeShotDrafts);
@@ -384,6 +396,12 @@ async function startShotDraft() {
     shot.guard = guard;
     renderShotView(view);
     await loadShotAccounts().catch(() => {});
+    const waiting = shot.queue;
+    const ctx = shotContext();
+    if (waiting.length > 0 && shot.queueGuard && formGuardCurrent(shot.queueGuard) && shotStillOwns(ctx)) {
+      setShotQueue([], null);
+      await importShotPictures(waiting, ctx);
+    }
   }
 }
 
@@ -410,6 +428,33 @@ async function dropShotFile(file, ctx) {
   const bytes = new Uint8Array(await file.arrayBuffer());
   if (!shotStillOwns(ctx)) return undefined;
   return api.screenshot.dropImage({ ...ctx.guard, name: file.name, bytes });
+}
+
+/** Imports pictures into the draft the action started for (dropped here, or brought over from the AI panel). */
+async function importShotPictures(files, ctx) {
+  const tokens = [];
+  for (const file of files) {
+    const registered = await runAction(null, () => dropShotFile(file, ctx));
+    // Switched ledger (or another draft) meanwhile: stop at once, nothing more is read or sent.
+    if (!shotStillOwns(ctx)) return;
+    if (registered) tokens.push(registered);
+  }
+  await addShotFiles(tokens, ctx);
+}
+
+/**
+ * Takes pictures from the AI panel: straight into the open draft, or kept until an account is chosen. They go through
+ * exactly the same checks as pictures dropped on this page. Returns whether they were taken.
+ */
+// biome-ignore lint/correctness/noUnusedVariables: called by chat-files.js
+async function bringShotPictures(files) {
+  const guard = captureFormGuard();
+  if (!guard) return false;
+  switchTab("screenshot");
+  const ctx = shotContext();
+  if (shotStillOwns(ctx)) await importShotPictures(files, ctx);
+  else setShotQueue([...shot.queue, ...files], guard);
+  return true;
 }
 
 function bindShotEvents() {
@@ -450,14 +495,7 @@ function bindShotEvents() {
     zone.classList.remove("is-dragging");
     const ctx = shotContext();
     if (!shotStillOwns(ctx)) return;
-    const tokens = [];
-    for (const file of Array.from(event.dataTransfer?.files ?? [])) {
-      const registered = await runAction(null, () => dropShotFile(file, ctx));
-      // Switched ledger (or another draft) meanwhile: stop at once, nothing more is read or sent.
-      if (!shotStillOwns(ctx)) return;
-      if (registered) tokens.push(registered);
-    }
-    await addShotFiles(tokens, ctx);
+    await importShotPictures(Array.from(event.dataTransfer?.files ?? []), ctx);
   });
   el("shot-manual-form").addEventListener("submit", async (event) => {
     event.preventDefault();

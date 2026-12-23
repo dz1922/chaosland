@@ -13,6 +13,7 @@ import {
   isPinnedAdapterInstalled,
   locatePinnedAdapter,
 } from "../src/ai-bridge.js";
+import { type ChatProgress, type ChatProgressMessage, createProgressReporter, toolTracesArePlain } from "../src/chat-progress.js";
 import { seedDemoLedgerFeatures } from "../src/demo-features.js";
 import { createHostFeatureHandlers, type HostModeServices } from "../src/feature-handlers.js";
 import { ensureDemoLedgerSeeded, findForbiddenTechnicalTerms } from "../src/portfolio-view.js";
@@ -128,7 +129,8 @@ describe("conversation with the user's own assistant", () => {
     });
     expect(bridge.available(["claude", "copilot"])).toBe(true);
     const answer = await bridge.ask("hi");
-    expect(textOf(answer)).toBe("你好！我可以帮你看持仓，也可以聊聊投资概念。");
+    // Complete emphasis pairs reach the window, which shows them as bold (the number check reads the text without them).
+    expect(textOf(answer)).toBe("你好！我可以帮你看持仓，也可以聊聊**投资概念**。");
     expect(answer).toMatchObject({
       answered: true,
       verified: true,
@@ -148,6 +150,10 @@ describe("conversation with the user's own assistant", () => {
     const answer = await bridge.ask("我现在一共有多少钱？");
     expect(answer).toMatchObject({ answered: true, verified: true, usage: "Copilot（只读），查询账本 1 次" });
     expect(textOf(answer)).toMatch(/一共有 [\d.]+ 美元⟦出处⟧/);
+    // What was looked up and how many numbers were matched, in plain words.
+    expect(answer.toolTraces?.at(-1)).toMatchObject({ tool: "verify", label: "已核对 1 处数字出处", ok: true });
+    expect(answer.toolTraces?.length).toBeGreaterThan(1);
+    expect(toolTracesArePlain(answer.toolTraces ?? [])).toBe(true);
     // The cited number can be opened (its details also list the figures it was computed from).
     const cited = answer.paragraphs.flat().flatMap((s) => (s.type === "fact" ? [s.factId] : []));
     expect(cited).toHaveLength(1);
@@ -177,8 +183,23 @@ describe("conversation with the user's own assistant", () => {
       const answer = await bridge.ask("我现在一共有多少钱？");
       expect(answer, text).toMatchObject({ answered: false, verified: false, factDetails: {} });
       expect(textOf(answer), text).toContain("数字出处核对未通过");
+      expect(answer.toolTraces?.at(-1), text).toMatchObject({ tool: "verify", ok: false });
       expect(prompts(), text).toHaveLength(2);
     }
+  });
+
+  it("reports live progress without a single unchecked number, in plain words", async () => {
+    const { bridge } = await chat({
+      copilot: { turns: [{ text: "你现在一共有 {{TOTAL}}，大约三万四千美元。" }, { text: "你好。" }] },
+    });
+    const seen: ChatProgress[] = [];
+    const reporter = createProgressReporter((p) => seen.push(p), { draftIntervalMs: 0, heartbeatMs: 0 });
+    await bridge.ask("我现在一共有多少钱？", undefined, undefined, undefined, reporter);
+    const stages = new Set(seen.map((p) => p.stage));
+    for (const stage of ["thinking", "tool", "verifying"]) expect(stages).toContain(stage);
+    const words = seen.map((p) => `${p.label ?? ""}\n${p.draft ?? ""}`).join("\n");
+    expect(words).not.toMatch(/\p{N}|万|千|fact:/u);
+    expect(findP7ForbiddenTerms(words)).toEqual([]);
   });
 
   it("lets index names and ordinary words through when explaining a concept", async () => {
@@ -305,7 +326,7 @@ describe("choosing the assistant", () => {
 });
 
 describe("asking through the app", () => {
-  function handlers(assistant: Partial<AssistantBridge>) {
+  function handlers(assistant: Partial<AssistantBridge>, onChatProgress?: (message: ChatProgressMessage) => void) {
     const services = {
       mode: "live",
       assistant: { available: () => true, ...assistant },
@@ -316,6 +337,7 @@ describe("asking through the app", () => {
       onSourcesChanged: () => {},
       stubProviders: false,
       timeZone: TZ,
+      ...(onChatProgress ? { onChatProgress } : {}),
       detect: async () => [
         { provider: "copilot", statusCode: "logged_in", statusLabel: "已登录" as never, executable: "copilot" },
       ],
@@ -360,13 +382,44 @@ describe("asking through the app", () => {
       [{ answer: "缺少问题" }],
       [{ question: "问", answer: 1 }],
       [{ question: "问", role: "system" }],
-      [{ question: "长".repeat(501) }],
+      [{ question: "长".repeat(4001) }],
       Array.from({ length: 51 }, () => ({ question: "问" })),
     ]) {
       await expect(ask({ mode: "live", question: "你好", history }), JSON.stringify(history).slice(0, 60)).rejects.toThrow();
     }
-    await expect(ask({ mode: "live", question: "长".repeat(501) })).rejects.toThrow();
+    await expect(ask({ mode: "live", question: "长".repeat(4001) })).rejects.toThrow();
     expect(seen).toHaveLength(3);
+  });
+
+  it("tells the window what is happening under the question's own number, and stops an attempt that is asked again", async () => {
+    const messages: ChatProgressMessage[] = [];
+    const signals: (AbortSignal | undefined)[] = [];
+    const ask = handlers(
+      {
+        ask: (_question, signal, _hint, _history, progress) => {
+          signals.push(signal);
+          progress?.stage("tool", "查看持仓");
+          if (signals.length > 1) return Promise.resolve({ engine: "assistant" } as QaAnswer);
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(new DOMException("stopped", "AbortError")));
+          });
+        },
+      },
+      (message) => messages.push(message),
+    )["advisor.ask"] as (params: unknown) => Promise<unknown>;
+    const params = { mode: "live", question: "你好", clientId: "q-1" };
+    const first = ask(params).catch((err: unknown) => err);
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    await expect(ask(params)).resolves.toMatchObject({ engine: "assistant" });
+    expect(signals[0]?.aborted).toBe(true);
+    expect(await first).toBeInstanceOf(Error);
+    expect(messages.every((m) => m.clientId === "q-1" && m.ledgerMode === "live")).toBe(true);
+    expect(messages.map((m) => m.progress)).toContainEqual({ stage: "tool", label: "查看持仓" });
+    expect(messages.at(-1)?.progress.stage).toBe("idle");
+    // Without a number nobody is listening, and nothing is sent.
+    messages.length = 0;
+    await ask({ mode: "live", question: "你好" });
+    expect(messages).toEqual([]);
   });
 });
 

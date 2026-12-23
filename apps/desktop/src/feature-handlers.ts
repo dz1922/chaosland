@@ -15,6 +15,7 @@ import {
 } from "./advisor-engine.js";
 import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
 import type { AssistantBridge, AssistantHistoryTurn } from "./ai-bridge.js";
+import { type ChatProgressMessage, createProgressReporter } from "./chat-progress.js";
 import {
   type CognitionHostService,
   getNote,
@@ -196,6 +197,8 @@ export type HostFeatureOptions = {
   readonly detect?: typeof detectProviders;
   /** Test seam: shorten the request-level wait before cancelling the local assistant. */
   readonly requestTimeoutMs?: (cmd: string) => number;
+  /** Hears what is happening while a question is being answered (shown live, never saved). */
+  readonly onChatProgress?: (message: ChatProgressMessage) => void;
 };
 
 /** Largest dropped picture accepted over the socket (base64 text of a 20 MB picture). */
@@ -287,6 +290,8 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
   const draftId = (p: Obj) => opaqueId(p, "draftId", "草稿编号");
   const now = options.now ?? (() => new Date());
   let providers: { at: number; result: ProvidersResult } | null = null;
+  /** Questions being answered right now, by the number the window gave them. */
+  const asking = new Map<string, AbortController>();
   const loadProviders = async (refresh: boolean): Promise<ProvidersResult> => {
     if (!refresh && providers && Date.now() - providers.at < 5 * 60_000) return providers.result;
     const detections = await (options.detect ?? detectProviders)({ stub: options.stubProviders });
@@ -306,6 +311,65 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     if (!assistant) return { kind: "unavailable", reason: ASSISTANT_NOT_READY_PICTURE };
     return { kind: "ready", label: "本机 AI 助手", transcribe: (input) => assistant.transcribe({ ...input, signal }) };
   };
+  const answerQuestion = async (
+    p: Obj,
+    s: HostModeServices,
+    context: SocketCommandContext | undefined,
+    progress: ReturnType<typeof createProgressReporter>,
+  ): Promise<QaAnswer> => {
+    progress.stage("thinking");
+    const question = str(p, "question", { max: MAX_CHAT_QUESTION_LENGTH, label: "问题", multiline: true }).trim();
+    const history = historyParam(p);
+    const view = paramsObject(p.view, ["page", "symbol", "date"]);
+    const page = optOneOf(view, "page", ["持仓与变化", "截图导入", "持仓逻辑", "投资顾问", "同步", "设置"] as const, "当前页面");
+    const symbol = optStr(view, "symbol", { max: 60, label: "当前标的" });
+    const date = optDate(view, "date");
+    const cutoff = date ? localDateTimeToInstant(date, "23:59", options.timeZone) : undefined;
+    const hint = page
+      ? `当前页面：${page}${symbol ? `；当前选中标的：${symbol}` : ""}${date ? `；正在查看历史记录 ${date}（当地时间截止 ${cutoff}）` : ""}。`
+      : undefined;
+    const offlineQuestion = symbol ? question.replace(/当前选中(?:的标的|标的)?|这只(?:股票|标的)?|这个标的/g, symbol) : question;
+    const assistant = await readyAssistant(s);
+    if (assistant) {
+      try {
+        return await withAssistantCancel("advisor.ask", context, options, (signal) =>
+          assistant.ask(question, signal, hint, history, progress),
+        );
+      } catch (err) {
+        if (err instanceof HostCommandError) throw err;
+        if (context?.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+          throw new HostCommandError("notice", "已取消本次提问");
+        }
+        // Invalidate cached provider probe so logout/auth failures refresh on the next check.
+        providers = null;
+        const offline = await s.advisor.answerOffline(offlineQuestion, cutoff, progress);
+        if (offline.answered) {
+          return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
+        }
+        const msg = err instanceof Error ? err.message : String(err ?? "");
+        const isTimeout = /timeout|timed?\s*out|deadline|超时/i.test(msg);
+        const isAuth = /auth|login|unauthenticated|not\s+logged\s+in|401|登录/i.test(msg);
+        const failureReason = isTimeout
+          ? "本机 AI 助手响应超时，本次未能完成回答，请稍后再试。"
+          : isAuth
+            ? "本机 AI 助手登录状态已失效，请在官方应用中重新登录后点击「重新检查」。"
+            : "本机 AI 助手暂时无法完成这次回答，请点击右上角助手状态「重新检查」后再试。";
+        return {
+          ...offline,
+          answered: false,
+          failed: true,
+          verified: true,
+          toolTraces: [],
+          paragraphs: [[{ type: "text", text: failureReason }]],
+          factDetails: {},
+          footer: "本机 AI 助手未能完成回答",
+          modeLabel: s.mode === "demo" ? "演示账本" : "正式账本",
+          usage: "本地状态提示",
+        };
+      }
+    }
+    return s.advisor.answerOffline(offlineQuestion, cutoff, progress);
+  };
   return {
     "advisor.providers": async (params) => {
       const p = paramsObject(params, ["refresh"]);
@@ -315,64 +379,27 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       return { ledgerMode: s.mode, ...result, assistantReady: s.assistant?.available(ready) ?? false };
     },
     "advisor.ask": async (params, context): Promise<QaAnswer> => {
-      const p = paramsObject(params, ["question", "view", "history"]);
+      const p = paramsObject(params, ["question", "view", "history", "clientId"]);
       const s = await svc(p);
-      const question = str(p, "question", { max: MAX_CHAT_QUESTION_LENGTH, label: "问题", multiline: true }).trim();
-      const history = historyParam(p);
-      const view = paramsObject(p.view, ["page", "symbol", "date"]);
-      const page = optOneOf(
-        view,
-        "page",
-        ["持仓与变化", "截图导入", "持仓逻辑", "投资顾问", "同步", "设置"] as const,
-        "当前页面",
-      );
-      const symbol = optStr(view, "symbol", { max: 60, label: "当前标的" });
-      const date = optDate(view, "date");
-      const cutoff = date ? localDateTimeToInstant(date, "23:59", options.timeZone) : undefined;
-      const hint = page
-        ? `当前页面：${page}${symbol ? `；当前选中标的：${symbol}` : ""}${date ? `；正在查看历史记录 ${date}（当地时间截止 ${cutoff}）` : ""}。`
-        : undefined;
-      const offlineQuestion = symbol
-        ? question.replace(/当前选中(?:的标的|标的)?|这只(?:股票|标的)?|这个标的/g, symbol)
-        : question;
-      const assistant = await readyAssistant(s);
-      if (assistant) {
-        try {
-          return await withAssistantCancel("advisor.ask", context, options, (signal) =>
-            assistant.ask(question, signal, hint, history),
-          );
-        } catch (err) {
-          if (err instanceof HostCommandError) throw err;
-          if (context?.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
-            throw new HostCommandError("notice", "已取消本次提问");
-          }
-          // Invalidate cached provider probe so logout/auth failures refresh on the next check.
-          providers = null;
-          const offline = await s.advisor.answerOffline(offlineQuestion, cutoff);
-          if (offline.answered) {
-            return { ...offline, usage: `${offline.usage}（${ASSISTANT_FALLBACK_NOTE}）` };
-          }
-          const msg = err instanceof Error ? err.message : String(err ?? "");
-          const isTimeout = /timeout|timed?\s*out|deadline|超时/i.test(msg);
-          const isAuth = /auth|login|unauthenticated|not\s+logged\s+in|401|登录/i.test(msg);
-          const failureReason = isTimeout
-            ? "本机 AI 助手响应超时，本次未能完成回答，请稍后再试。"
-            : isAuth
-              ? "本机 AI 助手登录状态已失效，请在官方应用中重新登录后点击「重新检查」。"
-              : "本机 AI 助手暂时无法完成这次回答，请点击右上角助手状态「重新检查」后再试。";
-          return {
-            ...offline,
-            answered: false,
-            verified: true,
-            paragraphs: [[{ type: "text", text: failureReason }]],
-            factDetails: {},
-            footer: "本机 AI 助手未能完成回答",
-            modeLabel: s.mode === "demo" ? "演示账本" : "正式账本",
-            usage: "本地状态提示",
-          };
-        }
+      const clientId = p.clientId === undefined ? null : opaqueId(p, "clientId", "提问编号");
+      const progress = createProgressReporter((update) => {
+        if (clientId) options.onChatProgress?.({ type: "chat.progress", clientId, ledgerMode: s.mode, progress: update });
+      });
+      // Asking again under the same number replaces the earlier attempt: that one is stopped, never finished for nobody.
+      const key = `${s.mode}:${clientId}`;
+      const attempt = new AbortController();
+      if (clientId) {
+        asking.get(key)?.abort();
+        asking.set(key, attempt);
       }
-      return s.advisor.answerOffline(offlineQuestion, cutoff);
+      const signal = context ? AbortSignal.any([context.signal, attempt.signal]) : attempt.signal;
+      try {
+        return await answerQuestion(p, s, { signal }, progress);
+      } finally {
+        progress.stage("idle");
+        progress.close();
+        if (asking.get(key) === attempt) asking.delete(key);
+      }
     },
     "notes.health": async (params) => (await svc(paramsObject(params, []))).cognition.health(),
     "notes.save": async (params) => {
