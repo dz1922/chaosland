@@ -212,12 +212,12 @@ body {
 
 .sidebar-header {
   justify-content: space-between;
-  padding: 0 14px 0 18px;
+  padding: 0 12px 0 16px;
 }
 
 /* Room for the three window buttons (they end at 68px). */
 [data-mac-titlebar] .sidebar-header {
-  padding-left: 84px;
+  padding-left: 78px;
 }
 
 .topbar {
@@ -233,11 +233,40 @@ body {
   -webkit-app-region: no-drag;
 }
 
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.brand-mark {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  display: block;
+  filter: drop-shadow(0 1px 1px rgba(11, 17, 32, 0.18));
+}
+
+.brand-mark-frame {
+  stroke: rgba(255, 255, 255, 0.14);
+  stroke-width: 0.75;
+}
+
+:root[data-theme="dark"] .brand-mark {
+  filter: none;
+}
+
+:root[data-theme="dark"] .brand-mark-frame {
+  stroke: rgba(255, 255, 255, 0.18);
+}
+
 .brand-name {
   margin: 0;
   font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
 }
 
 .workspace-title {

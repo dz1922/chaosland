@@ -353,7 +353,7 @@ function assembleApp({ appPath, stage, version, work }) {
   renameSync(join(contents, "MacOS", "Electron"), join(contents, "MacOS", PRODUCT));
   const plist = join(contents, "Info.plist");
   plistSet(plist, "CFBundleName", "string", PRODUCT);
-  plistSet(plist, "CFBundleDisplayName", "string", PRODUCT);
+  plistSet(plist, "CFBundleDisplayName", "string", "Chaosland");
   plistSet(plist, "CFBundleExecutable", "string", PRODUCT);
   plistSet(plist, "CFBundleIdentifier", "string", BUNDLE_ID);
   plistSet(plist, "CFBundleShortVersionString", "string", version);
@@ -362,7 +362,7 @@ function assembleApp({ appPath, stage, version, work }) {
   plistSet(plist, "LSMinimumSystemVersion", "string", "13.0");
   plistSet(plist, "NSHighResolutionCapable", "bool", "true");
   plistSet(plist, "LSApplicationCategoryType", "string", "public.app-category.finance");
-  plistSet(plist, "NSHumanReadableCopyright", "string", "chaosland");
+  plistSet(plist, "NSHumanReadableCopyright", "string", "Chaosland");
   // Nothing here uses the camera, microphone or Bluetooth, and nothing is loaded from the network.
   for (const key of [
     "ElectronAsarIntegrity",

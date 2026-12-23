@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:" />
-    <title>chaosland</title>
+    <title>Chaosland</title>
     <script src="theme.js"></script>
     <link rel="stylesheet" href="index.css" />
   </head>
@@ -14,7 +14,20 @@
     <div id="workbench" class="app-shell" data-active-page="portfolio">
       <aside class="workbench-sidebar" aria-label="对话与工作区">
         <header class="sidebar-header">
-          <h1 class="brand-name">chaosland</h1>
+          <div class="brand">
+            <svg class="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
+              <defs>
+                <linearGradient id="brand-mark-bg" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#28385c" />
+                  <stop offset="100%" stop-color="#0b1120" />
+                </linearGradient>
+              </defs>
+              <rect class="brand-mark-frame" x="1" y="1" width="22" height="22" rx="6" fill="url(#brand-mark-bg)" />
+              <path d="M17.99 11.69A6 6 0 1 1 12.31 6.01" fill="none" stroke="#f8fafc" stroke-width="2.15" stroke-linecap="round" />
+              <circle cx="16.24" cy="7.76" r="1.65" fill="#f5b544" />
+            </svg>
+            <h1 class="brand-name">Chaosland</h1>
+          </div>
           <output id="health" class="health-badge" data-status="pending">正在启动…</output>
         </header>
         <div class="sidebar-navigation">

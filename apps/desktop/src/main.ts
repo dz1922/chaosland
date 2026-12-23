@@ -318,7 +318,7 @@ function createWindow(): BrowserWindow {
     minWidth: 1120,
     minHeight: 620,
     show: false,
-    title: "chaosland",
+    title: "Chaosland",
     backgroundColor: backgroundColor(),
     // The window buttons sit centered in the 52px top bar (apps/desktop/static/index.css, --bar).
     ...(process.platform === "darwin" ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 18 } } : {}),
@@ -385,7 +385,7 @@ function notifySync(title: string, body: string): void {
 }
 
 function maybeNotifySyncResult(result: SyncTriggerResult): void {
-  notifySync(result.isDemo ? `chaosland · ${result.statusLabel}（演示）` : `chaosland · ${result.statusLabel}`, result.summary);
+  notifySync(result.isDemo ? `Chaosland · ${result.statusLabel}（演示）` : `Chaosland · ${result.statusLabel}`, result.summary);
 }
 
 /**
@@ -410,10 +410,10 @@ async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
 function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
   const icon = nativeImage.createFromPath(join(STATIC, "trayTemplate.png"));
   const created = new Tray(icon);
-  created.setToolTip("chaosland");
+  created.setToolTip("Chaosland");
   created.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "打开 chaosland", click: requestShowWindow },
+      { label: "打开 Chaosland", click: requestShowWindow },
       {
         label: "立即同步",
         click: () => {
@@ -921,7 +921,7 @@ async function boot(): Promise<void> {
       async () => {
         const result = await requestDesktopWriter(hostSocket, "system.wake", undefined, 120_000, ipcAuthToken);
         if (result.catchUp === "ran" && result.statusLabel && result.summary) {
-          notifySync(`chaosland · 自动补同步：${result.statusLabel}`, result.summary);
+          notifySync(`Chaosland · 自动补同步：${result.statusLabel}`, result.summary);
         }
       },
       10_000,
