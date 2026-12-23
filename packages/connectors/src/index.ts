@@ -1,9 +1,30 @@
 export { type BinanceConnectorConfig, createBinanceConnector } from "./adapters/binance.js";
+export {
+  createFutuOpenApiConnector,
+  type FutuOpenApiConnectorConfig,
+  type FutuOpenApiSecretRefs,
+} from "./adapters/futu-openapi.js";
 export { createFutuOpenDConnector, type FutuOpenDConnectorConfig } from "./adapters/futu-opend.js";
 export { createOkxConnector, type OkxConnectorConfig } from "./adapters/okx.js";
 export { describeConnectorError } from "./adapters/shared.js";
 export { createSnapTradeConnector, type SnapTradeConnectorConfig } from "./adapters/snaptrade.js";
 export { createTwelveDataConnector, type TwelveDataConnectorConfig } from "./adapters/twelvedata.js";
+export {
+  FUTU_OAUTH_DEFAULT_TIMEOUT_MS,
+  FUTU_OPENAPI_AUTHORIZE_PATH,
+  FUTU_OPENAPI_DEFAULT_ORIGIN,
+  FUTU_OPENAPI_READONLY_SCOPE,
+  type FutuOAuthFlowHandle,
+  type FutuOAuthTokenMeta,
+  type FutuOAuthTokens,
+  parseFutuScopeList,
+  parseFutuTokenMeta,
+  refreshFutuOAuthToken,
+  type StartFutuOAuthFlowOptions,
+  serializeFutuTokenMeta,
+  startFutuOAuthFlow,
+  validateFutuAuthorizeUrl,
+} from "./futu-openapi-oauth.js";
 export {
   type FetchLike,
   isLoopbackHostname,

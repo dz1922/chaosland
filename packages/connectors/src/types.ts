@@ -1,7 +1,7 @@
 import type { Currency, Decimal, Instant, Money, SafeError } from "@chaosland/kernel";
 import type { CorporateActionKind, InstrumentClass, InstrumentId, Market, PartialMissingEntry } from "@chaosland/ledger";
 
-export type ConnectorKind = "okx" | "binance" | "snaptrade" | "futu-opend" | "twelvedata";
+export type ConnectorKind = "futu-openapi" | "futu-opend" | "okx" | "binance" | "snaptrade" | "twelvedata";
 
 /** `replay`: HTTP request shape that the recorded test server can answer. `live`: the provider's own local protocol. */
 export type ConnectorTransportMode = "replay" | "live";

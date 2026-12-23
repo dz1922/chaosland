@@ -57,6 +57,9 @@ export const FEATURE_WRITER_COMMANDS = [
   "advisor.tasks.delete",
   "advisor.tasks.run",
   "sources.add",
+  "sources.futuAuthStart",
+  "sources.futuAuthComplete",
+  "sources.futuAuthCancel",
   "sources.test",
   "sources.remove",
 ] as const;
@@ -97,6 +100,7 @@ export function hostTimeout(cmd: string): number {
   if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.file") return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "sources.futuAuthComplete") return 310_000;
   if (cmd.startsWith("sources.") || cmd === "advisor.tasks.run") return 60_000;
   return 20_000;
 }

@@ -138,3 +138,16 @@ ts	id	event	commit	hash	note	result
 2026-12-22T14:01:40Z	desktop-host-services	sync	c996805	30a533600860f7eb	R8 F2+F3+F4: aligned ai-bridge prompt/exemptions with knownAccountSuffixes and fixed offline QA cash unit formatting	holds
 2026-12-22T14:01:40Z	bitemporal-account-visibility	run	c996805	dfa343f5e3b95625	exit 0, 4.9 s	holds
 2026-12-22T14:01:45Z	bitemporal-account-visibility	sync	c996805	dfa343f5e3b95625	R8 F4: fixed same-day reported cash FX lookup in holdingsAt to use cash-to-usd so cash and equity missing-fx gaps stay distinct	holds
+2026-12-23T03:13:30Z	futu-protocol-boundary	run	6215978	2496fcfc1cd7ef84	exit 0, 0.3 s	holds
+2026-12-23T03:13:30Z	futu-protocol-boundary	sync	6215978	2496fcfc1cd7ef84	Updated for futu-openapi cloud OAuth 2.1 + PKCE integration; verified passing	holds
+2026-12-23T03:13:30Z	futu-live-connector	run	6215978	b4cb2785071d1974	exit 0, 2 s	holds
+2026-12-23T03:13:32Z	futu-live-connector	sync	6215978	b4cb2785071d1974	Updated for futu-openapi cloud OAuth 2.1 + PKCE integration; verified passing	holds
+2026-12-23T03:13:33Z	system-snapshot-provenance-seam	run	6215978	4e2a87998b248aff	exit 0, 0.4 s	holds
+2026-12-23T03:13:33Z	system-snapshot-provenance-seam	sync	6215978	4e2a87998b248aff	Updated for futu-openapi cloud OAuth 2.1 + PKCE integration; verified passing	holds
+2026-12-23T03:13:33Z	desktop-host-services	run	6215978	2d17ac1d885ffe3c	exit 0, 10.3 s	holds
+2026-12-23T03:13:44Z	desktop-host-services	sync	6215978	2d17ac1d885ffe3c	Updated for futu-openapi cloud OAuth 2.1 + PKCE integration; verified passing	holds
+2026-12-23T03:13:44Z	desktop-renderer-e2e	run	6215978	4fa1dae76dd6b663	exit 0, 10.8 s	holds
+2026-12-23T03:13:55Z	desktop-renderer-e2e	sync	6215978	4fa1dae76dd6b663	Updated for futu-openapi cloud OAuth 2.1 + PKCE integration; verified passing	holds
+2026-12-23T03:14:09Z	futu-openapi-cloud	add	6215978	45d77920edf3622c	Futu cloud OpenAPI OAuth 2.1 + PKCE adapter strictly enforces read-only allowlisted POSTs, rejects trade:write scopes, preserves uint64 account_id, auto-refreshes expired tokens, and integrates cleanly with desktop browser authorization	unchecked
+2026-12-23T03:14:15Z	futu-openapi-cloud	mutate	6215978	45d77920edf3622c	killed 3, survived 2, invalid 0. 5 planted of 2148 possible, seed 1. Report in verify/mutation/futu-openapi-cloud.txt	killed 3 of 5
+2026-12-23T03:14:25Z	futu-openapi-cloud	run	6215978	45d77920edf3622c	exit 0, 1.4 s	holds

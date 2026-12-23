@@ -612,11 +612,21 @@ const DANGEROUS_PERMISSION_RULES: Readonly<Record<ConnectorKind, ReadonlySet<str
     "transfer",
   ]),
   snaptrade: new Set(["trade", "write", "order", "execute", "withdraw", "transfer"]),
+  "futu-openapi": new Set(["trade:write", "quote:write", "trade", "write", "order", "withdraw", "transfer"]),
   "futu-opend": new Set(["trade", "unlock_trade", "order", "withdraw", "transfer"]),
   twelvedata: new Set(["trade", "write", "withdraw", "transfer"]),
 };
 
-const READONLY_EVIDENCE_PERMISSIONS = new Set(["read", "read_only", "readonly", "read-only", "enablereading"]);
+const READONLY_EVIDENCE_PERMISSIONS = new Set([
+  "read",
+  "read_only",
+  "readonly",
+  "read-only",
+  "enablereading",
+  "quote:read",
+  "trade:read",
+]);
+const FUTU_ACCOUNT_SCOPE_RE = /^accid:(?:\*|\d{1,24})$/;
 const GENERIC_DANGEROUS_PATTERN = /(?:trade|trading|withdraw|transfer|order|write|execute|margin|futures)/i;
 
 /**
@@ -636,6 +646,9 @@ export function auditKeyPermissions(kind: ConnectorKind, grantedPermissions: rea
     const lower = perm.toLowerCase();
     if (READONLY_EVIDENCE_PERMISSIONS.has(lower)) {
       hasReadOnlyEvidence = true;
+      continue;
+    }
+    if (kind === "futu-openapi" && FUTU_ACCOUNT_SCOPE_RE.test(lower)) {
       continue;
     }
     if (dangerousSet.has(lower) || GENERIC_DANGEROUS_PATTERN.test(lower)) {

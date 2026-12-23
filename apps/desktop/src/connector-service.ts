@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   auditKeyPermissions,
@@ -6,11 +7,16 @@ import {
   type ConnectorKind,
   type ConnectorProbeResult,
   createBinanceConnector,
+  createFutuOpenApiConnector,
   createFutuOpenDConnector,
   createOkxConnector,
   createSnapTradeConnector,
   createTwelveDataConnector,
   describeConnectorError,
+  FUTU_OPENAPI_DEFAULT_ORIGIN,
+  FUTU_OPENAPI_READONLY_SCOPE,
+  type FutuOAuthFlowHandle,
+  type FutuOAuthTokens,
   InMemorySecretStore,
   MacKeychainSecretStore,
   OutboundNetworkGuard,
@@ -19,6 +25,8 @@ import {
   SyncEngine,
   type SyncRunResult,
   type SyncSourceRegistration,
+  serializeFutuTokenMeta,
+  startFutuOAuthFlow,
 } from "@chaosland/connectors";
 import { HostCommandError } from "@chaosland/host/protocol";
 import { type Instant, instantFromDate } from "@chaosland/kernel";
@@ -32,7 +40,14 @@ import type { SyncExecutionOutcome, SyncExecutor } from "./portfolio-view.js";
 // memory (demo); the source list file keeps non-secret settings only, and nothing secret is ever returned.
 // Every source is read-only: chaosland has no order / transfer capability anywhere.
 
-export const CONNECTOR_KINDS: readonly ConnectorKind[] = ["futu-opend", "okx", "binance", "twelvedata", "snaptrade"];
+export const CONNECTOR_KINDS: readonly ConnectorKind[] = [
+  "futu-openapi",
+  "futu-opend",
+  "okx",
+  "binance",
+  "twelvedata",
+  "snaptrade",
+];
 
 export type CredentialField = { readonly key: string; readonly label: string; readonly optional: boolean };
 
@@ -42,9 +57,18 @@ export type ConnectorKindInfo = {
   readonly description: string;
   readonly fields: readonly CredentialField[];
   readonly needsHost: boolean;
+  readonly needsOAuth?: boolean;
 };
 
 export const CONNECTOR_KIND_INFO: Readonly<Record<ConnectorKind, ConnectorKindInfo>> = {
+  "futu-openapi": {
+    kind: "futu-openapi",
+    label: "富途 / moomoo（在线只读授权，推荐）",
+    description: "港股、美股、A 股持仓与行情。点击后在浏览器登录富途并确认只读权限，无需安装本机行情程序。",
+    fields: [],
+    needsHost: false,
+    needsOAuth: true,
+  },
   "futu-opend": {
     kind: "futu-opend",
     label: "富途 / moomoo 牛牛（本机行情程序）",
@@ -145,6 +169,7 @@ export type SourceView = {
   readonly lastCheckTime: string | null;
   readonly enabled: boolean;
   readonly dangerWarning: string | null;
+  readonly canReauth?: boolean;
 };
 
 export type SourcesListResult = {
@@ -378,6 +403,7 @@ function toSourceView(s: StoredSource, mode: LedgerMode, timeZone: string): Sour
     lastCheckTime: s.lastCheckAt ? formatLocalTime(s.lastCheckAt, timeZone) : null,
     enabled: true,
     dangerWarning: null,
+    canReauth: s.kind === "futu-openapi",
   };
 }
 
@@ -477,6 +503,19 @@ export function buildConnector(input: {
         secretRefs: { clientIdRef: ref("clientId"), consumerKeyRef: ref("consumerKey"), userSecretRef: ref("userSecret") },
         networkGuard: new OutboundNetworkGuard({ allowedOrigins: ["https://api.snaptrade.com"] }),
       });
+    case "futu-openapi":
+      return createFutuOpenApiConnector({
+        id: input.id,
+        name: input.name,
+        secretStore: input.store,
+        secretRefs: {
+          clientIdRef: ref("clientId"),
+          accessTokenRef: ref("accessToken"),
+          refreshTokenRef: ref("refreshToken"),
+          ...(input.refs.meta ? { metaRef: input.refs.meta } : {}),
+        },
+        networkGuard: new OutboundNetworkGuard({ allowedOrigins: [FUTU_OPENAPI_DEFAULT_ORIGIN] }),
+      });
     case "futu-opend": {
       const host = input.host ?? "127.0.0.1";
       const port = input.port ?? 11111;
@@ -500,11 +539,19 @@ export const realProbeFactory: ProbeFactory = (input) => buildConnector(input).p
 export const demoProbeFactory: ProbeFactory = async (input) => {
   const secrets = await Promise.all(Object.values(input.refs).map((r) => input.store.get(r)));
   const lowered = secrets.map((s) => (s ?? "").toLowerCase());
-  const granted = lowered.some((s) => /trade|withdraw|transfer/.test(s)) ? ["read", "trade", "withdraw"] : ["read"];
+  const hasDangerous =
+    input.kind === "futu-openapi"
+      ? lowered.some((s) => /trade:write|quote:write|withdraw|transfer/.test(s))
+      : lowered.some((s) => /trade|withdraw|transfer/.test(s));
+  const granted = hasDangerous
+    ? ["read", "trade", "withdraw"]
+    : input.kind === "futu-openapi"
+      ? ["quote:read", "trade:read"]
+      : ["read"];
   const capabilities: ConnectorCapability[] =
     input.kind === "twelvedata"
       ? ["prices", "fundamentals"]
-      : input.kind === "futu-opend"
+      : input.kind === "futu-opend" || input.kind === "futu-openapi"
         ? ["holdings", "prices"]
         : ["holdings"];
   return {
@@ -526,6 +573,20 @@ export type ConnectorHostOptions = {
   readonly probeFactory: ProbeFactory;
   readonly timeZone: string;
   readonly now?: () => Date;
+  /** Test-only override for Futu OpenAPI OAuth origin (defaults to `https://webapi.futunn.com`). */
+  readonly futuOAuthBaseUrl?: string;
+};
+
+export type FutuAuthStartResult = {
+  readonly authSessionId: string;
+  readonly authorizeUrl?: string;
+  readonly immediate: boolean;
+};
+
+export type FutuAuthCompleteInput = {
+  readonly authSessionId: string;
+  readonly name?: string;
+  readonly sourceId?: number;
 };
 
 const HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])$/;
@@ -546,6 +607,8 @@ export class ConnectorHostService {
   readonly #inFlight = new Map<number, Set<AbortController>>();
   /** Sources found dangerous (or removed) while this process runs: refused at once, even before the file is read. */
   readonly #revoked = new Set<number>();
+  /** Pending Futu browser OAuth sessions awaiting callback on this host process. */
+  readonly #oauthSessions = new Map<string, { readonly flow: FutuOAuthFlowHandle | null; readonly isDemo: boolean }>();
 
   constructor(options: ConnectorHostOptions) {
     this.#o = options;
@@ -602,6 +665,9 @@ export class ConnectorHostService {
 
   async #add(input: AddSourceInput): Promise<AddSourceResult> {
     const info = CONNECTOR_KIND_INFO[input.kind];
+    if (info.needsOAuth) {
+      throw new HostCommandError("notice", "请点击「前往浏览器授权并保存」完成富途只读连接");
+    }
     if (input.host !== null && !HOST_RE.test(input.host)) {
       throw new HostCommandError("notice", "本机行情程序只能使用本机地址");
     }
@@ -696,6 +762,271 @@ export class ConnectorHostService {
       ledgerMode: this.#o.mode,
       saved: true,
       message: stored.auditStatus === "verified_readonly" ? "已添加，只读权限已确认。" : "已添加。未能确认只读，请自行检查。",
+      probe: view,
+      sources: this.list(),
+    };
+  }
+
+  async startFutuOAuth(): Promise<FutuAuthStartResult> {
+    // Cancel any abandoned prior session so ephemeral callback ports are never leaked.
+    for (const [oldId, session] of this.#oauthSessions) {
+      session.flow?.cancel("已发起新的富途授权");
+      this.#oauthSessions.delete(oldId);
+    }
+
+    const authSessionId = randomUUID();
+    if (this.#o.mode === "demo") {
+      this.#oauthSessions.set(authSessionId, { flow: null, isDemo: true });
+      return { authSessionId, immediate: true };
+    }
+
+    const baseUrl = this.#o.futuOAuthBaseUrl ?? FUTU_OPENAPI_DEFAULT_ORIGIN;
+    const origin = new URL(baseUrl).origin;
+    const guard = new OutboundNetworkGuard({
+      allowedOrigins: [origin],
+      allowLoopback: Boolean(this.#o.futuOAuthBaseUrl),
+    });
+
+    let flow: FutuOAuthFlowHandle;
+    try {
+      flow = await startFutuOAuthFlow({
+        baseUrl,
+        networkGuard: guard,
+        clientName: "chaosland",
+      });
+    } catch (error) {
+      const msg = error instanceof Error && error.message ? error.message : "无法向富途发起在线授权，请检查网络后重试";
+      throw new HostCommandError("notice", msg);
+    }
+
+    this.#oauthSessions.set(authSessionId, { flow, isDemo: false });
+    return {
+      authSessionId,
+      authorizeUrl: flow.authorizeUrl,
+      immediate: false,
+    };
+  }
+
+  cancelFutuOAuth(authSessionId?: string): { readonly cancelled: boolean } {
+    if (authSessionId) {
+      const session = this.#oauthSessions.get(authSessionId);
+      if (!session) return { cancelled: false };
+      session.flow?.cancel("已取消富途授权");
+      this.#oauthSessions.delete(authSessionId);
+      return { cancelled: true };
+    }
+    let cancelled = false;
+    for (const [id, session] of this.#oauthSessions) {
+      session.flow?.cancel("已取消富途授权");
+      this.#oauthSessions.delete(id);
+      cancelled = true;
+    }
+    return { cancelled };
+  }
+
+  async completeFutuOAuth(input: FutuAuthCompleteInput): Promise<AddSourceResult> {
+    const session = this.#oauthSessions.get(input.authSessionId);
+    if (!session) {
+      throw new HostCommandError("notice", "本次富途授权已失效或已取消，请重新点击授权");
+    }
+    this.#oauthSessions.delete(input.authSessionId);
+
+    // Wait for the browser callback OUTSIDE `#serial` so other host commands stay responsive while the user logs in.
+    let tokens: FutuOAuthTokens;
+    if (session.isDemo || !session.flow) {
+      const scopes = ["quote:read", "trade:read"];
+      tokens = {
+        clientId: "demo-futu-client",
+        accessToken: "demo-futu-access",
+        refreshToken: "demo-futu-refresh",
+        expiresAtMs: Date.now() + 7200_000,
+        scope: FUTU_OPENAPI_READONLY_SCOPE,
+        scopes,
+        permissionAudit: auditKeyPermissions("futu-openapi", scopes),
+      };
+    } else {
+      try {
+        tokens = await session.flow.waitForTokens();
+      } catch (error) {
+        const msg = error instanceof Error && error.message ? error.message : "富途授权未完成，请重试";
+        throw new HostCommandError("notice", msg);
+      }
+    }
+
+    return this.#serial(() => this.#persistFutuOAuthTokens(tokens, input));
+  }
+
+  async #persistFutuOAuthTokens(tokens: FutuOAuthTokens, input: FutuAuthCompleteInput): Promise<AddSourceResult> {
+    const info = CONNECTOR_KIND_INFO["futu-openapi"];
+    if (tokens.permissionAudit.status === "dangerous") {
+      const probeView = toProbeView({
+        ok: false,
+        connectorId: input.sourceId ?? 0,
+        kind: "futu-openapi",
+        capabilities: ["holdings", "prices"],
+        permissionAudit: tokens.permissionAudit,
+        checkedAt: instantFromDate(this.#now()),
+        remediation: "请重新发起授权，且仅保留只读权限",
+      });
+      return {
+        ledgerMode: this.#o.mode,
+        saved: false,
+        message: "没有保存：本次授权包含写权限或交易权限，已拒绝连接。",
+        probe: probeView,
+        sources: this.list(),
+      };
+    }
+
+    const latestBefore = this.#file();
+    const existing = input.sourceId !== undefined ? latestBefore.sources.find((x) => x.id === input.sourceId) : undefined;
+    if (input.sourceId !== undefined) {
+      if (!existing || existing.kind !== "futu-openapi") {
+        throw new HostCommandError("notice", "找不到要重新授权的富途数据来源");
+      }
+      if (isLockedDangerous(existing)) {
+        throw new HostCommandError("notice", "此来源曾检测到交易或转账权限，已永久停用。请删除后重新添加。");
+      }
+    }
+
+    const id = existing ? existing.id : this.#allocateId(latestBefore);
+    const name = existing ? existing.name : input.name?.trim() || info.label;
+    const refs: Record<string, string> = {
+      clientId: `chaosland/${this.#o.mode}/futu-openapi/${id}/clientId`,
+      accessToken: `chaosland/${this.#o.mode}/futu-openapi/${id}/accessToken`,
+      refreshToken: `chaosland/${this.#o.mode}/futu-openapi/${id}/refreshToken`,
+      meta: `chaosland/${this.#o.mode}/futu-openapi/${id}/meta`,
+    };
+    const secretValues: Record<string, string> = {
+      clientId: tokens.clientId,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      meta: serializeFutuTokenMeta({ expiresAtMs: tokens.expiresAtMs, scope: tokens.scope }),
+    };
+
+    const probeStore = new InMemorySecretStore();
+    for (const [k, ref] of Object.entries(refs)) {
+      await probeStore.set(ref, secretValues[k] as string);
+    }
+
+    let probe: ConnectorProbeResult;
+    try {
+      probe = await this.#o.probeFactory({
+        kind: "futu-openapi",
+        id,
+        name,
+        host: null,
+        port: null,
+        store: probeStore,
+        refs,
+      });
+    } catch {
+      throw new HostCommandError("notice", "授权后检查富途连接出错，请稍后重试");
+    }
+
+    const view = toProbeView(probe);
+    if (view.dangerous) {
+      return {
+        ledgerMode: this.#o.mode,
+        saved: false,
+        message: "没有保存：本次授权包含交易或转账权限。",
+        probe: view,
+        sources: this.list(),
+      };
+    }
+    if (!probe.ok) {
+      return {
+        ledgerMode: this.#o.mode,
+        saved: false,
+        message: `没有保存：${view.reason ?? "连接没有成功"}`,
+        probe: view,
+        sources: this.list(),
+      };
+    }
+
+    // Write refreshed tokens from probeStore (in case probe itself refreshed them) to Keychain/memory.
+    const previousValues: Record<string, string | null> = {};
+    const written: string[] = [];
+    try {
+      for (const [k, ref] of Object.entries(refs)) {
+        if (existing) previousValues[ref] = await this.#o.secretStore.get(ref);
+        const latestVal = (await probeStore.get(ref)) ?? (secretValues[k] as string);
+        await this.#o.secretStore.set(ref, latestVal);
+        written.push(ref);
+      }
+    } catch {
+      for (const ref of written) {
+        const prev = previousValues[ref];
+        if (prev) await this.#o.secretStore.set(ref, prev).catch(() => {});
+        else await this.#o.secretStore.delete(ref).catch(() => false);
+      }
+      throw new HostCommandError("notice", "无法写入系统钥匙串，请允许访问后重试");
+    }
+
+    let savedAuditStatus: "verified_readonly" | "unverified";
+    try {
+      const nowIso = instantFromDate(this.#now());
+      savedAuditStatus = probe.permissionAudit.status === "verified_readonly" ? "verified_readonly" : "unverified";
+      const latest = this.#file();
+      if (existing) {
+        const updated = latest.sources.map(
+          (x): StoredSource =>
+            x.id !== id
+              ? x
+              : {
+                  ...x,
+                  secretRefs: refs,
+                  capabilities: probe.capabilities,
+                  auditStatus: savedAuditStatus,
+                  lastCheckAt: nowIso,
+                  lastCheckOk: true,
+                  lastMessage: null,
+                  enabled: true,
+                  disabledReason: null,
+                },
+        );
+        this.#writeFile({ version: 2, nextSourceId: latest.nextSourceId, sources: updated });
+      } else {
+        const stored: StoredSource = {
+          id,
+          kind: "futu-openapi",
+          name,
+          host: null,
+          port: null,
+          secretRefs: refs,
+          capabilities: probe.capabilities,
+          auditStatus: savedAuditStatus,
+          addedAt: nowIso,
+          lastCheckAt: nowIso,
+          lastCheckOk: true,
+          lastMessage: null,
+          enabled: true,
+          disabledReason: null,
+        };
+        this.#writeFile({
+          version: 2,
+          nextSourceId: Math.max(latest.nextSourceId, id + 1),
+          sources: [...latest.sources, stored],
+        });
+      }
+    } catch (error) {
+      for (const ref of written) {
+        const prev = previousValues[ref];
+        if (prev) await this.#o.secretStore.set(ref, prev).catch(() => {});
+        else await this.#o.secretStore.delete(ref).catch(() => false);
+      }
+      throw error;
+    }
+
+    return {
+      ledgerMode: this.#o.mode,
+      saved: true,
+      message: existing
+        ? savedAuditStatus === "verified_readonly"
+          ? "已重新授权，只读权限已确认。"
+          : "已重新授权。"
+        : savedAuditStatus === "verified_readonly"
+          ? "已授权并添加，只读权限已确认。"
+          : "已授权并添加。未能确认只读，请自行检查。",
       probe: view,
       sources: this.list(),
     };

@@ -621,6 +621,32 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       if (result.saved) options.onSourcesChanged(s.mode);
       return result;
     },
+    "sources.futuAuthStart": async (params) => {
+      const p = paramsObject(params, []);
+      const s = await svc(p);
+      return s.connectors.startFutuOAuth();
+    },
+    "sources.futuAuthComplete": async (params) => {
+      const p = paramsObject(params, ["authSessionId", "name", "sourceId"]);
+      const s = await svc(p);
+      const authSessionId = opaqueId(p, "authSessionId", "授权会话编号");
+      const name = optStr(p, "name", { max: 40, label: "名称" })?.trim();
+      const sourceId = optInt(p, "sourceId", { min: 1, label: "数据来源" });
+      const result = await s.connectors.completeFutuOAuth({
+        authSessionId,
+        ...(name ? { name } : {}),
+        ...(sourceId !== undefined ? { sourceId } : {}),
+      });
+      if (result.saved) options.onSourcesChanged(s.mode);
+      return result;
+    },
+    "sources.futuAuthCancel": async (params) => {
+      const p = paramsObject(params, ["authSessionId"]);
+      const s = await svc(p);
+      const authSessionId =
+        p.authSessionId === undefined || p.authSessionId === null ? undefined : opaqueId(p, "authSessionId", "授权会话编号");
+      return s.connectors.cancelFutuOAuth(authSessionId);
+    },
     "sources.test": async (params) => {
       const p = paramsObject(params, ["id"]);
       const s = await svc(p);

@@ -16,6 +16,7 @@ import {
   nativeImage,
   nativeTheme,
   powerMonitor,
+  shell,
   Tray,
   type UtilityProcess,
   utilityProcess,
@@ -831,8 +832,40 @@ async function boot(): Promise<void> {
         params.name = picked.name;
       }
       const socket = route.target === "reader" ? readerSocket : hostSocket;
-      const send = (mode: LedgerMode) =>
-        requestFeature(socket, route.cmd, { ...params, mode }, route.timeoutMs, ipcAuthToken, route.maxResponseBytes);
+      const send = async (mode: LedgerMode) => {
+        const result = await requestFeature(
+          socket,
+          route.cmd,
+          { ...params, mode },
+          route.timeoutMs,
+          ipcAuthToken,
+          route.maxResponseBytes,
+        );
+        if (route.cmd === "sources.futuAuthStart" && typeof result.authorizeUrl === "string") {
+          const parsed = new URL(result.authorizeUrl);
+          if (
+            parsed.protocol !== "https:" ||
+            parsed.origin !== "https://webapi.futunn.com" ||
+            parsed.pathname !== "/oauth2/authorize/confirm"
+          ) {
+            throw new Error("富途授权链接校验失败");
+          }
+          try {
+            await shell.openExternal(parsed.toString());
+          } catch (openErr) {
+            await requestFeature(
+              socket,
+              "sources.futuAuthCancel",
+              { authSessionId: result.authSessionId, mode },
+              5_000,
+              ipcAuthToken,
+            ).catch(() => {});
+            throw openErr;
+          }
+          return { authSessionId: result.authSessionId, immediate: false };
+        }
+        return result;
+      };
       try {
         return route.target === "host" || route.cmd.startsWith("chat.") ? await forActiveEpoch(send) : await send(activeMode);
       } catch (error) {

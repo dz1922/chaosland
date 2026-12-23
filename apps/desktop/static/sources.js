@@ -5,7 +5,19 @@ const sources = {
   kinds: [],
   /** `{ expectedMode, modeEpoch }` captured when the add form was opened; the form only ever saves to that ledger. */
   formGuard: null,
+  /** Active Futu browser authorization session awaiting callback, if any. */
+  activeAuth: null,
 };
+
+function cancelPendingFutuAuth() {
+  const pending = sources.activeAuth;
+  sources.activeAuth = null;
+  const cancelBtn = el("sources-auth-cancel-btn");
+  if (cancelBtn) cancelBtn.hidden = true;
+  if (pending) {
+    void api.sources.futuAuthCancel({ authSessionId: pending.authSessionId, ...pending.guard }).catch(() => {});
+  }
+}
 
 function setSourceToggleOpen(open) {
   const btn = el("sources-add-toggle");
@@ -16,6 +28,7 @@ function setSourceToggleOpen(open) {
 
 /** Empties and closes the add form (typed names and credentials never survive a ledger switch). */
 function wipeSourceForm() {
+  cancelPendingFutuAuth();
   sources.formGuard = null;
   const form = el("sources-form");
   if (form) {
@@ -38,6 +51,14 @@ function renderKindFields() {
   clear(box);
   if (!kind) return;
   el("sources-kind-desc").textContent = kind.description;
+  const saveBtn = el("sources-save-btn");
+  if (saveBtn) saveBtn.textContent = kind.needsOAuth ? "前往浏览器授权并保存" : "检查并保存";
+  if (kind.needsOAuth) {
+    box.appendChild(
+      create("p", "hint-text", "无需填写密钥。点击下方按钮后会打开系统浏览器，在富途页面确认只读权限即可自动完成连接。"),
+    );
+    return;
+  }
   if (kind.needsHost) {
     const host = create("label", "control-field");
     host.appendChild(create("span", "control-label", "本机地址"));
@@ -158,6 +179,28 @@ async function runSourceCheck(button, check, onBroken) {
   return result;
 }
 
+async function runFutuBrowserAuth({ button, guard, name, sourceId, onStatus }) {
+  const cancelBtn = el("sources-auth-cancel-btn");
+  const start = await api.sources.futuAuthStart({ ...guard });
+  sources.activeAuth = { authSessionId: start.authSessionId, guard };
+  if (cancelBtn) cancelBtn.hidden = false;
+  if (button) button.textContent = start.immediate ? "正在完成授权…" : "等待浏览器授权…";
+  onStatus?.(start.immediate ? "正在完成演示只读授权…" : "已在系统浏览器打开富途授权页，请在浏览器确认只读授权…");
+  try {
+    return await api.sources.futuAuthComplete({
+      ...guard,
+      authSessionId: start.authSessionId,
+      ...(name ? { name } : {}),
+      ...(sourceId !== undefined ? { sourceId } : {}),
+    });
+  } finally {
+    if (sources.activeAuth?.authSessionId === start.authSessionId) {
+      sources.activeAuth = null;
+    }
+    if (cancelBtn) cancelBtn.hidden = true;
+  }
+}
+
 function renderSources(result) {
   // Each card's 检查 / 删除 buttons stay bound to the ledger this list was loaded from (P1-1).
   const rendered = renderedModeGuard();
@@ -207,6 +250,39 @@ function renderSources(result) {
       renderSources(r.sources);
       renderProbe(r.probe, r.message || (r.probe.ok ? "连接正常" : "连接失败"), false);
     });
+    actions.appendChild(test);
+    if (s.canReauth) {
+      const reauth = create("button", "secondary-btn small-btn", "重新授权");
+      reauth.type = "button";
+      const cancelReauth = create("button", "secondary-btn small-btn", "取消等待");
+      cancelReauth.type = "button";
+      cancelReauth.hidden = true;
+      cancelReauth.addEventListener("click", () => {
+        cancelPendingFutuAuth();
+        showToast("已取消等待浏览器授权");
+      });
+      reauth.addEventListener("click", async () => {
+        const r = await runSourceCheck(reauth, async () => {
+          cancelReauth.hidden = false;
+          try {
+            return await runFutuBrowserAuth({
+              button: reauth,
+              guard: rendered,
+              name: s.name,
+              sourceId: s.id,
+              onStatus: (msg) => showToast(msg),
+            });
+          } finally {
+            cancelReauth.hidden = true;
+          }
+        });
+        if (!r) return;
+        renderSources(r.sources);
+        if (r.saved) showToast(r.message);
+        renderProbe(r.probe, r.message, r.saved);
+      });
+      actions.append(reauth, cancelReauth);
+    }
     const remove = create("button", "secondary-btn small-btn danger-text", "删除");
     remove.type = "button";
     remove.addEventListener("click", async () => {
@@ -215,7 +291,7 @@ function renderSources(result) {
       showToast("已删除来源和密钥");
       renderSources(r);
     });
-    actions.append(test, remove);
+    actions.appendChild(remove);
     card.appendChild(actions);
     list.appendChild(card);
   }
@@ -228,6 +304,10 @@ async function loadSources() {
 }
 
 function bindSourceEvents() {
+  el("sources-auth-cancel-btn")?.addEventListener("click", () => {
+    cancelPendingFutuAuth();
+    setSourceFeedback("已取消等待浏览器授权", false);
+  });
   el("sources-add-toggle").addEventListener("click", () => {
     const form = el("sources-form");
     if (!form.hidden) {
@@ -248,12 +328,6 @@ function bindSourceEvents() {
   el("sources-kind").addEventListener("change", renderKindFields);
   el("sources-form").addEventListener("submit", async (event) => {
     event.preventDefault();
-    const credentials = {};
-    for (const input of document.querySelectorAll("#sources-fields input[data-credential]")) {
-      if (input.value.trim()) credentials[input.dataset.credential] = input.value.trim();
-    }
-    const hostInput = document.querySelector("#sources-fields input[name=host]");
-    const portInput = document.querySelector("#sources-fields input[name=port]");
     const guard = sources.formGuard;
     if (!formGuardCurrent(guard)) {
       // Opened for another ledger (or never opened properly): never sent anywhere.
@@ -261,6 +335,40 @@ function bindSourceEvents() {
       showErrorBanner("账本模式刚刚切换，请刷新后再操作");
       return;
     }
+    const selectedKind = sources.kinds.find((k) => k.kind === el("sources-kind").value);
+    if (selectedKind?.needsOAuth) {
+      setSourceFeedback("正在打开富途授权页面…");
+      const r = await runSourceCheck(
+        el("sources-save-btn"),
+        () =>
+          runFutuBrowserAuth({
+            button: el("sources-save-btn"),
+            guard,
+            name: el("sources-name").value.trim(),
+            onStatus: (msg) => setSourceFeedback(msg, false),
+          }),
+        (reason) => setSourceFeedback(reason, true),
+      );
+      if (!r) return;
+      renderSources(r.sources);
+      if (r.saved) {
+        el("sources-name").value = "";
+        el("sources-form").hidden = true;
+        setSourceToggleOpen(false);
+        showToast(r.message);
+        setSourceFeedback(r.message, false);
+      } else {
+        setSourceFeedback("未保存，请看下方详情", true);
+      }
+      renderProbe(r.probe, r.message, r.saved);
+      return;
+    }
+    const credentials = {};
+    for (const input of document.querySelectorAll("#sources-fields input[data-credential]")) {
+      if (input.value.trim()) credentials[input.dataset.credential] = input.value.trim();
+    }
+    const hostInput = document.querySelector("#sources-fields input[name=host]");
+    const portInput = document.querySelector("#sources-fields input[name=port]");
     let parsedPort;
     if (portInput) {
       const rawPort = portInput.value.trim();

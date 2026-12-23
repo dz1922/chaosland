@@ -166,6 +166,9 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
   sources: {
     list: reader("sources.list"),
     add: host("sources.add"),
+    futuAuthStart: host("sources.futuAuthStart"),
+    futuAuthComplete: host("sources.futuAuthComplete"),
+    futuAuthCancel: host("sources.futuAuthCancel"),
     test: host("sources.test"),
     remove: host("sources.remove"),
   },

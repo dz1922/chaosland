@@ -1,0 +1,10 @@
+# made by 100x verify mutate
+# command: node verify/run-workspace.mjs pnpm exec vitest run packages/connectors/test/futu-openapi.test.ts apps/desktop/test/futu-openapi-desktop.test.ts
+# defect: packages/connectors/src/adapters/futu-openapi.ts:658 condition: !res.ok becomes false
+# exit: 2
+# digest: ef51479a709864f6
+FAIL  futu-openapi-cloud. a planted defect made the check fail at packages/connectors/src/adapters/futu-openapi.ts:658: condition: !res.ok becomes false (exit 2)
+packages/connectors/src/adapters/futu-openapi.ts(658,58): error TS2339: Property 'error' does not exist on type 'ConnectorHttpResult<unknown>'.
+  Property 'error' does not exist on type '{ readonly ok: true; readonly status: number; readonly data: unknown; }'.
+packages/connectors/src/adapters/futu-openapi.ts(659,51): error TS2339: Property 'data' does not exist on type 'ConnectorHttpResult<unknown>'.
+  Property 'data' does not exist on type '{ readonly ok: false; readonly status: number | null; readonly error: SafeError; }'.

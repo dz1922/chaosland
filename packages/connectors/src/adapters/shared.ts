@@ -128,9 +128,22 @@ type GuardedRequestOptions = {
   readonly redactor?: SecretRedactor;
   /** Total time for the request and reading its answer. */
   readonly timeoutMs?: number;
+  /** Optional raw JSON text normalizer run before `JSON.parse` (e.g. quoting uint64 IDs). */
+  readonly normalizeJsonText?: (raw: string) => string;
 };
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Quotes raw JSON integer literals >= 15 digits for named fields before `JSON.parse`, preventing IEEE-754
+ * precision loss on 64-bit identifiers such as Futu `account_id`.
+ */
+export function preserveJsonUint64Fields(rawText: string, fieldNames: readonly string[]): string {
+  if (fieldNames.length === 0) return rawText;
+  const escaped = fieldNames.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+  const re = new RegExp(`("(${escaped})"\\s*:\\s*)(\\d{15,24})(?=\\s*[,}\\]])`, "g");
+  return rawText.replace(re, '$1"$3"');
+}
 
 /** Stops the request when the caller stops it or when its time is up, whichever comes first. */
 function requestSignal(options: GuardedRequestOptions): AbortSignal {
@@ -142,6 +155,7 @@ async function handleGuardedJsonResponse<T>(
   response: Response,
   redactor: SecretRedactor,
   signal: AbortSignal,
+  normalizeJsonText?: (raw: string) => string,
 ): Promise<ConnectorHttpResult<T>> {
   if (!response.ok) {
     // V11: Never read or embed raw upstream HTTP error bodies into error messages or persisted SQLite rows.
@@ -168,7 +182,8 @@ async function handleGuardedJsonResponse<T>(
   }
 
   try {
-    const parsed = JSON.parse(text) as T;
+    const normalized = normalizeJsonText ? normalizeJsonText(text) : text;
+    const parsed = JSON.parse(normalized) as T;
     return { ok: true, status: response.status, data: parsed };
   } catch {
     return {
@@ -219,7 +234,7 @@ export async function guardedGetJson<T>(
         connectorKind: options.connectorKind,
       },
     );
-    return await handleGuardedJsonResponse<T>(response, redactor, signal);
+    return await handleGuardedJsonResponse<T>(response, redactor, signal, options.normalizeJsonText);
   } catch (error) {
     return handleGuardedRequestException(error, redactor);
   }
@@ -244,7 +259,34 @@ export async function guardedReadOnlyQueryPostJson<T>(
         connectorKind: options.connectorKind,
       },
     );
-    return await handleGuardedJsonResponse<T>(response, redactor, signal);
+    return await handleGuardedJsonResponse<T>(response, redactor, signal, options.normalizeJsonText);
+  } catch (error) {
+    return handleGuardedRequestException(error, redactor);
+  }
+}
+
+export async function guardedAllowlistedBodyPostJson<T>(
+  guard: OutboundNetworkGuard,
+  url: URL,
+  body: string,
+  options: GuardedRequestOptions,
+): Promise<ConnectorHttpResult<T>> {
+  const redactor = options.redactor ?? new SecretRedactor();
+  const signal = requestSignal(options);
+  try {
+    const response = await guard.fetchAllowlistedReadOnlyBodyPost(
+      url,
+      body,
+      {
+        ...(options.headers ? { headers: options.headers } : {}),
+        signal,
+      },
+      {
+        connectorId: options.connectorId,
+        connectorKind: options.connectorKind,
+      },
+    );
+    return await handleGuardedJsonResponse<T>(response, redactor, signal, options.normalizeJsonText);
   } catch (error) {
     return handleGuardedRequestException(error, redactor);
   }

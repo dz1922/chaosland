@@ -79,6 +79,7 @@ const SAFE_QUERY_KEY_ALLOWLIST = new Set([
   "adjust",
   "market",
   "markets",
+  "currency",
   "start_date",
   "end_date",
   "outputsize",
@@ -239,6 +240,58 @@ function buildSafeTransportErrorSummary(
   return { code: "network-error", summary: "出站网络请求失败" };
 }
 
+const LOCALHOST_CALLBACK_RE = /^http:\/\/localhost:\d{1,5}\/callback$/;
+const FUTU_WRITE_SCOPE_RE = /\b(?:trade|quote):write\b/i;
+
+function isAllowedFutuOpenApiPost(pathname: string, init: RequestInit | undefined): boolean {
+  const body = init?.body;
+  if (typeof body !== "string" || body.length === 0 || body.length > 65_536) return false;
+
+  if (pathname === "/api/v1.0/quote/snapshot") {
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+      const keys = Object.keys(parsed);
+      if (keys.length !== 1 || keys[0] !== "code_list") return false;
+      const list = (parsed as { code_list?: unknown }).code_list;
+      return (
+        Array.isArray(list) &&
+        list.length >= 1 &&
+        list.length <= 400 &&
+        list.every((c) => typeof c === "string" && c.trim().length > 0 && c.length <= 64)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  if (pathname === "/oauth2/register") {
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+      const obj = parsed as Record<string, unknown>;
+      if (obj.token_endpoint_auth_method !== "none") return false;
+      if (!Array.isArray(obj.redirect_uris) || obj.redirect_uris.length === 0) return false;
+      if (!obj.redirect_uris.every((u) => typeof u === "string" && LOCALHOST_CALLBACK_RE.test(u))) return false;
+      if (typeof obj.scope === "string" && FUTU_WRITE_SCOPE_RE.test(obj.scope)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (pathname === "/oauth2/token") {
+    const params = new URLSearchParams(body);
+    const grantType = params.get("grant_type");
+    if (grantType !== "authorization_code" && grantType !== "refresh_token") return false;
+    const scope = params.get("scope");
+    if (scope && FUTU_WRITE_SCOPE_RE.test(scope)) return false;
+    return true;
+  }
+
+  return false;
+}
+
 function isAllowedReadOnlyQueryPost(
   method: string,
   pathname: string,
@@ -246,9 +299,12 @@ function isAllowedReadOnlyQueryPost(
   context: OutboundRequestContext | undefined,
 ): boolean {
   if (method !== "POST") return false;
-  if (init?.body !== undefined && init.body !== null) return false;
   const kind = context?.connectorKind;
   if (!kind) return false;
+  if (kind === "futu-openapi") {
+    return isAllowedFutuOpenApiPost(pathname, init);
+  }
+  if (init?.body !== undefined && init.body !== null) return false;
   const allowedPaths = READONLY_QUERY_POST_ALLOWLIST[kind];
   return allowedPaths?.has(pathname) === true;
 }
@@ -333,6 +389,19 @@ export class OutboundNetworkGuard {
     context?: OutboundRequestContext,
   ): Promise<Response> {
     return this.fetch(input, { ...init, method: "POST" }, context);
+  }
+
+  /**
+   * Executes a strictly allowlisted read-only query or OAuth PKCE POST endpoint with a serialized string body
+   * (gated by `isAllowedReadOnlyQueryPost` — all trading/order endpoints are unconditionally blocked).
+   */
+  async fetchAllowlistedReadOnlyBodyPost(
+    input: string | URL,
+    body: string,
+    init?: Omit<RequestInit, "method" | "body" | "redirect">,
+    context?: OutboundRequestContext,
+  ): Promise<Response> {
+    return this.fetch(input, { ...init, method: "POST", body }, context);
   }
 
   async fetch(input: string | URL, init?: RequestInit, context?: OutboundRequestContext): Promise<Response> {
