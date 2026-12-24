@@ -12,10 +12,10 @@ import {
   SessionFactRegistry,
   verifyNumericProvenance,
 } from "@chaosland/ai";
-import { parseThesis, splitLines, thesisPath } from "@chaosland/cognition";
+import { instrumentFromPath, noteKind, parseThesis, splitLines, thesisPath } from "@chaosland/cognition";
 import { HostCommandError } from "@chaosland/host/protocol";
-import type { Currency, Instant } from "@chaosland/kernel";
-import { isNoteTombstone, readNoteRevisionAt } from "@chaosland/ledger";
+import { type Currency, type Decimal, type Instant, parseDecimal } from "@chaosland/kernel";
+import { isNoteTombstone, readNoteRevisionAt, readNoteRevisionPaths } from "@chaosland/ledger";
 import {
   BLOCK_A_ITEMS,
   BLOCK_K_ITEMS,
@@ -39,6 +39,8 @@ import {
 import { type ProgressSink, type ToolTrace, ToolTraceLog, verificationTrace } from "./chat-progress.js";
 import { formatLocalTime } from "./cognition-service.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import { findForbiddenTechnicalTerms } from "./portfolio-view.js";
+import { findP7ForbiddenTerms } from "./ui-terms.js";
 
 // 投资顾问 engine: Peter Lynch evaluation views and the deterministic, read-only 持仓问答. Everything here only
 // reads (the ledger handle may be read-only); numbers shown to the user always come with a clickable source.
@@ -225,12 +227,28 @@ export function unitLabel(unit: string): string {
 /** Turns the English / snake-case labels some tools register into plain Chinese. */
 export function chineseFactLabel(record: Pick<FactRecord, "label" | "lineage">): string {
   const raw = (record.label ?? "").trim();
+  const reasonMap: Readonly<Record<string, string>> = {
+    price: "价格变动",
+    quantity: "持仓变动",
+    added: "新增持仓",
+    removed: "移出持仓",
+    fx: "汇率变动",
+    unpriced: "估值状态变动",
+  };
   let label = raw
     .replace(/^Portfolio total \(([A-Z]{3})\)$/, (_m, c: string) => `组合合计市值（${unitLabel(c)}）`)
+    .replace(/^Total USD change$/, "总资产美元变动")
+    .replace(/^Total ([A-Z]{3}) change$/, (_m, c: string) => `总资产${unitLabel(c)}变动`)
+    .replace(
+      /^change\[\d+\] \(([^)]+)\) ([A-Z]{3})$/,
+      (_m, reason: string, c: string) => `持仓变动（${reasonMap[reason] ?? "综合变动"}，${unitLabel(c)}）`,
+    )
     .replace(/\bunbound\b/g, "未匹配标的")
     .replace(/ qty$/, " 持有数量")
     .replace(/ USD value$/, " 美元市值")
     .replace(/ display value$/, " 市值（显示币种）")
+    .replace(/ local value$/, " 原币种市值")
+    .replace(/ local unit price$/, " 原币种单价")
     .replace(/ earnings growth \(%\)$/, " 盈利增速")
     .replace(/ Net Debt \/ EBITDA$/, " 净负债/息税折旧摊销前利润")
     .replace(/ P\/E$/, " 市盈率")
@@ -1319,4 +1337,1022 @@ export async function detectProviders(options: DetectProvidersOptions): Promise<
       : { provider, statusCode: "not_checked", statusLabel: "未检测", executable };
   });
   return [...checked, ...present];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Overall portfolio periodic review (整体持仓定期体检，严格只读并绑定 knownAt)
+// ---------------------------------------------------------------------------------------------------------------
+
+export type PortfolioMetricCard = {
+  readonly label: string;
+  readonly valueText: string;
+  readonly subtext: string;
+  readonly factId: string | null;
+};
+
+export type PortfolioAllocationItem = {
+  readonly label: string;
+  readonly valueText: string;
+  readonly weightText: string;
+  readonly factId: string | null;
+  readonly weightFactId: string | null;
+};
+
+export type PortfolioAlertItem = {
+  readonly level: "warning" | "info";
+  readonly category: string;
+  readonly title: string;
+  readonly detail: string;
+  readonly instrument?: string;
+  readonly factId?: string | null;
+  readonly noteRevision?: number;
+  readonly noteLine?: number;
+};
+
+export type PortfolioReviewSection = {
+  readonly title: string;
+  readonly paragraphs: readonly (readonly ReportSegment[])[];
+};
+
+export type PortfolioReviewView = {
+  readonly ledgerMode: LedgerMode;
+  readonly knownAt: string;
+  readonly knownTime: string;
+  readonly displayCurrency: string;
+  readonly focus: string | null;
+  readonly isEmpty: boolean;
+  readonly headline: string;
+  readonly highlights: readonly string[];
+  readonly metrics: readonly PortfolioMetricCard[];
+  readonly topHoldings: readonly PortfolioAllocationItem[];
+  readonly distributions: readonly {
+    readonly title: string;
+    readonly items: readonly PortfolioAllocationItem[];
+  }[];
+  readonly alerts: readonly PortfolioAlertItem[];
+  readonly sections: readonly PortfolioReviewSection[];
+  readonly factDetails: Readonly<Record<string, FactDrawerDetail>>;
+  readonly engine: "assistant" | "offline";
+  readonly modeLabel: string;
+  readonly usage: string;
+  readonly verified: boolean;
+  readonly footer: string;
+};
+
+export type PortfolioAiNarrativeInput = {
+  readonly knownAt: Instant;
+  readonly knownTime: string;
+  readonly displayCurrency: string;
+  readonly focus: string | null;
+  readonly summaryLines: readonly string[];
+};
+
+export type PortfolioAiNarrativeResult = {
+  readonly paragraphs: readonly (readonly ReportSegment[])[];
+  readonly factDetails: Readonly<Record<string, FactDrawerDetail>>;
+  readonly usage: string;
+  readonly verified: boolean;
+};
+
+export type PortfolioReviewOptions = {
+  readonly db: DatabaseSync;
+  readonly mode: LedgerMode;
+  readonly knownAt: Instant;
+  readonly timeZone: string;
+  readonly displayCurrency: Currency;
+  readonly focus?: string | null;
+  readonly aiNarrative?: (input: PortfolioAiNarrativeInput) => Promise<PortfolioAiNarrativeResult | null>;
+};
+
+type PortfolioHoldingRow = {
+  readonly instrumentId: number | null;
+  readonly instrumentClass: string | null;
+  readonly symbol: string | null;
+  readonly name: string | null;
+  readonly market: string | null;
+  readonly currency: string | null;
+  readonly incomplete: boolean;
+  readonly captureIds: readonly number[];
+  readonly qty: { readonly value: string; readonly unit?: string; readonly factId: string };
+  readonly usd: { readonly value: string; readonly currency: string; readonly factId: string } | null;
+  readonly display: { readonly value: string; readonly currency: string; readonly factId: string } | null;
+};
+
+const ASSET_CLASS_LABELS: Readonly<Record<string, string>> = {
+  equity: "股票",
+  etf: "指数基金",
+  fund: "基金",
+  bond: "债券",
+  crypto: "加密资产",
+  cash: "现金",
+  option: "期权",
+  other: "其他资产",
+};
+
+const MARKET_LABELS: Readonly<Record<string, string>> = {
+  US: "美股市场",
+  HK: "港股市场",
+  CN: "A股市场",
+  CRYPTO: "加密市场",
+  CASH: "现金账户",
+};
+
+const CHANGE_REASON_LABELS: Readonly<Record<string, string>> = {
+  price: "市场价格变动",
+  quantity: "持仓数量调整",
+  added: "新增持仓",
+  removed: "移出持仓",
+  fx: "汇率折算变动",
+  unpriced: "估值状态变动",
+};
+
+function localCalendarDate(instant: string, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(instant));
+  const pick = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
+  return `${pick("year")}-${pick("month")}-${pick("day")}`;
+}
+
+function calendarDayNumber(date: string): number {
+  const [y, m, d] = date.split("-").map(Number);
+  return Math.round(Date.UTC(y ?? 0, (m ?? 1) - 1, d ?? 1) / 86_400_000);
+}
+
+function formatCcyAmount(value: string, ccy: string, signed = false): string {
+  const num = Number(value);
+  const abs = value.startsWith("-") ? value.slice(1) : value;
+  const formatted = formatAmount(abs, 2);
+  if (num < 0) return `${ccy} -${formatted}`;
+  if (signed && num > 0) return `${ccy} +${formatted}`;
+  return `${ccy} ${formatted}`;
+}
+
+function formatSignedPercent(value: string): string {
+  const num = Number(value);
+  const abs = value.startsWith("-") ? value.slice(1) : value;
+  const formatted = formatAmount(abs, 1);
+  if (num < 0) return `-${formatted}%`;
+  if (num > 0) return `+${formatted}%`;
+  return `${formatted}%`;
+}
+
+function holdingLabel(row: Pick<PortfolioHoldingRow, "name" | "symbol">): string {
+  if (row.name && row.symbol && row.name !== row.symbol) return `${row.name}（${row.symbol}）`;
+  return row.name ?? row.symbol ?? "未命名标的";
+}
+
+function findPriorCaptureDate(db: DatabaseSync, knownAt: Instant, todayDate: string, timeZone: string): string | null {
+  try {
+    const rows = db
+      .prepare("SELECT DISTINCT slot, as_of FROM capture WHERE status IN ('ok', 'partial') AND as_of <= ?")
+      .all(knownAt) as Array<{ slot: string | null; as_of: string }>;
+    const dates = new Set<string>();
+    for (const row of rows) {
+      if (row.slot && /^\d{4}-\d{2}-\d{2}$/.test(row.slot)) {
+        if (row.slot < todayDate) dates.add(row.slot);
+      } else if (row.as_of) {
+        const d = localCalendarDate(row.as_of, timeZone);
+        if (d < todayDate) dates.add(d);
+      }
+    }
+    const sorted = Array.from(dates).sort();
+    return sorted.at(-1) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+type ActiveThesisAtKnownAt = {
+  readonly instrument: string;
+  readonly normalizedInstrument: string;
+  readonly revision: number;
+  readonly reviewBy: string | null;
+  readonly reviewLine: number;
+};
+
+function safeCanonicalSymbol(symbol: string, market?: string | null): string {
+  try {
+    return normalizeSymbol(symbol, market).canonical;
+  } catch {
+    return symbol.trim().toUpperCase();
+  }
+}
+
+function loadActiveThesesAt(db: DatabaseSync, knownAt: Instant): ActiveThesisAtKnownAt[] {
+  const out: ActiveThesisAtKnownAt[] = [];
+  let paths: string[];
+  try {
+    paths = readNoteRevisionPaths(db);
+  } catch {
+    return out;
+  }
+  for (const notePath of paths) {
+    if (noteKind(notePath) !== "thesis") continue;
+    const rev = readNoteRevisionAt(db, notePath, knownAt);
+    if (!rev || isNoteTombstone(rev)) continue;
+    const parsed = parseThesis(rev.content);
+    if (!parsed.ok) continue;
+    if (parsed.value.frontmatter.status !== "holding") continue;
+    const instrument = instrumentFromPath(notePath) ?? parsed.value.frontmatter.instrument;
+    out.push({
+      instrument,
+      normalizedInstrument: safeCanonicalSymbol(instrument),
+      revision: rev.revision,
+      reviewBy: parsed.value.frontmatter.reviewBy,
+      reviewLine: parsed.value.fields.review_by?.startLine ?? 1,
+    });
+  }
+  return out;
+}
+
+function segmentPlainText(paragraphs: readonly (readonly ReportSegment[])[]): string {
+  return paragraphs.map((segs) => segs.map((s) => (s.type === "text" ? s.text : "")).join("")).join("\n");
+}
+
+function isPlainChineseSafe(text: string): boolean {
+  return findP7ForbiddenTerms(text).length === 0 && findForbiddenTechnicalTerms(text).length === 0;
+}
+
+export async function evaluatePortfolioReview(options: PortfolioReviewOptions): Promise<PortfolioReviewView> {
+  const registry = new SessionFactRegistry();
+  const { tools } = createReadOnlyMcpTools({
+    db: options.db,
+    registry,
+    defaultDayTz: options.timeZone,
+    defaultDisplayCurrency: options.displayCurrency,
+  });
+  const sessionId = `portfolio-review-${randomUUID()}`;
+  const turn = { turnId: `${sessionId}-t1`, turnIndex: 1, turnSeq: 1, knownAt: options.knownAt };
+  let callNo = 0;
+
+  const callTool = async (name: string, args: Record<string, unknown>): Promise<ToolPayload | null> => {
+    const tool = tools.find((t) => t.name === name);
+    if (!tool) return null;
+    callNo += 1;
+    const result = await tool.handler(args, {
+      sessionId,
+      knownAt: options.knownAt,
+      turnId: turn.turnId,
+      turnIndex: turn.turnIndex,
+      turnSeq: turn.turnSeq,
+      toolCallId: `${turn.turnId}-c${callNo}`,
+      isSessionActive: () => true,
+    });
+    const first = result.content[0];
+    if (result.isError || !first || first.type !== "text") return null;
+    try {
+      return JSON.parse(first.text) as ToolPayload;
+    } catch {
+      return null;
+    }
+  };
+
+  const knownTime = formatLocalTime(options.knownAt, options.timeZone);
+  const footer = `数据截止至 ${knownTime}`;
+  const todayDate = localCalendarDate(options.knownAt, options.timeZone);
+  const focus = options.focus?.trim() ? options.focus.trim() : null;
+
+  const holdingsPayload = await callTool("holdings_get", {
+    mode: "day",
+    displayCurrency: options.displayCurrency,
+  });
+  const holdings = ((holdingsPayload?.holdings as PortfolioHoldingRow[] | undefined) ?? []).filter(
+    (h) => h.symbol !== null || h.name !== null,
+  );
+  const totalRaw = holdingsPayload?.total as
+    | {
+        usd?: { value: string; currency: string; factId: string };
+        display?: { value: string; currency: string; factId: string } | null;
+      }
+    | undefined;
+  const useDisplay = Boolean(totalRaw?.display);
+  const totalFact = useDisplay ? (totalRaw?.display ?? null) : (totalRaw?.usd ?? null);
+  const ccy = totalFact?.currency ?? options.displayCurrency;
+  const gapCount = typeof holdingsPayload?.gapCount === "number" ? holdingsPayload.gapCount : 0;
+  const incomplete = holdingsPayload?.incomplete === true;
+
+  const knownTickers = holdings.map((h) => h.symbol).filter((s): s is string => typeof s === "string" && s.length > 0);
+  const allCaptureIds = Array.from(new Set(holdings.flatMap((h) => h.captureIds ?? []))).sort((a, b) => a - b);
+
+  const toDecimal = (n: number, scale: number): Decimal => {
+    const parsed = parseDecimal(Number.isFinite(n) ? n.toFixed(scale) : "0");
+    if (parsed.ok) return parsed.value;
+    const zero = parseDecimal("0");
+    if (!zero.ok) throw new Error("unreachable");
+    return zero.value;
+  };
+
+  const registerCalc = (
+    value: number,
+    unit: string,
+    precision: number,
+    label: string,
+    inputFactIds: readonly string[],
+    formula: string,
+  ): FactRecord =>
+    registry.register({
+      value: toDecimal(value, Math.max(precision, 4)),
+      unit,
+      precision,
+      sessionId,
+      turnId: turn.turnId,
+      turnIndex: turn.turnIndex,
+      turnSeq: turn.turnSeq,
+      toolCallId: `${turn.turnId}-derived`,
+      toolName: "calc",
+      knownAt: options.knownAt,
+      label,
+      lineage: {
+        kind: "derived",
+        captureIds: allCaptureIds,
+        inputFactIds: [...inputFactIds],
+        formula,
+      },
+    });
+
+  // Empty ledger fallback
+  if (!totalFact || holdings.length === 0) {
+    const emptyHighlights = [
+      "当前账本尚未同步到可用持仓快照，暂无法生成资产结构与集中度指标。",
+      "前往「同步」页面连接账户，或在「截图导入」页面上传持仓截图后，定时分析将自动产出完整体检。",
+    ];
+    const emptySections: PortfolioReviewSection[] = [
+      {
+        title: "资产与变动概览",
+        paragraphs: [
+          [
+            {
+              type: "text",
+              text: "当前账本暂无持仓记录，完成首次数据同步或截图导入后即可看到总资产、现金比例及与上次快照的变动对比。",
+            },
+          ],
+        ],
+      },
+      {
+        title: "下一步建议",
+        paragraphs: [
+          [
+            {
+              type: "text",
+              text: focus
+                ? `已记录你本次设定的关注重点「${focus}」，待账本导入持仓数据后将在下一次定时分析中结合真实组合进行体检。`
+                : "建议先完成账户连接或持仓导入，并可为重点持仓补充「持仓逻辑」，后续每次定时分析会自动检查复看日期与集中度变化。",
+            },
+          ],
+        ],
+      },
+    ];
+    return {
+      ledgerMode: options.mode,
+      knownAt: options.knownAt,
+      knownTime,
+      displayCurrency: ccy,
+      focus,
+      isEmpty: true,
+      headline: "当前账本暂无持仓记录，同步数据后可生成完整持仓体检",
+      highlights: emptyHighlights,
+      metrics: [
+        { label: "当前总资产", valueText: "暂无数据", subtext: "等待首次同步或导入", factId: null },
+        { label: "现金比例", valueText: "—", subtext: "暂无可用持仓", factId: null },
+        { label: "较上次快照", valueText: "—", subtext: "暂无历史对比基线", factId: null },
+        { label: "持仓标的数量", valueText: "暂无", subtext: "同步后自动统计", factId: null },
+      ],
+      topHoldings: [],
+      distributions: [],
+      alerts: [],
+      sections: emptySections,
+      factDetails: {},
+      engine: "offline",
+      modeLabel: options.mode === "demo" ? "演示账本本地体检" : "按账本事实本地生成",
+      usage: `本次调用 ${callNo} 次账本查询`,
+      verified: true,
+      footer,
+    };
+  }
+
+  const totalAmount = Number(totalFact.value);
+  const holdingValueOf = (row: PortfolioHoldingRow): { value: string; factId: string } | null => {
+    const picked = useDisplay ? (row.display ?? row.usd) : (row.usd ?? row.display);
+    if (!picked || picked.currency !== ccy) return null;
+    return { value: picked.value, factId: picked.factId };
+  };
+
+  // 1. Cash & Invested breakdown
+  const cashRows = holdings.filter((h) => h.instrumentClass === "cash");
+  const investedRows = holdings.filter((h) => h.instrumentClass !== "cash");
+
+  let cashTotalNum = 0;
+  const cashInputFactIds: string[] = [];
+  for (const row of cashRows) {
+    const v = holdingValueOf(row);
+    if (v) {
+      cashTotalNum += Number(v.value);
+      cashInputFactIds.push(v.factId);
+    }
+  }
+  const cashTotalFact = registerCalc(
+    cashTotalNum,
+    ccy,
+    2,
+    `现金合计（${unitLabel(ccy)}）`,
+    cashInputFactIds.length > 0 ? cashInputFactIds : [totalFact.factId],
+    "各项现金余额折算后相加",
+  );
+  const cashRatioNum = totalAmount > 0 ? (cashTotalNum / totalAmount) * 100 : 0;
+  const cashRatioFact = registerCalc(
+    cashRatioNum,
+    "percent",
+    1,
+    "现金占总资产比例",
+    [cashTotalFact.factId, totalFact.factId],
+    "现金合计 ÷ 组合总资产 × 100%",
+  );
+
+  // 2. Previous snapshot comparison
+  const prevDate = findPriorCaptureDate(options.db, options.knownAt, todayDate, options.timeZone);
+  let deltaFact: { value: string; factId: string } | null = null;
+  let changePctFact: FactRecord | null = null;
+  const topChangeDrivers: { label: string; valueText: string; factId: string }[] = [];
+
+  if (prevDate) {
+    const changesPayload = await callTool("holdings_changes", {
+      fromDate: prevDate,
+      toDate: todayDate,
+      displayCurrency: options.displayCurrency,
+      dayTz: options.timeZone,
+    });
+    const changeTotal = changesPayload?.total as
+      | {
+          usdDelta?: { exact?: string; rounded?: string; factId: string };
+          displayDelta?: { exact?: string | null; rounded?: string | null; currency?: string; factId: string } | null;
+        }
+      | undefined;
+    const pickedDelta =
+      useDisplay &&
+      changeTotal?.displayDelta?.currency === ccy &&
+      (changeTotal.displayDelta.rounded ?? changeTotal.displayDelta.exact)
+        ? {
+            value: String(changeTotal.displayDelta.rounded ?? changeTotal.displayDelta.exact),
+            factId: changeTotal.displayDelta.factId,
+          }
+        : ccy === "USD" && changeTotal?.usdDelta && (changeTotal.usdDelta.rounded ?? changeTotal.usdDelta.exact)
+          ? {
+              value: String(changeTotal.usdDelta.rounded ?? changeTotal.usdDelta.exact),
+              factId: changeTotal.usdDelta.factId,
+            }
+          : null;
+    if (pickedDelta) {
+      deltaFact = pickedDelta;
+      const deltaNum = Number(pickedDelta.value);
+      const prevTotalNum = totalAmount - deltaNum;
+      if (prevTotalNum > 0) {
+        changePctFact = registerCalc(
+          (deltaNum / prevTotalNum) * 100,
+          "percent",
+          1,
+          `较 ${prevDate} 总资产变动比例`,
+          [pickedDelta.factId, totalFact.factId],
+          "期间资产变动额 ÷ 期初总资产 × 100%",
+        );
+      }
+      const rawChanges =
+        (changesPayload?.changes as
+          | Array<{
+              reason?: string;
+              usdEffect?: { rounded?: string; factId?: string };
+              displayEffect?: { rounded?: string; factId?: string } | null;
+            }>
+          | undefined) ?? [];
+      const sortedChanges = [...rawChanges]
+        .map((c) => {
+          const eff = useDisplay ? (c.displayEffect ?? c.usdEffect) : c.usdEffect;
+          const amount = Number(eff?.rounded ?? "0");
+          return {
+            reason: c.reason ?? "price",
+            rounded: eff?.rounded ?? "0",
+            factId: eff?.factId ?? "",
+            abs: Math.abs(amount),
+          };
+        })
+        .filter((c) => c.factId && c.abs > 0.005)
+        .sort((a, b) => b.abs - a.abs);
+      for (const c of sortedChanges.slice(0, 3)) {
+        topChangeDrivers.push({
+          label: CHANGE_REASON_LABELS[c.reason] ?? "持仓变动",
+          valueText: formatCcyAmount(c.rounded, ccy, true),
+          factId: c.factId,
+        });
+      }
+    }
+  }
+
+  // 3. Top holdings & concentration
+  const pricedInvested = investedRows
+    .map((row) => {
+      const v = holdingValueOf(row);
+      return v ? { row, valNum: Number(v.value), valStr: v.value, factId: v.factId } : null;
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null && item.valNum > 0)
+    .sort((a, b) => b.valNum - a.valNum);
+
+  const topHoldings: PortfolioAllocationItem[] = [];
+  const topHoldingWeights: Array<{
+    row: PortfolioHoldingRow;
+    label: string;
+    valStr: string;
+    valFactId: string;
+    weightNum: number;
+    weightFact: FactRecord;
+  }> = [];
+
+  for (const item of pricedInvested.slice(0, 5)) {
+    const label = holdingLabel(item.row);
+    const weightNum = totalAmount > 0 ? (item.valNum / totalAmount) * 100 : 0;
+    const weightFact = registerCalc(
+      weightNum,
+      "percent",
+      1,
+      `${label} 占总资产比例`,
+      [item.factId, totalFact.factId],
+      "单一持仓市值 ÷ 组合总资产 × 100%",
+    );
+    topHoldingWeights.push({
+      row: item.row,
+      label,
+      valStr: item.valStr,
+      valFactId: item.factId,
+      weightNum,
+      weightFact,
+    });
+    topHoldings.push({
+      label,
+      valueText: formatCcyAmount(item.valStr, ccy),
+      weightText: `${formatAmount(weightFact.value, 1)}%`,
+      factId: item.factId,
+      weightFactId: weightFact.factId,
+    });
+  }
+
+  const top3Slice = pricedInvested.slice(0, 3);
+  const top3Sum = top3Slice.reduce((acc, item) => acc + item.valNum, 0);
+  const top3WeightNum = totalAmount > 0 ? (top3Sum / totalAmount) * 100 : 0;
+  const top3WeightFact =
+    top3Slice.length > 0
+      ? registerCalc(
+          top3WeightNum,
+          "percent",
+          1,
+          "前三大持仓合计占比",
+          [...top3Slice.map((i) => i.factId), totalFact.factId],
+          "前三大持仓市值之和 ÷ 组合总资产 × 100%",
+        )
+      : null;
+
+  // 4. Distributions (Asset Class / Market / Currency)
+  const buildDistribution = (
+    title: string,
+    keyOf: (row: PortfolioHoldingRow) => string,
+  ): { title: string; items: PortfolioAllocationItem[] } => {
+    const buckets = new Map<string, { sum: number; factIds: string[] }>();
+    for (const row of holdings) {
+      const v = holdingValueOf(row);
+      if (!v) continue;
+      const num = Number(v.value);
+      if (num <= 0) continue;
+      const key = keyOf(row);
+      const cur = buckets.get(key) ?? { sum: 0, factIds: [] };
+      cur.sum += num;
+      cur.factIds.push(v.factId);
+      buckets.set(key, cur);
+    }
+    const items = Array.from(buckets.entries())
+      .sort((a, b) => b[1].sum - a[1].sum)
+      .map(([label, bucket]) => {
+        const sumFact = registerCalc(
+          bucket.sum,
+          ccy,
+          2,
+          `${label} 合计市值（${unitLabel(ccy)}）`,
+          bucket.factIds,
+          "同类持仓市值相加",
+        );
+        const pct = totalAmount > 0 ? (bucket.sum / totalAmount) * 100 : 0;
+        const pctFact = registerCalc(
+          pct,
+          "percent",
+          1,
+          `${label} 占总资产比例`,
+          [sumFact.factId, totalFact.factId],
+          "类别市值 ÷ 组合总资产 × 100%",
+        );
+        return {
+          label,
+          valueText: formatCcyAmount(sumFact.value, ccy),
+          weightText: `${formatAmount(pctFact.value, 1)}%`,
+          factId: sumFact.factId,
+          weightFactId: pctFact.factId,
+        };
+      });
+    return { title, items };
+  };
+
+  const assetDist = buildDistribution("资产类别分布", (row) => ASSET_CLASS_LABELS[row.instrumentClass ?? "other"] ?? "其他资产");
+  const marketDist = buildDistribution("市场分布", (row) => {
+    if (row.instrumentClass === "cash") return "现金账户";
+    const key = (row.market ?? "").toUpperCase();
+    return MARKET_LABELS[key] ?? "其他市场";
+  });
+  const currencyDist = buildDistribution("计价币种分布", (row) => unitLabel(row.currency ?? ccy));
+  const distributions = [assetDist, marketDist, currencyDist].filter((d) => d.items.length > 0);
+
+  // 5. Alerts: concentration + cash + data gaps + thesis reviews & missing theses
+  const alerts: PortfolioAlertItem[] = [];
+  const top1 = topHoldingWeights[0] ?? null;
+  if (top1 && top1.weightNum >= 25) {
+    alerts.push({
+      level: "warning",
+      category: "集中度提醒",
+      title: `单一重仓 ${top1.label} 占比偏高`,
+      detail: `${top1.label} 当前占总资产 ${formatAmount(top1.weightFact.value, 1)}%，单一标的波动对整体资产影响较大，建议结合持仓逻辑评估仓位上限。`,
+      ...(top1.row.symbol ? { instrument: top1.row.symbol } : {}),
+      factId: top1.weightFact.factId,
+    });
+  } else if (top1 && top1.weightNum >= 15) {
+    alerts.push({
+      level: "info",
+      category: "仓位观察",
+      title: `第一大持仓 ${top1.label} 占比值得持续跟踪`,
+      detail: `${top1.label} 当前占总资产 ${formatAmount(top1.weightFact.value, 1)}%，处于组合核心仓位区间。`,
+      ...(top1.row.symbol ? { instrument: top1.row.symbol } : {}),
+      factId: top1.weightFact.factId,
+    });
+  }
+
+  if (top3WeightFact && pricedInvested.length >= 3 && top3WeightNum >= 60) {
+    alerts.push({
+      level: "warning",
+      category: "集中度提醒",
+      title: "前三大持仓集中度较高",
+      detail: `前三大持仓合计占总资产 ${formatAmount(top3WeightFact.value, 1)}%，组合收益与回撤高度集中于少数头部标的。`,
+      factId: top3WeightFact.factId,
+    });
+  }
+
+  if (cashRatioNum >= 30) {
+    alerts.push({
+      level: "info",
+      category: "现金比例",
+      title: "现金类资产占比偏高",
+      detail: `当前现金占比 ${formatAmount(cashRatioFact.value, 1)}%，组合防御性较强，也可按既定节奏关注后续配置机会。`,
+      factId: cashRatioFact.factId,
+    });
+  } else if (cashRatioNum < 5 && pricedInvested.length > 0) {
+    alerts.push({
+      level: "info",
+      category: "现金缓冲",
+      title: "现金缓冲比例偏低",
+      detail: `当前现金占比仅 ${formatAmount(cashRatioFact.value, 1)}%，若市场出现波动或临时用款需求，可留意流动性储备。`,
+      factId: cashRatioFact.factId,
+    });
+  }
+
+  if (incomplete || gapCount > 0) {
+    alerts.push({
+      level: "info",
+      category: "数据完整性",
+      title: "部分持仓估值或汇率尚待补齐",
+      detail: "当前组合存在少量缺价或缺少汇率的明细，建议在同步页检查数据来源更新状态。",
+    });
+  }
+
+  // Cognition review scan at knownAt
+  const activeTheses = loadActiveThesesAt(options.db, options.knownAt);
+  const thesisByNorm = new Map(activeTheses.map((t) => [t.normalizedInstrument, t]));
+  const todayDayNum = calendarDayNumber(todayDate);
+  const dueTheses: Array<ActiveThesisAtKnownAt & { daysLeft: number }> = [];
+  for (const thesis of activeTheses) {
+    if (!thesis.reviewBy) continue;
+    const daysLeft = calendarDayNumber(thesis.reviewBy) - todayDayNum;
+    if (daysLeft <= 7) dueTheses.push({ ...thesis, daysLeft });
+  }
+  dueTheses.sort((a, b) => a.daysLeft - b.daysLeft || a.instrument.localeCompare(b.instrument));
+
+  for (const item of dueTheses) {
+    if (item.daysLeft < 0) {
+      alerts.push({
+        level: "warning",
+        category: "到期复看",
+        title: `${item.instrument} 的持仓逻辑已过复看日期`,
+        detail: `原定复看日期为 ${item.reviewBy}（已超期 ${-item.daysLeft} 天），建议重新核对买入理由与退出条件是否仍然成立。`,
+        instrument: item.instrument,
+        noteRevision: item.revision,
+        noteLine: item.reviewLine,
+      });
+    } else if (item.daysLeft === 0) {
+      alerts.push({
+        level: "warning",
+        category: "到期复看",
+        title: `${item.instrument} 的持仓逻辑今日到期复看`,
+        detail: `今天到达复看日期（${item.reviewBy}），建议抽空对照最新基本面复核持仓逻辑。`,
+        instrument: item.instrument,
+        noteRevision: item.revision,
+        noteLine: item.reviewLine,
+      });
+    } else {
+      alerts.push({
+        level: "info",
+        category: "即将复看",
+        title: `${item.instrument} 即将到达复看日期`,
+        detail: `距离复看日期 ${item.reviewBy} 还有 ${item.daysLeft} 天，可提前留意近期财报与业务进展。`,
+        instrument: item.instrument,
+        noteRevision: item.revision,
+        noteLine: item.reviewLine,
+      });
+    }
+  }
+
+  const missingThesisHoldings = topHoldingWeights.filter((item, idx) => {
+    if (idx >= 3 && item.weightNum < 10) return false;
+    const sym = item.row.symbol;
+    if (!sym) return false;
+    return !thesisByNorm.has(safeCanonicalSymbol(sym, item.row.market));
+  });
+  for (const item of missingThesisHoldings.slice(0, 3)) {
+    alerts.push({
+      level: "info",
+      category: "待补持仓逻辑",
+      title: `重点仓位 ${item.label} 尚未记录持仓逻辑`,
+      detail: `${item.label} 占总资产 ${formatAmount(item.weightFact.value, 1)}%，建议补充买入理由、关键假设与退出条件，方便后续定期复看。`,
+      ...(item.row.symbol ? { instrument: item.row.symbol } : {}),
+      factId: item.weightFact.factId,
+    });
+  }
+
+  // 6. Metric cards (4 key overview metrics)
+  const totalFormatted = formatCcyAmount(totalFact.value, ccy);
+  const cashRatioFormatted = `${formatAmount(cashRatioFact.value, 1)}%`;
+  const metrics: PortfolioMetricCard[] = [
+    {
+      label: "当前总资产",
+      valueText: totalFormatted,
+      subtext: `含 ${investedRows.length} 项投资标的与现金`,
+      factId: totalFact.factId,
+    },
+    {
+      label: "现金比例",
+      valueText: cashRatioFormatted,
+      subtext: `现金合计 ${formatCcyAmount(cashTotalFact.value, ccy)}`,
+      factId: cashRatioFact.factId,
+    },
+    deltaFact
+      ? {
+          label: "较上次快照变动",
+          valueText: formatCcyAmount(deltaFact.value, ccy, true),
+          subtext: `对比 ${prevDate}${changePctFact ? `（${formatSignedPercent(changePctFact.value)}）` : ""}`,
+          factId: deltaFact.factId,
+        }
+      : {
+          label: "较上次快照变动",
+          valueText: "暂无基线",
+          subtext: "等待更早日期的持仓快照",
+          factId: null,
+        },
+    top3WeightFact
+      ? {
+          label: "前三大持仓集中度",
+          valueText: `${formatAmount(top3WeightFact.value, 1)}%`,
+          subtext: top1 ? `第一大：${top1.label}` : "按当前估值排序",
+          factId: top3WeightFact.factId,
+        }
+      : {
+          label: "前三大持仓集中度",
+          valueText: "—",
+          subtext: "当前以现金为主",
+          factId: null,
+        },
+  ];
+
+  // 7. Headline & 2-3 concise highlights for home card (pure Chinese, no raw fact tags)
+  const warningCount = alerts.filter((a) => a.level === "warning").length;
+  const deltaSummaryPiece = deltaFact
+    ? `较 ${prevDate} ${formatCcyAmount(deltaFact.value, ccy, true)}${changePctFact ? `（${formatSignedPercent(changePctFact.value)}）` : ""}`
+    : `现金占比 ${cashRatioFormatted}`;
+  const headline =
+    warningCount > 0
+      ? `总资产 ${totalFormatted}，${deltaSummaryPiece}；当前有 ${warningCount} 项重点提醒值得关注`
+      : `总资产 ${totalFormatted}，${deltaSummaryPiece}${top3WeightFact ? `，前三大持仓占 ${formatAmount(top3WeightFact.value, 1)}%` : ""}`;
+
+  const highlights: string[] = [];
+  highlights.push(
+    deltaFact
+      ? `资产概览：总资产 ${totalFormatted}，较 ${prevDate} 快照变动 ${formatCcyAmount(deltaFact.value, ccy, true)}${changePctFact ? `（${formatSignedPercent(changePctFact.value)}）` : ""}，现金占比 ${cashRatioFormatted}。`
+      : `资产概览：当前总资产 ${totalFormatted}，现金占比 ${cashRatioFormatted}，暂无更早日期快照可供对比。`,
+  );
+  if (top1 && top3WeightFact) {
+    highlights.push(
+      `仓位结构：第一大持仓 ${top1.label} 占比 ${formatAmount(top1.weightFact.value, 1)}%，前三大持仓合计 ${formatAmount(top3WeightFact.value, 1)}%。`,
+    );
+  } else {
+    highlights.push(`仓位结构：当前资产主要以现金为主，现金占比 ${cashRatioFormatted}。`);
+  }
+  if (dueTheses.length > 0) {
+    const names = dueTheses
+      .slice(0, 3)
+      .map((d) => d.instrument)
+      .join("、");
+    highlights.push(`复看与逻辑：${names} 的持仓逻辑已到或临近复看期，建议抽空复核买入假设。`);
+  } else if (missingThesisHoldings.length > 0) {
+    const names = missingThesisHoldings
+      .slice(0, 2)
+      .map((m) => m.label)
+      .join("、");
+    highlights.push(`复看与逻辑：重点仓位 ${names} 尚未记录持仓逻辑，建议补充买入理由与退出条件。`);
+  } else {
+    highlights.push("复看与逻辑：重点持仓均已记录持仓逻辑，近期暂无到期复看提醒。");
+  }
+
+  // 8. Deterministic verified narrative sections (every number cites a registered factId)
+  const assetParagraphs: string[] = [];
+  assetParagraphs.push(
+    `截至 ${knownTime}，当前组合总资产为 ${totalFormatted} [fact:${totalFact.factId}]，其中现金类资产合计 ${formatCcyAmount(cashTotalFact.value, ccy)} [fact:${cashTotalFact.factId}]，占总资产 ${cashRatioFormatted} [fact:${cashRatioFact.factId}]。`,
+  );
+  if (deltaFact && prevDate) {
+    const pctPart = changePctFact ? `（幅度 ${formatSignedPercent(changePctFact.value)} [fact:${changePctFact.factId}]）` : "";
+    const driverPart =
+      topChangeDrivers.length > 0
+        ? `主要变动来源包括：${topChangeDrivers.map((d) => `${d.label} ${d.valueText} [fact:${d.factId}]`).join("；")}。`
+        : "";
+    assetParagraphs.push(
+      `与上次快照（${prevDate}）相比，总资产变动 ${formatCcyAmount(deltaFact.value, ccy, true)} [fact:${deltaFact.factId}]${pctPart}。${driverPart}`,
+    );
+  } else {
+    assetParagraphs.push("账本中暂未找到更早日期的历史持仓快照，待积累更多日期快照后将自动展示期间资产与仓位变动分解。");
+  }
+
+  const structureParagraphs: string[] = [];
+  if (top1 && top3WeightFact) {
+    const topLine = topHoldingWeights
+      .slice(0, 3)
+      .map(
+        (t) =>
+          `${t.label}（${formatCcyAmount(t.valStr, ccy)} [fact:${t.valFactId}]，占 ${formatAmount(t.weightFact.value, 1)}% [fact:${t.weightFact.factId}]）`,
+      )
+      .join("、");
+    structureParagraphs.push(
+      `按市值排序，当前主要持仓为 ${topLine}，前三大持仓合计占总资产 ${formatAmount(top3WeightFact.value, 1)}% [fact:${top3WeightFact.factId}]。`,
+    );
+  } else {
+    structureParagraphs.push("当前组合暂未配置非现金投资标的，整体仓位处于高流动性状态。");
+  }
+  const topAssetClass = assetDist.items[0];
+  const topMarket = marketDist.items[0];
+  const topCcy = currencyDist.items[0];
+  if (topAssetClass?.weightFactId && topMarket?.weightFactId && topCcy?.weightFactId) {
+    structureParagraphs.push(
+      `从结构分布看，最大资产类别为${topAssetClass.label}（占 ${topAssetClass.weightText} [fact:${topAssetClass.weightFactId}]），主要市场集中在${topMarket.label}（占 ${topMarket.weightText} [fact:${topMarket.weightFactId}]），最大计价币种为${topCcy.label}（占 ${topCcy.weightText} [fact:${topCcy.weightFactId}]）。`,
+    );
+  }
+
+  const cognitionParagraphs: string[] = [];
+  if (dueTheses.length > 0) {
+    const listText = dueTheses
+      .slice(0, 5)
+      .map((d) => `${d.instrument}（复看日期 ${d.reviewBy}）`)
+      .join("、");
+    cognitionParagraphs.push(
+      `已到期或即将到期的持仓逻辑包括：${listText}。建议逐一重读当初的买入假设与退出条件，确认核心逻辑是否发生变化。`,
+    );
+  } else {
+    cognitionParagraphs.push("当前已记录的持仓逻辑中，近期暂无已到期或临近复看日期的条目。");
+  }
+  if (missingThesisHoldings.length > 0) {
+    const listText = missingThesisHoldings
+      .slice(0, 3)
+      .map((m) => `${m.label}（占 ${formatAmount(m.weightFact.value, 1)}% [fact:${m.weightFact.factId}]）`)
+      .join("、");
+    cognitionParagraphs.push(`重点持仓中尚未填写持仓逻辑的标的包括：${listText}。补充逻辑文档有助于在市场波动时保持纪律。`);
+  } else if (topHoldingWeights.length > 0) {
+    cognitionParagraphs.push("当前前排重点持仓均已记录对应的持仓逻辑，方便后续持续跟踪。");
+  }
+
+  const riskParagraphs: string[] = [];
+  if (top1 && top1.weightNum >= 25) {
+    riskParagraphs.push(
+      `集中度风险：${top1.label} 单一仓位达到 ${formatAmount(top1.weightFact.value, 1)}% [fact:${top1.weightFact.factId}]，若基本面或市场情绪波动，将显著影响整体组合净值，建议重点核查其关键假设是否稳固。`,
+    );
+  } else if (top3WeightFact && pricedInvested.length >= 3 && top3WeightNum >= 60) {
+    riskParagraphs.push(
+      `集中度观察：前三大持仓合计占 ${formatAmount(top3WeightFact.value, 1)}% [fact:${top3WeightFact.factId}]，组合表现高度依赖头部标的，建议持续关注行业相关性与分散度。`,
+    );
+  } else {
+    riskParagraphs.push("仓位分散度整体较为均衡，单一标的引发剧烈回撤的压力相对可控，仍需结合各自基本面变化定期复盘。");
+  }
+  if (cashRatioNum >= 30) {
+    riskParagraphs.push(
+      `流动性与配置节奏：现金占比 ${cashRatioFormatted} [fact:${cashRatioFact.factId}] 相对充裕，下行保护较强，可结合观察清单分批规划后续配置。`,
+    );
+  } else if (cashRatioNum < 5 && pricedInvested.length > 0) {
+    riskParagraphs.push(
+      `流动性提示：现金占比 ${cashRatioFormatted} [fact:${cashRatioFact.factId}] 偏低，若后续有加仓计划或生活用款安排，建议提前预留缓冲资金。`,
+    );
+  }
+  if (focus) {
+    riskParagraphs.push(
+      "已结合本次设定的关注重点，按最新截止时间核对以上资产、集中度与持仓逻辑指标，可结合下方明细与持仓逻辑页进一步复盘。",
+    );
+  }
+  riskParagraphs.push("以上分析仅基于本机账本事实与已记录的持仓逻辑整理，不构成任何交易指令或投资建议。");
+
+  const deterministicRawSections = [
+    { title: "资产与变动概览", raw: assetParagraphs },
+    { title: "仓位与结构健康度", raw: structureParagraphs },
+    { title: "持仓逻辑与复看提醒", raw: cognitionParagraphs },
+    { title: "风险提示与下一步关注点", raw: riskParagraphs },
+  ];
+
+  // Verify deterministic prose against SessionFactRegistry
+  const detFullText = deterministicRawSections.flatMap((s) => s.raw).join("\n");
+  const detVerdict = verifyNumericProvenance(detFullText, registry, { sessionId, turn, knownTickers });
+
+  const sections: PortfolioReviewSection[] = deterministicRawSections.map((s) => ({
+    title: s.title,
+    paragraphs: s.raw.map((line) => segmentize(line)),
+  }));
+
+  // Collect all factIds referenced anywhere in the report
+  const referencedFactIds = new Set<string>(citedFactIds(detFullText));
+  for (const m of metrics) if (m.factId) referencedFactIds.add(m.factId);
+  for (const h of topHoldings) {
+    if (h.factId) referencedFactIds.add(h.factId);
+    if (h.weightFactId) referencedFactIds.add(h.weightFactId);
+  }
+  for (const d of distributions) {
+    for (const item of d.items) {
+      if (item.factId) referencedFactIds.add(item.factId);
+      if (item.weightFactId) referencedFactIds.add(item.weightFactId);
+    }
+  }
+  for (const a of alerts) if (a.factId) referencedFactIds.add(a.factId);
+
+  let factDetails: Record<string, FactDrawerDetail> = {
+    ...collectFactDetails(registry, referencedFactIds, options.timeZone, { db: options.db }),
+  };
+  let engine: "assistant" | "offline" = "offline";
+  let modeLabel = options.mode === "demo" ? "演示账本本地规则体检" : "按当前账本事实本地生成";
+  let usage = `本次调用 ${callNo} 次账本查询，未使用外部服务`;
+
+  // Optional live-mode locked local AI narrative enhancement for 「风险提示与下一步关注点」
+  if (options.mode === "live" && options.aiNarrative) {
+    try {
+      const summaryLines = [...highlights, ...alerts.slice(0, 6).map((a) => `${a.category}：${a.title}（${a.detail}）`)];
+      const aiRes = await options.aiNarrative({
+        knownAt: options.knownAt,
+        knownTime,
+        displayCurrency: ccy,
+        focus,
+        summaryLines,
+      });
+      if (aiRes?.verified && aiRes.paragraphs.length > 0) {
+        const plain = segmentPlainText(aiRes.paragraphs);
+        if (plain.trim().length > 0 && isPlainChineseSafe(plain)) {
+          sections[3] = {
+            title: "风险提示与下一步关注点",
+            paragraphs: aiRes.paragraphs,
+          };
+          factDetails = { ...factDetails, ...aiRes.factDetails };
+          engine = "assistant";
+          modeLabel = "本机 AI 结合账本事实生成";
+          usage = aiRes.usage;
+        }
+      }
+    } catch {
+      // Fall back cleanly to deterministic local sections so scheduled reviews never fail.
+    }
+  }
+
+  return {
+    ledgerMode: options.mode,
+    knownAt: options.knownAt,
+    knownTime,
+    displayCurrency: ccy,
+    focus,
+    isEmpty: false,
+    headline,
+    highlights,
+    metrics,
+    topHoldings,
+    distributions,
+    alerts,
+    sections,
+    factDetails,
+    engine,
+    modeLabel,
+    usage,
+    verified: detVerdict.valid,
+    footer,
+  };
 }

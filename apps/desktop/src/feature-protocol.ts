@@ -18,6 +18,7 @@ export const FEATURE_READER_COMMANDS = [
   "advisor.lynch",
   "advisor.reports",
   "advisor.report",
+  "advisor.latestScheduledReport",
   "advisor.tasks",
   "sources.list",
 ] as const;

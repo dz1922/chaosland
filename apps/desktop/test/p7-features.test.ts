@@ -29,6 +29,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   describeFormula,
   evaluateLynchView,
+  evaluatePortfolioReview,
   OFFLINE_QA_LABEL,
   type QaAnswer,
   QaEngine,
@@ -41,6 +42,7 @@ import {
   type AdvisorHostOptions,
   AdvisorHostService,
   CATCH_UP_WINDOW_MS,
+  getLatestScheduledReport,
   getReport,
   LEGACY_REPORT_NOTICE,
   LEGACY_REPORT_UNVERIFIABLE,
@@ -2442,26 +2444,20 @@ describe("[P7-a review 3] regressions", () => {
     page.show("live", 1);
     // Simulate user editing every advisor draft control under live ledger (epoch 1).
     page.run('advisor.formGuard = { expectedMode: "live", modeEpoch: 1 };');
-    page.el("task-kind").value = "question";
     page.el("task-time").value = "21:15";
-    page.el("task-question").value = "今天收益如何？";
-    page.el("task-question").hidden = false;
-    page.el("task-instrument").hidden = true;
+    page.el("task-focus").value = "重点留意单一重仓占比与现金比例";
     page.el("lynch-category").value = "fast_grower";
     page.el("lynch-result").hidden = false;
     page.el("report-view").hidden = false;
 
     // Switch to demo ledger (epoch 2): every advisor control is wiped back to defaults.
     page.switchTo("demo", 2);
-    expect(page.el("task-kind").value).toBe("lynch");
     expect(page.el("task-time").value).toBe("08:30");
-    expect(page.el("task-question").value).toBe("");
-    expect(page.el("task-question").hidden).toBe(true);
-    expect(page.el("task-instrument").hidden).toBe(false);
+    expect(page.el("task-focus").value).toBe("");
     expect(page.el("lynch-category").value).toBe("");
     expect(page.el("lynch-result").hidden).toBe(true);
     // An emptied 标的 list says so instead of showing a blank control.
-    expect(page.el("task-instrument").options.map((o) => o.textContent)).toEqual(["暂无可选标的"]);
+    expect(page.el("lynch-instrument").options.map((o) => o.textContent)).toEqual(["暂无可选标的"]);
     expect(page.el("lynch-run-btn").disabled).toBe(true);
     expect(page.el("report-view").hidden).toBe(true);
     expect(page.run("advisor.formGuard")).toBeNull();
@@ -3000,5 +2996,634 @@ describe("[P7-a review 3] regressions", () => {
     // F7b: caller cancellation is rethrown, never swallowed into offline fallback.
     shouldAbort = true;
     await expect(handlers["advisor.ask"]?.({ mode: "live", question: "你好" })).rejects.toThrow(/已取消/);
+  });
+});
+
+describe("Portfolio scheduled review & home summary card", () => {
+  it("creates default overall portfolio scheduled task, runs it, saves verified report, and passes V17 plain Chinese", async () => {
+    const env = await demoEnv();
+    const rHandlers = readerHandlers(env);
+    const hHandlers = hostHandlers(env);
+
+    // Omitting `kind` defaults to "portfolio" with optional `focus`.
+    const added = (await hHandlers["advisor.tasks.add"]?.({
+      mode: "demo",
+      time: "09:15",
+      focus: "留意单一重仓占比与现金比例",
+    })) as { tasks: { id: string; kind: string; title: string; focus?: string | null; scheduleLabel: string }[] };
+    expect(added.tasks).toHaveLength(1);
+    const task = added.tasks[0];
+    if (!task) throw new Error("missing task");
+    expect(task.kind).toBe("portfolio");
+    expect(task.focus).toBe("留意单一重仓占比与现金比例");
+    expect(task.title).toContain("整体持仓定期分析");
+    expect(task.scheduleLabel).toBe("每天 09:15");
+
+    // Manual run persists a verified portfolio checkup report.
+    const runResult = (await hHandlers["advisor.tasks.run"]?.({ mode: "demo", id: task.id })) as {
+      message: string;
+      report: { id: string; kind: string; headline: string; fromTask: boolean } | null;
+      tasks: { tasks: { id: string; lastResult: string | null }[] };
+    };
+    expect(runResult.report?.kind).toBe("portfolio");
+    expect(runResult.report?.fromTask).toBe(true);
+    expect(runResult.tasks.tasks[0]?.lastResult).toContain("已完成");
+
+    const reportId = runResult.report?.id;
+    if (!reportId) throw new Error("missing report id");
+    const detail = (await rHandlers["advisor.report"]?.({ mode: "demo", id: reportId })) as {
+      report: {
+        kind: string;
+        taskId: string | null;
+        review: Awaited<ReturnType<typeof evaluatePortfolioReview>>;
+      };
+    };
+    expect(detail.report.kind).toBe("portfolio");
+    expect(detail.report.taskId).toBe(task.id);
+    const review = detail.report.review;
+    expect(review.verified).toBe(true);
+    expect(review.isEmpty).toBe(false);
+    expect(review.focus).toBe("留意单一重仓占比与现金比例");
+    expect(review.headline.length).toBeGreaterThan(8);
+    expect(review.highlights.length).toBeGreaterThanOrEqual(2);
+    expect(review.highlights.length).toBeLessThanOrEqual(3);
+    expect(review.metrics.length).toBe(4);
+    expect(review.metrics[0]?.factId).toBeTruthy();
+    expect(review.topHoldings.length).toBeGreaterThan(0);
+    expect(review.distributions.length).toBeGreaterThanOrEqual(2);
+    expect(review.sections.map((s) => s.title)).toEqual([
+      "资产与变动概览",
+      "仓位与结构健康度",
+      "持仓逻辑与复看提醒",
+      "风险提示与下一步关注点",
+    ]);
+    expect(Object.keys(review.factDetails).length).toBeGreaterThan(0);
+
+    // Every visible field of the generated report is V17 pure Chinese.
+    expectPlainLanguage({
+      title: task.title,
+      scheduleLabel: task.scheduleLabel,
+      headline: review.headline,
+      highlights: review.highlights,
+      metrics: review.metrics.map((m) => ({ label: m.label, valueText: m.valueText, subtext: m.subtext })),
+      alerts: review.alerts.map((a) => ({ category: a.category, title: a.title, detail: a.detail })),
+      sections: review.sections.map((s) => ({
+        title: s.title,
+        text: s.paragraphs.flatMap((p) => p.map((seg) => (seg.type === "text" ? seg.text : ""))).join("\n"),
+      })),
+      footer: review.footer,
+      modeLabel: review.modeLabel,
+    });
+  });
+
+  it("scans due thesis reviews and missing theses, runs on schedule/catch-up, and isolates latestScheduledReport by ledger mode", async () => {
+    const demo = await demoEnv();
+    const live = await liveEnv(demoProbeFactory);
+
+    // Add/update a thesis note with an overdue review_by date in the demo ledger.
+    const demoReaderHandlers = readerHandlers(demo);
+    const existingAapl = (await demoReaderHandlers["notes.get"]?.({ mode: "demo", instrument: "AAPL" })) as {
+      revision: number;
+    };
+    demo.services.cognition.save(
+      {
+        instrument: "AAPL",
+        status: "holding",
+        since: null,
+        reviewBy: "2020-01-15",
+        falsifiers: ["核心服务增速连续下滑"],
+        buyThesis: "生态护城河稳固，现金流充沛。",
+        assumptions: "",
+        sellCriteria: "",
+      },
+      existingAapl.revision,
+    );
+
+    let clock = new Date("2027-04-10T00:45:00.000Z"); // 08:45 Asia/Shanghai
+    const demoService = new AdvisorHostService({
+      mode: "demo",
+      db: demo.writer.db,
+      openReadOnly: () => openLedgerReader(demo.layout.dbPath),
+      tasksFile: demo.layout.tasksFile,
+      taskRunsFile: demo.layout.taskRunsFile,
+      reportsDir: demo.layout.reportsDir,
+      timeZone: TZ,
+      displayCurrency: () => "USD" as never,
+      now: () => clock,
+    });
+    const added = demoService.addTask({ kind: "portfolio", time: "09:00", focus: "检查复看提醒" });
+    const taskId = added.tasks[0]?.id;
+    if (!taskId) throw new Error("missing taskId");
+
+    // Advance clock to 09:30 (30 min past 09:00 slot, inside catch-up window).
+    clock = new Date("2027-04-10T01:30:00.000Z");
+    await demoService.runDueTasks();
+    const latestDemo = getLatestScheduledReport("demo", demo.layout.reportsDir, TZ);
+    expect(latestDemo.hasReport).toBe(true);
+    expect(latestDemo.ledgerMode).toBe("demo");
+    expect(latestDemo.catchUp).toBe(true);
+    expect(latestDemo.slotDate).toBe("2027-04-10");
+    expect(latestDemo.highlights.length).toBeGreaterThanOrEqual(2);
+    expectPlainLanguage(latestDemo);
+
+    // Verify thesis review alert was captured inside the saved portfolio report.
+    const report = getReport(demo.layout.reportsDir, latestDemo.id as string);
+    expect(report.kind).toBe("portfolio");
+    if (report.kind !== "portfolio") throw new Error("wrong report kind");
+    expect(report.review.alerts.some((a) => a.category === "到期复看" && a.instrument === "AAPL")).toBe(true);
+    expect(report.review.alerts.some((a) => a.category === "待补持仓逻辑")).toBe(true);
+
+    // Live ledger must remain completely isolated (no report leaked from demo).
+    const liveReaderHandlers = readerHandlers(live);
+    const liveLatest = (await liveReaderHandlers["advisor.latestScheduledReport"]?.({ mode: "live" })) as ReturnType<
+      typeof getLatestScheduledReport
+    >;
+    expect(liveLatest.ledgerMode).toBe("live");
+    expect(liveLatest.hasReport).toBe(false);
+    expect(liveLatest.id).toBeNull();
+
+    // Re-running on the same slot stays idempotent; running manually later becomes the newest scheduled report.
+    const beforeCount = listReports("demo", demo.layout.reportsDir, TZ).reports.length;
+    clock = new Date("2027-04-10T01:45:00.000Z");
+    await demoService.runDueTasks();
+    expect(listReports("demo", demo.layout.reportsDir, TZ).reports.length).toBe(beforeCount);
+
+    clock = new Date("2027-04-10T02:00:00.000Z");
+    const manual = await demoService.runTask(taskId);
+    const newestDemo = getLatestScheduledReport("demo", demo.layout.reportsDir, TZ);
+    expect(newestDemo.id).toBe(manual.report?.id);
+    demoService.close();
+  });
+
+  it("uses verified live AI narrative when available and falls back cleanly to deterministic report on failure or demo mode", async () => {
+    const env = await demoEnv();
+    const knownAt = instantFromDate(new Date());
+
+    // Live mode with verified AI narrative merges AI insight into the 4th section.
+    const withAi = await evaluatePortfolioReview({
+      db: env.reader,
+      mode: "live",
+      knownAt,
+      timeZone: TZ,
+      displayCurrency: "USD" as never,
+      focus: "留意仓位平衡",
+      aiNarrative: async () => ({
+        paragraphs: [[{ type: "text", text: "结合当前组合结构，建议优先复核第一大重仓的基本面变化，并保持适度现金缓冲。" }]],
+        factDetails: {},
+        usage: "使用约 120 字",
+        verified: true,
+      }),
+    });
+    expect(withAi.engine).toBe("assistant");
+    expect(withAi.modeLabel).toBe("本机 AI 结合账本事实生成");
+    const riskSection = withAi.sections.find((s) => s.title === "风险提示与下一步关注点");
+    expect(riskSection?.paragraphs.flatMap((p) => p.map((s) => (s.type === "text" ? s.text : ""))).join("")).toContain(
+      "优先复核第一大重仓",
+    );
+
+    // Live mode when AI throws falls back cleanly without failing the scheduled run.
+    const aiFallback = await evaluatePortfolioReview({
+      db: env.reader,
+      mode: "live",
+      knownAt,
+      timeZone: TZ,
+      displayCurrency: "USD" as never,
+      aiNarrative: async () => {
+        throw new Error("timeout");
+      },
+    });
+    expect(aiFallback.engine).toBe("offline");
+    expect(aiFallback.verified).toBe(true);
+    expect(aiFallback.sections).toHaveLength(4);
+
+    // Demo mode never calls live AI narrative.
+    let demoAiCalled = false;
+    const demoReview = await evaluatePortfolioReview({
+      db: env.reader,
+      mode: "demo",
+      knownAt,
+      timeZone: TZ,
+      displayCurrency: "USD" as never,
+      aiNarrative: async () => {
+        demoAiCalled = true;
+        return null;
+      },
+    });
+    expect(demoAiCalled).toBe(false);
+    expect(demoReview.engine).toBe("offline");
+  });
+
+  it("reads legacy lynch & question tasks.json and reports/*.json without error while latestScheduledReport selects only scheduled portfolio reports", async () => {
+    const env = await demoEnv();
+    const tasksDir = tempDir();
+    const tasksFile = join(tasksDir, "tasks.json");
+    const reportsDir = join(tasksDir, "reports");
+    mkdirSync(reportsDir, { recursive: true });
+
+    // Write legacy lynch + question tasks on disk (pre-portfolio schema, no `focus` field).
+    writeFileSync(
+      tasksFile,
+      JSON.stringify([
+        {
+          id: "legacy_lynch_1",
+          kind: "lynch",
+          title: "彼得·林奇评估：苹果",
+          instrumentId: instrumentIdOf(env.reader, "AAPL"),
+          question: null,
+          time: "08:30",
+          enabled: true,
+          lastRunAt: null,
+          lastSlot: null,
+          lastResult: null,
+          createdAt: "2026-03-01T00:00:00.000Z",
+        },
+        {
+          id: "legacy_q_1",
+          kind: "question",
+          title: "最大持仓是什么？",
+          instrumentId: null,
+          question: "最大持仓是什么？",
+          time: "09:00",
+          enabled: false,
+          lastRunAt: null,
+          lastSlot: null,
+          lastResult: null,
+          createdAt: "2026-03-02T00:00:00.000Z",
+        },
+      ]),
+    );
+
+    const listedTasks = listTasks("demo", tasksFile, TZ);
+    expect(listedTasks.tasks.map((t) => t.kind)).toEqual(["lynch", "question"]);
+
+    // Write a legacy scheduled question report on disk.
+    writeFileSync(
+      join(reportsDir, "legacy_q_report.json"),
+      JSON.stringify({
+        kind: "question",
+        id: "legacy_q_report",
+        title: "最大持仓是什么？",
+        savedAt: "2026-04-09T01:00:00.000Z",
+        knownAt: "2026-04-09T01:00:00.000Z",
+        taskId: "legacy_q_1",
+        slot: "2026-04-09",
+        answer: {
+          question: "最大持仓是什么？",
+          paragraphs: [[{ type: "text", text: "目前账本已完成汇总。" }]],
+          factDetails: {},
+          usage: "未调用外部 AI",
+          footer: "数据截止 2026-04-09 09:00",
+          engine: "offline",
+          modeLabel: OFFLINE_QA_LABEL,
+          verified: true,
+          knownAt: "2026-04-09T01:00:00.000Z",
+          knownTime: "2026-04-09 09:00",
+        },
+      }),
+    );
+
+    const reports = listReports("demo", reportsDir, TZ);
+    expect(reports.reports).toHaveLength(1);
+    expect(reports.reports[0]?.kind).toBe("question");
+    expect(getReport(reportsDir, "legacy_q_report").kind).toBe("question");
+
+    // latestScheduledReport must ignore legacy question reports and report hasReport: false until a scheduled portfolio report exists.
+    const latestBefore = getLatestScheduledReport("demo", reportsDir, TZ);
+    expect(latestBefore.hasReport).toBe(false);
+    expect(latestBefore.id).toBeNull();
+  });
+
+  it("wires advisor.js portfolio scheduled UI and renderer.js home summary card with strict mode isolation and zero innerHTML", async () => {
+    // 1. Verify no innerHTML in modified static JS files and V17 pure Chinese in new static HTML sections.
+    const advisorJs = readFileSync(join(APP_DIR, "static", "advisor.js"), "utf8");
+    const rendererJs = readFileSync(join(APP_DIR, "static", "renderer.js"), "utf8");
+    const indexHtml = readFileSync(join(APP_DIR, "static", "index.html"), "utf8");
+    expect(advisorJs).not.toMatch(/\binnerHTML\b/);
+    const homeCardStart = rendererJs.indexOf("function clearHomeScheduledReport()");
+    const homeCardEnd = rendererJs.indexOf("async function refreshPortfolio(");
+    expect(rendererJs.slice(homeCardStart, homeCardEnd)).not.toMatch(/\binnerHTML\b/);
+
+    const homeSectionMatch = /<section id="home-scheduled-report"[\s\S]*?<\/section>/.exec(indexHtml);
+    const taskSectionMatch = /<section id="scheduled-tasks-card"[\s\S]*?<\/section>/.exec(indexHtml);
+    expect(homeSectionMatch).not.toBeNull();
+    expect(taskSectionMatch).not.toBeNull();
+    const stripTags = (html: string) =>
+      html
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    expectPlainLanguage(stripTags(homeSectionMatch?.[0] ?? ""));
+    expectPlainLanguage(stripTags(taskSectionMatch?.[0] ?? ""));
+
+    // 2. Test advisor.js portfolio task creation, 「立即运行一次」 dispatch, and portfolio report view rendering.
+    const calls: { method: string; params: Record<string, unknown> | undefined }[] = [];
+    const record =
+      (method: string, impl: (params?: Record<string, unknown>) => unknown) => async (params?: Record<string, unknown>) => {
+        calls.push({ method, params });
+        return impl(params);
+      };
+
+    const sampleReview = {
+      ledgerMode: "live",
+      knownAt: "2026-04-10T01:00:00.000Z",
+      knownTime: "2026-04-10 09:00",
+      displayCurrency: "USD",
+      focus: "留意单一重仓占比",
+      isEmpty: false,
+      headline: "当前总资产折合 100,000.00 美元，第一大重仓占比偏高，建议留意集中度。",
+      highlights: ["第一大重仓苹果占总资产 45.0%。", "有 1 只持仓逻辑已到复看时间。"],
+      metrics: [{ label: "当前总资产", valueText: "100,000.00 USD", subtext: "数据截止 2026-04-10 09:00", factId: "f1" }],
+      topHoldings: [{ label: "苹果（AAPL）", valueText: "45,000.00 USD", weightText: "45.0%", factId: "f2", weightFactId: "f3" }],
+      distributions: [
+        {
+          title: "资产类别分布",
+          items: [{ label: "股票", valueText: "80,000.00 USD", weightText: "80.0%", factId: "f4", weightFactId: "f5" }],
+        },
+      ],
+      alerts: [
+        {
+          level: "warning",
+          category: "集中度提醒",
+          title: "单一标的苹果占比偏高",
+          detail: "苹果占总资产 45.0%，高于 30% 经验线。",
+          instrument: "AAPL",
+          factId: "f3",
+        },
+      ],
+      sections: [
+        {
+          title: "资产与变动概览",
+          paragraphs: [[{ type: "text", text: "整体持仓概况如下。" }]],
+        },
+      ],
+      factDetails: {
+        f1: {
+          title: "当前总资产",
+          summary: "100,000.00 USD",
+          time: "2026-04-10 09:00",
+          source: "账本",
+          pricingLabel: "直接取自本机账本",
+        },
+        f2: {
+          title: "苹果市值",
+          summary: "45,000.00 USD",
+          time: "2026-04-10 09:00",
+          source: "账本",
+          pricingLabel: "直接取自本机账本",
+        },
+        f3: {
+          title: "苹果占比",
+          summary: "45.0%",
+          time: "2026-04-10 09:00",
+          source: "账本",
+          pricingLabel: "由账本数据按固定公式计算",
+        },
+        f4: {
+          title: "股票市值",
+          summary: "80,000.00 USD",
+          time: "2026-04-10 09:00",
+          source: "账本",
+          pricingLabel: "由账本数据按固定公式计算",
+        },
+        f5: {
+          title: "股票占比",
+          summary: "80.0%",
+          time: "2026-04-10 09:00",
+          source: "账本",
+          pricingLabel: "由账本数据按固定公式计算",
+        },
+      },
+      engine: "offline",
+      modeLabel: "按当前账本事实本地生成",
+      usage: "未调用外部 AI",
+      verified: true,
+      footer: "数据截止 2026-04-10 09:00",
+    };
+
+    const page = loadPages(
+      {
+        advisor: {
+          candidates: record("advisor.candidates", () => ({ candidates: [], categories: [] })),
+          tasks: record("advisor.tasks", () => ({
+            tasks: [
+              {
+                id: "t1",
+                kind: "portfolio",
+                title: "整体持仓定期分析：留意单一重仓占比",
+                instrumentId: null,
+                question: null,
+                focus: "留意单一重仓占比",
+                time: "08:30",
+                scheduleLabel: "每天 08:30",
+                enabled: true,
+                lastRunTime: null,
+                lastResult: null,
+                recentRuns: [],
+              },
+            ],
+          })),
+          addTask: record("advisor.addTask", (p) => ({
+            tasks: [
+              {
+                id: "t2",
+                kind: p?.kind ?? "portfolio",
+                title: `整体持仓定期分析：${p?.focus ?? ""}`,
+                instrumentId: null,
+                question: null,
+                focus: p?.focus ?? null,
+                time: p?.time ?? "08:30",
+                scheduleLabel: `每天 ${p?.time ?? "08:30"}`,
+                enabled: true,
+                lastRunTime: null,
+                lastResult: null,
+                recentRuns: [],
+              },
+            ],
+          })),
+          runTask: record("advisor.runTask", () => ({
+            message: "已生成并保存报告",
+            report: { id: "rep_portfolio_1", kind: "portfolio", title: "整体持仓定期分析", headline: sampleReview.headline },
+            tasks: { tasks: [] },
+          })),
+          reports: record("advisor.reports", () => ({
+            reports: [
+              {
+                id: "rep_portfolio_1",
+                kind: "portfolio",
+                title: "整体持仓定期分析",
+                headline: sampleReview.headline,
+                savedTime: "2026-04-10 09:01",
+                fromTask: true,
+              },
+            ],
+          })),
+          report: record("advisor.report", () => ({
+            report: {
+              kind: "portfolio",
+              id: "rep_portfolio_1",
+              title: "整体持仓定期分析",
+              savedTime: "2026-04-10 09:01",
+              knownTime: "2026-04-10 09:00",
+              taskId: "t1",
+              slot: null,
+              catchUp: false,
+              review: sampleReview,
+            },
+          })),
+        },
+      },
+      ["feature-common.js", "advisor.js"],
+    );
+
+    page.show("live", 1);
+    await page.run("loadAdvisorPage()");
+
+    // Submitting #task-form sends kind: "portfolio" with time & focus.
+    page.el("task-time").value = "09:30";
+    page.el("task-focus").value = "留意现金比例";
+    await page.el("task-form").fire("submit");
+    const addCall = calls.find((c) => c.method === "advisor.addTask");
+    expect(addCall?.params?.kind).toBe("portfolio");
+    expect(addCall?.params?.time).toBe("09:30");
+    expect(addCall?.params?.focus).toBe("留意现金比例");
+
+    // Dispatching chaosland:open-report renders the full portfolio review view cleanly.
+    let updatedEvents = 0;
+    page.run(
+      'document.addEventListener("chaosland:scheduled-report-updated", () => { globalThis.__updated = (globalThis.__updated || 0) + 1; });',
+    );
+    await page.run('openSavedReport("rep_portfolio_1", { scroll: false })');
+    expect(page.el("report-view").hidden).toBe(false);
+    const renderedReportText = page
+      .el("report-view")
+      .all()
+      .map((n) => n.textContent)
+      .join(" ");
+    expect(renderedReportText).toContain("当前总资产折合 100,000.00 美元");
+    expect(renderedReportText).toContain("集中度提醒");
+    expect(renderedReportText).toContain("前几大重仓");
+    expect(renderedReportText).toContain("资产类别分布");
+
+    // Clicking 「立即运行一次」 triggers advisor.runTask and emits chaosland:scheduled-report-updated.
+    const runBtn = page
+      .el("task-list")
+      .all()
+      .find((n) => n.className.includes("task-run-btn"));
+    expect(runBtn?.textContent).toBe("立即运行一次");
+    await runBtn?.fire("click");
+    updatedEvents = Number(page.run("globalThis.__updated || 0"));
+    expect(updatedEvents).toBe(1);
+
+    // 3. Test renderer.js home summary card state, empty state, CTA dispatch, and ledger-mode isolation.
+    const homeNodes = new Map<string, FakeNode>();
+    const homeEl = (id: string) => {
+      let n = homeNodes.get(id);
+      if (!n) {
+        n = new FakeNode(id.endsWith("-btn") ? "button" : "div");
+        homeNodes.set(id, n);
+      }
+      return n;
+    };
+    const dispatched: { type: string; detail?: unknown }[] = [];
+    let activeTab = "portfolio";
+    let latestResponse: Record<string, unknown> = {
+      ledgerMode: "live",
+      hasReport: true,
+      id: "rep_live_1",
+      title: "整体持仓定期分析",
+      savedTime: "2026-04-10 09:01",
+      knownTime: "2026-04-10 09:00",
+      headline: "正式账本最新组合体检摘要",
+      highlights: ["要点一：现金比例稳健。", "要点二：暂无到期复看。"],
+      slotDate: "2026-04-10",
+      catchUp: false,
+      modeLabel: "按当前账本事实本地生成",
+    };
+
+    // Extract clearHomeScheduledReport, renderHomeScheduledReport, refreshHomeScheduledReport from renderer.js
+    const fnStart = rendererJs.indexOf("function clearHomeScheduledReport()");
+    const fnEnd = rendererJs.indexOf("async function refreshPortfolio(");
+    expect(fnStart).toBeGreaterThan(0);
+    expect(fnEnd).toBeGreaterThan(fnStart);
+    const homeCardFns = rendererJs.slice(fnStart, fnEnd);
+
+    const homeCtx = vm.createContext({
+      el: homeEl,
+      clear: (n: FakeNode | null) => {
+        if (n) n.children = [];
+      },
+      create: (tag: string, cls = "", text = "") => Object.assign(new FakeNode(tag), { className: cls, textContent: text }),
+      state: {
+        ledgerMode: "live",
+        modeEpoch: 1,
+        modeSwitching: false,
+        latestScheduledReportSeq: 0,
+        latestScheduledReportId: null,
+      },
+      api: {
+        advisor: {
+          latestScheduledReport: async () => latestResponse,
+        },
+      },
+      switchTab: (tab: string) => {
+        activeTab = tab;
+      },
+      document: {
+        dispatchEvent: (e: { type: string; detail?: unknown }) => {
+          dispatched.push({ type: e.type, detail: e.detail });
+          return true;
+        },
+      },
+      CustomEvent: class {
+        type: string;
+        detail: unknown;
+        constructor(type: string, init?: { detail?: unknown }) {
+          this.type = type;
+          this.detail = init?.detail;
+        }
+      },
+    });
+    vm.runInContext(homeCardFns, homeCtx);
+
+    // Populated home card
+    await vm.runInContext("refreshHomeScheduledReport()", homeCtx);
+    expect(homeEl("home-scheduled-report").dataset.hasReport).toBe("true");
+    expect(homeEl("home-review-headline").textContent).toBe("正式账本最新组合体检摘要");
+    expect(homeEl("home-review-highlights").children.map((c) => c.textContent)).toEqual([
+      "要点一：现金比例稳健。",
+      "要点二：暂无到期复看。",
+    ]);
+    expect(homeEl("home-review-open-btn").hidden).toBe(false);
+    expect(homeEl("home-review-empty").hidden).toBe(true);
+
+    // Stale/mismatched ledger response after mode switch is strictly ignored and card stays cleared.
+    vm.runInContext('state.ledgerMode = "demo"; state.modeEpoch = 2; clearHomeScheduledReport();', homeCtx);
+    expect(homeEl("home-scheduled-report").dataset.hasReport).toBe("false");
+    expect(homeEl("home-review-open-btn").hidden).toBe(true);
+    expect(homeEl("home-review-empty").hidden).toBe(false);
+    // latestResponse still has ledgerMode: "live" -> must be ignored under demo mode!
+    await vm.runInContext("refreshHomeScheduledReport()", homeCtx);
+    expect(homeEl("home-scheduled-report").dataset.hasReport).toBe("false");
+    expect(homeEl("home-review-empty").hidden).toBe(false);
+
+    // Matching demo empty response renders unobtrusive empty state.
+    latestResponse = {
+      ledgerMode: "demo",
+      hasReport: false,
+      id: null,
+      title: null,
+      savedTime: null,
+      knownTime: null,
+      headline: null,
+      highlights: [],
+      slotDate: null,
+      catchUp: false,
+      modeLabel: null,
+    };
+    await vm.runInContext("refreshHomeScheduledReport()", homeCtx);
+    expect(homeEl("home-scheduled-report").dataset.hasReport).toBe("false");
+    expect(homeEl("home-review-empty").hidden).toBe(false);
+    expect(activeTab).toBe("portfolio");
+    expect(dispatched).toHaveLength(0);
   });
 });

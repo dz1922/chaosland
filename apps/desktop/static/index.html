@@ -190,6 +190,26 @@
             <div id="gaps-list" class="gaps-list"></div>
           </section>
 
+          <section id="home-scheduled-report" class="card home-review-card" aria-label="最新持仓定时分析">
+            <div class="home-review-head">
+              <div class="home-review-title-row">
+                <h2 id="home-review-title" class="home-review-title">最新持仓定时分析</h2>
+                <span id="home-review-badge" class="home-review-badge" hidden></span>
+              </div>
+              <div class="home-review-actions">
+                <button type="button" id="home-review-open-btn" class="primary-btn small-btn" hidden>查看完整报告</button>
+                <button type="button" id="home-review-manage-btn" class="secondary-btn small-btn" hidden>管理定时分析</button>
+              </div>
+            </div>
+            <p id="home-review-meta" class="home-review-meta" hidden></p>
+            <p id="home-review-headline" class="home-review-headline" hidden></p>
+            <ul id="home-review-highlights" class="home-review-highlights" hidden></ul>
+            <div id="home-review-empty" class="home-review-empty">
+              <p class="home-review-empty-text">尚未生成整体持仓定时分析。开启每日定时体检后，最新组合摘要会显示在这里。</p>
+              <button type="button" id="home-review-setup-btn" class="secondary-btn small-btn">去设置定时分析</button>
+            </div>
+          </section>
+
           <section class="section-block" aria-label="合并持仓">
             <div class="section-header">
               <div>
@@ -572,26 +592,17 @@
             </div>
           </section>
 
-          <section class="card">
-            <h2 class="section-title">定时分析任务</h2>
-            <p class="section-desc">每天到点自动分析，结果存入历史报告</p>
+          <section id="scheduled-tasks-card" class="card">
+            <h2 class="section-title">整体持仓定时分析</h2>
+            <p class="section-desc">每天到点自动体检整体持仓，汇总资产变动、集中度与持仓逻辑复看，结果自动存档并在首页展示最新摘要</p>
             <form id="task-form" class="feature-form-row">
-              <label class="control-field"><span class="control-label">任务</span>
-                <select id="task-kind" class="form-control">
-                  <option value="lynch">彼得·林奇评估</option>
-                  <option value="question">自定义问题</option>
-                </select>
+              <label class="control-field"><span class="control-label">每日分析时间</span>
+                <input id="task-time" type="time" class="form-control" value="08:30" required />
               </label>
-              <label class="control-field"><span class="control-label">标的</span>
-                <select id="task-instrument" class="form-control" disabled><option value="" disabled selected>暂无可选标的</option></select>
+              <label class="control-field grow"><span class="control-label">关注重点（可选）</span>
+                <input id="task-focus" class="form-control" maxlength="120" placeholder="如：留意单一重仓波动、现金比例与到期复看" />
               </label>
-              <label class="control-field grow"><span class="control-label">问题</span>
-                <input id="task-question" class="form-control" maxlength="200" placeholder="如：最大的持仓是什么？" hidden />
-              </label>
-              <label class="control-field"><span class="control-label">每天</span>
-                <input id="task-time" type="time" class="form-control" value="08:30" />
-              </label>
-              <button type="submit" id="task-add-btn" class="secondary-btn" disabled>添加</button>
+              <button type="submit" id="task-add-btn" class="primary-btn">创建定时分析</button>
             </form>
             <ul id="task-list" class="task-list"></ul>
           </section>

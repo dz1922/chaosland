@@ -169,7 +169,7 @@ function fillInstruments(select, candidates) {
   if (prev && Array.from(select.options).some((o) => o.value === prev)) select.value = prev;
 }
 
-/** Without a stock there is nothing to evaluate or schedule; a custom question can still be scheduled. */
+/** Without a stock there is nothing to evaluate in Lynch single-stock mode; portfolio scheduled tasks remain available. */
 function updateAdvisorButtons() {
   const empty = el("lynch-instrument").disabled;
   el("lynch-category").disabled = empty;
@@ -177,9 +177,6 @@ function updateAdvisorButtons() {
   const run = el("lynch-run-btn");
   run.disabled = empty;
   run.title = empty ? "还没有股票" : "";
-  const add = el("task-add-btn");
-  add.disabled = empty && el("task-kind").value === "lynch";
-  add.title = add.disabled ? "还没有股票" : "";
 }
 
 /** The task form (and the evaluation shown) never survives a ledger switch. */
@@ -190,20 +187,14 @@ function wipeAdvisorDrafts() {
   advisor.lastMasterView = null;
   advisor.lastViewGuard = null;
   advisor.sessionCache.clear();
-  const taskKind = el("task-kind");
-  if (taskKind) taskKind.value = "lynch";
   const taskTime = el("task-time");
   if (taskTime) taskTime.value = "08:30";
+  const taskFocus = el("task-focus");
+  if (taskFocus) taskFocus.value = "";
   const lynchCategory = el("lynch-category");
   if (lynchCategory) lynchCategory.value = "";
-  const taskInstrument = el("task-instrument");
-  if (taskInstrument) taskInstrument.hidden = false;
-  const taskQuestion = el("task-question");
-  if (taskQuestion) {
-    taskQuestion.value = "";
-    taskQuestion.hidden = true;
-  }
-  for (const id of ["lynch-instrument", "task-instrument"]) fillInstruments(el(id), []);
+  const lynchInstrument = el("lynch-instrument");
+  if (lynchInstrument) fillInstruments(lynchInstrument, []);
   updateAdvisorButtons();
   for (const id of ["lynch-result", "master-result", "report-view"]) {
     const panel = el(id);
@@ -226,7 +217,7 @@ async function loadCandidates() {
   const epoch = currentEpoch();
   const result = await api.advisor.candidates();
   if (!stillCurrent(epoch)) return;
-  for (const id of ["lynch-instrument", "task-instrument"]) fillInstruments(el(id), result.candidates);
+  fillInstruments(el("lynch-instrument"), result.candidates);
   const cat = el("lynch-category");
   // 「自动判断」 is always there; the categories are added once.
   if (cat.options.length <= 1) {
@@ -557,10 +548,221 @@ function renderAnswer(container, answer) {
   container.hidden = false;
 }
 
+function renderFactValueButton(text, factId, factDetails, className = "num-btn tabular") {
+  if (!factId || !factDetails?.[factId]) return create("span", "tabular", text);
+  const btn = create("button", className, text);
+  btn.type = "button";
+  btn.addEventListener("click", () => openFactSource(factId, factDetails));
+  return btn;
+}
+
+function renderPortfolioReport(container, report) {
+  clear(container);
+  const review = report.review;
+  const wrap = create("article", "portfolio-review-view");
+  wrap.dataset.reportId = report.id;
+
+  const header = create("div", "portfolio-review-header");
+  const titleGroup = create("div", "portfolio-review-title-group");
+  const titleRow = create("div", "portfolio-review-title-row");
+  titleRow.appendChild(create("h3", "portfolio-review-title", report.title));
+  const verifiedBadge = create("span", `verify-badge`, review.verified ? "出处核对通过" : "出处核对未通过");
+  verifiedBadge.dataset.matched = review.verified ? "true" : "false";
+  if (review.verifyIssues?.length) verifiedBadge.title = review.verifyIssues.join("；");
+  titleRow.appendChild(verifiedBadge);
+  titleGroup.appendChild(titleRow);
+
+  const metaParts = [`生成于 ${report.savedTime}`, `数据截止 ${review.knownTime}`, review.modeLabel];
+  if (report.catchUp) metaParts.push("定时补跑");
+  else if (report.taskId) metaParts.push("定时生成");
+  if (review.focus) metaParts.push(`关注重点：${review.focus}`);
+  titleGroup.appendChild(create("p", "portfolio-review-meta", metaParts.join(" · ")));
+
+  const closeBtn = create("button", "secondary-btn small-btn", "收起报告");
+  closeBtn.type = "button";
+  closeBtn.addEventListener("click", () => {
+    container.hidden = true;
+  });
+  header.append(titleGroup, closeBtn);
+  wrap.appendChild(header);
+
+  // 1. Core Summary
+  const summaryBox = create("section", "portfolio-review-summary");
+  summaryBox.appendChild(create("p", "portfolio-review-headline", review.headline));
+  if (Array.isArray(review.highlights) && review.highlights.length > 0) {
+    const ul = create("ul", "portfolio-review-highlights");
+    for (const item of review.highlights) {
+      ul.appendChild(create("li", "", item));
+    }
+    summaryBox.appendChild(ul);
+  }
+  wrap.appendChild(summaryBox);
+
+  // 2. Metric Cards
+  if (Array.isArray(review.metrics) && review.metrics.length > 0) {
+    const grid = create("div", "portfolio-review-metrics");
+    for (const metric of review.metrics) {
+      const card = create("div", "portfolio-metric-card");
+      card.appendChild(create("div", "portfolio-metric-label", metric.label));
+      const valWrap = create("div", "portfolio-metric-value");
+      valWrap.appendChild(
+        renderFactValueButton(metric.valueText, metric.factId, review.factDetails, "num-btn tabular portfolio-metric-num"),
+      );
+      card.appendChild(valWrap);
+      if (metric.subtext) card.appendChild(create("div", "portfolio-metric-sub", metric.subtext));
+      grid.appendChild(card);
+    }
+    wrap.appendChild(grid);
+  }
+
+  // 3. Alerts (Concentration & Thesis Review Reminders)
+  if (Array.isArray(review.alerts) && review.alerts.length > 0) {
+    const alertSec = create("section", "portfolio-review-block");
+    alertSec.appendChild(create("h4", "portfolio-review-block-title", "集中度与持仓逻辑复看提醒"));
+    const ul = create("ul", "portfolio-alert-list");
+    for (const alert of review.alerts) {
+      const tone = alert.level === "warning" ? "warn" : "info";
+      const li = create("li", `portfolio-alert-item tone-${tone}`);
+      const pillLabel = alert.category || (tone === "warn" ? "提醒" : "留意");
+      li.appendChild(create("span", `portfolio-alert-pill tone-${tone}`, pillLabel));
+      const body = create("div", "portfolio-alert-body");
+      body.appendChild(create("strong", "portfolio-alert-title", alert.title));
+      body.appendChild(create("p", "portfolio-alert-detail", alert.detail));
+      li.appendChild(body);
+      const chips = create("div", "portfolio-alert-chips");
+      let hasChips = false;
+      if (alert.factId && review.factDetails?.[alert.factId]) {
+        const srcBtn = create("button", "source-chip", "出处");
+        srcBtn.type = "button";
+        srcBtn.addEventListener("click", () => openFactSource(alert.factId, review.factDetails));
+        chips.appendChild(srcBtn);
+        hasChips = true;
+      }
+      if (alert.instrument && typeof openNoteAt === "function") {
+        const noteBtn = create("button", "note-chip", alert.noteRevision ? "查看持仓逻辑" : "去写持仓逻辑");
+        noteBtn.type = "button";
+        noteBtn.addEventListener("click", () => openNoteAt(alert.instrument, alert.noteRevision || 0, alert.noteLine || 0));
+        chips.appendChild(noteBtn);
+        hasChips = true;
+      }
+      if (hasChips) li.appendChild(chips);
+      ul.appendChild(li);
+    }
+    alertSec.appendChild(ul);
+    wrap.appendChild(alertSec);
+  }
+
+  // 4. Top Holdings & Distributions
+  const hasTop = Array.isArray(review.topHoldings) && review.topHoldings.length > 0;
+  const hasDist = Array.isArray(review.distributions) && review.distributions.length > 0;
+  if (hasTop || hasDist) {
+    const structGrid = create("div", "portfolio-structure-grid");
+    if (hasTop) {
+      const card = create("section", "portfolio-structure-card");
+      card.appendChild(create("h4", "portfolio-review-block-title", "前几大重仓"));
+      const ul = create("ul", "portfolio-allocation-list");
+      for (const item of review.topHoldings) {
+        const li = create("li", "portfolio-allocation-row");
+        li.appendChild(create("span", "portfolio-allocation-label", item.label));
+        const nums = create("span", "portfolio-allocation-nums");
+        nums.appendChild(renderFactValueButton(item.valueText, item.factId, review.factDetails));
+        nums.appendChild(renderFactValueButton(item.weightText, item.weightFactId, review.factDetails, "source-chip tabular"));
+        li.appendChild(nums);
+        ul.appendChild(li);
+      }
+      card.appendChild(ul);
+      structGrid.appendChild(card);
+    }
+    if (hasDist) {
+      for (const dist of review.distributions) {
+        const card = create("section", "portfolio-structure-card");
+        card.appendChild(create("h4", "portfolio-review-block-title", dist.title));
+        const ul = create("ul", "portfolio-allocation-list");
+        for (const item of dist.items) {
+          const li = create("li", "portfolio-allocation-row");
+          li.appendChild(create("span", "portfolio-allocation-label", item.label));
+          const nums = create("span", "portfolio-allocation-nums");
+          nums.appendChild(renderFactValueButton(item.valueText, item.factId, review.factDetails));
+          nums.appendChild(renderFactValueButton(item.weightText, item.weightFactId, review.factDetails, "source-chip tabular"));
+          li.appendChild(nums);
+          ul.appendChild(li);
+        }
+        card.appendChild(ul);
+        structGrid.appendChild(card);
+      }
+    }
+    wrap.appendChild(structGrid);
+  }
+
+  // 5. Verified Narrative Sections
+  if (Array.isArray(review.sections) && review.sections.length > 0) {
+    const sectionsWrap = create("div", "portfolio-review-sections");
+    for (const sec of review.sections) {
+      const box = create("section", "report-section");
+      box.appendChild(create("h4", "report-section-title", sec.title));
+      const body = create("div", "report-section-body");
+      for (const para of sec.paragraphs) {
+        const p = create("p", "qa-paragraph");
+        renderSegments(p, para, review.factDetails);
+        body.appendChild(p);
+      }
+      box.appendChild(body);
+      sectionsWrap.appendChild(box);
+    }
+    wrap.appendChild(sectionsWrap);
+  }
+
+  const footer = create("p", "hint-text qa-footer", `${review.footer} · ${review.usage} · ${review.modeLabel}`);
+  footer.dataset.engine = review.engine === "assistant" ? "assistant" : "offline";
+  wrap.appendChild(footer);
+
+  container.appendChild(wrap);
+  container.hidden = false;
+}
+
+async function openSavedReport(reportId, { triggerBtn = null, scroll = true } = {}) {
+  const epoch = currentEpoch();
+  const fetcher = () => api.advisor.report({ id: reportId });
+  const res = triggerBtn
+    ? await runAction(triggerBtn, fetcher)
+    : await fetcher().catch((err) => {
+        showErrorBanner(extractFriendlyError(err));
+        return null;
+      });
+  if (!res || !stillCurrent(epoch)) return;
+  const view = el("report-view");
+  clear(view);
+  if (res.report.kind === "portfolio") {
+    renderPortfolioReport(view, res.report);
+    if (scroll) view.scrollIntoView?.({ block: "start" });
+  } else if (res.report.kind === "lynch") {
+    advisor.selectedMasterId = "lynch";
+    renderMasterSelector();
+    renderLynch(res.report.view);
+    view.appendChild(create("p", "hint-text", `已在上方打开（数据截止 ${res.report.view.knownTime}）`));
+    view.hidden = false;
+    if (scroll) el("lynch-result")?.scrollIntoView?.({ block: "start" });
+  } else if (res.report.kind === "master") {
+    advisor.selectedMasterId = res.report.view.masterId;
+    renderMasterSelector();
+    renderMaster(res.report.view);
+    view.appendChild(
+      create("p", "hint-text", `已在上方打开（${res.report.view.masterName} · 数据截止 ${res.report.view.knownTime}）`),
+    );
+    view.hidden = false;
+    if (scroll) el("master-result")?.scrollIntoView?.({ block: "start" });
+  } else {
+    renderAnswer(view, res.report.answer);
+    if (scroll) view.scrollIntoView?.({ block: "start" });
+  }
+}
+
 async function loadTasks() {
   const epoch = currentEpoch();
   const result = await api.advisor.tasks();
-  if (stillCurrent(epoch)) renderTasks(result);
+  if (!stillCurrent(epoch)) return;
+  advisor.formGuard = captureFormGuard();
+  renderTasks(result);
 }
 
 function renderTasks(result) {
@@ -568,17 +770,24 @@ function renderTasks(result) {
   const rendered = renderedModeGuard();
   const list = el("task-list");
   clear(list);
-  if (result.tasks.length === 0) list.appendChild(create("li", "hint-text", "还没有定时任务"));
+  if (result.tasks.length === 0) {
+    list.appendChild(create("li", "hint-text", "还没有整体持仓定时分析任务，设定每日时间后即可自动体检并归档"));
+  }
   for (const t of result.tasks) {
     const li = create("li", `task-item${t.enabled ? "" : " is-paused"}`);
     li.dataset.taskId = t.id;
     const info = create("div", "task-info");
-    info.appendChild(create("strong", "", t.title));
+    const head = create("div", "task-title-row");
+    head.appendChild(create("strong", "", t.title));
+    head.appendChild(
+      create("span", `task-state-pill${t.enabled ? " is-enabled" : " is-paused"}`, t.enabled ? "运行中" : "已暂停"),
+    );
+    info.appendChild(head);
     info.appendChild(
       create(
         "span",
         "hint-text",
-        `${t.scheduleLabel}${t.lastRunTime ? ` · 上次运行 ${t.lastRunTime}：${t.lastResult ?? ""}` : " · 未运行"}`,
+        `${t.scheduleLabel}${t.lastRunTime ? ` · 最近运行 ${t.lastRunTime}：${t.lastResult ?? ""}` : " · 尚未运行"}`,
       ),
     );
     if (t.recentRuns && t.recentRuns.length > 0) {
@@ -592,14 +801,20 @@ function renderTasks(result) {
     }
     li.appendChild(info);
     const actions = create("div", "form-actions");
-    const run = create("button", "secondary-btn small-btn task-run-btn", "试跑");
+    const run = create("button", "secondary-btn small-btn task-run-btn", "立即运行一次");
     run.type = "button";
     run.addEventListener("click", async () => {
-      const r = await runAction(run, () => api.advisor.runTask({ ...rendered, id: t.id }), "正在运行…");
+      const r = await runAction(run, () => api.advisor.runTask({ ...rendered, id: t.id }), "正在生成报告…");
       if (!r) return;
       showToast(r.message);
       renderTasks(r.tasks);
       await loadReports();
+      document.dispatchEvent(
+        new CustomEvent("chaosland:scheduled-report-updated", { detail: { reportId: r.report?.id ?? null } }),
+      );
+      if (r.report?.id) {
+        await openSavedReport(r.report.id, { scroll: true });
+      }
     });
     const toggle = create("button", "secondary-btn small-btn", t.enabled ? "暂停" : "启用");
     toggle.type = "button";
@@ -625,40 +840,18 @@ async function loadReports() {
   if (!stillCurrent(epoch)) return;
   const list = el("report-list");
   clear(list);
-  if (result.reports.length === 0) list.appendChild(create("li", "hint-text", "还没有报告"));
+  if (result.reports.length === 0) list.appendChild(create("li", "hint-text", "还没有历史报告"));
   for (const r of result.reports) {
     const li = create("li");
     const btn = create("button", "report-item-btn");
     btn.type = "button";
     btn.dataset.reportId = r.id;
+    const tag = r.fromTask ? " · 定时" : "";
     btn.append(
       create("span", "report-item-title", r.title),
-      create("span", "report-item-meta", `${r.headline} · ${r.savedTime}${r.fromTask ? " · 定时" : ""}`),
+      create("span", "report-item-meta", `${r.headline} · ${r.savedTime}${tag}`),
     );
-    btn.addEventListener("click", async () => {
-      const res = await runAction(btn, () => api.advisor.report({ id: r.id }));
-      if (!res) return;
-      const view = el("report-view");
-      clear(view);
-      if (res.report.kind === "lynch") {
-        advisor.selectedMasterId = "lynch";
-        renderMasterSelector();
-        renderLynch(res.report.view);
-        view.appendChild(create("p", "hint-text", `已在上方打开（数据截止 ${res.report.view.knownTime}）`));
-        el("lynch-result").scrollIntoView({ block: "start" });
-      } else if (res.report.kind === "master") {
-        advisor.selectedMasterId = res.report.view.masterId;
-        renderMasterSelector();
-        renderMaster(res.report.view);
-        view.appendChild(
-          create("p", "hint-text", `已在上方打开（${res.report.view.masterName} · 数据截止 ${res.report.view.knownTime}）`),
-        );
-        el("master-result").scrollIntoView({ block: "start" });
-      } else {
-        renderAnswer(view, res.report.answer);
-      }
-      view.hidden = false;
-    });
+    btn.addEventListener("click", () => void openSavedReport(r.id, { triggerBtn: btn, scroll: true }));
     li.appendChild(btn);
     list.appendChild(li);
   }
@@ -725,28 +918,17 @@ function bindAdvisorEvents() {
     showToast(r.message);
     await loadReports();
   });
-  el("task-kind").addEventListener("change", () => {
-    const isLynch = el("task-kind").value === "lynch";
-    el("task-instrument").hidden = !isLynch;
-    el("task-question").hidden = isLynch;
-    updateAdvisorButtons();
-  });
   el("task-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const guard = advisorGuardOrRefuse();
     if (!guard) return;
-    const kind = el("task-kind").value;
-    const params =
-      kind === "lynch"
-        ? { kind, instrumentId: Number(el("task-instrument").value), time: el("task-time").value }
-        : { kind, question: el("task-question").value.trim(), time: el("task-time").value };
-    const r = await runAction(event.target.querySelector("button[type=submit]"), () =>
-      api.advisor.addTask({ ...guard, ...params }),
-    );
+    const focus = el("task-focus")?.value.trim() || null;
+    const params = { kind: "portfolio", time: el("task-time").value, ...(focus ? { focus } : {}) };
+    const r = await runAction(el("task-add-btn"), () => api.advisor.addTask({ ...guard, ...params }));
     if (r) {
-      el("task-question").value = "";
+      if (el("task-focus")) el("task-focus").value = "";
       renderTasks(r);
-      showToast("定时任务已添加");
+      showToast("整体持仓定时分析已创建");
     }
   });
   el("holdings-groups").addEventListener("click", async (event) => {
@@ -768,6 +950,18 @@ bindAdvisorEvents();
 
 document.addEventListener("chaosland:tab", (event) => {
   if (event.detail?.tab === "advisor") void loadAdvisorPage();
+});
+document.addEventListener("chaosland:open-report", async (event) => {
+  const reportId = event.detail?.id;
+  if (!reportId) return;
+  await loadAdvisorPage();
+  await openSavedReport(reportId, { scroll: true });
+});
+document.addEventListener("chaosland:focus-tasks", async () => {
+  await loadAdvisorPage();
+  const card = el("scheduled-tasks-card");
+  if (card) card.scrollIntoView?.({ block: "start" });
+  el("task-time")?.focus();
 });
 document.addEventListener("chaosland:mode-changed", () => {
   // Nothing from the previous ledger stays on screen.

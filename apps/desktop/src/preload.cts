@@ -174,6 +174,7 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     ask: host("advisor.ask"),
     reports: reader("advisor.reports"),
     report: reader("advisor.report"),
+    latestScheduledReport: reader("advisor.latestScheduledReport"),
     tasks: reader("advisor.tasks"),
     saveLynch: host("advisor.saveLynch"),
     saveMaster: host("advisor.saveMaster"),

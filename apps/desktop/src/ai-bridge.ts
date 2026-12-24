@@ -34,7 +34,15 @@ import {
   type SummaryField,
   type TranscribedPosition,
 } from "@chaosland/screenshot";
-import { ASSISTANT_QA_LABEL, citedFactIds, collectFactDetails, type QaAnswer, segmentize } from "./advisor-engine.js";
+import {
+  ASSISTANT_QA_LABEL,
+  citedFactIds,
+  collectFactDetails,
+  type PortfolioAiNarrativeInput,
+  type PortfolioAiNarrativeResult,
+  type QaAnswer,
+  segmentize,
+} from "./advisor-engine.js";
 import {
   type AiEffort,
   type AiProviderChoice,
@@ -1172,6 +1180,20 @@ export function displayAnswer(text: string): string {
   return shown.replace(/\*\*/g, "") === plain && citedFactIds(shown).join() === citedFactIds(plain).join() ? shown : plain;
 }
 
+function portfolioReviewPrompt(input: PortfolioAiNarrativeInput, footer: string): string {
+  return [
+    "你是用户本机的投资组合体检助手，只能使用已提供的只读账本工具，不能修改任何数据，也不提供交易操作或具体买卖指令。",
+    "请针对用户的整体持仓撰写「风险提示与下一步关注点」（2 到 3 段简洁自然的简体中文，每段 1 到 2 句话）：",
+    "· 先用只读账本工具核实当前持仓、现金比例和集中度，再结合下方摘要与用户关注重点给出贴合个人组合的风险观察与复盘建议。",
+    "· 回答里出现的每一个账本数字（金额、比例、数量或变动额）都必须紧跟本次工具返回结果里的出处标记 [fact:事实编号]；需要计算的比例请先用 calc 工具计算后再引用。",
+    "· 不要编造账本之外的数字，也不要用中文数字替代金额或比例；只写纯文本段落，不要用标题井号、表格、代码或英文技术术语。",
+    `本轮数据截止：${footer}；显示币种：${input.displayCurrency}。`,
+    ...(input.focus ? [`用户本次关注的重点：${input.focus}`] : []),
+    "以下是已从账本核对的体检摘要（仅供聚焦方向，文中引用数字时请以本次只读工具返回的事实编号为准）：",
+    ...input.summaryLines.map((line) => `· ${line}`),
+  ].join("\n");
+}
+
 function suggestionPrompt(notePath: string, content: string): string {
   return [
     "你是用户本机的持仓逻辑复核助手，只能使用已提供的只读账本工具，不能保存任何内容，也不提供交易操作。",
@@ -2100,6 +2122,58 @@ export class AssistantBridge {
       undefined,
       input.choice,
     );
+  }
+
+  /**
+   * Generates personalized Chinese risk observations & next focus points for an overall portfolio periodic review
+   * using the locked read-only assistant. Bounded by a short timeout and strict numeric provenance verification;
+   * returns null on timeout, unavailability, or verification failure so scheduled reviews fall back cleanly.
+   */
+  async reviewPortfolio(input: PortfolioAiNarrativeInput, timeoutMs = 40_000): Promise<PortfolioAiNarrativeResult | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await this.#serial("ask", controller.signal, async (serialTurn) => {
+        const runtime = await this.#ensureRuntime();
+        const ids = knownIdentifiersOf(runtime);
+        const knownTickers = [...ids.knownTickers, ...NAMES_WITH_DIGITS];
+        const knownAccountSuffixes = ids.knownAccountSuffixes;
+        const passes = (r: AssistantTurnResult) =>
+          !SPELLED_AMOUNT_RE.test(plainAnswer(r.text)) &&
+          verifyNumericProvenance(plainAnswer(r.text), runtime.registry, {
+            sessionId: r.sessionId,
+            turn: r.turn,
+            knownTickers,
+            knownAccountSuffixes,
+          }).valid;
+        const result = await this.#withAssistant(serialTurn, (provider, turn) =>
+          this.#turn(
+            runtime,
+            provider,
+            turn,
+            (footer) => portfolioReviewPrompt(input, footer),
+            (r) => (passes(r) ? null : REVISE_PROMPT),
+          ),
+        );
+        const text = plainAnswer(result.text);
+        if (!passes(result) || text.length === 0) return null;
+        const cited = citedFactIds(text);
+        const queried = result.toolCalls > 0 ? `，查询账本 ${result.toolCalls} 次` : "";
+        return {
+          paragraphs: displayAnswer(result.text)
+            .split(/\n+/)
+            .filter((line) => line.trim().length > 0)
+            .map((line) => segmentize(line)),
+          factDetails: collectFactDetails(runtime.registry, cited, this.#o.timeZone, { db: runtime.db }),
+          usage: `${ASSISTANT_NAMES[result.provider]}（只读）${queried}`,
+          verified: true,
+        };
+      });
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Stops every running assistant process right away (used when the app shuts down). */

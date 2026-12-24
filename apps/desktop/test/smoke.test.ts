@@ -456,20 +456,16 @@ describe("desktop shell", () => {
 
       // Without holdings, no list on the 投资顾问 page collapses into an empty control.
       await page.locator('button[data-tab="advisor"]').click();
-      for (const id of ["lynch-instrument", "task-instrument"]) {
-        const list = page.locator(`#${id}`);
-        await expect.poll(async () => ((await list.textContent()) ?? "").trim()).toBe("暂无可选标的");
-        expect(await list.isDisabled()).toBe(true);
-        const box = await list.boundingBox();
-        expect(box?.width).toBeGreaterThanOrEqual(160);
-        expect(box?.height).toBe(32);
-      }
-      expect(await page.locator("#task-add-btn").isDisabled()).toBe(true);
-      await page.locator("#task-kind").selectOption("question");
-      expect(await page.locator("#task-instrument").isVisible()).toBe(false);
-      expect(await page.locator("#task-question").isVisible()).toBe(true);
+      const lynchList = page.locator("#lynch-instrument");
+      await expect.poll(async () => ((await lynchList.textContent()) ?? "").trim()).toBe("暂无可选标的");
+      expect(await lynchList.isDisabled()).toBe(true);
+      const box = await lynchList.boundingBox();
+      expect(box?.width).toBeGreaterThanOrEqual(160);
+      expect(box?.height).toBe(32);
+      // Portfolio scheduled analysis remains available even without single-stock holdings.
+      expect(await page.locator("#task-time").isVisible()).toBe(true);
+      expect(await page.locator("#task-focus").isVisible()).toBe(true);
       expect(await page.locator("#task-add-btn").isEnabled()).toBe(true);
-      await page.locator("#task-kind").selectOption("lynch");
 
       expect(await page.locator("#sidebar-theme").count()).toBe(0);
       await page.locator('button[data-tab="settings"]').click();

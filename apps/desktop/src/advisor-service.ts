@@ -8,10 +8,14 @@ import type { LynchCategory } from "@chaosland/lynch";
 import {
   describeFormula,
   evaluateLynchView,
+  evaluatePortfolioReview,
   type FactDrawerDetail,
   formatAmount,
   type LynchBlockView,
   type LynchView,
+  type PortfolioAiNarrativeInput,
+  type PortfolioAiNarrativeResult,
+  type PortfolioReviewView,
   type QaAnswer,
   QaEngine,
 } from "./advisor-engine.js";
@@ -26,6 +30,16 @@ import type { NonLynchMasterId } from "./master-personas.js";
 // (atomic file replace); `chaosland-reader` lists and opens them read-only.
 
 export type SavedReport =
+  | {
+      readonly kind: "portfolio";
+      readonly id: string;
+      readonly title: string;
+      readonly savedAt: string;
+      readonly knownAt: string;
+      readonly taskId: string | null;
+      readonly slot?: { readonly date: string; readonly catchUp: boolean } | null;
+      readonly review: PortfolioReviewView;
+    }
   | {
       readonly kind: "lynch";
       readonly id: string;
@@ -60,7 +74,7 @@ export type SavedReport =
 
 export type ReportSummary = {
   readonly id: string;
-  readonly kind: "lynch" | "question" | "master";
+  readonly kind: "portfolio" | "lynch" | "question" | "master";
   readonly title: string;
   readonly savedTime: string;
   readonly knownTime: string;
@@ -70,15 +84,30 @@ export type ReportSummary = {
   readonly masterName?: string;
 };
 
+export type LatestScheduledReportResult = {
+  readonly ledgerMode: LedgerMode;
+  readonly hasReport: boolean;
+  readonly id: string | null;
+  readonly title: string | null;
+  readonly savedTime: string | null;
+  readonly knownTime: string | null;
+  readonly headline: string | null;
+  readonly highlights: readonly string[];
+  readonly slotDate: string | null;
+  readonly catchUp: boolean;
+  readonly modeLabel: string | null;
+};
+
 export type ReportListResult = { readonly ledgerMode: LedgerMode; readonly reports: readonly ReportSummary[] };
 
 export type AnalysisTask = {
   readonly id: string;
-  readonly kind: "lynch" | "question";
+  readonly kind: "portfolio" | "lynch" | "question";
   readonly instrumentId: number | null;
   readonly instrumentLabel: string | null;
   readonly category: LynchCategory | null;
   readonly question: string | null;
+  readonly focus?: string | null;
   readonly time: string;
   readonly enabled: boolean;
   readonly createdAt: string;
@@ -211,7 +240,9 @@ function isTaskList(value: unknown): value is AnalysisTask[] {
         typeof t === "object" &&
         t !== null &&
         typeof (t as AnalysisTask).id === "string" &&
-        ((t as AnalysisTask).kind === "lynch" || (t as AnalysisTask).kind === "question") &&
+        ((t as AnalysisTask).kind === "portfolio" ||
+          (t as AnalysisTask).kind === "lynch" ||
+          (t as AnalysisTask).kind === "question") &&
         typeof (t as AnalysisTask).time === "string" &&
         typeof (t as AnalysisTask).enabled === "boolean",
     )
@@ -224,7 +255,10 @@ function isSavedReport(value: unknown): value is SavedReport {
   return (
     typeof r.id === "string" &&
     typeof r.title === "string" &&
-    ((r.kind === "lynch" && typeof (r as { view?: unknown }).view === "object" && (r as { view?: unknown }).view !== null) ||
+    ((r.kind === "portfolio" &&
+      typeof (r as { review?: unknown }).review === "object" &&
+      (r as { review?: unknown }).review !== null) ||
+      (r.kind === "lynch" && typeof (r as { view?: unknown }).view === "object" && (r as { view?: unknown }).view !== null) ||
       (r.kind === "question" &&
         typeof (r as { answer?: unknown }).answer === "object" &&
         (r as { answer?: unknown }).answer !== null) ||
@@ -233,6 +267,10 @@ function isSavedReport(value: unknown): value is SavedReport {
 }
 
 function taskTitle(t: AnalysisTask): string {
+  if (t.kind === "portfolio") {
+    const focus = typeof t.focus === "string" ? t.focus.trim() : "";
+    return focus.length > 0 ? `整体持仓定期分析：${focus}` : "整体持仓定期分析";
+  }
   return t.kind === "lynch" ? `彼得·林奇评估：${t.instrumentLabel ?? "未知标的"}` : `持仓问答：${t.question ?? ""}`;
 }
 
@@ -522,8 +560,25 @@ export function migrateMasterView(raw: MasterEvaluationView): MasterEvaluationVi
   return { ...raw, factDetails: details };
 }
 
+/** Portfolio review reports: normalize source drawers to the current plain-Chinese wording. */
+export function migratePortfolioReview(raw: PortfolioReviewView): PortfolioReviewView {
+  const { details } = migrateFactDetails(raw.factDetails);
+  return {
+    ...raw,
+    headline: str(raw.headline, "整体持仓定期体检"),
+    highlights: arr<unknown>(raw.highlights).filter((x): x is string => typeof x === "string"),
+    metrics: arr(raw.metrics),
+    topHoldings: arr(raw.topHoldings),
+    distributions: arr(raw.distributions),
+    alerts: arr(raw.alerts),
+    sections: arr(raw.sections),
+    factDetails: details,
+  };
+}
+
 /** Every saved report is shown in the current presentation, in the list and in the detail alike. */
 export function migrateSavedReport(r: SavedReport): SavedReport {
+  if (r.kind === "portfolio") return { ...r, review: migratePortfolioReview(r.review) };
   if (r.kind === "lynch") return { ...r, view: migrateLynchView(r.view) };
   if (r.kind === "master") return { ...r, view: migrateMasterView(r.view) };
   return { ...r, answer: migrateQaAnswer(r.answer) };
@@ -552,13 +607,15 @@ function summarize(r: SavedReport, timeZone: string): ReportSummary {
     savedTime: formatLocalTime(r.savedAt, timeZone),
     knownTime: formatLocalTime(r.knownAt, timeZone),
     headline:
-      r.kind === "lynch"
-        ? r.view.blocked
-          ? `评分未显示 · ${r.view.verdictLabel}`
-          : `总分 ${lynchHeadlineScore(r.view)} / 10 分 · ${r.view.verdictLabel}`
-        : r.answer.answered
-          ? "已回答"
-          : "未能回答",
+      r.kind === "portfolio"
+        ? r.review.headline
+        : r.kind === "lynch"
+          ? r.view.blocked
+            ? `评分未显示 · ${r.view.verdictLabel}`
+            : `总分 ${lynchHeadlineScore(r.view)} / 10 分 · ${r.view.verdictLabel}`
+          : r.answer.answered
+            ? "已回答"
+            : "未能回答",
     fromTask: r.taskId !== null,
   };
 }
@@ -567,8 +624,8 @@ function summarize(r: SavedReport, timeZone: string): ReportSummary {
 // Reader side
 // ---------------------------------------------------------------------------------------------------------------
 
-export function listReports(mode: LedgerMode, reportsDir: string, timeZone: string): ReportListResult {
-  if (!existsSync(reportsDir)) return { ledgerMode: mode, reports: [] };
+function readAllReports(reportsDir: string): SavedReport[] {
+  if (!existsSync(reportsDir)) return [];
   const reports: SavedReport[] = [];
   for (const name of readdirSync(reportsDir)) {
     if (!name.endsWith(".json")) continue;
@@ -577,8 +634,47 @@ export function listReports(mode: LedgerMode, reportsDir: string, timeZone: stri
     const r = readReportFile(reportsDir, id);
     if (r) reports.push(r);
   }
-  reports.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  reports.sort((a, b) => b.savedAt.localeCompare(a.savedAt) || b.id.localeCompare(a.id));
+  return reports;
+}
+
+export function listReports(mode: LedgerMode, reportsDir: string, timeZone: string): ReportListResult {
+  const reports = readAllReports(reportsDir);
   return { ledgerMode: mode, reports: reports.slice(0, MAX_REPORTS_LISTED).map((r) => summarize(r, timeZone)) };
+}
+
+export function getLatestScheduledReport(mode: LedgerMode, reportsDir: string, timeZone: string): LatestScheduledReportResult {
+  const latest = readAllReports(reportsDir).find(
+    (r): r is Extract<SavedReport, { kind: "portfolio" }> => r.kind === "portfolio" && r.taskId !== null,
+  );
+  if (!latest) {
+    return {
+      ledgerMode: mode,
+      hasReport: false,
+      id: null,
+      title: null,
+      savedTime: null,
+      knownTime: null,
+      headline: null,
+      highlights: [],
+      slotDate: null,
+      catchUp: false,
+      modeLabel: null,
+    };
+  }
+  return {
+    ledgerMode: mode,
+    hasReport: true,
+    id: latest.id,
+    title: latest.title,
+    savedTime: formatLocalTime(latest.savedAt, timeZone),
+    knownTime: formatLocalTime(latest.knownAt, timeZone),
+    headline: latest.review.headline,
+    highlights: latest.review.highlights.slice(0, 3),
+    slotDate: latest.slot?.date ?? null,
+    catchUp: latest.slot?.catchUp === true,
+    modeLabel: latest.review.modeLabel,
+  };
 }
 
 function readReportFile(reportsDir: string, id: string): SavedReport | null {
@@ -633,6 +729,8 @@ export type AdvisorHostOptions = {
   readonly timeZone: string;
   readonly displayCurrency: () => Currency;
   readonly now?: () => Date;
+  /** Optional live-mode AI risk narrative generator (falls back cleanly when unready or unavailable). */
+  readonly aiPortfolioNarrative?: (input: PortfolioAiNarrativeInput) => Promise<PortfolioAiNarrativeResult | null>;
   /** Test seam: a failure injected right after a planned run's report was saved (simulates a crash). */
   readonly afterSlotReportSaved?: (slotKey: string) => void;
 };
@@ -782,6 +880,35 @@ export class AdvisorHostService {
     });
   }
 
+  async savePortfolioReport(
+    input: { focus?: string | null; knownAt: string | null },
+    taskId: string | null = null,
+    slot: { readonly date: string; readonly catchUp: boolean; readonly reportId: string } | null = null,
+  ): Promise<ReportSummary> {
+    const knownAt = this.#knownAt(input.knownAt);
+    const focus = input.focus?.trim() ? input.focus.trim() : null;
+    const review = await evaluatePortfolioReview({
+      db: this.#ro(),
+      mode: this.#o.mode,
+      knownAt,
+      timeZone: this.#o.timeZone,
+      displayCurrency: this.#o.displayCurrency(),
+      focus,
+      ...(this.#o.mode === "live" && this.#o.aiPortfolioNarrative ? { aiNarrative: this.#o.aiPortfolioNarrative } : {}),
+    });
+    const baseTitle = focus ? `整体持仓定期分析：${focus}` : "整体持仓定期分析";
+    return this.#write({
+      kind: "portfolio",
+      id: slot?.reportId ?? `r${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
+      title: `${baseTitle}${slot ? slotTitleSuffix(slot) : ""}`,
+      savedAt: this.#nowInstant(),
+      knownAt,
+      taskId,
+      slot: slot ? { date: slot.date, catchUp: slot.catchUp } : null,
+      review,
+    });
+  }
+
   /** The local fixed-rule answer (read-only handle; never any outside service). */
   answerOffline(question: string, cutoff?: Instant, progress?: ProgressSink): Promise<QaAnswer> {
     const engine = new QaEngine({
@@ -842,32 +969,38 @@ export class AdvisorHostService {
   }
 
   addTask(input: {
-    kind: "lynch" | "question";
-    instrumentId: number | null;
-    category: LynchCategory | null;
-    question: string | null;
+    kind: "portfolio" | "lynch" | "question";
+    instrumentId?: number | null;
+    category?: LynchCategory | null;
+    question?: string | null;
+    focus?: string | null;
     time: string;
   }): TaskListResult {
     const tasks = this.#tasks();
     if (tasks.length >= MAX_TASKS) throw new HostCommandError("notice", `最多 ${MAX_TASKS} 个定时任务`);
     let instrumentLabel: string | null = null;
     if (input.kind === "lynch") {
-      if (input.instrumentId === null) throw new HostCommandError("notice", "请选择要评估的标的");
-      const row = this.#o.db.prepare("SELECT symbol, name, class FROM instrument WHERE id = ?").get(input.instrumentId) as
+      const instrumentId = input.instrumentId ?? null;
+      if (instrumentId === null) throw new HostCommandError("notice", "请选择要评估的标的");
+      const row = this.#o.db.prepare("SELECT symbol, name, class FROM instrument WHERE id = ?").get(instrumentId) as
         | { symbol: string; name: string | null; class: string }
         | undefined;
       if (row?.class !== "equity") throw new HostCommandError("notice", "林奇评估只支持股票");
       instrumentLabel = row.name ? `${row.name}（${row.symbol}）` : row.symbol;
-    } else if (!input.question || input.question.trim().length === 0) {
-      throw new HostCommandError("notice", "请填写问题");
+    } else if (input.kind === "question") {
+      if (!input.question || input.question.trim().length === 0) {
+        throw new HostCommandError("notice", "请填写问题");
+      }
     }
+    const focus = input.kind === "portfolio" ? input.focus?.trim() || null : null;
     tasks.push({
       id: `t${Date.now().toString(36)}${randomUUID().slice(0, 6)}`,
       kind: input.kind,
-      instrumentId: input.kind === "lynch" ? input.instrumentId : null,
+      instrumentId: input.kind === "lynch" ? (input.instrumentId ?? null) : null,
       instrumentLabel,
-      category: input.kind === "lynch" ? input.category : null,
+      category: input.kind === "lynch" ? (input.category ?? null) : null,
       question: input.kind === "question" ? (input.question?.trim() ?? null) : null,
+      ...(focus !== null ? { focus } : {}),
       time: input.time,
       enabled: true,
       createdAt: this.#nowInstant(),
@@ -903,9 +1036,11 @@ export class AdvisorHostService {
     let message: string;
     try {
       report =
-        task.kind === "lynch"
-          ? this.saveLynchReport({ instrumentId: task.instrumentId ?? -1, category: task.category, knownAt: null }, task.id)
-          : await this.saveQuestionReport(task.question ?? "", task.id);
+        task.kind === "portfolio"
+          ? await this.savePortfolioReport({ focus: task.focus ?? null, knownAt: null }, task.id)
+          : task.kind === "lynch"
+            ? this.saveLynchReport({ instrumentId: task.instrumentId ?? -1, category: task.category, knownAt: null }, task.id)
+            : await this.saveQuestionReport(task.question ?? "", task.id);
       message = "已完成，报告已保存";
     } catch (error) {
       message = error instanceof HostCommandError && error.code === "notice" ? error.message : "运行失败，请重试";
@@ -914,7 +1049,7 @@ export class AdvisorHostService {
     }
     const now = this.#now();
     const tasks = this.#tasks().map((t) =>
-      t.id === id ? { ...t, lastRunAt: instantFromDate(now), lastResult: `试跑：${message}` } : t,
+      t.id === id ? { ...t, lastRunAt: instantFromDate(now), lastResult: `立即运行：${message}` } : t,
     );
     return { tasks: this.#saveTasks(tasks), report, message };
   }
@@ -1009,7 +1144,9 @@ export class AdvisorHostService {
           // Every planned run reads the ledger exactly as it was at its planned time — on time, a few minutes late or
           // caught up days later — so it never sees data recorded afterwards. (Only 「立即试跑」 uses the current time.)
           const plannedAt = scheduledKnownAt(planned);
-          if (task.kind === "lynch") {
+          if (task.kind === "portfolio") {
+            await this.savePortfolioReport({ focus: task.focus ?? null, knownAt: plannedAt }, task.id, slot);
+          } else if (task.kind === "lynch") {
             this.saveLynchReport(
               { instrumentId: task.instrumentId ?? -1, category: task.category, knownAt: plannedAt },
               task.id,

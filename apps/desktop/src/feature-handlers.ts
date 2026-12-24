@@ -15,7 +15,7 @@ import {
   type QaAnswer,
   toProviderViews,
 } from "./advisor-engine.js";
-import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
+import { type AdvisorHostService, getLatestScheduledReport, getReport, listReports, listTasks } from "./advisor-service.js";
 import type { AssistantBridge, AssistantHistoryTurn, ThesisConversationHistoryEntry } from "./ai-bridge.js";
 import {
   AI_PROVIDER_IDS,
@@ -190,6 +190,11 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
       const p = paramsObject(params, ["id"]);
       const c = ctxFor(p);
       return { ledgerMode: c.mode, report: getReport(c.layout.reportsDir, opaqueId(p, "id", "报告编号")) };
+    },
+    "advisor.latestScheduledReport": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return getLatestScheduledReport(c.mode, c.layout.reportsDir, c.timeZone);
     },
     "advisor.tasks": (params) => {
       const p = paramsObject(params, []);
@@ -915,15 +920,16 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       return { ledgerMode: s.mode, report, message: "报告已保存到历史列表" };
     },
     "advisor.tasks.add": async (params) => {
-      const p = paramsObject(params, ["kind", "instrumentId", "category", "question", "time"]);
+      const p = paramsObject(params, ["kind", "instrumentId", "category", "question", "focus", "time"]);
       const s = await svc(p);
-      const kind = oneOf(p, "kind", ["lynch", "question"] as const, "任务类型");
+      const kind = p.kind === undefined ? "portfolio" : oneOf(p, "kind", ["portfolio", "lynch", "question"] as const, "任务类型");
       return s.advisor.addTask({
         kind,
         instrumentId: kind === "lynch" ? int(p, "instrumentId", { min: 1, label: "标的" }) : null,
         category:
           kind === "lynch" ? ((optOneOf(p, "category", LYNCH_CATEGORIES, "企业分类") ?? null) as LynchCategory | null) : null,
         question: kind === "question" ? str(p, "question", { max: 200, label: "问题" }) : null,
+        focus: kind === "portfolio" ? (optStr(p, "focus", { max: 120, label: "关注重点" }) ?? null) : null,
         time: hhmm(p, "time"),
       });
     },

@@ -28,6 +28,7 @@ const READ_METHODS = new Set([
   "lynch",
   "reports",
   "report",
+  "latestScheduledReport",
   "tasks",
   "onStatus",
 ]);
@@ -72,6 +73,8 @@ const state = {
   lineageRequestSeq: 0,
   syncHistoryRequestSeq: 0,
   settingsRequestSeq: 0,
+  latestScheduledReportSeq: 0,
+  latestScheduledReportId: null,
   renderedDatesSig: "",
   renderedCurrenciesSig: "",
 };
@@ -189,6 +192,8 @@ function beginModeSwitch() {
   state.lineageRequestSeq += 1;
   state.syncHistoryRequestSeq += 1;
   state.settingsRequestSeq += 1;
+  state.latestScheduledReportSeq += 1;
+  clearHomeScheduledReport();
   const overlay = el("mode-switch-overlay");
   if (overlay) overlay.hidden = false;
   el("workbench").inert = true;
@@ -1115,6 +1120,104 @@ function renderSettings(settings) {
   el("settings-purge-notice").textContent = settings.purgeNotice;
 }
 
+function clearHomeScheduledReport() {
+  state.latestScheduledReportId = null;
+  const title = el("home-review-title");
+  if (title) title.textContent = "最新持仓定时分析";
+  for (const id of [
+    "home-review-badge",
+    "home-review-meta",
+    "home-review-headline",
+    "home-review-open-btn",
+    "home-review-manage-btn",
+  ]) {
+    const node = el(id);
+    if (node) node.hidden = true;
+  }
+  const highlights = el("home-review-highlights");
+  if (highlights) {
+    clear(highlights);
+    highlights.hidden = true;
+  }
+  const empty = el("home-review-empty");
+  if (empty) empty.hidden = false;
+  const card = el("home-scheduled-report");
+  if (card) card.dataset.hasReport = "false";
+}
+
+function renderHomeScheduledReport(result) {
+  const card = el("home-scheduled-report");
+  if (!card) return;
+  if (!result?.hasReport || !result.id) {
+    clearHomeScheduledReport();
+    return;
+  }
+  state.latestScheduledReportId = result.id;
+  card.dataset.hasReport = "true";
+  card.dataset.reportId = result.id;
+  const title = el("home-review-title");
+  if (title) title.textContent = result.title || "最新持仓定时分析";
+  const badge = el("home-review-badge");
+  if (badge) {
+    badge.textContent = result.catchUp ? "定时补跑" : "定时报告";
+    badge.hidden = false;
+  }
+  const meta = el("home-review-meta");
+  if (meta) {
+    const parts = [];
+    if (result.savedTime) parts.push(`生成于 ${result.savedTime}`);
+    if (result.knownTime) parts.push(`数据截止 ${result.knownTime}`);
+    if (result.modeLabel) parts.push(result.modeLabel);
+    meta.textContent = parts.join(" · ");
+    meta.hidden = parts.length === 0;
+  }
+  const headline = el("home-review-headline");
+  if (headline) {
+    headline.textContent = result.headline || "";
+    headline.hidden = !result.headline;
+  }
+  const list = el("home-review-highlights");
+  if (list) {
+    clear(list);
+    const items = Array.isArray(result.highlights) ? result.highlights.slice(0, 3) : [];
+    for (const text of items) {
+      list.appendChild(create("li", "home-review-highlight", text));
+    }
+    list.hidden = items.length === 0;
+  }
+  const openBtn = el("home-review-open-btn");
+  if (openBtn) openBtn.hidden = false;
+  const manageBtn = el("home-review-manage-btn");
+  if (manageBtn) manageBtn.hidden = false;
+  const empty = el("home-review-empty");
+  if (empty) empty.hidden = true;
+}
+
+async function refreshHomeScheduledReport() {
+  if (!el("home-scheduled-report") || typeof api.advisor?.latestScheduledReport !== "function") return;
+  const seq = ++state.latestScheduledReportSeq;
+  const expectedMode = state.ledgerMode;
+  const expectedEpoch = state.modeEpoch;
+  try {
+    const result = await api.advisor.latestScheduledReport();
+    if (
+      seq !== state.latestScheduledReportSeq ||
+      state.modeSwitching ||
+      state.ledgerMode !== expectedMode ||
+      state.modeEpoch !== expectedEpoch ||
+      !result ||
+      result.ledgerMode !== state.ledgerMode
+    ) {
+      return;
+    }
+    renderHomeScheduledReport(result);
+  } catch {
+    if (seq === state.latestScheduledReportSeq && state.ledgerMode === expectedMode && state.modeEpoch === expectedEpoch) {
+      clearHomeScheduledReport();
+    }
+  }
+}
+
 async function refreshPortfolio(overrides = {}) {
   const seq = ++state.overviewRequestSeq;
   const params = {
@@ -1131,6 +1234,7 @@ async function refreshPortfolio(overrides = {}) {
     const overview = await api.getPortfolioOverview(cleaned);
     if (seq !== state.overviewRequestSeq || overview.ledgerMode !== state.ledgerMode) return false;
     renderPortfolio(overview);
+    void refreshHomeScheduledReport();
     return true;
   } catch (err) {
     if (seq === state.overviewRequestSeq) {
@@ -1297,6 +1401,7 @@ function switchTab(tab) {
     panel.classList.toggle("is-active", active);
     panel.hidden = !active;
   }
+  if (tab === "portfolio") void refreshHomeScheduledReport();
   if (tab === "sync") void refreshSyncHistory();
   if (tab === "settings") void refreshSettings();
   el("workbench").dataset.activePage = tab;
@@ -1403,6 +1508,23 @@ function bindEvents() {
     handleDelegatedLineageClick(event);
   });
   el("changes-list").addEventListener("click", handleDelegatedLineageClick);
+
+  const openHomeReview = () => {
+    const id = state.latestScheduledReportId;
+    if (!id) return;
+    switchTab("advisor");
+    document.dispatchEvent(new CustomEvent("chaosland:open-report", { detail: { id } }));
+  };
+  const focusScheduledTasks = () => {
+    switchTab("advisor");
+    document.dispatchEvent(new CustomEvent("chaosland:focus-tasks"));
+  };
+  el("home-review-open-btn")?.addEventListener("click", openHomeReview);
+  el("home-review-manage-btn")?.addEventListener("click", focusScheduledTasks);
+  el("home-review-setup-btn")?.addEventListener("click", focusScheduledTasks);
+  document.addEventListener("chaosland:scheduled-report-updated", () => {
+    void refreshHomeScheduledReport();
+  });
 
   el("settings-use-recommended").addEventListener("click", () => {
     if (state.settings?.recommendedSnapshotTime) {

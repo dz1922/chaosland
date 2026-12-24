@@ -6,9 +6,10 @@ import { ensurePrivateDir, startHostServer } from "@chaosland/host/server";
 import type { Currency } from "@chaosland/kernel";
 import { type OpenedLedgerWriter, openLedgerReader, openLedgerWriter } from "@chaosland/ledger";
 import type { MessagePortMain } from "electron";
+import { detectProviders } from "./advisor-engine.js";
 import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
-import { createAiProvidersConfigReader } from "./ai-providers-config.js";
+import { AI_PROVIDER_IDS, chosenProgramPaths, createAiProvidersConfigReader } from "./ai-providers-config.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
 import { ConnectorHostService, createRealProbeFactory, createSecretStoreForMode, demoProbeFactory } from "./connector-service.js";
@@ -84,6 +85,19 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
   const ledger = { db: handle.db, repo: handle.repo };
   const cognition = new CognitionHostService({ mode, ledger, notesDir: layout.notesDir, timeZone });
   cognition.startupCheck();
+  // The locked local assistant only ever reads the formal ledger; the demo ledger always uses the offline rules.
+  const assistant =
+    mode === "live" && !isSmoke
+      ? new AssistantBridge({
+          mode,
+          ledgerPath: layout.dbPath,
+          workDir: assistantWorkDir(),
+          timeZone,
+          displayCurrency: displayCurrencyOf(handle.db),
+          sourceEnv: process.env,
+          getConfig: () => readAiSettings().config,
+        })
+      : null;
   return {
     mode,
     cognition,
@@ -98,6 +112,22 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
       taskRunsFile: layout.taskRunsFile,
       timeZone,
       displayCurrency: displayCurrencyOf(handle.db),
+      ...(assistant
+        ? {
+            aiPortfolioNarrative: async (input) => {
+              const config = readAiSettings().config;
+              const disabled = AI_PROVIDER_IDS.filter((id) => !config.providers[id].enabled);
+              const detections = await detectProviders({
+                stub: isSmoke,
+                disabled,
+                programPaths: chosenProgramPaths(config),
+              });
+              const ready = detections.filter((d) => d.statusCode === "logged_in").map((d) => d.provider);
+              if (!assistant.available(ready)) return null;
+              return assistant.reviewPortfolio(input);
+            },
+          }
+        : {}),
     }),
     connectors: new ConnectorHostService({
       mode,
@@ -108,19 +138,7 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
       ...(mode === "live" && liveProxyFetch ? { fetchImpl: liveProxyFetch } : {}),
       timeZone,
     }),
-    // The locked local assistant only ever reads the formal ledger; the demo ledger always uses the offline rules.
-    assistant:
-      mode === "live" && !isSmoke
-        ? new AssistantBridge({
-            mode,
-            ledgerPath: layout.dbPath,
-            workDir: assistantWorkDir(),
-            timeZone,
-            displayCurrency: displayCurrencyOf(handle.db),
-            sourceEnv: process.env,
-            getConfig: () => readAiSettings().config,
-          })
-        : null,
+    assistant,
   };
 }
 
