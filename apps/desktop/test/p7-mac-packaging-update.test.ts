@@ -50,7 +50,7 @@ import {
   verifyFinalCopy,
   waitForProcessExit,
 } from "../scripts/apply-mac-update.mjs";
-import { encodePng, renderIcon } from "../scripts/mac-icon.mjs";
+import { encodePng, renderIcon, renderTrayIcon } from "../scripts/mac-icon.mjs";
 import { assessPackagedApp } from "../scripts/mac-signing-readiness.mjs";
 import {
   acquireLease,
@@ -2858,6 +2858,15 @@ describe("packaging (package-mac.mjs)", () => {
     const expected = unpackPng(encodePng(512, 512, renderIcon(512)));
     expect(shipped.ihdr.equals(expected.ihdr)).toBe(true);
     expect(shipped.raw.equals(expected.raw)).toBe(true);
+    for (const [name, size] of [
+      ["trayTemplate.png", 18],
+      ["trayTemplate@2x.png", 36],
+    ] as const) {
+      const shippedTray = unpackPng(readFileSync(join(APP_DIR, "static", name)));
+      const expectedTray = unpackPng(encodePng(size, size, renderTrayIcon(size)));
+      expect(shippedTray.ihdr.equals(expectedTray.ihdr)).toBe(true);
+      expect(shippedTray.raw.equals(expectedTray.raw)).toBe(true);
+    }
     expect(src("src", "main.ts")).toContain("app.dock.setIcon");
   });
 

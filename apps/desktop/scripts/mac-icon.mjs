@@ -129,6 +129,42 @@ export function renderIcon(size) {
   return px;
 }
 
+/**
+ * Draws the macOS menu-bar template icon at `size` × `size` pixels (18 px @1x, 36 px @2x).
+ * Uses black RGB with anti-aliased alpha so macOS tints it for light/dark menu bars:
+ * the same open ring + upper-right dot mark as `renderIcon`, optically weighted for small menu-bar sizes.
+ */
+export function renderTrayIcon(size) {
+  const px = Buffer.alloc(size * size * 4);
+  const k = 1024 / size;
+  const gapDir = Math.PI / 4;
+  const rot = Math.PI / 2 - (gapDir + Math.PI);
+  const cr = Math.cos(rot);
+  const sr = Math.sin(rot);
+  for (let py = 0; py < size; py += 1) {
+    for (let pxx = 0; pxx < size; pxx += 1) {
+      const i = (py * size + pxx) * 4;
+      const x = (pxx + 0.5) * k - 512;
+      const y = 512 - (py + 0.5) * k;
+      const rx = x * cr - y * sr;
+      const ry = x * sr + y * cr;
+      const ringD = sdArc(rx, ry, Math.PI - 0.8, 328, 74);
+      const dx = x - Math.cos(gapDir) * 334;
+      const dy = y - Math.sin(gapDir) * 334;
+      const dotD = Math.hypot(dx, dy) - 84;
+      const d = Math.min(ringD, dotD);
+      const a = clamp01(0.5 - d / k);
+      if (a > 0) {
+        px[i] = 0;
+        px[i + 1] = 0;
+        px[i + 2] = 0;
+        px[i + 3] = Math.round(a * 255);
+      }
+    }
+  }
+  return px;
+}
+
 const ICONSET = [
   ["icon_16x16.png", 16],
   ["icon_16x16@2x.png", 32],

@@ -451,6 +451,7 @@ async function detectLocalAssistants(): Promise<readonly AssistantStatus[]> {
 
 function createTray(hostSocketPath: string, ipcAuthToken: string): Tray {
   const icon = nativeImage.createFromPath(join(STATIC, "trayTemplate.png"));
+  icon.setTemplateImage(true);
   const created = new Tray(icon);
   created.setToolTip("Chaosland");
   created.setContextMenu(

@@ -266,6 +266,7 @@ function exportProduction(stage, version) {
     "static/index.html",
     "static/app-icon.png",
     "static/trayTemplate.png",
+    "static/trayTemplate@2x.png",
     ...SHIPPED_SCRIPTS.map((f) => `scripts/${f}`),
     "node_modules/@chaosland/mcp/dist/process.js",
     `node_modules/${ADAPTER}/package.json`,

@@ -69,6 +69,7 @@ type FutuAuthorizedAccount = {
   readonly acc_id?: string | number;
   readonly trd_env?: string | number;
   readonly security_firm?: string;
+  readonly display_name?: string;
   readonly acc_type?: string;
   readonly account_card_number?: string;
   readonly univs_account_card_number?: string;
@@ -89,6 +90,7 @@ type FutuPositionItem = {
   readonly cost_price?: string | number;
   readonly cost_price_valid?: boolean;
   readonly market_val?: string | number;
+  readonly security_type?: string;
   readonly sec_type?: string;
 };
 
@@ -109,6 +111,7 @@ type FutuFundsPayload = {
   readonly cnh_cash?: string | number;
   readonly sg_cash?: string | number;
   readonly jp_cash?: string | number;
+  readonly kr_cash?: string | number;
   readonly au_cash?: string | number;
   readonly ca_cash?: string | number;
   readonly my_cash?: string | number;
@@ -144,6 +147,7 @@ const MULTI_CURRENCY_CASH_FIELDS: readonly (readonly [keyof FutuFundsPayload, st
   ["cnh_cash", "CNY"],
   ["sg_cash", "SGD"],
   ["jp_cash", "JPY"],
+  ["kr_cash", "KRW"],
   ["au_cash", "AUD"],
   ["ca_cash", "CAD"],
   ["my_cash", "MYR"],
@@ -154,6 +158,7 @@ const FX_CODE_BY_CURRENCY: Readonly<Record<string, { readonly code: string; read
   CNY: { code: "FX.USDCNH", inverse: true },
   CNH: { code: "FX.USDCNH", inverse: true },
   JPY: { code: "FX.USDJPY", inverse: true },
+  KRW: { code: "FX.USDKRW", inverse: true },
   SGD: { code: "FX.USDSGD", inverse: true },
   CAD: { code: "FX.USDCAD", inverse: true },
   MYR: { code: "FX.USDMYR", inverse: true },
@@ -172,6 +177,7 @@ const MARKET_CURRENCY_MAP: Readonly<
   SZ: { market: "CN", venue: "SZSE", currency: "CNY" },
   SG: { market: "OTHER", venue: "SGX", currency: "SGD" },
   JP: { market: "OTHER", venue: "TSE", currency: "JPY" },
+  KR: { market: "OTHER", venue: "KRX", currency: "KRW" },
   AU: { market: "OTHER", venue: "ASX", currency: "AUD" },
   CA: { market: "OTHER", venue: "TSX", currency: "CAD" },
   MY: { market: "OTHER", venue: "BURSA", currency: "MYR" },
@@ -185,28 +191,47 @@ function unwrapFutuEnvelope<T>(
     return { ok: false, error: redactAndSanitizeError("parse-error", "富途接口返回数据格式无效", redactor) };
   }
   const obj = raw as Record<string, unknown>;
+  const statusStr = typeof obj.s === "string" ? obj.s.trim().toLowerCase() : undefined;
+  const errCodeNum = typeof obj.errcode === "number" ? obj.errcode : undefined;
   const retCode = typeof obj.ret_code === "number" ? obj.ret_code : undefined;
   const numCode = typeof obj.code === "number" ? obj.code : undefined;
   const errObj =
     typeof obj.error === "object" && obj.error !== null ? (obj.error as { code?: unknown; message?: unknown }) : undefined;
   const errCodeStr = typeof errObj?.code === "string" ? errObj.code.toLowerCase() : "";
 
-  if (retCode === -11 || numCode === -11 || errCodeStr === "rate_limited") {
+  if (retCode === -11 || numCode === -11 || errCodeNum === -11 || errCodeStr === "rate_limited") {
     return {
       ok: false,
       error: redactAndSanitizeError("connector-rate-limited", "富途接口请求触发频率限制，请稍后重试", redactor),
     };
   }
-  if (retCode === -9 || numCode === -9 || errCodeStr === "permission_denied") {
+  if (retCode === -9 || numCode === -9 || errCodeNum === -9 || errCodeStr === "permission_denied") {
     return {
       ok: false,
       error: redactAndSanitizeError("permission-denied", "富途账号暂无该市场或接口的只读权限", redactor),
     };
   }
-  if (retCode === 401 || numCode === 401 || errCodeStr === "unauthorized" || errCodeStr === "invalid_token") {
+  if (
+    retCode === 401 ||
+    numCode === 401 ||
+    errCodeNum === 401 ||
+    errCodeStr === "unauthorized" ||
+    errCodeStr === "invalid_token"
+  ) {
     return {
       ok: false,
       error: redactAndSanitizeError("auth-expired", "富途授权已失效，请重新授权", redactor),
+    };
+  }
+  if (statusStr !== undefined && statusStr !== "ok") {
+    const codeVal = errCodeNum ?? retCode ?? numCode;
+    return {
+      ok: false,
+      error: redactAndSanitizeError(
+        "connector-error",
+        codeVal !== undefined ? `富途接口返回业务错误（状态码 ${String(codeVal)}）` : "富途接口返回异常状态",
+        redactor,
+      ),
     };
   }
   if ((retCode !== undefined && retCode !== 0) || (numCode !== undefined && numCode !== 0)) {
@@ -223,6 +248,13 @@ function unwrapFutuEnvelope<T>(
     };
   }
 
+  // Trading endpoints wrap responses as `{ "s": "ok", "d": ... }`; quote endpoints use `{ "ret_code": 0, "data": ... }`.
+  if (statusStr === "ok") {
+    if ("d" in obj && obj.d !== undefined) {
+      return { ok: true, data: obj.d as T };
+    }
+    return { ok: false, error: redactAndSanitizeError("parse-error", "富途接口返回缺少数据体", redactor) };
+  }
   if ("data" in obj && obj.data !== undefined && obj.data !== null) {
     return { ok: true, data: obj.data as T };
   }
@@ -274,6 +306,8 @@ function parseFutuPositionCode(
     normalizedType === "OPTION" ||
     normalizedType === "WARRANT" ||
     normalizedType === "FUTURE" ||
+    normalizedType === "BOND" ||
+    normalizedType === "DRVT" ||
     /^[A-Z]{1,6}\d{6}[CP]\d+$/.test(body)
   ) {
     instrumentClass = "other";
@@ -372,6 +406,15 @@ function buildAccountLabel(row: FutuAuthorizedAccount, accId: string): string {
   return [firm, typeLabel, tail ? `(${tail})` : ""].filter(Boolean).join(" ");
 }
 
+function hasAccountsPayload(data: unknown): boolean {
+  if (Array.isArray(data)) return true;
+  if (typeof data === "object" && data !== null) {
+    const obj = data as { accounts?: unknown; acc_list?: unknown; list?: unknown };
+    return Array.isArray(obj.accounts) || Array.isArray(obj.acc_list) || Array.isArray(obj.list);
+  }
+  return false;
+}
+
 function extractAccountsList(data: unknown): readonly FutuAuthorizedAccount[] {
   if (Array.isArray(data)) return data as FutuAuthorizedAccount[];
   if (typeof data === "object" && data !== null) {
@@ -411,7 +454,8 @@ function cashMarketForCurrency(currency: string): Market {
   return "OTHER";
 }
 
-function extractCashLines(funds: FutuFundsPayload): readonly ConnectorPositionLine[] {
+function extractCashLines(funds: FutuFundsPayload | null | undefined): readonly ConnectorPositionLine[] {
+  if (!funds || typeof funds !== "object") return [];
   const lines: ConnectorPositionLine[] = [];
   const seenCurrencies = new Set<string>();
 
@@ -725,6 +769,20 @@ export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): 
         };
       }
 
+      if (!hasAccountsPayload(accRes.data)) {
+        const error = redactAndSanitizeError("parse-error", "富途账户列表响应格式异常，请稍后重试或升级客户端", redactor);
+        return {
+          ok: false,
+          connectorId: config.id,
+          kind: "futu-openapi",
+          capabilities,
+          permissionAudit,
+          checkedAt,
+          error,
+          remediation: "请稍后重试，或点击「重新授权」检查账号权限",
+        };
+      }
+
       // Re-read scope in case probe triggered an automatic token refresh.
       const updatedMeta = config.secretRefs.metaRef
         ? parseFutuTokenMeta(await config.secretStore.get(config.secretRefs.metaRef))
@@ -781,6 +839,23 @@ export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): 
         };
       }
 
+      if (!hasAccountsPayload(accRes.data)) {
+        return {
+          accounts: [
+            {
+              externalKey: `futu-openapi:connector:${config.id}`,
+              label: name,
+              institution: "富途证券",
+              asOf,
+              sourceAsOf: null,
+              status: "failed",
+              lines: [],
+              error: redactAndSanitizeError("parse-error", "富途账户列表响应格式异常", redactor),
+            },
+          ],
+        };
+      }
+
       const realAccounts = extractAccountsList(accRes.data).filter((a) => !isSimulatedAccount(a));
       const accounts: ConnectorAccountHoldings[] = [];
 
@@ -830,7 +905,7 @@ export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): 
               qty = parseDecimalStrict(`-${qty}`, "futu.position.shortQty");
             }
 
-            const parsedCode = parseFutuPositionCode(item.code, item.sec_type);
+            const parsedCode = parseFutuPositionCode(item.code, item.security_type ?? item.sec_type);
             const currency = parseCurrencyStrict(item.currency || parsedCode.defaultCurrency, "futu.position.currency");
             const availableQty =
               item.can_sell_qty !== undefined && item.can_sell_qty !== null && item.can_sell_qty !== ""
@@ -881,11 +956,10 @@ export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): 
         let reportedTotal = null;
         if (fundsRes.ok) {
           lines.push(...extractCashLines(fundsRes.data));
-          reportedTotal = parseOptionalMoney(
-            fundsRes.data.total_assets,
-            fundsRes.data.currency ?? "USD",
-            "futu.funds.total_assets",
-          );
+          reportedTotal =
+            fundsRes.data && typeof fundsRes.data === "object"
+              ? parseOptionalMoney(fundsRes.data.total_assets, fundsRes.data.currency ?? "USD", "futu.funds.total_assets")
+              : null;
         } else {
           missing.push({
             bucket: CASH_BUCKET,
@@ -908,6 +982,27 @@ export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): 
           ...(missing.length > 0 ? { missing } : {}),
           ...(partialError ? { error: partialError } : {}),
         });
+      }
+
+      if (accounts.length === 0) {
+        return {
+          accounts: [
+            {
+              externalKey: `futu-openapi:connector:${config.id}`,
+              label: name,
+              institution: "富途证券",
+              asOf,
+              sourceAsOf: null,
+              status: "failed",
+              lines: [],
+              error: redactAndSanitizeError(
+                "permission-denied",
+                "未获取到已授权的富途实盘账户，请在数据源卡片点击「重新授权」并勾选实盘账户",
+                redactor,
+              ),
+            },
+          ],
+        };
       }
 
       return { accounts };
