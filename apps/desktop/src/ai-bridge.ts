@@ -47,11 +47,20 @@ import {
   type AiEffort,
   type AiProviderChoice,
   type AiProvidersConfig,
+  type AnyAiProviderId,
+  API_PROVIDER_PRESETS,
+  type ApiProviderId,
   type AssistantChoice,
   chosenProgramPaths,
   cleanModelOptions,
   DEFAULT_AI_PROVIDERS_CONFIG,
+  effectiveApiBaseUrl,
+  effectiveApiModel,
+  isApiProviderConfigComplete,
+  isApiProviderId,
+  isProviderEnabled,
   type ModelOption,
+  providerDisplayName,
   resolveProviderOrder,
 } from "./ai-providers-config.js";
 import { type ProgressSink, type ToolTrace, ToolTraceLog, verificationTrace } from "./chat-progress.js";
@@ -59,6 +68,7 @@ import { formatLocalTime } from "./cognition-service.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 import { ASSISTANT_OUTER_MARGIN_MS, ASSISTANT_TURN_BUDGET_MS } from "./feature-protocol.js";
 import { codeColumn } from "./holdings-text-parser.js";
+import { HttpLlmError, type HttpLlmInvoker, type HttpPromptBlock } from "./http-llm-client.js";
 import {
   blockedMasterView,
   buildMasterAiPrompt,
@@ -100,13 +110,12 @@ export const ASSISTANT_ALLOWED_TOOLS: readonly string[] = [
 ];
 
 export type BridgedProvider = "copilot" | "claude";
+export type ResolvedAiProvider = BridgedProvider | ApiProviderId;
 
-/** The assistants a conversation can be held with in this version. */
-function isBridged(provider: AiProviderId): provider is BridgedProvider {
+/** The local assistants a conversation can be held with in this version. */
+function isBridged(provider: AnyAiProviderId): provider is BridgedProvider {
   return provider === "copilot" || provider === "claude";
 }
-
-const ASSISTANT_NAMES: Readonly<Record<BridgedProvider, string>> = { copilot: "Copilot", claude: "Claude" };
 
 /** One earlier exchange of the same conversation (background for the assistant, never a source of numbers). */
 export type AssistantHistoryTurn = { readonly question: string; readonly answer: string };
@@ -154,6 +163,8 @@ export type AssistantBridgeOptions = {
    * The lock validates the config again when starting, so the lock rules still apply.
    */
   readonly launchOverride?: (config: AdapterLaunchConfig) => AdapterLaunchConfig;
+  /** Online model invoker (credentials stay isolated inside http-llm-client.ts, never handled here). */
+  readonly httpInvoker?: HttpLlmInvoker;
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1007,7 +1018,7 @@ export function transcriptionMatchesText(transcription: B2PageTranscription, sou
 }
 
 export type AssistantTurnResult = {
-  readonly provider: BridgedProvider;
+  readonly provider: ResolvedAiProvider;
   readonly text: string;
   readonly knownAt: Instant;
   readonly sessionId: string;
@@ -1558,12 +1569,20 @@ export class AssistantBridge {
     return config;
   }
 
-  /** The usable assistants in the order set by the user (or for this one question); none that is switched off. */
-  #candidates(provider?: AiProviderChoice): BridgedProvider[] {
+  /** The usable assistants (local & online) in the order set by the user (or for this one question); none that is switched off. */
+  #candidates(provider?: AiProviderChoice): ResolvedAiProvider[] {
     const config = this.#settings();
-    const usable = resolveProviderOrder(config, provider)
-      .order.filter(isBridged)
-      .filter((p) => (this.#ready?.has(p) ?? true) && this.#locate(p) !== null);
+    const usable = resolveProviderOrder(config, provider).order.filter((p): p is ResolvedAiProvider => {
+      if (isBridged(p)) {
+        return (this.#ready?.has(p) ?? true) && this.#locate(p) !== null;
+      }
+      if (isApiProviderId(p)) {
+        if (!this.#o.httpInvoker) return false;
+        if (!isApiProviderConfigComplete(config, p)) return false;
+        return this.#ready === null || this.#ready.has(p);
+      }
+      return false;
+    });
     return config.autoFallback ? usable : usable.slice(0, 1);
   }
 
@@ -1593,14 +1612,14 @@ export class AssistantBridge {
    * still behind it may use at most 60% of what is left. A cancelled or expired request is never tried again. With
    * automatic switching turned off there is only ever one assistant to try.
    */
-  async #withAssistant<T>(turn: TurnOptions, run: (provider: BridgedProvider, turn: TurnOptions) => Promise<T>): Promise<T> {
+  async #withAssistant<T>(turn: TurnOptions, run: (provider: ResolvedAiProvider, turn: TurnOptions) => Promise<T>): Promise<T> {
     const queue = this.#candidates(turn.choice?.provider);
     let failure: unknown = new Error("assistant adapter unavailable");
     let retried = false;
     while (queue.length > 0) {
-      const provider = queue[0] as BridgedProvider;
+      const provider = queue[0] as ResolvedAiProvider;
       // Switched off while an earlier assistant was still trying.
-      if (!this.#settings().providers[provider].enabled) {
+      if (!isProviderEnabled(this.#settings(), provider)) {
         queue.shift();
         continue;
       }
@@ -1611,9 +1630,15 @@ export class AssistantBridge {
       } catch (error) {
         failure = error;
         if (turn.signal?.aborted || Date.now() >= turn.deadline) throw error;
+        if (error instanceof HttpLlmError && error.aborted) {
+          throw new AssistantUserError(error.userMessage, error.message);
+        }
         if (error instanceof LedgerToolsBlockedError && !retried) retried = true;
         else queue.shift();
       }
+    }
+    if (failure instanceof HttpLlmError) {
+      throw new AssistantUserError(failure.userMessage, failure.message);
     }
     throw failure;
   }
@@ -1684,7 +1709,7 @@ export class AssistantBridge {
    */
   async #turn(
     runtime: ReadOnlyMcpRuntime,
-    provider: BridgedProvider,
+    provider: ResolvedAiProvider,
     opts: TurnOptions,
     prompt: (
       footer: string,
@@ -1700,6 +1725,9 @@ export class AssistantBridge {
     ) => string | readonly PromptBlock[],
     review?: (result: AssistantTurnResult) => string | null,
   ): Promise<AssistantTurnResult> {
+    if (isApiProviderId(provider)) {
+      return this.#turnHttp(runtime, provider, opts, prompt, review);
+    }
     const location = this.#locate(provider);
     if (!location) throw new Error("assistant adapter unavailable");
     const copiesOnly = opts.kind === "transcribe" || opts.kind === "transcribeText";
@@ -1785,6 +1813,100 @@ export class AssistantBridge {
         this.#active.delete(acp);
       }
       runtime.server.removeSession(sessionId);
+    }
+  }
+
+  async #turnHttp(
+    runtime: ReadOnlyMcpRuntime,
+    provider: ApiProviderId,
+    opts: TurnOptions,
+    prompt: (footer: string) => string | readonly PromptBlock[],
+    review?: (result: AssistantTurnResult) => string | null,
+  ): Promise<AssistantTurnResult> {
+    if (!this.#o.httpInvoker) {
+      throw new AssistantUserError("在线模型服务暂未初始化，请稍后重试。", "missing http invoker");
+    }
+    const config = this.#settings();
+    const preset = API_PROVIDER_PRESETS[provider];
+    const providerName = providerDisplayName(config, provider);
+    const baseUrl = effectiveApiBaseUrl(config, provider);
+    const model =
+      opts.choice?.provider === provider && opts.choice.model !== undefined && opts.choice.model !== ""
+        ? opts.choice.model
+        : effectiveApiModel(config, provider);
+    const copiesOnly = opts.kind === "transcribe" || opts.kind === "transcribeText";
+    const allowedTools: readonly string[] = copiesOnly ? [] : ASSISTANT_ALLOWED_TOOLS;
+    const nowInstant = this.#now().toISOString() as Instant;
+    const footer = formatLocalTime(nowInstant, this.#o.timeZone);
+    const rawBody = prompt(footer);
+    const blocks: readonly HttpPromptBlock[] =
+      typeof rawBody === "string"
+        ? [{ type: "text", text: rawBody }]
+        : rawBody.map((b) =>
+            b.type === "text"
+              ? { type: "text" as const, text: b.text }
+              : { type: "image" as const, mimeType: b.mimeType, data: b.data },
+          );
+    const remaining = Math.max(1_000, opts.deadline - Date.now());
+    try {
+      const res = await this.#o.httpInvoker.runTurn(config, {
+        provider,
+        providerName,
+        protocol: preset.protocol,
+        baseUrl,
+        model,
+        blocks,
+        allowedTools,
+        ...(allowedTools.length > 0 ? { runtime } : {}),
+        timeZone: this.#o.timeZone,
+        displayCurrency: this.#o.displayCurrency(),
+        timeoutMs: remaining,
+        ...(opts.signal ? { signal: opts.signal } : {}),
+        ...(opts.progress ? { progress: opts.progress } : {}),
+        ...(review
+          ? {
+              reviseIf: (candidate) =>
+                review({
+                  provider,
+                  text: candidate.text,
+                  knownAt: candidate.knownAt as Instant,
+                  sessionId: candidate.sessionId,
+                  turn: {
+                    turnId: candidate.turn.turnId,
+                    turnIndex: candidate.turn.turnIndex,
+                    turnSeq: candidate.turn.turnSeq,
+                    knownAt: candidate.turn.knownAt,
+                  },
+                  toolCalls: candidate.toolCalls,
+                  toolTraces: [],
+                  notApplied: [],
+                }),
+            }
+          : {}),
+      });
+      const turnInfo = res.turn
+        ? {
+            turnId: res.turn.turnId,
+            turnIndex: res.turn.turnIndex,
+            turnSeq: res.turn.turnSeq,
+            knownAt: res.turn.knownAt,
+          }
+        : { turnId: "http-no-tools", turnIndex: 0, turnSeq: 0, knownAt: nowInstant };
+      return {
+        provider,
+        text: res.text,
+        knownAt: (res.knownAt ?? nowInstant) as Instant,
+        sessionId: res.sessionId,
+        turn: turnInfo,
+        toolCalls: res.toolCalls,
+        toolTraces: res.toolTraces,
+        notApplied: [],
+      };
+    } catch (error) {
+      if (error instanceof HttpLlmError) {
+        throw new AssistantUserError(error.userMessage, error.message);
+      }
+      throw error;
     }
   }
 
@@ -1895,7 +2017,7 @@ export class AssistantBridge {
       const footer = `数据截止至 ${formatLocalTime(result.knownAt, this.#o.timeZone)}`;
       const queried = result.toolCalls > 0 ? `，查询账本 ${result.toolCalls} 次` : "";
       const ignored = result.notApplied.length > 0 ? `，所选${result.notApplied.join("和")}未生效` : "";
-      const usage = `${ASSISTANT_NAMES[result.provider]}（只读）${queried}${ignored}`;
+      const usage = `${providerDisplayName(this.#settings(), result.provider)}（只读）${queried}${ignored}`;
       const text = plainAnswer(result.text);
       if (!passes(result) || text.length === 0) {
         return {
@@ -1903,7 +2025,7 @@ export class AssistantBridge {
           question,
           answered: false,
           ...(text.length === 0 ? { failed: true } : {}),
-          paragraphs: [[{ type: "text", text: text.length === 0 ? "本机 AI 没有回答，请重试。" : WITHHELD_TEXT }]],
+          paragraphs: [[{ type: "text", text: text.length === 0 ? "AI 服务没有回答，请重试。" : WITHHELD_TEXT }]],
           factDetails: {},
           footer,
           usage,
@@ -2075,7 +2197,7 @@ export class AssistantBridge {
         const usageFor = (r: AssistantTurnResult) => {
           const queried = r.toolCalls > 0 ? `，额外查询账本 ${r.toolCalls} 次` : "";
           const ignored = r.notApplied.length > 0 ? `，所选${r.notApplied.join("和")}未生效` : "";
-          return `${ASSISTANT_NAMES[r.provider]}（只读）${queried}${ignored}`;
+          return `${providerDisplayName(this.#settings(), r.provider)}（只读）${queried}${ignored}`;
         };
         const check = (r: AssistantTurnResult) => {
           const ctx = contexts.get(r.sessionId);
@@ -2165,7 +2287,7 @@ export class AssistantBridge {
             .filter((line) => line.trim().length > 0)
             .map((line) => segmentize(line)),
           factDetails: collectFactDetails(runtime.registry, cited, this.#o.timeZone, { db: runtime.db }),
-          usage: `${ASSISTANT_NAMES[result.provider]}（只读）${queried}`,
+          usage: `${providerDisplayName(this.#settings(), result.provider)}（只读）${queried}`,
           verified: true,
         };
       });

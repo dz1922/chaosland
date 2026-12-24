@@ -1,5 +1,5 @@
 // "AI 服务" card in Settings, and the small picker next to the chat's send button. Both show the same state from main:
-// the saved settings plus what the last check found. Nothing here asks for or shows a key, a password or sign-in data.
+// local logged-in assistants plus Keychain-backed online model services. Plaintext keys are never returned or echoed.
 const AI_EFFORT_CHOICES = [
   ["default", "默认"],
   ["low", "轻度"],
@@ -59,9 +59,17 @@ function showAiServices() {
     /** Half-typed values, kept while the card is drawn again. */
     paths: new Map(),
     models: new Map(),
+    apiKeys: new Map(),
+    apiUrls: new Map(),
+    apiModels: new Map(),
+    apiCustomModels: new Map(),
+    apiNames: new Map(),
     open: new Set(),
+    apiOpen: new Set(),
   };
   const list = el("ai-providers-list");
+  const apiList = el("ai-api-providers-list");
+  const priorityList = el("ai-priority-list");
 
   function setFeedback(text, tone = "") {
     const node = el("ai-providers-feedback");
@@ -83,8 +91,10 @@ function showAiServices() {
     setFeedback(words);
     render();
     try {
-      adopt(await request());
-      setFeedback(done, "ok");
+      const result = await request();
+      adopt(result);
+      const text = typeof done === "function" ? done(result) : done;
+      setFeedback(text.message ?? text, text.tone ?? "ok");
       return true;
     } catch (err) {
       setFeedback(extractFriendlyError(err), "error");
@@ -121,6 +131,67 @@ function showAiServices() {
     if (checked) document.dispatchEvent(new Event("chaosland:ai-saved"));
   }
 
+  async function saveApiKey(provider, value) {
+    if (!aiServices.api?.saveKey) return false;
+    const clearing = value.trim() === "";
+    const payload = clearing ? { provider, clear: true } : { provider, value: value.trim() };
+    const ok = await call(
+      clearing ? "正在清除密钥…" : "正在保存密钥到系统钥匙串…",
+      () => aiServices.api.saveKey(payload),
+      clearing ? "已从系统钥匙串清除密钥" : "密钥已安全保存到系统钥匙串",
+    );
+    if (ok) {
+      ui.apiKeys.delete(provider);
+      render();
+      document.dispatchEvent(new Event("chaosland:ai-saved"));
+    }
+    return ok;
+  }
+
+  async function testApiProvider(provider) {
+    if (!aiServices.api?.testApiProvider || aiServices.busy) return false;
+    aiServices.busy = true;
+    setFeedback("正在测试连接…");
+    render();
+    try {
+      const draftKey = (ui.apiKeys.get(provider) ?? "").trim();
+      const draftUrl = (ui.apiUrls.get(provider) ?? "").trim();
+      const draftModel = (ui.apiCustomModels.get(provider) ?? "").trim();
+      const payload = {
+        provider,
+        ...(draftKey ? { value: draftKey } : {}),
+        ...(draftUrl ? { baseUrl: draftUrl } : {}),
+        ...(draftModel ? { model: draftModel } : {}),
+      };
+      const result = await aiServices.api.testApiProvider(payload);
+      if (result?.state) adopt(result.state);
+      setFeedback(result?.message || (result?.ok ? "连接成功" : "连接失败"), result?.ok ? "ok" : "error");
+      document.dispatchEvent(new Event("chaosland:ai-saved"));
+      return Boolean(result?.ok);
+    } catch (err) {
+      setFeedback(extractFriendlyError(err), "error");
+      return false;
+    } finally {
+      aiServices.busy = false;
+      render();
+    }
+  }
+
+  function isLocalLoopbackUrl(url) {
+    try {
+      const parsed = new URL(url);
+      return (
+        parsed.protocol === "http:" &&
+        (parsed.hostname === "127.0.0.1" ||
+          parsed.hostname === "localhost" ||
+          parsed.hostname === "::1" ||
+          parsed.hostname === "[::1]")
+      );
+    } catch {
+      return false;
+    }
+  }
+
   function modelField(card, settings) {
     const id = card.provider;
     const field = create("div", "ai-service-field");
@@ -128,7 +199,7 @@ function showAiServices() {
     label.htmlFor = `ai-${id}-model`;
     const select = create("select", "form-control");
     select.id = `ai-${id}-model`;
-    for (const item of aiServices.state.catalog[id]) select.append(aiOption(item.value, item.label));
+    for (const item of aiServices.state.catalog[id] ?? []) select.append(aiOption(item.value, item.label));
     select.append(aiOption(AI_CUSTOM_MODEL, "输入其他模型…"));
     const typing = ui.models.has(id);
     select.value = typing ? AI_CUSTOM_MODEL : settings.model;
@@ -296,6 +367,406 @@ function showAiServices() {
     return box;
   }
 
+  function apiKeyField(card) {
+    const id = card.provider;
+    const field = create("div", "ai-service-field");
+    const label = create("label", "control-label", "访问密钥");
+    label.htmlFor = `ai-api-${id}-key`;
+    const row = create("div", "ai-service-key-row");
+    const input = create("input", "form-control");
+    input.type = "password";
+    input.id = `ai-api-${id}-key`;
+    input.maxLength = 512;
+    input.value = ui.apiKeys.get(id) ?? "";
+    input.placeholder = card.hasKey
+      ? `${card.keyStatusLabel}，输入新密钥可更新`
+      : id === "custom"
+        ? "输入访问密钥（本机地址可留空）"
+        : "输入访问密钥（仅存系统钥匙串）";
+    input.spellcheck = false;
+    input.autocomplete = "new-password";
+    input.disabled = aiServices.busy;
+    input.setAttribute("aria-label", `${card.name} 的访问密钥`);
+    input.addEventListener("input", () => ui.apiKeys.set(id, input.value));
+    const submitKey = () => {
+      const value = (ui.apiKeys.get(id) ?? "").trim();
+      if (!value) {
+        setFeedback("请先输入访问密钥", "error");
+        return;
+      }
+      void saveApiKey(id, value);
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) submitKey();
+    });
+    const saveBtn = create("button", "secondary-btn", card.hasKey ? "更新密钥" : "保存密钥");
+    saveBtn.type = "button";
+    saveBtn.id = `ai-api-${id}-key-save`;
+    saveBtn.disabled = aiServices.busy;
+    saveBtn.addEventListener("click", submitKey);
+    const clearBtn = create("button", "secondary-btn", "清除");
+    clearBtn.type = "button";
+    clearBtn.id = `ai-api-${id}-key-clear`;
+    clearBtn.disabled = aiServices.busy || !card.hasKey;
+    clearBtn.addEventListener("click", () => void saveApiKey(id, ""));
+    row.append(input, saveBtn, clearBtn);
+    field.append(label, row);
+    return field;
+  }
+
+  function apiCustomNameField(card, settings) {
+    const id = card.provider;
+    const field = create("div", "ai-service-field");
+    const label = create("label", "control-label", "显示名称");
+    label.htmlFor = `ai-api-${id}-display-name`;
+    const row = create("div", "ai-service-key-row");
+    const input = create("input", "form-control");
+    input.id = `ai-api-${id}-display-name`;
+    input.maxLength = 40;
+    input.value = ui.apiNames.get(id) ?? settings.displayName ?? "";
+    input.placeholder = "例如 本地模型 或 聚合服务";
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.disabled = aiServices.busy;
+    input.addEventListener("input", () => ui.apiNames.set(id, input.value));
+    const store = async () => {
+      const displayName = input.value.trim();
+      const ok = await save((config) => {
+        config.apiProviders[id].displayName = displayName;
+      });
+      if (ok) {
+        ui.apiNames.delete(id);
+        render();
+      }
+    };
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) void store();
+    });
+    const btn = create("button", "secondary-btn", "保存");
+    btn.type = "button";
+    btn.id = `ai-api-${id}-display-name-save`;
+    btn.disabled = aiServices.busy;
+    btn.addEventListener("click", () => void store());
+    row.append(input, btn);
+    field.append(label, row);
+    return field;
+  }
+
+  function apiModelField(card, settings) {
+    const id = card.provider;
+    const field = create("div", "ai-service-field");
+    const label = create("label", "control-label", id === "custom" ? "模型名称" : "默认模型");
+    if (id === "custom") {
+      label.htmlFor = `ai-api-${id}-model-input`;
+      const row = create("div", "ai-service-key-row");
+      const input = create("input", "form-control");
+      input.id = `ai-api-${id}-model-input`;
+      input.maxLength = 80;
+      input.value = ui.apiCustomModels.get(id) ?? settings.model;
+      input.placeholder = "例如 qwen2.5:14b 或 openai/gpt-4o";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.disabled = aiServices.busy;
+      input.addEventListener("input", () => ui.apiCustomModels.set(id, input.value));
+      const store = async () => {
+        const model = input.value.trim();
+        const ok = await save((config) => {
+          config.apiProviders[id].model = model;
+        });
+        if (ok) {
+          ui.apiCustomModels.delete(id);
+          render();
+        }
+      };
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.isComposing) void store();
+      });
+      const btn = create("button", "secondary-btn", "保存");
+      btn.type = "button";
+      btn.id = `ai-api-${id}-model-save`;
+      btn.disabled = aiServices.busy;
+      btn.addEventListener("click", () => void store());
+      row.append(input, btn);
+      field.append(label, row);
+      return field;
+    }
+
+    label.htmlFor = `ai-api-${id}-model`;
+    const select = create("select", "form-control");
+    select.id = `ai-api-${id}-model`;
+    for (const item of aiServices.state.catalog[id] ?? []) select.append(aiOption(item.value, item.label));
+    select.append(aiOption(AI_CUSTOM_MODEL, "输入其他模型…"));
+    const typing = ui.apiModels.has(id);
+    select.value = typing ? AI_CUSTOM_MODEL : settings.model;
+    select.disabled = aiServices.busy;
+    select.addEventListener("change", () => {
+      if (select.value === AI_CUSTOM_MODEL) {
+        ui.apiModels.set(id, "");
+        render();
+        el(`ai-api-${id}-model-name`).focus();
+        return;
+      }
+      ui.apiModels.delete(id);
+      const model = select.value;
+      void save((config) => {
+        config.apiProviders[id].model = model;
+      });
+    });
+    field.append(label, select);
+    if (typing) {
+      const row = create("div", "ai-service-custom");
+      const name = create("input", "form-control");
+      name.id = `ai-api-${id}-model-name`;
+      name.maxLength = 80;
+      name.value = ui.apiModels.get(id);
+      name.placeholder = "模型名称";
+      name.spellcheck = false;
+      name.autocomplete = "off";
+      name.disabled = aiServices.busy;
+      name.setAttribute("aria-label", `${card.name} 的模型名称`);
+      const use = async () => {
+        const model = name.value.trim();
+        const saved = await save((config) => {
+          config.apiProviders[id].model = model;
+        });
+        if (saved) {
+          ui.apiModels.delete(id);
+          render();
+        }
+      };
+      name.addEventListener("input", () => ui.apiModels.set(id, name.value));
+      name.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.isComposing) void use();
+      });
+      const apply = create("button", "secondary-btn", "使用");
+      apply.type = "button";
+      apply.id = `ai-api-${id}-model-use`;
+      apply.disabled = aiServices.busy;
+      apply.addEventListener("click", () => void use());
+      row.append(name, apply);
+      field.append(row);
+    }
+    return field;
+  }
+
+  function apiBaseUrlField(card, settings) {
+    const id = card.provider;
+    const storeUrl = async (baseUrl) => {
+      const saved = await save((config) => {
+        config.apiProviders[id].baseUrl = baseUrl;
+      });
+      if (saved) {
+        ui.apiUrls.delete(id);
+        render();
+      }
+    };
+
+    if (id === "custom") {
+      const field = create("div", "ai-service-field");
+      const label = create("label", "control-label", "服务地址");
+      label.htmlFor = `ai-api-${id}-url`;
+      const row = create("div", "ai-service-key-row");
+      const input = create("input", "form-control");
+      input.id = `ai-api-${id}-url`;
+      input.maxLength = 512;
+      input.value = ui.apiUrls.get(id) ?? settings.baseUrl;
+      input.placeholder = "例如 https://openrouter.ai/api/v1 或 http://127.0.0.1:11434/v1";
+      input.spellcheck = false;
+      input.autocomplete = "off";
+      input.disabled = aiServices.busy;
+      input.addEventListener("input", () => ui.apiUrls.set(id, input.value));
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && !event.isComposing) void storeUrl(input.value.trim());
+      });
+      const apply = create("button", "secondary-btn", "保存");
+      apply.type = "button";
+      apply.id = `ai-api-${id}-url-save`;
+      apply.disabled = aiServices.busy;
+      apply.addEventListener("click", () => void storeUrl(input.value.trim()));
+      row.append(input, apply);
+      field.append(label, row);
+      return field;
+    }
+
+    const details = create("details");
+    details.open = ui.apiOpen.has(id);
+    details.addEventListener("toggle", () => {
+      if (details.open) ui.apiOpen.add(id);
+      else ui.apiOpen.delete(id);
+    });
+    const summary = create("summary", "", "高级：自定义服务地址");
+    summary.id = `ai-api-${id}-advanced`;
+    const row = create("div", "ai-service-custom");
+    const input = create("input", "form-control");
+    input.id = `ai-api-${id}-url`;
+    input.maxLength = 512;
+    input.value = ui.apiUrls.get(id) ?? settings.baseUrl;
+    input.placeholder = card.defaultBaseUrl;
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    input.disabled = aiServices.busy;
+    input.setAttribute("aria-label", `${card.name} 的服务地址`);
+    input.addEventListener("input", () => ui.apiUrls.set(id, input.value));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing) void storeUrl(input.value.trim());
+    });
+    const apply = create("button", "secondary-btn", "保存地址");
+    apply.type = "button";
+    apply.id = `ai-api-${id}-url-save`;
+    apply.disabled = aiServices.busy;
+    apply.addEventListener("click", () => void storeUrl(input.value.trim()));
+    const reset = create("button", "secondary-btn", "恢复默认");
+    reset.type = "button";
+    reset.id = `ai-api-${id}-url-reset`;
+    reset.disabled = aiServices.busy || (settings.baseUrl === "" && !ui.apiUrls.get(id));
+    reset.addEventListener("click", () => void storeUrl(""));
+    row.append(input, apply, reset);
+    details.append(
+      summary,
+      create("p", "form-help ai-service-path", `默认地址：${card.defaultBaseUrl}`),
+      row,
+      create("p", "form-help", "仅允许 HTTPS 加密地址或本机地址"),
+    );
+    return details;
+  }
+
+  function apiServiceCard(card) {
+    const id = card.provider;
+    const settings = aiServices.state.config.apiProviders[id];
+    const paused = Boolean(aiServices.state.damagedMessage);
+    const box = create("article", "ai-service ai-api-service");
+    box.dataset.apiProvider = id;
+    box.dataset.status = card.status;
+    const head = create("div", "ai-service-head");
+    const badge = create("span", "health-badge", card.statusLabel);
+    badge.dataset.status = card.tone;
+    head.append(create("h3", "", card.name), badge);
+
+    const effectiveUrl = (ui.apiUrls.get(id) ?? "").trim() || card.effectiveBaseUrl;
+    const effectiveModel = (ui.apiCustomModels.get(id) ?? "").trim() || card.effectiveModel;
+    const hasDraftKey = Boolean((ui.apiKeys.get(id) ?? "").trim());
+    const canTest =
+      !paused &&
+      Boolean(effectiveUrl) &&
+      Boolean(effectiveModel) &&
+      (card.hasKey || hasDraftKey || (id === "custom" && isLocalLoopbackUrl(effectiveUrl)));
+    const testBtn = create("button", "secondary-btn", "测试连接");
+    testBtn.type = "button";
+    testBtn.id = `ai-api-${id}-test`;
+    testBtn.disabled = aiServices.busy || !canTest;
+    testBtn.setAttribute("aria-label", `测试 ${card.name} 连接`);
+    testBtn.addEventListener("click", () => void testApiProvider(id));
+
+    const enabled = create("input", "switch");
+    enabled.type = "checkbox";
+    enabled.id = `ai-api-${id}-enabled`;
+    enabled.setAttribute("role", "switch");
+    enabled.setAttribute("aria-label", `启用 ${card.name}`);
+    enabled.checked = settings.enabled;
+    enabled.setAttribute("aria-checked", String(enabled.checked));
+    enabled.disabled = aiServices.busy || paused;
+    enabled.addEventListener("change", () => {
+      const on = enabled.checked;
+      void save((config) => {
+        config.apiProviders[id].enabled = on;
+        if (!on && config.defaultProvider === id) config.defaultProvider = "auto";
+      });
+    });
+    head.append(testBtn, enabled);
+
+    const tags = create("ul", "ai-service-tags");
+    for (const tag of card.capabilities) tags.append(create("li", "", tag));
+    box.append(head, tags);
+    if (!paused) {
+      box.append(apiKeyField(card));
+      if (id === "custom") box.append(apiCustomNameField(card, settings));
+      box.append(apiModelField(card, settings), apiBaseUrlField(card, settings));
+    }
+    box.append(create("p", "form-help", card.guidance));
+    return box;
+  }
+
+  function providerEnabled(now, id) {
+    if (now.config.providers?.[id]) {
+      const card = now.providers.find((p) => p.provider === id);
+      return Boolean(card?.conversation && now.config.providers[id].enabled);
+    }
+    return Boolean(now.config.apiProviders?.[id]?.enabled);
+  }
+
+  function providerName(now, id) {
+    return (
+      now.providers.find((p) => p.provider === id)?.name ?? (now.apiProviders ?? []).find((p) => p.provider === id)?.name ?? id
+    );
+  }
+
+  function renderPriority(now, locked) {
+    if (!priorityList) return;
+    const enabledIds = now.config.priority.filter((id) => providerEnabled(now, id));
+    aiRebuild(priorityList, (box) => {
+      if (enabledIds.length === 0) {
+        box.append(create("li", "hint-text", "当前没有已启用的服务"));
+        return;
+      }
+      enabledIds.forEach((id, index) => {
+        const li = create("li", "ai-priority-item");
+        const up = create("button", "secondary-btn", "上移");
+        up.type = "button";
+        up.id = `ai-priority-${id}-up`;
+        up.disabled = locked || index === 0;
+        up.addEventListener("click", () => {
+          const prev = enabledIds[index - 1];
+          void save((config) => {
+            const a = config.priority.indexOf(id);
+            const b = config.priority.indexOf(prev);
+            if (a >= 0 && b >= 0) [config.priority[a], config.priority[b]] = [config.priority[b], config.priority[a]];
+          });
+        });
+        const down = create("button", "secondary-btn", "下移");
+        down.type = "button";
+        down.id = `ai-priority-${id}-down`;
+        down.disabled = locked || index === enabledIds.length - 1;
+        down.addEventListener("click", () => {
+          const next = enabledIds[index + 1];
+          void save((config) => {
+            const a = config.priority.indexOf(id);
+            const b = config.priority.indexOf(next);
+            if (a >= 0 && b >= 0) [config.priority[a], config.priority[b]] = [config.priority[b], config.priority[a]];
+          });
+        });
+        li.append(
+          create("span", "ai-priority-rank", `${index + 1}.`),
+          create("span", "ai-priority-name", providerName(now, id)),
+          up,
+          down,
+        );
+        box.append(li);
+      });
+    });
+  }
+
+  function renderDefaultOptions(now) {
+    const first = el("ai-default-provider");
+    const desired = [
+      { value: "auto", label: "自动选择", disabled: false },
+      ...now.providers
+        .filter((p) => p.conversation)
+        .map((p) => ({ value: p.provider, label: p.name, disabled: !now.config.providers[p.provider].enabled })),
+      ...(now.apiProviders ?? []).map((p) => ({
+        value: p.provider,
+        label: p.name,
+        disabled: !now.config.apiProviders[p.provider].enabled,
+      })),
+    ];
+    clear(first);
+    for (const item of desired) {
+      const option = aiOption(item.value, item.label);
+      option.disabled = item.disabled;
+      first.append(option);
+    }
+    first.value = now.config.defaultProvider;
+  }
+
   function render() {
     const now = aiServices.state;
     const paused = Boolean(now?.damagedMessage);
@@ -309,14 +780,13 @@ function showAiServices() {
     first.disabled = locked;
     fallback.disabled = locked;
     if (!now) return;
-    for (const option of first.options) {
-      option.disabled = option.value !== "auto" && !now.config.providers[option.value].enabled;
-    }
-    first.value = now.config.defaultProvider;
+    renderDefaultOptions(now);
     fallback.checked = now.config.autoFallback;
     fallback.setAttribute("aria-checked", String(fallback.checked));
+    renderPriority(now, locked);
     el("ai-providers-checked").textContent = `上次检测 ${now.checkedTime}`;
     aiRebuild(list, (box) => box.append(...now.providers.map(serviceCard)));
+    if (apiList) aiRebuild(apiList, (box) => box.append(...(now.apiProviders ?? []).map(apiServiceCard)));
   }
 
   el("ai-default-provider").addEventListener("change", (event) => {
@@ -351,8 +821,10 @@ const chatAiChoice = (() => {
   const pill = el("chat-ai-pill");
   const picker = el("chat-ai-picker");
 
-  const ready = () => (aiServices.state?.providers ?? []).filter((p) => p.status === "ready");
-  const nameOf = (id) => aiServices.state.providers.find((p) => p.provider === id)?.name ?? "";
+  const allCards = () => [...(aiServices.state?.providers ?? []), ...(aiServices.state?.apiProviders ?? [])];
+  const ready = () => allCards().filter((p) => p.status === "ready");
+  const isApi = (id) => (aiServices.state?.apiProviders ?? []).some((p) => p.provider === id);
+  const nameOf = (id) => allCards().find((p) => p.provider === id)?.name ?? "";
   const provider = () => picked.provider ?? aiServices.state.config.defaultProvider;
 
   /** Who answers first while the choice is left to the app. */
@@ -363,15 +835,27 @@ const chatAiChoice = (() => {
 
   /** The service whose model and effort are in effect, or undefined when none is ready. */
   const answering = () => (provider() === "auto" ? firstInLine() : provider());
-  const modelNow = () => picked.model ?? aiServices.state.config.providers[provider()].model;
-  const effortNow = () => picked.effort ?? aiServices.state.config.providers[answering()]?.effort ?? "default";
+  const modelNow = () => {
+    if (picked.model !== null) return picked.model;
+    const id = provider();
+    if (isApi(id)) return aiServices.state.config.apiProviders?.[id]?.model ?? "";
+    return aiServices.state.config.providers?.[id]?.model ?? "";
+  };
+  const effortNow = () => {
+    const active = answering();
+    if (!active || isApi(active)) return "default";
+    return picked.effort ?? aiServices.state.config.providers?.[active]?.effort ?? "default";
+  };
 
   function summary() {
     if (ready().length === 0) return "AI 未就绪";
-    const effort = effortNow() === "default" ? "" : AI_EFFORT_CHOICES.find(([value]) => value === effortNow())[1];
+    const active = answering();
+    const effort =
+      active && !isApi(active) && effortNow() !== "default" ? AI_EFFORT_CHOICES.find(([value]) => value === effortNow())[1] : "";
     if (provider() === "auto") return ["自动", nameOf(firstInLine()), effort].filter(Boolean).join(" · ");
     const model = modelNow();
-    const label = model ? (aiServices.state.catalog[provider()].find((m) => m.value === model)?.label ?? model) : "";
+    const options = aiServices.state.catalog[provider()] ?? [];
+    const label = model ? (options.find((m) => m.value === model)?.label ?? model) : "";
     const parts = [label.replace(/（.*）$/, ""), effort].filter(Boolean);
     return [nameOf(provider()), ...(parts.length > 0 ? parts : ["默认"])].join(" · ");
   }
@@ -394,6 +878,7 @@ const chatAiChoice = (() => {
     btn.append(create("span", "", label), create("small", "", note));
     btn.addEventListener("click", () => {
       Object.assign(picked, { provider: value, model: null });
+      if (isApi(value)) picked.effort = null;
       render();
     });
     return btn;
@@ -409,25 +894,32 @@ const chatAiChoice = (() => {
     if (provider() === "auto") {
       box.append(create("p", "hint-text", "自动选择时，使用各服务在设置里的模型"));
     } else {
-      const field = create("label", "control-field");
-      const select = create("select", "form-control");
-      select.id = "chat-ai-model";
-      for (const item of aiServices.state.catalog[provider()]) select.append(aiOption(item.value, item.label));
-      select.value = modelNow();
-      select.addEventListener("change", () => {
-        picked.provider = provider();
-        picked.model = select.value;
-        render();
-      });
-      field.append(create("span", "control-label", "模型"), select);
-      box.append(field);
+      const options = aiServices.state.catalog[provider()] ?? [];
+      if (options.length > 0) {
+        const field = create("label", "control-field");
+        const select = create("select", "form-control");
+        select.id = "chat-ai-model";
+        for (const item of options) select.append(aiOption(item.value, item.label));
+        select.value = modelNow();
+        select.addEventListener("change", () => {
+          picked.provider = provider();
+          picked.model = select.value;
+          render();
+        });
+        field.append(create("span", "control-label", "模型"), select);
+        box.append(field);
+      }
     }
-    const effort = create("div", "control-field");
-    const pick = (value) => {
-      picked.effort = value;
-      render();
-    };
-    effort.append(create("span", "control-label", "思考深度"), aiEffortButtons(effortNow(), false, pick, "chat-ai"));
+    const active = answering();
+    if (!active || !isApi(active)) {
+      const effort = create("div", "control-field");
+      const pick = (value) => {
+        picked.effort = value;
+        render();
+      };
+      effort.append(create("span", "control-label", "思考深度"), aiEffortButtons(effortNow(), false, pick, "chat-ai"));
+      box.append(effort);
+    }
     const manage = create("button", "link-btn", "管理 AI 服务");
     manage.type = "button";
     manage.id = "chat-ai-manage";
@@ -435,7 +927,7 @@ const chatAiChoice = (() => {
       show(false);
       showAiServices();
     });
-    box.append(effort, manage);
+    box.append(manage);
   }
 
   function render() {
@@ -446,7 +938,7 @@ const chatAiChoice = (() => {
       pill.setAttribute("aria-expanded", "false");
       return;
     }
-    // A picked service that was switched off or signed out meanwhile gives way to the settings.
+    // A picked service that was switched off or lost its key meanwhile gives way to the settings.
     if (picked.provider && picked.provider !== "auto" && !ready().some((p) => p.provider === picked.provider)) {
       Object.assign(picked, { provider: null, model: null });
     }

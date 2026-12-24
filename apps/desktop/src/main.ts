@@ -736,6 +736,36 @@ async function boot(): Promise<void> {
     }
     return aiProvidersState(request);
   });
+  ipcMain.handle("ai-providers:save-key", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    const { aiConfigErrorMessage, parseSaveApiKeyArgs } = await import("./ai-providers-config.js");
+    let request: Record<string, unknown>;
+    try {
+      request = { ...parseSaveApiKeyArgs(args) };
+    } catch (error) {
+      throw new Error(aiConfigErrorMessage(error));
+    }
+    try {
+      return await requestFeature(hostSocket, "aiProviders.saveKey", request, AI_PROVIDERS_TIMEOUT_MS, ipcAuthToken);
+    } catch (error) {
+      wrapIpcError(error, "host-unavailable");
+    }
+  });
+  ipcMain.handle("ai-providers:test-api", async (event, ...args: unknown[]) => {
+    assertTrustedSender(event);
+    const { aiConfigErrorMessage, parseTestApiProviderArgs } = await import("./ai-providers-config.js");
+    let request: Record<string, unknown>;
+    try {
+      request = { ...parseTestApiProviderArgs(args) };
+    } catch (error) {
+      throw new Error(aiConfigErrorMessage(error));
+    }
+    try {
+      return await requestFeature(hostSocket, "aiProviders.testApi", request, 30_000, ipcAuthToken);
+    } catch (error) {
+      wrapIpcError(error, "host-unavailable");
+    }
+  });
 
   // Version and update: checks local release folder first, then public GitHub Releases when packaged.
   const updates = new UpdateService({

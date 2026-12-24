@@ -9,7 +9,13 @@ import type { MessagePortMain } from "electron";
 import { detectProviders } from "./advisor-engine.js";
 import { AdvisorHostService } from "./advisor-service.js";
 import { AssistantBridge } from "./ai-bridge.js";
-import { AI_PROVIDER_IDS, chosenProgramPaths, createAiProvidersConfigReader } from "./ai-providers-config.js";
+import {
+  AI_PROVIDER_IDS,
+  API_PROVIDER_IDS,
+  chosenProgramPaths,
+  createAiProvidersConfigReader,
+  isApiProviderReady,
+} from "./ai-providers-config.js";
 import { createChatHostHandlers } from "./chat-service.js";
 import { CognitionHostService } from "./cognition-service.js";
 import { ConnectorHostService, createRealProbeFactory, createSecretStoreForMode, demoProbeFactory } from "./connector-service.js";
@@ -18,6 +24,7 @@ import { seedDemoContent, seedDemoLedgerFeatures } from "./demo-features.js";
 import type { DemoActivateResult, LedgerMode } from "./desktop-protocol.js";
 import { createHostFeatureHandlers, type HostModeServices } from "./feature-handlers.js";
 import { MAX_HOST_REQUEST_BYTES } from "./feature-protocol.js";
+import { createAiSecretStore, createHttpLlmInvoker, readAllApiKeyMeta } from "./http-llm-client.js";
 import { closeLedgersCleanly } from "./ledger-shutdown.js";
 import { createLiveSyncGate, runWakeCheck } from "./live-sync-gate.js";
 import { createProxySecretStore, NetworkProxyService } from "./network-proxy.js";
@@ -57,6 +64,8 @@ const liveProxyFetch = !isSmoke
 
 /** Which assistants may be used (saved by main); read again whenever the file changed, so a change counts at once. */
 const readAiSettings = createAiProvidersConfigReader(dataDir);
+/** Keychain-backed store exclusively for online model service keys (never written to ai-providers.json or SQLite). */
+const aiSecretStore = createAiSecretStore(process.env);
 
 // Blocker 1: NEVER seed demo data or overwrite settings in the real ledger `chaosland.db`.
 const liveLayout = ledgerLayout(dataDir, "live");
@@ -96,6 +105,10 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
           displayCurrency: displayCurrencyOf(handle.db),
           sourceEnv: process.env,
           getConfig: () => readAiSettings().config,
+          httpInvoker: createHttpLlmInvoker({
+            secretStore: aiSecretStore,
+            ...(liveProxyFetch ? { fetchImpl: liveProxyFetch } : {}),
+          }),
         })
       : null;
   return {
@@ -115,15 +128,21 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
       ...(assistant
         ? {
             aiPortfolioNarrative: async (input) => {
-              const config = readAiSettings().config;
+              const settings = readAiSettings();
+              if (settings.damaged) return null;
+              const config = settings.config;
               const disabled = AI_PROVIDER_IDS.filter((id) => !config.providers[id].enabled);
-              const detections = await detectProviders({
-                stub: isSmoke,
-                disabled,
-                programPaths: chosenProgramPaths(config),
-              });
-              const ready = detections.filter((d) => d.statusCode === "logged_in").map((d) => d.provider);
-              if (!assistant.available(ready)) return null;
+              const [detections, keyMeta] = await Promise.all([
+                detectProviders({
+                  stub: isSmoke,
+                  disabled,
+                  programPaths: chosenProgramPaths(config),
+                }),
+                readAllApiKeyMeta(aiSecretStore),
+              ]);
+              const localReady = detections.filter((d) => d.statusCode === "logged_in").map((d) => d.provider);
+              const onlineReady = API_PROVIDER_IDS.filter((id) => isApiProviderReady(id, config.apiProviders[id], keyMeta[id].hasKey));
+              if (!assistant.available([...localReady, ...onlineReady])) return null;
               return assistant.reviewPortfolio(input);
             },
           }
@@ -272,6 +291,8 @@ function replyToMain(message: HostToMain): void {
 }
 
 let aiProvidersState: ((params: unknown) => Promise<unknown>) | null = null;
+let aiProvidersSaveKey: ((params: unknown) => Promise<unknown>) | null = null;
+let aiProvidersTestApi: ((params: unknown) => Promise<unknown>) | null = null;
 let cancelAskingForMode: ((mode: LedgerMode) => void) | null = null;
 
 process.parentPort.on(
@@ -354,6 +375,8 @@ const featureHandlers = createHostFeatureHandlers({
   },
   stubProviders: isSmoke,
   getAiConfig: readAiSettings,
+  aiSecretStore,
+  ...(liveProxyFetch ? { aiFetchImpl: liveProxyFetch } : {}),
   timeZone,
   onChatProgress: (message) => process.parentPort.postMessage(message),
   onRegisterCancelAsking: (fn) => {
@@ -361,6 +384,12 @@ const featureHandlers = createHostFeatureHandlers({
   },
   onRegisterAiState: (fn) => {
     aiProvidersState = fn;
+  },
+  onRegisterAiSaveKey: (fn) => {
+    aiProvidersSaveKey = fn;
+  },
+  onRegisterAiTestApi: (fn) => {
+    aiProvidersTestApi = fn;
   },
 });
 const chatHandlers = createChatHostHandlers(dataDir, async (command, params, context) => {
@@ -421,6 +450,14 @@ hostServer = await startHostServer(
     "aiProviders.state": (params) => {
       if (!aiProvidersState) throw new HostCommandError("failed", "找不到这项操作");
       return aiProvidersState(params);
+    },
+    "aiProviders.saveKey": (params) => {
+      if (!aiProvidersSaveKey) throw new HostCommandError("failed", "找不到这项操作");
+      return aiProvidersSaveKey(params);
+    },
+    "aiProviders.testApi": (params) => {
+      if (!aiProvidersTestApi) throw new HostCommandError("failed", "找不到这项操作");
+      return aiProvidersTestApi(params);
     },
     "system.wake": (params) => {
       validateEmptyParams(params);

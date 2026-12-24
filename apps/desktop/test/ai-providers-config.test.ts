@@ -23,6 +23,7 @@ import {
   type AiProviderSettings,
   AiProvidersConfigDamagedError,
   type AiProvidersConfigState,
+  API_PROVIDER_IDS,
   createAiProvidersConfigReader,
   DEFAULT_AI_PROVIDERS_CONFIG,
   modelOptions,
@@ -33,6 +34,7 @@ import {
   restoreDefaultAiProvidersConfig,
   saveAiProvidersFromArgs,
   validateAiProvidersConfig,
+  validateApiBaseUrl,
   validateAssistantChoice,
   writeAiProvidersConfig,
 } from "../src/ai-providers-config.js";
@@ -90,11 +92,75 @@ describe("settings file", () => {
     const dir = tempDir();
     expect(readAiProvidersConfig(dir)).toEqual(D);
     expect(existsSync(aiProvidersPath(dir))).toBe(false);
-    expect(D).toMatchObject({ defaultProvider: "auto", autoFallback: true, priority: ["copilot", "claude", "codex"] });
+    expect(D).toMatchObject({
+      defaultProvider: "auto",
+      autoFallback: true,
+      priority: ["copilot", "claude", "codex", ...API_PROVIDER_IDS],
+    });
     expect([D.providers.claude.enabled, D.providers.copilot.enabled, D.providers.codex.enabled]).toEqual([true, true, false]);
+    for (const id of API_PROVIDER_IDS) {
+      expect(D.apiProviders[id].enabled).toBe(false);
+    }
     const next = config({ defaultProvider: "claude" }, { claude: { model: "opus", effort: "high" } });
     expect(writeAiProvidersConfig(dir, next)).toEqual(next);
     expect(readAiProvidersConfig(dir)).toEqual(next);
+  });
+
+  it("smoothly upgrades legacy v1 ai-providers.json without apiProviders or expanded priority", () => {
+    const dir = tempDir();
+    const legacy = {
+      version: 1,
+      defaultProvider: "claude",
+      autoFallback: true,
+      priority: ["claude", "copilot", "codex"],
+      providers: {
+        claude: { enabled: true, model: "opus", effort: "high", binaryPath: "" },
+        copilot: { enabled: true, model: "", effort: "default", binaryPath: "" },
+        codex: { enabled: false, model: "", effort: "default", binaryPath: "" },
+      },
+    };
+    writeFileSync(aiProvidersPath(dir), JSON.stringify(legacy));
+    const upgraded = readAiProvidersConfig(dir);
+    expect(upgraded.defaultProvider).toBe("claude");
+    expect(upgraded.providers.claude.model).toBe("opus");
+    expect(upgraded.priority).toEqual(["claude", "copilot", "codex", ...API_PROVIDER_IDS]);
+    expect(Object.keys(upgraded.apiProviders)).toEqual([...API_PROVIDER_IDS]);
+    expect(upgraded.apiProviders.deepseek.enabled).toBe(false);
+    expect(upgraded.apiProviders.deepseek.baseUrl).toBe("");
+  });
+
+  it("enforces HTTPS or loopback-only URL validation for online model services", () => {
+    for (const good of [
+      "https://api.deepseek.com/v1",
+      "https://api.openai.com/v1/",
+      "https://openrouter.ai/api/v1",
+      "http://127.0.0.1:11434/v1",
+      "http://localhost:11434/v1",
+      "http://[::1]:11434/v1",
+    ]) {
+      expect(validateApiBaseUrl(good, { required: true })).toBeTruthy();
+    }
+    for (const bad of [
+      "http://api.deepseek.com/v1",
+      "http://192.168.1.20:11434/v1",
+      "http://example.com/v1",
+      "ftp://api.openai.com/v1",
+      "file:///etc/passwd",
+      "javascript:alert(1)",
+      "https://user:pass@api.openai.com/v1",
+      "not-a-url",
+    ]) {
+      expect(() => validateApiBaseUrl(bad, { required: true }), bad).toThrow(/[一-鿿]/);
+    }
+    // Rejects non-local http:// inside full config save as well.
+    const badConfig = {
+      ...D,
+      apiProviders: {
+        ...D.apiProviders,
+        deepseek: { ...D.apiProviders.deepseek, enabled: true, baseUrl: "http://api.deepseek.com/v1" },
+      },
+    };
+    expect(() => validateAiProvidersConfig(badConfig)).toThrow(/https/i);
   });
 
   it("refuses unknown fields, missing fields, wrong types and unusual objects", () => {
@@ -724,23 +790,29 @@ describe("window channels", () => {
   it("checks the sender on every channel and keeps the internal question out of the window's reach", () => {
     const main = src("src", "main.ts");
     const preload = src("src", "preload.cts");
-    for (const channel of ["get", "save", "probe"]) {
+    for (const channel of ["get", "save", "probe", "save-key", "test-api"]) {
       const at = main.indexOf(`ipcMain.handle("ai-providers:${channel}"`);
       expect(at).toBeGreaterThan(0);
       expect(main.slice(at, at + 200)).toContain("assertTrustedSender(event);");
       expect(preload).toContain(`"ai-providers:${channel}"`);
     }
-    expect(Object.values(FEATURE_CHANNELS).map((r) => r.cmd)).not.toContain("aiProviders.state");
-    expect(preload).not.toContain("aiProviders.state");
+    const cmds = Object.values(FEATURE_CHANNELS).map((r) => r.cmd);
+    for (const internal of ["aiProviders.state", "aiProviders.saveKey", "aiProviders.testApi"]) {
+      expect(cmds).not.toContain(internal);
+      expect(preload).not.toContain(internal);
+    }
   });
 });
 
 describe("red lines", () => {
-  it("offers no field for a key and touches no sign-in data (decision 7)", () => {
+  it("keeps local assistants free of key fields, never uses innerHTML, and never stores secrets in ai-providers.json", () => {
     const html = src("static", "index.html");
     const card = html.slice(html.indexOf('id="ai-providers-card"'), html.indexOf('id="system-card"'));
+    const localSection = card.slice(card.indexOf('data-section="local"'), card.indexOf('data-section="api"'));
     const ui = src("static", "ai-providers.js");
-    expect(card + ui).not.toMatch(/type="password"|type = "password"|innerHTML|insertAdjacentHTML|outerHTML/);
+    // Local assistant section never asks for keys or passwords; no UI script ever injects raw HTML.
+    expect(localSection).not.toMatch(/type="password"|type = "password"/);
+    expect(card + ui).not.toMatch(/innerHTML|insertAdjacentHTML|outerHTML/);
     for (const file of ["ai-providers-config.ts", "ai-providers-state.ts"]) {
       const code = src("src", file);
       expect(code, file).not.toMatch(/hide-claude-auth|credentials|child_process|\bspawn\(|execFile|process\.env/);

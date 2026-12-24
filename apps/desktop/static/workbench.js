@@ -66,8 +66,9 @@
     const ok = result.assistantReady === true;
     const signedIn = result.providers.filter((p) => p.status === "logged_in");
     const active = signedIn.find((p) => p.provider === result.preferred) ?? signedIn[0];
+    const activeName = result.preferredName || (active ? active.name : "本机 AI");
     ready.dataset.status = ok ? "ok" : "offline";
-    ready.textContent = ok ? `${active ? active.name : "本机 AI"} 已就绪` : "本地问答";
+    ready.textContent = ok ? `${activeName} 已就绪` : "本地问答";
   }
 
   function renderProviders(result) {

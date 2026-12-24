@@ -795,13 +795,13 @@
                   <h2 id="ai-providers-title" class="section-title">AI 服务</h2>
                   <button type="button" id="ai-providers-check" class="secondary-btn">全部检测</button>
                 </div>
-                <p class="section-desc">使用您在官方应用里的登录，这里不需要填写密钥</p>
+                <p class="section-desc">支持本机已登录助手，或通过访问密钥接入主流在线模型服务</p>
                 <div id="ai-providers-damaged" class="danger-banner" role="alert" hidden>
                   <p id="ai-providers-damaged-text"></p>
                   <button type="button" id="ai-providers-restore" class="secondary-btn small-btn">恢复默认设置</button>
                 </div>
                 <div class="settings-row">
-                  <label for="ai-default-provider">默认服务</label>
+                  <label for="ai-default-provider">默认使用的 AI 服务</label>
                   <select id="ai-default-provider" class="form-control" disabled>
                     <option value="auto">自动选择</option>
                     <option value="claude">Claude</option>
@@ -809,10 +809,28 @@
                   </select>
                 </div>
                 <label class="switch-row" for="ai-auto-fallback">
-                  <span>不可用时自动切换其他已登录服务</span>
+                  <span>不可用时自动切换其他已就绪服务</span>
                   <input type="checkbox" id="ai-auto-fallback" class="switch" role="switch" aria-checked="false" disabled />
                 </label>
-                <div id="ai-providers-list" class="ai-services-list"><p class="hint-text">正在检测…</p></div>
+                <details id="ai-priority-details" class="ai-priority-details">
+                  <summary>调整自动回退顺序</summary>
+                  <p class="form-help">自动选择或主服务不可用时，按以下顺序依次尝试已启用的服务</p>
+                  <ul id="ai-priority-list" class="ai-priority-list"></ul>
+                </details>
+                <div class="ai-services-section" data-section="local">
+                  <div class="ai-services-section-head">
+                    <h3 class="ai-services-section-title">方式一：本机已登录助手</h3>
+                    <p class="form-help">使用您在官方应用里的登录，这里不需要填写密钥</p>
+                  </div>
+                  <div id="ai-providers-list" class="ai-services-list"><p class="hint-text">正在检测…</p></div>
+                </div>
+                <div class="ai-services-section" data-section="api">
+                  <div class="ai-services-section-head">
+                    <h3 class="ai-services-section-title">方式二：在线模型服务（密钥接入）</h3>
+                    <p class="form-help">密钥仅保存在系统钥匙串中，不写入配置文件或日志，只读账本且不支持交易</p>
+                  </div>
+                  <div id="ai-api-providers-list" class="ai-services-list"></div>
+                </div>
                 <p class="ai-services-foot"><span id="ai-providers-checked" class="hint-text"></span><span id="ai-providers-feedback" class="save-feedback" role="status" aria-live="polite"></span></p>
               </section>
 
