@@ -330,11 +330,67 @@ describe("http-llm-client protocols, V6 tool loop, vision, and error handling", 
       name: "HttpLlmError",
       userMessage: expect.stringContaining("不支持看图"),
     });
+
+    // DeepSeek serde rejection when image_url content array is sent to a text-only model
+    const deepseekSerdeStub = await startStubHttpServer((_req, res) => {
+      res.statusCode = 400;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: { message: "Failed to deserialize: invalid type: sequence, expected a string" } }));
+    });
+    await expect(
+      runHttpLlmTurn({
+        provider: "deepseek",
+        providerName: "DeepSeek",
+        protocol: "openai",
+        baseUrl: deepseekSerdeStub.baseUrl,
+        model: "deepseek-chat",
+        apiKey: "sk-ds-test",
+        blocks: [
+          { type: "text", text: "识别持仓截图" },
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+        ],
+        allowedTools: [],
+        timeZone: TZ,
+        displayCurrency: USD,
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toMatchObject({
+      name: "HttpLlmError",
+      userMessage: expect.stringContaining("不支持看图"),
+    });
+
+    // Oversized image (HTTP 413) returns actionable plain-Chinese guidance
+    const tooLargeStub = await startStubHttpServer((_req, res) => {
+      res.statusCode = 413;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({ error: { message: "Request entity too large: image exceeds 5 MB" } }));
+    });
+    await expect(
+      runHttpLlmTurn({
+        provider: "openai",
+        providerName: "OpenAI",
+        protocol: "openai",
+        baseUrl: tooLargeStub.baseUrl,
+        model: "gpt-4o",
+        apiKey: "sk-oai-test",
+        blocks: [
+          { type: "text", text: "识别持仓截图" },
+          { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+        ],
+        allowedTools: [],
+        timeZone: TZ,
+        displayCurrency: USD,
+        timeoutMs: 5_000,
+      }),
+    ).rejects.toMatchObject({
+      name: "HttpLlmError",
+      userMessage: expect.stringContaining("体积或分辨率超出限制"),
+    });
   });
 
   it("maps HTTP errors without leaking keys, supports AbortSignal cancellation, and satisfies V17", async () => {
     const secret = "sk-ultra-sensitive-secret-987654";
-    for (const status of [401, 403, 404, 429, 502]) {
+    for (const status of [401, 403, 404, 413, 429, 502]) {
       const stub = await startStubHttpServer((_req, res) => {
         res.statusCode = status;
         res.setHeader("Content-Type", "application/json");

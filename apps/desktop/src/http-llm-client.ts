@@ -100,7 +100,9 @@ export class HttpLlmError extends Error {
 }
 
 const VISION_UNSUPPORTED_RE =
-  /image_url|vision|multimodal|does not support image|unknown variant|invalid.*image|image.*not.*support|content.*must be.*string|不支持.*图|不支持.*视觉/i;
+  /image_url|vision|multimodal|does not support image|unknown variant|invalid.*image|image.*not.*(?:support|allowed)|content.*must be.*string|expected a string|invalid type.*sequence|不支持.*图|不支持.*视觉/i;
+const IMAGE_TOO_LARGE_RE =
+  /exceeds?\s+\d+\s*mb|image.*too\s+large|payload\s+too\s+large|maximum\s+image\s+size|max(?:imum)?\s+dimension|8000\s*px|图片过大|图像过大/i;
 
 function mapHttpStatusError(
   status: number,
@@ -118,6 +120,13 @@ function mapHttpStatusError(
   if (status === 404) {
     return new HttpLlmError(`${options.providerName} endpoint or model not found (${status})`, {
       userMessage: `${options.providerName} 找不到对应的服务地址或模型，请核对服务地址与模型名称是否正确。`,
+      statusCode: status,
+      retryable: false,
+    });
+  }
+  if (status === 413 || ((status === 400 || status === 422) && options.hasImages && IMAGE_TOO_LARGE_RE.test(safeDetail))) {
+    return new HttpLlmError(`${options.providerName} image payload too large (${status})`, {
+      userMessage: `${options.providerName} 提示这张截图体积或分辨率超出限制，请裁剪后重试。`,
       statusCode: status,
       retryable: false,
     });

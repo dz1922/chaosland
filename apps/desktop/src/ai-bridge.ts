@@ -1,8 +1,9 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
+import { promisify } from "node:util";
 import {
   type AcpSessionUpdateEvent,
   type AdapterLaunchConfig,
@@ -651,11 +652,43 @@ function summaryCell(value: unknown): Cell | undefined {
   };
 }
 
-function optionalText(v: unknown, maxLen = 60): string | null {
+function optionalText(v: unknown, maxLen = 60, allowFiniteNumber = false): string | null {
   if (v === undefined || v === null) return null;
+  if (allowFiniteNumber && typeof v === "number" && Number.isFinite(v)) return String(v).slice(0, maxLen);
   if (typeof v !== "string") throw new UnusableReply("text type");
   const t = v.trim();
   return t.length > 0 ? t.slice(0, maxLen) : null;
+}
+
+function parseJsonObjectFromReply(text: string): Record<string, unknown> | null {
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+  const fencedMatches = text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi);
+  for (const match of fencedMatches) {
+    const inner = match[1]?.trim();
+    if (!inner) continue;
+    const obj = tryParse(inner);
+    if (obj) return obj;
+    const s = inner.indexOf("{");
+    const e = inner.lastIndexOf("}");
+    if (s >= 0 && e > s) {
+      const sliced = tryParse(inner.slice(s, e + 1));
+      if (sliced) return sliced;
+    }
+  }
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  return tryParse(text.slice(start, end + 1));
 }
 
 function extractReadableAssistantNote(reply: string): string | null {
@@ -690,33 +723,38 @@ export function transcriptionFromReply(
   input: { readonly sha256: string; readonly at: Instant; readonly kind?: "screenshot" | "text" },
 ): B2PageTranscription | null {
   const kind = input.kind ?? "screenshot";
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start < 0 || end <= start) return null;
-  let parsed: unknown;
+  const obj = parseJsonObjectFromReply(text);
+  if (!obj) return null;
   try {
-    parsed = JSON.parse(text.slice(start, end + 1));
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
-  try {
+    const nestedSummary = asRecord(obj.summary);
     const summaryText =
-      kind === "screenshot" ? optionalText(obj.summaryText ?? (typeof obj.summary === "string" ? obj.summary : null), 600) : null;
+      kind === "screenshot"
+        ? optionalText(
+            obj.summaryText ??
+              (typeof obj.summary === "string" ? obj.summary : null) ??
+              (nestedSummary && typeof nestedSummary.summaryText === "string" ? nestedSummary.summaryText : null),
+            600,
+          )
+        : null;
     const summary: Partial<Record<SummaryField, Cell>> = {};
     if (kind === "screenshot") {
       const addSummary = (field: SummaryField, value: unknown) => {
         const cell = summaryCell(value);
         if (cell) summary[field] = cell;
       };
-      addSummary("totalAssets", obj.totalAssets);
-      addSummary("totalMarketValue", obj.marketValue ?? obj.totalMarketValue);
-      addSummary("cash", obj.cash);
-      addSummary("withdrawableCash", obj.availableCash ?? obj.withdrawableCash);
-      addSummary("buyingPower", obj.buyingPower);
-      addSummary("unrealizedPnl", obj.unrealizedPnl);
-      addSummary("todayPnl", obj.todayPnl);
+      addSummary("totalAssets", obj.totalAssets ?? nestedSummary?.totalAssets);
+      addSummary(
+        "totalMarketValue",
+        obj.marketValue ?? obj.totalMarketValue ?? nestedSummary?.marketValue ?? nestedSummary?.totalMarketValue,
+      );
+      addSummary("cash", obj.cash ?? nestedSummary?.cash);
+      addSummary(
+        "withdrawableCash",
+        obj.availableCash ?? obj.withdrawableCash ?? nestedSummary?.availableCash ?? nestedSummary?.withdrawableCash,
+      );
+      addSummary("buyingPower", obj.buyingPower ?? nestedSummary?.buyingPower);
+      addSummary("unrealizedPnl", obj.unrealizedPnl ?? nestedSummary?.unrealizedPnl);
+      addSummary("todayPnl", obj.todayPnl ?? nestedSummary?.todayPnl);
     }
     const hasOverviewSignal = summaryText !== null || Object.keys(summary).length > 0;
     const rawPositions =
@@ -735,6 +773,11 @@ export function transcriptionFromReply(
       let explicitLegible: boolean | null = null;
       if (typeof row.legible === "boolean") {
         explicitLegible = row.legible;
+      } else if (kind === "screenshot" && typeof row.legible === "string") {
+        const normalizedLegible = row.legible.trim().toLowerCase();
+        if (normalizedLegible === "true") explicitLegible = true;
+        else if (normalizedLegible === "false") explicitLegible = false;
+        else throw new UnusableReply("row legible");
       } else if (row.legible !== undefined && row.legible !== null) {
         throw new UnusableReply("row legible");
       } else if (kind === "text") {
@@ -742,7 +785,7 @@ export function transcriptionFromReply(
       }
       const market = normalizeScreenMarket(row.market, kind);
       const name = optionalText(row.name);
-      const code = optionalText(row.code);
+      const code = optionalText(row.code, 60, kind === "screenshot");
       const currency = normalizeScreenCurrency(row.currency, kind);
       const note = kind === "screenshot" ? optionalText(row.note, 200) : null;
 
@@ -800,7 +843,7 @@ export function transcriptionFromReply(
       },
       account: {
         brokerShown: optionalText(obj.broker),
-        accountShown: optionalText(obj.account),
+        accountShown: optionalText(obj.account, 60, kind === "screenshot"),
         accountTypeShown: null,
         currencyShown: kind === "screenshot" ? normalizeScreenCurrency(obj.accountCurrency, kind) : null,
       },
@@ -1524,6 +1567,159 @@ async function terminate(acp: LockedAcpSession): Promise<void> {
   await Promise.race([exited, new Promise((r) => setTimeout(r, TERMINATE_GRACE_MS))]);
 }
 
+const execFileAsync = promisify(execFile);
+
+/** Raw size & edge limits before sending a screenshot to a vision model (keeps base64 comfortably under 5 MB). */
+const MAX_VISION_RAW_BYTES = 3 * 1024 * 1024;
+const MAX_VISION_EDGE_PX = 3840;
+const SIPS_TIMEOUT_MS = 10_000;
+
+/** Reads pixel dimensions from PNG IHDR or JPEG SOF headers without spawning a subprocess. */
+export function readImageDimensions(
+  bytes: Uint8Array,
+  mediaType: "image/png" | "image/jpeg",
+): { readonly width: number; readonly height: number } | null {
+  if (mediaType === "image/png") {
+    if (bytes.byteLength < 24) return null;
+    if (bytes[0] !== 0x89 || bytes[1] !== 0x50 || bytes[2] !== 0x4e || bytes[3] !== 0x47) return null;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  if (bytes.byteLength < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 8 < bytes.byteLength) {
+    if (bytes[offset] !== 0xff) {
+      offset += 1;
+      continue;
+    }
+    while (offset < bytes.byteLength && bytes[offset] === 0xff) offset += 1;
+    if (offset >= bytes.byteLength) break;
+    const marker = bytes[offset];
+    offset += 1;
+    if (marker === undefined || marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (offset + 2 > bytes.byteLength) break;
+    const length = ((bytes[offset] ?? 0) << 8) | (bytes[offset + 1] ?? 0);
+    if (length < 2 || offset + length > bytes.byteLength) break;
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && length >= 7) {
+      const height = ((bytes[offset + 3] ?? 0) << 8) | (bytes[offset + 4] ?? 0);
+      const width = ((bytes[offset + 5] ?? 0) << 8) | (bytes[offset + 6] ?? 0);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    offset += length;
+  }
+  return null;
+}
+
+/**
+ * Downscales or re-encodes an oversized screenshot solely for the AI vision payload (the original untouched image and
+ * its SHA-256 remain the stored evidence). Falls back cleanly to the original bytes when not oversized or unavailable.
+ */
+async function prepareImageForVision(input: {
+  readonly bytes: Uint8Array;
+  readonly mediaType: "image/png" | "image/jpeg";
+  readonly workDir: string;
+}): Promise<{ readonly bytes: Uint8Array; readonly mediaType: "image/png" | "image/jpeg" }> {
+  const dims = readImageDimensions(input.bytes, input.mediaType);
+  const maxEdge = dims ? Math.max(dims.width, dims.height) : 0;
+  if (input.bytes.byteLength <= MAX_VISION_RAW_BYTES && maxEdge <= MAX_VISION_EDGE_PX) {
+    return { bytes: input.bytes, mediaType: input.mediaType };
+  }
+  if (process.platform !== "darwin") {
+    return { bytes: input.bytes, mediaType: input.mediaType };
+  }
+  const tag = randomBytes(8).toString("hex");
+  const inPath = join(input.workDir, `.vision-in-${tag}.${input.mediaType === "image/png" ? "png" : "jpg"}`);
+  const outPath = join(input.workDir, `.vision-out-${tag}.jpg`);
+  const runSips = async (edgeCap: number, quality: number): Promise<Uint8Array | null> => {
+    const args = ["-s", "format", "jpeg", "-s", "formatOptions", String(quality)];
+    if (maxEdge > edgeCap || maxEdge === 0) args.push("-Z", String(edgeCap));
+    args.push(inPath, "--out", outPath);
+    await execFileAsync("/usr/bin/sips", args, { timeout: SIPS_TIMEOUT_MS, env: { PATH: "/usr/bin:/bin" } });
+    const result = readFileSync(outPath);
+    return result.byteLength > 0 ? new Uint8Array(result.buffer, result.byteOffset, result.byteLength) : null;
+  };
+  try {
+    writeFileSync(inPath, input.bytes, { mode: 0o600 });
+    let candidate = await runSips(MAX_VISION_EDGE_PX, 85);
+    if (candidate && candidate.byteLength > MAX_VISION_RAW_BYTES) {
+      const smaller = await runSips(2400, 75);
+      if (smaller && smaller.byteLength < candidate.byteLength) candidate = smaller;
+    }
+    if (candidate && (candidate.byteLength < input.bytes.byteLength || maxEdge > MAX_VISION_EDGE_PX)) {
+      return { bytes: candidate, mediaType: "image/jpeg" };
+    }
+  } catch {
+    // Graceful fallback: send original bytes if system image helper fails.
+  } finally {
+    try {
+      rmSync(inPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      rmSync(outPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  return { bytes: input.bytes, mediaType: input.mediaType };
+}
+
+/** Whether an online provider's currently selected model is known to be text-only (no image input). */
+function isKnownTextOnlyProvider(config: AiProvidersConfig, provider: ResolvedAiProvider): boolean {
+  if (!isApiProviderId(provider)) return false;
+  const model = effectiveApiModel(config, provider).toLowerCase();
+  if (provider === "deepseek") return /deepseek-(?:chat|reasoner|coder)/i.test(model);
+  return false;
+}
+
+/** Converts an internal adapter / parsing failure into a plain-Chinese, actionable message (V17). */
+export function classifyTranscribeFailure(providerName: string, error: unknown): AssistantUserError {
+  if (error instanceof AssistantUserError) return error;
+  if (error instanceof HttpLlmError) return new AssistantUserError(error.userMessage, error.message);
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  if (/timed?\s*out|timeout|deadline/i.test(raw)) {
+    return new AssistantUserError(`${providerName} 响应超时，请稍后重试，或在设置的「AI 服务」里切换其他服务。`, raw);
+  }
+  if (/not\s+logged\s+in|unauthenticated|unauthorized|auth|login|sign\s*in|401|403|invalid.*key|forbidden/i.test(raw)) {
+    return new AssistantUserError(`${providerName} 登录状态已失效或没有权限，请到设置的「AI 服务」重新登录或核对密钥。`, raw);
+  }
+  if (/rate\s*limit|too\s+many\s+requests|429|quota|insufficient|balance|credit|overloaded|capacity/i.test(raw)) {
+    return new AssistantUserError(`${providerName} 请求过于频繁或额度不足，请稍后再试或切换其他 AI 服务。`, raw);
+  }
+  if (/image.*(?:large|size|dimension|support|invalid|format)|exceeds?\s+\d+\s*mb|8000|vision|multimodal/i.test(raw)) {
+    return new AssistantUserError(
+      "当前所选模型不支持这张截图的尺寸或看图识别，请裁剪后重试，或在设置的「AI 服务」里切换到支持看图的模型。",
+      raw,
+    );
+  }
+  if (/network|fetch|econn|enotfound|etimedout|socket|proxy|tls|ssl|dns|connection/i.test(raw)) {
+    return new AssistantUserError(`无法连接到 ${providerName}，请检查网络或代理设置后重试。`, raw);
+  }
+  if (/adapter\s+unavailable|did\s+not\s+open\s+a\s+session|child\s+exited|not\s+writable|enoent|spawn/i.test(raw)) {
+    return new AssistantUserError(`${providerName} 启动失败，请到设置的「AI 服务」点击重新检测。`, raw);
+  }
+  if (/did\s+not\s+end\s+normally|refusal|max_tokens/i.test(raw)) {
+    return new AssistantUserError(`${providerName} 未能完整读完这张截图，请点击「重新用 AI 分析」重试，或切换其他模型。`, raw);
+  }
+  if (/used\s+a\s+tool|not\s+a\s+transcription/i.test(raw)) {
+    return new AssistantUserError(
+      `${providerName} 返回的内容未能整理成持仓清单，请点击「重新用 AI 分析」重试，或切换其他 AI 服务。`,
+      raw,
+    );
+  }
+  return new AssistantUserError(`${providerName} 暂时无法识别这张截图，请点击「重新用 AI 分析」重试，或切换其他 AI 服务。`, raw);
+}
+
 export class AssistantBridge {
   readonly #o: AssistantBridgeOptions;
   readonly #now: () => Date;
@@ -1570,7 +1766,7 @@ export class AssistantBridge {
   }
 
   /** The usable assistants (local & online) in the order set by the user (or for this one question); none that is switched off. */
-  #candidates(provider?: AiProviderChoice): ResolvedAiProvider[] {
+  #candidates(provider?: AiProviderChoice, preferVision = false): ResolvedAiProvider[] {
     const config = this.#settings();
     const usable = resolveProviderOrder(config, provider).order.filter((p): p is ResolvedAiProvider => {
       if (isBridged(p)) {
@@ -1583,7 +1779,13 @@ export class AssistantBridge {
       }
       return false;
     });
-    return config.autoFallback ? usable : usable.slice(0, 1);
+    if (!config.autoFallback) return usable.slice(0, 1);
+    if (preferVision && (provider === undefined || provider === "auto") && usable.length > 1) {
+      const visionFirst = usable.filter((p) => !isKnownTextOnlyProvider(config, p));
+      const textOnly = usable.filter((p) => isKnownTextOnlyProvider(config, p));
+      return [...visionFirst, ...textOnly];
+    }
+    return usable;
   }
 
   #locate(provider: BridgedProvider): AssistantAdapterLocation | null {
@@ -1613,7 +1815,7 @@ export class AssistantBridge {
    * automatic switching turned off there is only ever one assistant to try.
    */
   async #withAssistant<T>(turn: TurnOptions, run: (provider: ResolvedAiProvider, turn: TurnOptions) => Promise<T>): Promise<T> {
-    const queue = this.#candidates(turn.choice?.provider);
+    const queue = this.#candidates(turn.choice?.provider, turn.kind === "transcribe");
     let failure: unknown = new Error("assistant adapter unavailable");
     let retried = false;
     while (queue.length > 0) {
@@ -1772,11 +1974,11 @@ export class AssistantBridge {
         },
       });
       this.#active.add(acp);
-      const init = await step(acp.initialize(Math.min(20_000, remaining())));
+      const init = await step(acp.initialize(Math.min(35_000, remaining())));
       if (opts.kind === "transcribe" && !imageSupported(init)) {
         throw new AssistantUserError(IMAGE_UNSUPPORTED_MESSAGE, "adapter does not declare image prompts");
       }
-      const created = await step(acp.newSession({ cwd: this.#o.workDir, timeoutMs: Math.min(20_000, remaining()) }));
+      const created = await step(acp.newSession({ cwd: this.#o.workDir, timeoutMs: Math.min(35_000, remaining()) }));
       acpSessionId = typeof created.sessionId === "string" ? created.sessionId : "";
       if (!acpSessionId) throw new Error("assistant did not open a session");
       const reported = advertisedModels(created);
@@ -2162,25 +2364,43 @@ export class AssistantBridge {
   }): Promise<B2PageTranscription> {
     return this.#serial("transcribe", input.signal, async (turn) => {
       const runtime = await this.#ensureRuntime();
-      const result = await this.#withAssistant(turn, (provider, t) =>
-        this.#turn(
-          runtime,
-          provider,
-          t,
-          () => [
-            { type: "image", mimeType: input.mediaType, data: Buffer.from(input.bytes).toString("base64") },
-            { type: "text", text: TRANSCRIBE_PROMPT },
-          ],
-          (first) =>
-            transcriptionFromReply(first.text, { sha256: input.sha256, at: input.at }) ? null : TRANSCRIBE_FORMAT_RETRY_PROMPT,
-        ),
-      );
-      if (result.toolCalls > 0) throw new Error("assistant used a tool while reading a screenshot");
-      const transcription = transcriptionFromReply(result.text, { sha256: input.sha256, at: input.at });
-      if (transcription) return transcription;
-      const note = extractReadableAssistantNote(result.text);
-      if (note) throw new AssistantTranscribeUnstructuredError(note);
-      throw new Error("assistant reply is not a transcription");
+      const prepared = await prepareImageForVision({
+        bytes: input.bytes,
+        mediaType: input.mediaType,
+        workDir: this.#o.workDir,
+      });
+      const encoded = Buffer.from(prepared.bytes).toString("base64");
+      let lastReadableNote: string | null = null;
+      let lastProviderName = "AI 助手";
+      try {
+        return await this.#withAssistant(turn, async (provider, t) => {
+          lastProviderName = providerDisplayName(this.#settings(), provider);
+          const result = await this.#turn(
+            runtime,
+            provider,
+            t,
+            () => [
+              { type: "image", mimeType: prepared.mediaType, data: encoded },
+              { type: "text", text: TRANSCRIBE_PROMPT },
+            ],
+            (first) =>
+              transcriptionFromReply(first.text, { sha256: input.sha256, at: input.at }) ? null : TRANSCRIBE_FORMAT_RETRY_PROMPT,
+          );
+          if (result.toolCalls > 0) throw new Error("assistant used a tool while reading a screenshot");
+          const transcription = transcriptionFromReply(result.text, { sha256: input.sha256, at: input.at });
+          if (transcription) return transcription;
+          const note = extractReadableAssistantNote(result.text);
+          if (note) lastReadableNote = note;
+          throw new Error("assistant reply is not a transcription");
+        });
+      } catch (error) {
+        if (turn.signal?.aborted) throw error;
+        if (error instanceof AssistantTranscribeUnstructuredError) throw error;
+        if (lastReadableNote && !(error instanceof AssistantUserError)) {
+          throw new AssistantTranscribeUnstructuredError(lastReadableNote);
+        }
+        throw classifyTranscribeFailure(lastProviderName, error);
+      }
     });
   }
 

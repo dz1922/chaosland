@@ -7,8 +7,18 @@ import { HostCommandError } from "@chaosland/host/protocol";
 import { instantFromDate } from "@chaosland/kernel";
 import { type OpenedLedgerWriter, openLedgerWriter } from "@chaosland/ledger";
 import { afterEach, describe, expect, it } from "vitest";
-import { AssistantBridge, AssistantTranscribeUnstructuredError, transcriptionFromReply } from "../src/ai-bridge.js";
+import {
+  AssistantBridge,
+  AssistantTranscribeUnstructuredError,
+  AssistantUserError,
+  classifyTranscribeFailure,
+  readImageDimensions,
+  transcriptionFromReply,
+} from "../src/ai-bridge.js";
+import { DEFAULT_AI_PROVIDERS_CONFIG } from "../src/ai-providers-config.js";
+import { findForbiddenTechnicalTerms } from "../src/portfolio-view.js";
 import { type PictureReader, ScreenshotHostService } from "../src/screenshot-service.js";
+import { findP7ForbiddenTerms } from "../src/ui-terms.js";
 
 const APP_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
 const STUB_ADAPTER = join(APP_DIR, "test", "stub-acp-adapter.mjs");
@@ -498,6 +508,173 @@ describe("screenshot AI analysis protocol & service", () => {
       expect(retried.pages[0]?.analysis?.status).toBe("extracted");
       expect(retried.rows).toHaveLength(1);
       expect(retried.rows[0]?.name).toBe("英伟达");
+    } finally {
+      await bridge.close();
+    }
+  });
+
+  it("handles fenced JSON with brace prose, nested summary, numeric code/account, and string boolean legible", () => {
+    const reply = [
+      "说明：{券商页面}已读取如下：",
+      "```json",
+      JSON.stringify({
+        summaryText: "模拟港股持仓页",
+        broker: "示例证券",
+        account: 8821,
+        accountCurrency: "HKD",
+        summary: {
+          totalAssets: "300,000.00",
+          marketValue: "250,000.00",
+          cash: "50,000.00",
+        },
+        positions: [
+          {
+            code: 700,
+            name: "腾讯控股",
+            market: "港股",
+            currency: "HKD",
+            qty: "500",
+            price: "500.00",
+            marketValue: "250,000.00",
+            legible: "true",
+          },
+          {
+            code: "01810",
+            name: "小米集团",
+            market: "港股",
+            currency: "HKD",
+            qty: "100",
+            price: "20.00",
+            marketValue: "2,000.00",
+            legible: "false",
+          },
+        ],
+      }),
+      "```",
+      "备注：以上数据均按原图抄写。",
+    ].join("\n");
+
+    const parsed = transcriptionFromReply(reply, { sha256: PNG_SHA, at: AT });
+    expect(parsed).not.toBeNull();
+    expect(parsed?.account?.accountShown).toBe("8821");
+    expect(parsed?.summary.totalAssets?.raw).toBe("300,000.00");
+    expect(parsed?.summary.cash?.raw).toBe("50,000.00");
+    expect(parsed?.positions).toHaveLength(2);
+    expect(parsed?.positions[0]?.fields.otherCols?.[0]?.cell.raw).toBe("700");
+    expect(parsed?.positions[0]?.fields.qty?.legible).toBe(true);
+    expect(parsed?.positions[1]?.fields.qty?.legible).toBe(false);
+
+    // Non-boolean strings like "yes" remain rejected.
+    const invalidLegible = JSON.stringify({
+      positions: [{ name: "腾讯控股", qty: "100", price: "300", marketValue: "30000", legible: "yes" }],
+    });
+    expect(transcriptionFromReply(invalidLegible, { sha256: PNG_SHA, at: AT })).toBeNull();
+  });
+
+  it("reads PNG and JPEG dimensions and classifies transcribe errors into plain Chinese (V17)", () => {
+    expect(readImageDimensions(PNG_BYTES, "image/png")).toEqual({ width: 1, height: 1 });
+    // Minimal JPEG with SOI + SOF0 (675x2000) + EOI
+    const jpegHeader = Uint8Array.from([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x07, 0xd0, 0x02, 0xa3, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+    ]);
+    expect(readImageDimensions(jpegHeader, "image/jpeg")).toEqual({ width: 675, height: 2000 });
+
+    const cases = [
+      new Error("ACP request id=1 timed out after 20000ms"),
+      new Error("401 Unauthorized: invalid key"),
+      new Error("429 too many requests rate limit"),
+      new Error("image exceeds 5 MB maximum size"),
+      new Error("ECONNREFUSED network connection failed"),
+      new Error("assistant adapter unavailable"),
+      new Error("assistant reply is not a transcription"),
+    ];
+    for (const err of cases) {
+      const mapped = classifyTranscribeFailure("Claude", err);
+      expect(mapped).toBeInstanceOf(AssistantUserError);
+      expect(mapped.userMessage.length).toBeGreaterThan(6);
+      expect(findP7ForbiddenTerms(mapped.userMessage)).toEqual([]);
+      expect(findForbiddenTechnicalTerms(mapped.userMessage)).toEqual([]);
+    }
+  });
+
+  it("falls back to the second provider when provider #1 returns invalid format and deprioritizes text-only DeepSeek", async () => {
+    const workDir = makeTempDir();
+    const { dbPath } = await createService();
+    const calledProviders: string[] = [];
+    const validReply = JSON.stringify({
+      summaryText: "回退到第二助手成功识别",
+      positions: [
+        {
+          code: "AAPL",
+          name: "苹果",
+          market: "US",
+          currency: "USD",
+          qty: "10",
+          price: "200.00",
+          marketValue: "2,000.00",
+          legible: true,
+        },
+      ],
+    });
+    const config = {
+      ...DEFAULT_AI_PROVIDERS_CONFIG,
+      defaultProvider: "auto" as const,
+      autoFallback: true,
+      priority: ["deepseek", "claude", "openai", "copilot", "codex", "anthropic", "qwen", "kimi", "zhipu", "custom"] as const,
+      apiProviders: {
+        ...DEFAULT_AI_PROVIDERS_CONFIG.apiProviders,
+        deepseek: { ...DEFAULT_AI_PROVIDERS_CONFIG.apiProviders.deepseek, enabled: true },
+        openai: { ...DEFAULT_AI_PROVIDERS_CONFIG.apiProviders.openai, enabled: true },
+      },
+    };
+    const bridge = new AssistantBridge({
+      mode: "live",
+      ledgerPath: dbPath,
+      workDir,
+      timeZone: "Asia/Shanghai",
+      displayCurrency: () => "USD" as never,
+      sourceEnv: { PATH: "/usr/bin:/bin", HOME: workDir },
+      getConfig: () => config,
+      httpInvoker: {
+        runTurn: async (_cfg, req) => {
+          calledProviders.push(req.provider);
+          if (req.provider === "deepseek") {
+            throw new Error("should not run text-only deepseek before vision providers");
+          }
+          return {
+            text: validReply,
+            toolCalls: 0,
+            toolTraces: [],
+            sessionId: "stub-http-session",
+            turn: null,
+            knownAt: null,
+            model: "gpt-4o",
+          };
+        },
+      },
+      locateAdapter: (p) => (p === "claude" ? { adapterEntryPath: STUB_ADAPTER, bundledNodePath: process.execPath } : null),
+      launchOverride: (launchCfg) => {
+        calledProviders.push(launchCfg.provider);
+        return {
+          ...launchCfg,
+          args: [...launchCfg.args, "--scenario", "ok", "--replies", JSON.stringify(["not json", "still not json"])],
+        };
+      },
+    });
+    bridge.available(["deepseek", "claude", "openai"]);
+
+    try {
+      const page = await bridge.transcribe({
+        bytes: PNG_BYTES,
+        mediaType: "image/png",
+        sha256: PNG_SHA,
+        at: AT,
+      });
+      expect(page.positions).toHaveLength(1);
+      expect(page.positions[0]?.nameShown).toBe("苹果");
+      // DeepSeek (text-only) was moved behind vision-capable Claude & OpenAI;
+      // Claude failed format parsing inside #withAssistant and fell back cleanly to OpenAI.
+      expect(calledProviders).toEqual(["claude", "openai"]);
     } finally {
       await bridge.close();
     }
