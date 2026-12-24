@@ -141,7 +141,7 @@ function buildServices(mode: LedgerMode, handle: OpenedLedgerWriter): HostModeSe
                 readAllApiKeyMeta(aiSecretStore),
               ]);
               const localReady = detections.filter((d) => d.statusCode === "logged_in").map((d) => d.provider);
-              const onlineReady = API_PROVIDER_IDS.filter((id) => isApiProviderReady(id, config.apiProviders[id], keyMeta[id].hasKey));
+              const onlineReady = API_PROVIDER_IDS.filter((id) => isApiProviderReady(config, id, keyMeta[id].hasKey));
               if (!assistant.available([...localReady, ...onlineReady])) return null;
               return assistant.reviewPortfolio(input);
             },

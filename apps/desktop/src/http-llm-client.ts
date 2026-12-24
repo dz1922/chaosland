@@ -408,6 +408,8 @@ export type HttpLlmTurnRequest = {
   readonly model: string;
   readonly apiKey: string | null;
   readonly blocks: readonly HttpPromptBlock[];
+  /** Optional lazy prompt builder that receives the live sessionId and TurnHandle after beginTurn. */
+  readonly resolveBlocks?: (meta: { readonly sessionId: string; readonly turn: TurnHandle | null }) => readonly HttpPromptBlock[];
   readonly systemPrompt?: string;
   /** Empty array disables tools completely (used by screenshot/text transcription). */
   readonly allowedTools: readonly string[];
@@ -448,7 +450,6 @@ export async function runHttpLlmTurn(req: HttpLlmTurnRequest): Promise<HttpLlmTu
   const maxToolRounds = req.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS;
   const deadline = Date.now() + req.timeoutMs;
   const remainingMs = () => Math.max(1000, deadline - Date.now());
-  const hasImages = req.blocks.some((b) => b.type === "image");
 
   const sessionId = `http-${randomUUID()}`;
   const useTools = req.allowedTools.length > 0 && req.runtime !== undefined;
@@ -538,6 +539,8 @@ export async function runHttpLlmTurn(req: HttpLlmTurnRequest): Promise<HttpLlmTu
   };
 
   try {
+    const initialBlocks = req.resolveBlocks ? req.resolveBlocks({ sessionId, turn }) : req.blocks;
+    const hasImages = initialBlocks.some((b) => b.type === "image");
     req.progress?.stage("thinking");
 
     if (req.protocol === "openai") {
@@ -546,7 +549,7 @@ export async function runHttpLlmTurn(req: HttpLlmTurnRequest): Promise<HttpLlmTu
       if (req.apiKey) headers.Authorization = `Bearer ${req.apiKey}`;
       const messages: OpenAiMessage[] = [];
       if (req.systemPrompt) messages.push({ role: "system", content: req.systemPrompt });
-      messages.push(buildOpenAiUserMessage(req.blocks));
+      messages.push(buildOpenAiUserMessage(initialBlocks));
 
       const openAiTools =
         exposedTools.length > 0
@@ -680,7 +683,7 @@ export async function runHttpLlmTurn(req: HttpLlmTurnRequest): Promise<HttpLlmTu
       "anthropic-version": ANTHROPIC_VERSION,
     };
     if (req.apiKey) headers["x-api-key"] = req.apiKey;
-    const messages: AnthropicMessage[] = [{ role: "user", content: buildAnthropicUserBlocks(req.blocks) }];
+    const messages: AnthropicMessage[] = [{ role: "user", content: buildAnthropicUserBlocks(initialBlocks) }];
     const anthropicTools =
       exposedTools.length > 0
         ? exposedTools.map((t) => ({

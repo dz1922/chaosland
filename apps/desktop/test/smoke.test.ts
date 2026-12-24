@@ -1205,8 +1205,24 @@ describe("desktop shell", () => {
       expect(await page.locator("#chat-ai-picker").isVisible()).toBe(false);
       await expect.poll(async () => await page.locator("#ai-providers-card").isVisible(), { timeout: 5_000 }).toBe(true);
       const service = (id: string) => page.locator(`.ai-service[data-provider="${id}"]`);
-      expect(await page.locator(".ai-service h3").allTextContents()).toEqual(["Claude", "Copilot", "Codex"]);
-      expect(await page.locator(".ai-service .health-badge").allTextContents()).toEqual(["已就绪", "未安装", "暂未开放"]);
+      expect(await page.locator(".ai-service h3").allTextContents()).toEqual([
+        "Claude",
+        "Copilot",
+        "Codex",
+        "DeepSeek",
+        "OpenAI",
+        "Anthropic（密钥直连）",
+        "通义千问",
+        "Kimi",
+        "智谱清言",
+        "自定义兼容服务",
+      ]);
+      expect(
+        await Promise.all(
+          (["claude", "copilot", "codex"] as const).map((id) => service(id).locator(".health-badge").textContent()),
+        ),
+      ).toEqual(["已就绪", "未安装", "暂未开放"]);
+      expect(await page.locator('.ai-api-service[data-api-provider="deepseek"] .health-badge').textContent()).toBe("已停用");
       expect(await service("codex").locator(".switch").isDisabled()).toBe(true);
       expect(await service("claude").locator("details").getAttribute("open")).toBeNull();
       const saved = () => JSON.parse(readFileSync(join(isolatedDir, "ai-providers.json"), "utf8"));

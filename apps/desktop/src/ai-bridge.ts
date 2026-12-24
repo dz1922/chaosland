@@ -1820,7 +1820,18 @@ export class AssistantBridge {
     runtime: ReadOnlyMcpRuntime,
     provider: ApiProviderId,
     opts: TurnOptions,
-    prompt: (footer: string) => string | readonly PromptBlock[],
+    prompt: (
+      footer: string,
+      meta: {
+        readonly sessionId: string;
+        readonly turn: {
+          readonly turnId: string;
+          readonly turnIndex: number;
+          readonly turnSeq: number;
+          readonly knownAt: Instant;
+        };
+      },
+    ) => string | readonly PromptBlock[],
     review?: (result: AssistantTurnResult) => string | null,
   ): Promise<AssistantTurnResult> {
     if (!this.#o.httpInvoker) {
@@ -1837,17 +1848,28 @@ export class AssistantBridge {
     const copiesOnly = opts.kind === "transcribe" || opts.kind === "transcribeText";
     const allowedTools: readonly string[] = copiesOnly ? [] : ASSISTANT_ALLOWED_TOOLS;
     const nowInstant = this.#now().toISOString() as Instant;
-    const footer = formatLocalTime(nowInstant, this.#o.timeZone);
-    const rawBody = prompt(footer);
-    const blocks: readonly HttpPromptBlock[] =
-      typeof rawBody === "string"
+    const buildBlocks = (meta: {
+      readonly sessionId: string;
+      readonly turn: { readonly turnId: string; readonly turnIndex: number; readonly turnSeq: number; readonly knownAt: Instant };
+    }): readonly HttpPromptBlock[] => {
+      const footer = formatLocalTime(meta.turn.knownAt, this.#o.timeZone);
+      const rawBody = prompt(footer, meta);
+      return typeof rawBody === "string"
         ? [{ type: "text", text: rawBody }]
         : rawBody.map((b) =>
             b.type === "text"
               ? { type: "text" as const, text: b.text }
               : { type: "image" as const, mimeType: b.mimeType, data: b.data },
           );
+    };
     const remaining = Math.max(1_000, opts.deadline - Date.now());
+    const needsTurnMeta = prompt.length >= 2;
+    const eagerBlocks = needsTurnMeta
+      ? []
+      : buildBlocks({
+          sessionId: "http-pending",
+          turn: { turnId: "http-no-tools", turnIndex: 0, turnSeq: 0, knownAt: nowInstant },
+        });
     try {
       const res = await this.#o.httpInvoker.runTurn(config, {
         provider,
@@ -1855,7 +1877,18 @@ export class AssistantBridge {
         protocol: preset.protocol,
         baseUrl,
         model,
-        blocks,
+        blocks: eagerBlocks,
+        ...(needsTurnMeta
+          ? {
+              resolveBlocks: ({ sessionId, turn }) =>
+                buildBlocks({
+                  sessionId,
+                  turn: turn
+                    ? { turnId: turn.turnId, turnIndex: turn.turnIndex, turnSeq: turn.turnSeq, knownAt: turn.knownAt }
+                    : { turnId: "http-no-tools", turnIndex: 0, turnSeq: 0, knownAt: nowInstant },
+                }),
+            }
+          : {}),
         allowedTools,
         ...(allowedTools.length > 0 ? { runtime } : {}),
         timeZone: this.#o.timeZone,
