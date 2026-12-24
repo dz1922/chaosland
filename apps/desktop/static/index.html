@@ -74,18 +74,6 @@
               <span>设置</span>
             </button>
           </div>
-          <div class="sidebar-footer-row">
-            <span id="ledger-current" class="sidebar-label">正式账本</span>
-            <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">试试演示</button>
-          </div>
-          <div class="sidebar-footer-row">
-            <label for="sidebar-theme" class="sidebar-label">外观</label>
-            <select id="sidebar-theme" class="form-control" data-theme-choice>
-              <option value="system">跟随系统</option>
-              <option value="dark">深色</option>
-              <option value="light">浅色</option>
-            </select>
-          </div>
           <p id="sidebar-sync" class="sidebar-sync">读取中…</p>
         </footer>
       </aside>
@@ -771,11 +759,18 @@
                 <h2 class="section-title">外观与数据</h2>
                 <div class="settings-row">
                   <label for="settings-theme">颜色主题</label>
-                  <select id="settings-theme" class="form-control" data-theme-choice>
+                  <select id="settings-theme" class="form-control">
                     <option value="system">跟随系统</option>
                     <option value="dark">深色</option>
                     <option value="light">浅色</option>
                   </select>
+                </div>
+                <div class="settings-row">
+                  <span class="settings-row-label">账本模式</span>
+                  <div class="settings-row-control">
+                    <span id="ledger-current" class="health-badge" data-status="ok">正式账本</span>
+                    <button type="button" id="ledger-mode-toggle-btn" class="secondary-btn">试试演示</button>
+                  </div>
                 </div>
                 <div class="settings-note">
                   <h3 id="settings-backup-title" class="sub-heading">本地备份</h3>

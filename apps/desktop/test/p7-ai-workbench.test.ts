@@ -240,9 +240,9 @@ describe("AI workbench routing and appearance", () => {
     expect(route("苹果的持仓市值是多少？")).toEqual({ type: "ask" });
   });
 
-  it("keeps both theme controls in sync and restores an explicit preference after reload", () => {
+  it("syncs the settings theme control, handles missing DOM safely before load, and restores an explicit preference after reload", () => {
     const store = new Map<string, string>();
-    function start() {
+    function start(withControl = true) {
       const match = {
         matches: true,
         change: () => {},
@@ -250,17 +250,14 @@ describe("AI workbench routing and appearance", () => {
           match.change = fn;
         },
       };
-      const makeControl = () => {
-        const control = {
-          value: "system",
-          change: () => {},
-          addEventListener: (_event: string, fn: () => void) => {
-            control.change = fn;
-          },
-        };
-        return control;
+      const control = {
+        value: "system",
+        change: () => {},
+        addEventListener: (_event: string, fn: () => void) => {
+          control.change = fn;
+        },
       };
-      const controls = [makeControl(), makeControl()] as const;
+      let loaded = false;
       const dataset: Record<string, string> = {};
       runInNewContext(staticSource("theme.js"), {
         matchMedia: () => match,
@@ -271,27 +268,55 @@ describe("AI workbench routing and appearance", () => {
         window: { chaosland: { macTitleBar: true } },
         document: {
           documentElement: { dataset },
-          querySelectorAll: () => controls,
-          addEventListener: (_event: string, fn: () => void) => fn(),
+          getElementById: (id: string) => (loaded && withControl && id === "settings-theme" ? control : null),
+          addEventListener: (_event: string, fn: () => void) => {
+            loaded = true;
+            fn();
+          },
         },
       });
-      return { match, controls, dataset };
+      return { match, control, dataset };
     }
     const first = start();
     expect(first.dataset.theme).toBe("dark");
-    first.controls[0].value = "light";
-    first.controls[0].change();
-    expect(first.controls[1].value).toBe("light");
-    expect(start().dataset.theme).toBe("light");
-    first.controls[1].value = "system";
-    first.controls[1].change();
+    expect(first.control.value).toBe("system");
+    first.control.value = "light";
+    first.control.change();
+    expect(first.dataset.theme).toBe("light");
+    const reloaded = start();
+    expect(reloaded.dataset.theme).toBe("light");
+    expect(reloaded.control.value).toBe("light");
+    expect(start(false).dataset.theme).toBe("light");
+    first.control.value = "system";
+    first.control.change();
     expect(first.dataset.theme).toBe("dark");
     first.match.matches = false;
     first.match.change();
-    expect(first.controls[0].value).toBe("system");
+    expect(first.control.value).toBe("system");
     expect(first.dataset.theme).toBe("light");
     const refused = route("下单买入苹果");
     if (refused.type !== "refuse") throw new Error("expected trade refusal");
     expect(findP7ForbiddenTerms(refused.message)).toEqual([]);
+  });
+
+  it("keeps sidebar footer minimal and hosts appearance and ledger mode controls in settings", () => {
+    const html = staticSource("index.html");
+    const footerStart = html.indexOf('<footer class="sidebar-footer">');
+    const footerEnd = html.indexOf("</footer>", footerStart);
+    const footer = html.slice(footerStart, footerEnd);
+    expect(footer).toContain('id="tab-settings"');
+    expect(footer).toContain('id="sidebar-sync"');
+    expect(footer).not.toContain("sidebar-theme");
+    expect(footer).not.toContain("ledger-current");
+    expect(footer).not.toContain("ledger-mode-toggle-btn");
+    expect(footer).not.toContain("sidebar-footer-row");
+
+    const settingsStart = html.indexOf('id="page-settings"');
+    const settingsEnd = html.indexOf("</main>", settingsStart);
+    const settings = html.slice(settingsStart, settingsEnd);
+    expect(settings).toContain('id="settings-theme"');
+    expect(settings).toContain('id="ledger-current"');
+    expect(settings).toContain('id="ledger-mode-toggle-btn"');
+    expect(staticSource("index.css")).not.toContain(".sidebar-footer-row");
   });
 });

@@ -359,19 +359,28 @@ describe("desktop shell", () => {
       .toContain("已保存");
     expect(await page.locator("#currency-select").inputValue()).toBe("HKD");
 
-    // Exit demo mode -> real ledger is still completely untouched and empty!
-    await page.locator('button[data-tab="portfolio"]').click();
+    // Ledger mode controls live in Settings, not in the minimal sidebar footer.
+    expect(await page.locator(".sidebar-footer #ledger-mode-toggle-btn").count()).toBe(0);
+    expect(await page.locator(".sidebar-footer #sidebar-theme").count()).toBe(0);
+    expect(await page.locator("#ledger-current").textContent()).toBe("演示账本");
     expect(await page.locator("#ledger-mode-toggle-btn").isVisible()).toBe(true);
-    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("退出演示");
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("返回正式账本");
+
+    // Exit demo mode via demo banner -> real ledger is still completely untouched and empty!
+    await page.locator('button[data-tab="portfolio"]').click();
     await page.locator("#exit-demo-btn").click();
     await expect.poll(async () => await page.locator("#empty-live-state").isVisible(), { timeout: 10_000 }).toBe(true);
+    await page.locator('button[data-tab="settings"]').click();
+    expect(await page.locator("#ledger-current").textContent()).toBe("正式账本");
     expect(await page.locator("#ledger-mode-toggle-btn").isVisible()).toBe(true);
     expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("试试演示");
 
-    // Re-enter demo mode via persistent topbar toggle, then KILL chaosland-host and prove independent chaosland-reader keeps serving!
+    // Re-enter demo mode via Settings toggle, then KILL chaosland-host and prove independent chaosland-reader keeps serving!
     await page.locator("#ledger-mode-toggle-btn").click();
     await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 10_000 }).toBe(true);
-    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("退出演示");
+    expect(await page.locator("#ledger-current").textContent()).toBe("演示账本");
+    expect(await page.locator("#ledger-mode-toggle-btn").textContent()).toBe("返回正式账本");
+    await page.locator('button[data-tab="portfolio"]').click();
 
     expect(await killHostProcess()).toBe(true);
     await expect
@@ -462,13 +471,12 @@ describe("desktop shell", () => {
       expect(await page.locator("#task-add-btn").isEnabled()).toBe(true);
       await page.locator("#task-kind").selectOption("lynch");
 
-      await page.locator("#sidebar-theme").selectOption("dark");
-      expect(await theme()).toBe("dark");
+      expect(await page.locator("#sidebar-theme").count()).toBe(0);
       await page.locator('button[data-tab="settings"]').click();
-      expect(await page.locator("#settings-theme").inputValue()).toBe("dark");
+      await page.locator("#settings-theme").selectOption("dark");
+      expect(await theme()).toBe("dark");
       await page.locator("#settings-theme").selectOption("light");
       expect(await theme()).toBe("light");
-      expect(await page.locator("#sidebar-theme").inputValue()).toBe("light");
       await page.locator("#settings-theme").selectOption("system");
       expect(await theme()).toBe(
         await page.evaluate(() => (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")),
@@ -560,6 +568,7 @@ describe("desktop shell", () => {
         const mode = await bridge.getModeState();
         return { expectedMode: mode.mode, modeEpoch: mode.modeEpoch };
       });
+      await page.locator('button[data-tab="settings"]').click();
       await page.locator("#ledger-mode-toggle-btn").click();
       await expect.poll(() => rows.count()).toBe(2);
       expect(await chat.locator('.ai-action[data-status="pending"]').count()).toBe(0);
@@ -608,6 +617,7 @@ describe("desktop shell", () => {
       });
       const page = await isolatedApp.firstWindow();
       await page.locator('#health[data-status="ok"]').waitFor();
+      await page.locator('button[data-tab="settings"]').click();
       await page.locator("#ledger-mode-toggle-btn").click();
       await page.locator("#demo-mode-banner").waitFor();
       await page.locator('button[data-tab="portfolio"]').click();
@@ -848,7 +858,7 @@ describe("desktop shell", () => {
       await input.fill("还没发出去的问题");
       await input.press("Enter");
       await live.locator(".ai-card.is-live").waitFor();
-      await page.locator("#ledger-mode-toggle-btn").click();
+      await page.locator("#exit-demo-btn").click();
       await page.locator("#demo-mode-banner").waitFor({ state: "hidden" });
       await settle(5, { answer });
       await expect.poll(() => input.isEditable()).toBe(true);
@@ -1054,7 +1064,8 @@ describe("desktop shell", () => {
       expect(await page.locator("#holdings-groups").textContent()).toContain("苹果公司");
       expect(await page.locator("#empty-live-state").isVisible()).toBe(false);
 
-      // The persistent ledger toggle remains visible even when real holdings exist.
+      // The ledger mode toggle remains accessible in Settings even when real holdings exist.
+      await page.locator('button[data-tab="settings"]').click();
       const toggleBtn = page.locator("#ledger-mode-toggle-btn");
       expect(await toggleBtn.isVisible()).toBe(true);
       expect(await toggleBtn.textContent()).toBe("试试演示");
@@ -1230,11 +1241,11 @@ describe("desktop shell", () => {
       await expect.poll(enabled).toBe(true);
       await page.locator("#ai-claude-enabled").click();
       await expect.poll(async () => await pill.textContent(), { timeout: 10_000 }).toBe("自动 · Claude · 深度");
-      await page.locator("#tab-portfolio").click();
 
-      // Enter the isolated demo ledger.
+      // Enter the isolated demo ledger from Settings, then inspect portfolio holdings.
       await page.locator("#ledger-mode-toggle-btn").click();
       await expect.poll(async () => await page.locator("#demo-mode-banner").isVisible(), { timeout: 20_000 }).toBe(true);
+      await page.locator("#tab-portfolio").click();
       await expect
         .poll(async () => await page.locator("#holdings-groups .holding-note-btn").count(), { timeout: 15_000 })
         .toBeGreaterThan(0);

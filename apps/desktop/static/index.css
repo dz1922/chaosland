@@ -456,7 +456,7 @@ body {
 }
 
 .sidebar-footer-nav {
-  margin: 0 -4px 4px -9px;
+  margin: 0 -4px 0 -9px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--border);
 }
@@ -465,27 +465,8 @@ body {
   width: 100%;
 }
 
-.sidebar-footer-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.sidebar-footer-row .secondary-btn,
-.sidebar-footer-row .form-control {
-  width: 96px;
-  min-width: 0;
-  height: var(--control-sm);
-  font-size: 12px;
-}
-
-.sidebar-footer-row .secondary-btn {
-  padding: 0;
-}
-
 .sidebar-sync {
-  margin: 2px 0 0;
+  margin: 0;
   color: var(--text-muted);
   font-size: 11px;
   overflow: hidden;
@@ -2649,8 +2630,17 @@ body.is-mode-switching .app-shell {
   border-top: 1px solid var(--border);
 }
 
-.settings-row > label {
+.settings-row > label,
+.settings-row-label {
   flex: none;
+}
+
+.settings-row-control {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
 }
 
 .settings-card > .section-title + .settings-row,
@@ -2699,6 +2689,7 @@ body.is-mode-switching .app-shell {
 }
 
 .settings-card .provider-head .secondary-btn,
+.settings-row .secondary-btn,
 .system-card > .form-actions .secondary-btn {
   height: var(--control-sm);
   padding: 0 10px;

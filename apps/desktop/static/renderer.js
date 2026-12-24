@@ -138,11 +138,15 @@ function updateModeChrome(ledgerMode) {
   const isDemo = ledgerMode === "demo";
   const banner = el("demo-mode-banner");
   if (banner) banner.hidden = !isDemo;
-  el("ledger-current").textContent = isDemo ? "演示账本" : "正式账本";
+  const ledgerCurrent = el("ledger-current");
+  if (ledgerCurrent) {
+    ledgerCurrent.textContent = isDemo ? "演示账本" : "正式账本";
+    ledgerCurrent.dataset.status = isDemo ? "degraded" : "ok";
+  }
 
   const modeToggleBtn = el("ledger-mode-toggle-btn");
   if (modeToggleBtn) {
-    modeToggleBtn.textContent = isDemo ? "退出演示" : "试试演示";
+    modeToggleBtn.textContent = isDemo ? "返回正式账本" : "试试演示";
   }
 
   const topSyncBtn = el("top-sync-btn");
