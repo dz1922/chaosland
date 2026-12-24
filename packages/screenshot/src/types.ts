@@ -123,6 +123,8 @@ export type TranscribedPosition = {
   /** Currency text shown for this row, verbatim (e.g. `HKD`, `港币`), or null. */
   readonly currency: string | null;
   readonly fields: PositionFields;
+  /** Optional plain-language note or uncertainty hint from the AI reader. */
+  readonly note?: string | null;
 };
 
 /** B2 strict transcription of one screenshot page. */
@@ -132,6 +134,8 @@ export type B2PageTranscription = {
   readonly summary: Partial<Record<SummaryField, Cell>>;
   readonly summaryOther?: readonly OtherColumn[];
   readonly positions: readonly TranscribedPosition[];
+  /** Plain-language summary of what the AI reader observed on this screenshot. */
+  readonly summaryText?: string | null;
   /** The model judged the whole image unreadable; the user must upload again. */
   readonly pageUnreadable?: boolean;
 };
@@ -256,6 +260,7 @@ export type PageRow = {
   readonly currencyShown: string | null;
   readonly fields: Partial<Record<PositionField, Cell>>;
   readonly otherCols: readonly OtherColumn[];
+  readonly note?: string | null;
 };
 
 /** Row attributes the user changed explicitly (kept when the draft is rebuilt after adding/removing a page). */
@@ -275,6 +280,7 @@ export type DraftRow = {
   readonly currencyShown: string | null;
   readonly fields: Partial<Record<PositionField, Cell>>;
   readonly otherCols: readonly OtherColumn[];
+  readonly note?: string | null;
   readonly instrument: InstrumentIdentity;
   readonly review: RowReview;
   readonly userEdits: RowUserEdits;
@@ -286,6 +292,7 @@ export type DraftPage = {
   readonly account: TranscribedAccount;
   readonly summary: Partial<Record<SummaryField, Cell>>;
   readonly summaryOther: readonly OtherColumn[];
+  readonly summaryText?: string | null;
   readonly unreadable: boolean;
   /** Every row this page showed, verbatim and in order. Never edited: drafts are rebuilt from these. */
   readonly positions: readonly PageRow[];

@@ -2023,7 +2023,12 @@ describe("[P7-a review 2] regressions", () => {
     const sha = "c".repeat(64);
     const page = (positions: unknown[]) => JSON.stringify({ broker: null, account: null, positions });
     const row = { market: "US", name: "苹果", currency: "USD", qty: "10", price: "190.00", marketValue: "1,900.00" };
-    expect(transcriptionFromReply(page([row]), { sha256: sha, at })).toBeNull(); // no 「legible」
+    // Omitted `legible` is accepted only when every key cell is clean; incomplete/uncertain rows mark cells illegible.
+    expect(transcriptionFromReply(page([row]), { sha256: sha, at })?.positions[0]?.fields.qty?.legible).toBe(true);
+    expect(
+      transcriptionFromReply(page([{ ...row, price: null, marketValue: null }]), { sha256: sha, at })?.positions[0]?.fields.qty
+        ?.legible,
+    ).toBe(false);
     expect(transcriptionFromReply(page([{ ...row, legible: "yes" }]), { sha256: sha, at })).toBeNull();
     expect(transcriptionFromReply(page([{ ...row, legible: true, qty: { value: 10 } }]), { sha256: sha, at })).toBeNull();
     expect(transcriptionFromReply(page([{ ...row, legible: true }, "oops"]), { sha256: sha, at })).toBeNull();
@@ -2674,17 +2679,25 @@ describe("[P7-a review 3] regressions", () => {
     expect(() => removeFileInside(fifoRoot, fifoPath)).toThrow(DataLayoutError);
   });
 
-  it("P1-5: invalid market rejects the whole page; production screenshot.file wires cancel signal and stops hung adapter", async () => {
+  it("P1-5: unknown market normalizes to OTHER for review; non-string market rejects; production screenshot.file wires cancel signal and stops hung adapter", async () => {
     const png = samplePng();
     const sha = createHash("sha256").update(png).digest("hex");
-    const badMarketReply = JSON.stringify({
+    const unknownMarketReply = JSON.stringify({
       broker: "某券商",
       account: "我的账户",
       positions: [
         { market: "MARS", name: "未知市场", currency: "USD", qty: "10", price: "10.00", marketValue: "100.00", legible: true },
       ],
     });
-    expect(transcriptionFromReply(badMarketReply, { sha256: sha, at: instantFromDate(new Date()) })).toBeNull();
+    const parsedUnknown = transcriptionFromReply(unknownMarketReply, { sha256: sha, at: instantFromDate(new Date()) });
+    expect(parsedUnknown?.positions[0]?.market).toBe("OTHER");
+    expect(parsedUnknown?.positions[0]?.nameLegible).toBe(false);
+    const nonStringMarketReply = JSON.stringify({
+      broker: "某券商",
+      account: "我的账户",
+      positions: [{ market: 123, name: "错误类型", currency: "USD", qty: "10", marketValue: "100.00", legible: true }],
+    });
+    expect(transcriptionFromReply(nonStringMarketReply, { sha256: sha, at: instantFromDate(new Date()) })).toBeNull();
 
     // Test withAssistantCancel directly on disconnect.
     const disconnect = new AbortController();

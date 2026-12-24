@@ -15,6 +15,7 @@ import {
   candidateKey,
   commitScreenshotDraft,
   DraftActionError,
+  type DraftPage,
   type DraftState,
   type DraftView,
   type InstrumentKey,
@@ -23,11 +24,14 @@ import {
   type PatchableField,
   POSITION_FIELDS,
   type PositionField,
+  pageCurrency,
+  parseScreenNumber,
   readScreenshotBlob,
   rowFindings,
   SCREEN_MARKETS,
   type ScreenMarket,
   ScreenshotDraftWorkspace,
+  type SummaryField,
   sha256Hex,
   storeScreenshotBlob,
 } from "@chaosland/screenshot";
@@ -95,10 +99,46 @@ export type DraftFindingView = {
   readonly accepted: boolean;
 };
 
+export type PageAnalysisSummaryItem = {
+  readonly key: string;
+  readonly label: string;
+  readonly raw: string;
+  readonly legible: boolean;
+  readonly parsed: string | null;
+  readonly currency: string | null;
+};
+
+export type PageCashSuggestion = {
+  readonly amount: string;
+  readonly raw: string;
+  readonly currency: string;
+  readonly label: string;
+};
+
+export type PageAnalysisView = {
+  readonly status: "extracted" | "overview_only" | "text_only" | "failed" | "unavailable" | "manual";
+  readonly statusLabel: string;
+  readonly summaryText: string | null;
+  readonly broker: string | null;
+  readonly account: string | null;
+  readonly accountCurrency: string | null;
+  readonly summaryItems: readonly PageAnalysisSummaryItem[];
+  readonly rowCount: number;
+  readonly attentionCount: number;
+  readonly overviewOnly: boolean;
+  readonly cashSuggestion: PageCashSuggestion | null;
+  readonly errorReason: string | null;
+  readonly canRetry: boolean;
+};
+
 export type DraftRowView = {
   readonly lineNo: number;
   readonly name: string;
   readonly nameReview: boolean;
+  readonly codeShown: string | null;
+  readonly note: string | null;
+  readonly needsAttention: boolean;
+  readonly readyForQuickConfirm: boolean;
   readonly market: ScreenMarket;
   readonly marketLabel: string;
   readonly currency: string | null;
@@ -122,6 +162,7 @@ export type PendingImageView = {
   readonly fingerprintLabel: string;
   readonly rows: readonly { readonly name: string; readonly detail: string }[];
   readonly canFinish: boolean;
+  readonly analysis: PageAnalysisView | null;
 };
 
 export type DraftViewResult = {
@@ -149,6 +190,8 @@ export type DraftViewResult = {
     readonly rowCount: number;
     /** Set when the page keeps the original picture (can be shown as a small preview). */
     readonly imageId: string | null;
+    /** Structured AI analysis result for screenshot pages (summary text, account overview, cash hint, retry flag). */
+    readonly analysis: PageAnalysisView | null;
   }[];
   readonly pendingImages: readonly PendingImageView[];
   /** Whether a picture reader is connected; when not, pictures are typed in by the user next to the preview. */
@@ -377,11 +420,133 @@ export type ScreenshotServiceOptions = {
   readonly transcriber?: ScreenshotTranscriber | null;
 };
 
+const SUMMARY_DISPLAY_ORDER: ReadonlyArray<readonly [SummaryField, string]> = [
+  ["totalAssets", "总资产"],
+  ["totalMarketValue", "证券市值"],
+  ["cash", "现金"],
+  ["withdrawableCash", "可用现金"],
+  ["buyingPower", "购买力"],
+  ["unrealizedPnl", "浮动盈亏"],
+  ["todayPnl", "今日盈亏"],
+];
+
+const CASH_LABELS: Readonly<Record<string, string>> = {
+  USD: "美元现金",
+  HKD: "港币现金",
+  CNY: "人民币现金",
+  EUR: "欧元现金",
+  JPY: "日元现金",
+  GBP: "英镑现金",
+  SGD: "新加坡元现金",
+  CAD: "加元现金",
+  AUD: "澳元现金",
+};
+
+function currencyFromCellRaw(raw: string | null): string | null {
+  if (!raw) return null;
+  const parsed = parseScreenNumber(raw);
+  return parsed.kind === "value" && parsed.currency ? parsed.currency : null;
+}
+
+function buildSummaryItems(summary: Partial<Record<SummaryField, Cell>>): PageAnalysisSummaryItem[] {
+  const out: PageAnalysisSummaryItem[] = [];
+  for (const [key, label] of SUMMARY_DISPLAY_ORDER) {
+    const cell = summary[key];
+    if (!cell) continue;
+    const raw = cell.raw ?? cell.parsed ?? "";
+    if (!raw && cell.legible) continue;
+    out.push({
+      key,
+      label,
+      raw: raw || "（看不清）",
+      legible: cell.legible,
+      parsed: cell.parsed ?? null,
+      currency: currencyFromCellRaw(cell.raw),
+    });
+  }
+  return out;
+}
+
+function buildCashSuggestion(summary: Partial<Record<SummaryField, Cell>>, pageCcy: string | null): PageCashSuggestion | null {
+  const cell = summary.cash?.legible && summary.cash.parsed ? summary.cash : summary.withdrawableCash;
+  if (!cell?.legible || !cell.parsed) return null;
+  const num = Number(cell.parsed);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  const currency = (currencyFromCellRaw(cell.raw) ?? pageCcy ?? "USD").toUpperCase();
+  const label = CASH_LABELS[currency] ?? `${currency} 现金`;
+  return { amount: cell.parsed, raw: cell.raw ?? cell.parsed, currency, label };
+}
+
+function makeFallbackAnalysis(
+  status: "text_only" | "failed" | "unavailable",
+  errorReason: string | null,
+  summaryText: string | null,
+): PageAnalysisView {
+  const statusLabel = status === "text_only" ? "仅返回文字说明" : status === "unavailable" ? "本机 AI 暂未就绪" : "未能自动识别";
+  return {
+    status,
+    statusLabel,
+    summaryText,
+    broker: null,
+    account: null,
+    accountCurrency: null,
+    summaryItems: [],
+    rowCount: 0,
+    attentionCount: 0,
+    overviewOnly: false,
+    cashSuggestion: null,
+    errorReason,
+    canRetry: status !== "unavailable",
+  };
+}
+
+function buildPageAnalysis(page: DraftPage, attentionCount: number): PageAnalysisView | null {
+  if (page.source.kind !== "screenshot") return null;
+  const summaryItems = buildSummaryItems(page.summary);
+  const resolvedCcy = pageCurrency(page);
+  const accountCurrency = resolvedCcy ?? page.account.currencyShown ?? null;
+  const isManual = page.source.model === MANUAL_FROM_IMAGE_MODEL;
+  const overviewOnly = !isManual && !page.unreadable && page.positions.length === 0;
+  const status: PageAnalysisView["status"] = isManual
+    ? "manual"
+    : page.unreadable
+      ? "failed"
+      : overviewOnly
+        ? "overview_only"
+        : "extracted";
+  const statusLabel =
+    status === "manual"
+      ? "对照截图录入"
+      : status === "failed"
+        ? "画面看不清"
+        : status === "overview_only"
+          ? "仅识别到账户总览"
+          : `已提取 ${page.positions.length} 条记录`;
+  const summaryText =
+    page.summaryText ?? (overviewOnly ? "已识别到截图里的账户汇总信息，但未看到个股持仓明细，建议继续上传持仓列表截图。" : null);
+  return {
+    status,
+    statusLabel,
+    summaryText,
+    broker: page.account.brokerShown ?? null,
+    account: page.account.accountShown ?? null,
+    accountCurrency,
+    summaryItems,
+    rowCount: page.positions.length,
+    attentionCount,
+    overviewOnly,
+    cashSuggestion: buildCashSuggestion(page.summary, resolvedCcy),
+    errorReason: page.unreadable ? "整张截图文字模糊或无法辨认，建议更换更清晰的截图后重试。" : null,
+    canRetry: Boolean(page.blobPath) && !isManual,
+  };
+}
+
 type PendingImage = {
   readonly imageId: string;
   readonly sha256: string;
   readonly name: string;
   readonly rows: ManualRowInput[];
+  analysis: PageAnalysisView | null;
 };
 
 const MAX_PENDING_IMAGES = 30;
@@ -533,10 +698,19 @@ export class ScreenshotHostService {
       });
       const status = v.rowStatus.get(row.lineNo) ?? "pending";
       const ident = row.instrument;
+      const codeShown = row.otherCols.find((c) => c.label === CODE_COLUMN_LABEL)?.cell.raw ?? null;
+      const note = row.note ?? null;
+      const nameReview = !row.nameLegible || !row.nameShown || row.nameShown.includes("?");
+      const needsAttention = nameReview || cells.some((c) => c.needsReview) || findings.length > 0 || note !== null;
+      const readyForQuickConfirm = status !== "confirmed" && ident.status === "confirmed" && findings.length === 0 && !nameReview;
       return {
         lineNo: row.lineNo,
         name: row.nameShown ?? "（名称看不清）",
-        nameReview: !row.nameLegible || !row.nameShown || row.nameShown.includes("?"),
+        nameReview,
+        codeShown,
+        note,
+        needsAttention,
+        readyForQuickConfirm,
         market: row.market,
         marketLabel: MARKET_LABELS[row.market],
         currency: row.currency,
@@ -558,6 +732,14 @@ export class ScreenshotHostService {
         sourcesLabel: row.sources.map((s) => (typedPages.has(s.pageNo) ? "文字" : `第 ${s.pageNo} 张`)).join("、"),
       };
     });
+    const attentionByPage = new Map<number, number>();
+    for (const row of v.rows) {
+      const rowView = rows.find((r) => r.lineNo === row.lineNo);
+      if (!rowView?.needsAttention) continue;
+      for (const src of row.sources) {
+        attentionByPage.set(src.pageNo, (attentionByPage.get(src.pageNo) ?? 0) + 1);
+      }
+    }
     const draftAccepted = new Set(state.draftAcceptedChecks);
     const draftFindings = v.findings
       .filter((f) => f.scope.kind !== "row" && f.severity !== "info")
@@ -594,21 +776,23 @@ export class ScreenshotHostService {
         label:
           p.source.kind === "text"
             ? `第 ${p.pageNo} 页（${isTypedPage(p) ? "文字录入" : "手动补录"}）`
-            : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，请重传）" : ""}${p.source.model === MANUAL_FROM_IMAGE_MODEL ? "（对照截图录入）" : ""}`,
+            : `第 ${p.pageNo} 张截图${p.unreadable ? "（看不清，请重传）" : ""}${p.source.model === MANUAL_FROM_IMAGE_MODEL ? "（对照截图录入）" : ""}${p.source.model !== MANUAL_FROM_IMAGE_MODEL && !p.unreadable && p.positions.length === 0 ? "（账户总览）" : ""}`,
         unreadable: p.unreadable,
         kind: p.source.kind === "text" ? "text" : "screenshot",
         rowCount: p.positions.length,
         imageId: p.blobPath ? imageIdOf(p.source.fileSha256) : null,
+        analysis: buildPageAnalysis(p, attentionByPage.get(p.pageNo) ?? 0),
       })),
       pendingImages: pending.map((img, i) => ({
         imageId: img.imageId,
-        label: `待录入第 ${i + 1} 张：${img.name}`,
+        label: `待确认第 ${i + 1} 张：${img.name}`,
         fingerprintLabel: `原图已保存 · ${img.sha256.slice(0, 12)}`,
         rows: img.rows.map((r) => ({
           name: r.name,
           detail: `数量 ${r.qty}${r.price ? ` · 现价 ${r.price}` : ""} · 市值 ${r.marketValue} ${r.currency}`,
         })),
         canFinish: img.rows.length > 0,
+        analysis: img.analysis,
       })),
       autoReadAvailable: this.#transcriber !== null,
       rows,
@@ -623,10 +807,91 @@ export class ScreenshotHostService {
 
   #addPage(draftId: string, transcription: B2PageTranscription, bytes: Uint8Array | undefined, message: string): DraftViewResult {
     this.#requireDraft(draftId);
+    const before = new Set(this.#requireDraft(draftId).rows.map((r) => r.lineNo));
     const result = guard(() => this.#workspace.addPage(draftId, transcription, bytes));
+    // Suggest offline symbol candidates from any code shown on the screenshot/text (never auto-confirms).
+    for (const row of this.#requireDraft(draftId).rows) {
+      if (before.has(row.lineNo) || row.instrument.status === "confirmed") continue;
+      const written = row.otherCols.find((c) => c.label === CODE_COLUMN_LABEL)?.cell.raw ?? null;
+      if (!written) continue;
+      const hits = lookupSymbolCandidates({ code: written, market: row.market }).filter((c) => c.matchedBy === "code");
+      const known = new Set(row.instrument.candidates.map(candidateKey));
+      const fresh = hits.filter((c) => !known.has(candidateKey(c)));
+      if (fresh.length > 0) guard(() => this.#workspace.suggestCandidates(draftId, row.lineNo, fresh));
+    }
     const merged = result.merged.length > 0 ? `，合并了 ${result.merged.length} 行重复持仓` : "";
     this.#notices.set(draftId, `${message}${merged}。`);
     return this.view(draftId);
+  }
+
+  async #runPictureAnalysis(
+    bytes: Uint8Array,
+    sha: string,
+    effective: Extract<PictureReader, { readonly kind: "ready" }>,
+  ): Promise<
+    | { readonly kind: "page"; readonly transcription: B2PageTranscription; readonly notice: string }
+    | { readonly kind: "pending"; readonly analysis: PageAnalysisView; readonly notice: string }
+  > {
+    let transcription: B2PageTranscription | null = null;
+    try {
+      transcription = await effective.transcribe({ bytes, sha256: sha, mediaType: mediaTypeOf(bytes), at: this.#nowInstant() });
+    } catch (error) {
+      const analysisText = (error as { analysisText?: unknown } | null)?.analysisText;
+      if (typeof analysisText === "string" && analysisText.trim().length > 0) {
+        return {
+          kind: "pending",
+          analysis: makeFallbackAnalysis(
+            "text_only",
+            `${effective.label}给出了文字说明，但未能整理成持仓清单，可点击「重新用 AI 分析」重试。`,
+            analysisText.trim(),
+          ),
+          notice: `${effective.label}给出了文字说明，未提取到结构化持仓，请查看下方分析卡片或点击「重新用 AI 分析」。`,
+        };
+      }
+      // A plain refusal from the reader (e.g. it cannot read pictures, or ran out of time) is shown as it is.
+      const userMessage = (error as { userMessage?: unknown } | null)?.userMessage;
+      const reason = typeof userMessage === "string" && userMessage.length > 0 ? userMessage : `${effective.label}未能识别。`;
+      return {
+        kind: "pending",
+        analysis: makeFallbackAnalysis("failed", reason, null),
+        notice: `${reason}原图已保存，可点击「重新用 AI 分析」或展开补录。`,
+      };
+    }
+    if (!transcription || transcription.source?.fileSha256 !== sha) {
+      const reason = `${effective.label}识别结果对不上，已丢弃。`;
+      return {
+        kind: "pending",
+        analysis: makeFallbackAnalysis("failed", reason, null),
+        notice: `${reason}原图已保存，可点击「重新用 AI 分析」或展开补录。`,
+      };
+    }
+    const anySummaryLegible = Object.values(transcription.summary ?? {}).some((c) => c?.legible === true);
+    if (transcription.positions.length === 0 && !anySummaryLegible && transcription.summaryText) {
+      return {
+        kind: "pending",
+        analysis: {
+          status: "overview_only",
+          statusLabel: "未发现持仓明细",
+          summaryText: transcription.summaryText,
+          broker: transcription.account.brokerShown ?? null,
+          account: transcription.account.accountShown ?? null,
+          accountCurrency: transcription.account.currencyShown ?? null,
+          summaryItems: buildSummaryItems(transcription.summary ?? {}),
+          rowCount: 0,
+          attentionCount: 0,
+          overviewOnly: true,
+          cashSuggestion: null,
+          errorReason: null,
+          canRetry: true,
+        },
+        notice: `已由${effective.label}分析截图：未发现持仓明细，请查看下方分析结果或继续上传持仓列表截图。`,
+      };
+    }
+    const notice =
+      transcription.positions.length === 0
+        ? `已由${effective.label}分析截图：未发现个股持仓明细，已提取账户总览，请查看分析结果并补充持仓列表截图`
+        : `已由${effective.label}识别 ${transcription.positions.length} 条记录，请逐行核对`;
+    return { kind: "page", transcription, notice };
   }
 
   /** Demo only: the built-in fictional sample pages go through the real blob store + validation chain. */
@@ -649,8 +914,10 @@ export class ScreenshotHostService {
    * - with the local assistant ready (formal ledger), its transcription goes through the full check chain (shape
    *   check, the fingerprint must match this picture, every row is checked and must be confirmed by the user, and
    *   blocking problems can never be waived);
-   * - otherwise (no assistant, assistant not ready, or it failed) the picture waits as "待录入" with an honest notice:
-   *   the user types its rows next to the preview, then finishes it. A demo shortcut is never used instead.
+   * - overview-only screenshots (no positions, with summary figures or AI summary text) keep their AI analysis card
+   *   instead of failing as unreadable;
+   * - otherwise (no assistant, assistant not ready, or it failed) the picture waits with its AI analysis status and
+   *   honest reason so the user can retry AI analysis or expand manual entry. A demo shortcut is never used instead.
    */
   async addImage(draftId: string, rawBytes: Uint8Array, name: string, reader?: PictureReader): Promise<DraftViewResult> {
     const state = this.#requireDraft(draftId);
@@ -665,37 +932,78 @@ export class ScreenshotHostService {
     const effective: PictureReader | null =
       reader ?? (this.#transcriber ? { kind: "ready", label: "自动识别", transcribe: this.#transcriber } : null);
     let fallbackNotice: string | null = null;
+    let pendingAnalysis: PageAnalysisView | null = null;
     if (effective?.kind === "ready") {
-      let transcription: B2PageTranscription | null = null;
-      try {
-        transcription = await effective.transcribe({ bytes, sha256: sha, mediaType: mediaTypeOf(bytes), at: this.#nowInstant() });
-      } catch (error) {
-        // A plain refusal from the reader (e.g. it cannot read pictures, or ran out of time) is shown as it is.
-        const userMessage = (error as { userMessage?: unknown } | null)?.userMessage;
-        fallbackNotice = typeof userMessage === "string" && userMessage.length > 0 ? userMessage : `${effective.label}未能识别。`;
-      }
-      if (transcription) {
-        if (transcription?.source?.fileSha256 !== sha) {
-          fallbackNotice = `${effective.label}识别结果对不上，已丢弃。`;
-        } else {
-          try {
-            return this.#addPage(draftId, transcription, bytes, `已由${effective.label}识别，请逐行核对`);
-          } catch (error) {
-            if (error instanceof HostCommandError && error.code === "notice" && /已经入账|找不到这份草稿/.test(error.message))
-              throw error;
-            fallbackNotice = `${effective.label}识别结果格式不对，已丢弃。`;
-          }
+      const outcome = await this.#runPictureAnalysis(bytes, sha, effective);
+      if (outcome.kind === "page") {
+        try {
+          return this.#addPage(draftId, outcome.transcription, bytes, outcome.notice);
+        } catch (error) {
+          if (error instanceof HostCommandError && error.code === "notice" && /已经入账|找不到这份草稿/.test(error.message))
+            throw error;
+          const reason = `${effective.label}识别结果格式不对，已丢弃。`;
+          fallbackNotice = `${reason}原图已保存，可点击「重新用 AI 分析」或展开补录。`;
+          pendingAnalysis = makeFallbackAnalysis("failed", reason, outcome.transcription.summaryText ?? null);
         }
+      } else {
+        fallbackNotice = outcome.notice;
+        pendingAnalysis = outcome.analysis;
       }
     } else if (effective?.kind === "unavailable") {
-      fallbackNotice = effective.reason;
+      fallbackNotice = `${effective.reason}原图已保存，可展开对照截图补录，或配置本机 AI 后重新分析。`;
+      pendingAnalysis = makeFallbackAnalysis("unavailable", effective.reason, null);
+    } else {
+      fallbackNotice = "原图已保存。请对照截图逐行录入，录完点「完成这张」。";
+      pendingAnalysis = makeFallbackAnalysis("unavailable", "当前还没有连接自动读图助手。", null);
     }
     const pending = this.#pending(draftId);
     if (pending.length >= MAX_PENDING_IMAGES) throw new HostCommandError("notice", "待录入截图太多，请先完成已有的");
     guard(() => storeScreenshotBlob(this.#blobDir, bytes, sha));
     const cleanName = name.replace(/[^\p{L}\p{N} ._()（）-]/gu, "").slice(0, 60) || "截图";
-    pending.push({ imageId: imageIdOf(sha), sha256: sha, name: cleanName, rows: [] });
-    this.#notices.set(draftId, `${fallbackNotice ?? ""}原图已保存。请对照截图逐行录入，录完点「完成这张」。`);
+    pending.push({ imageId: imageIdOf(sha), sha256: sha, name: cleanName, rows: [], analysis: pendingAnalysis });
+    this.#notices.set(draftId, fallbackNotice);
+    return this.view(draftId);
+  }
+
+  /** Re-runs local AI analysis on an already uploaded screenshot (either pending or already added as a page). */
+  async reanalyzeImage(draftId: string, imageId: string, reader?: PictureReader): Promise<DraftViewResult> {
+    const state = this.#requireDraft(draftId);
+    if (state.status !== "editing") throw new HostCommandError("notice", "草稿已入账或已放弃");
+    const pending = this.#pending(draftId);
+    const pendingIndex = pending.findIndex((p) => p.imageId === imageId);
+    const page =
+      pendingIndex === -1 ? state.pages.find((p) => p.blobPath && imageIdOf(p.source.fileSha256) === imageId) : undefined;
+    const sha = pendingIndex !== -1 ? pending[pendingIndex]?.sha256 : page?.source.fileSha256;
+    if (!sha) throw new HostCommandError("notice", "找不到这张截图");
+    const bytes = guard(() => readScreenshotBlob(this.#blobDir, sha));
+    const effective: PictureReader | null =
+      reader ?? (this.#transcriber ? { kind: "ready", label: "自动识别", transcribe: this.#transcriber } : null);
+    if (!effective || effective.kind === "unavailable") {
+      const reason = effective?.kind === "unavailable" ? effective.reason : "当前还没有可用的本机 AI 助手。";
+      if (pendingIndex !== -1 && pending[pendingIndex]) {
+        pending[pendingIndex].analysis = makeFallbackAnalysis("unavailable", reason, null);
+      }
+      this.#notices.set(draftId, `${reason}无法重新分析。`);
+      return this.view(draftId);
+    }
+    const outcome = await this.#runPictureAnalysis(bytes, sha, effective);
+    if (outcome.kind === "page") {
+      if (pendingIndex !== -1) pending.splice(pendingIndex, 1);
+      if (page) guard(() => this.#workspace.removePage(draftId, page.pageNo));
+      try {
+        return this.#addPage(draftId, outcome.transcription, bytes, outcome.notice);
+      } catch (error) {
+        if (error instanceof HostCommandError && error.code === "notice" && /已经入账|找不到这份草稿/.test(error.message))
+          throw error;
+        const reason = `${effective.label}识别结果格式不对，已丢弃。`;
+        this.#notices.set(draftId, `${reason}请稍后重试。`);
+        return this.view(draftId);
+      }
+    }
+    if (pendingIndex !== -1 && pending[pendingIndex]) {
+      pending[pendingIndex].analysis = outcome.analysis;
+    }
+    this.#notices.set(draftId, outcome.notice);
     return this.view(draftId);
   }
 
@@ -922,17 +1230,19 @@ export class ScreenshotHostService {
     const state = this.#requireDraft(draftId);
     const row = state.rows.find((r) => r.lineNo === lineNo);
     if (!row) throw new HostCommandError("notice", `草稿里没有第 ${lineNo} 行`);
-    const hit = lookupSymbolCandidates({ code, market: row.market })[0];
-    const currency = (hit?.currency ?? (row.currencyShown || "USD")).toUpperCase() as Currency;
+    const upperCode = code.trim().toUpperCase();
+    const hit = lookupSymbolCandidates({ code: upperCode, market: row.market })[0];
+    const isCash = !hit && upperCode in CASH_LABELS;
+    const currency = (isCash ? upperCode : (hit?.currency ?? (row.currencyShown || "USD"))).toUpperCase() as Currency;
     const instrument: InstrumentKey = hit
       ? { symbol: hit.symbol, market: hit.market, currency: hit.currency, class: hit.class, venue: hit.venue, name: hit.name }
       : {
-          symbol: code.toUpperCase(),
+          symbol: upperCode,
           market: row.market,
           currency,
-          class: row.market === "CRYPTO" ? "crypto" : "equity",
+          class: isCash ? "cash" : row.market === "CRYPTO" ? "crypto" : "equity",
           venue: "",
-          name: row.nameShown ?? code.toUpperCase(),
+          name: row.nameShown ?? (isCash ? (CASH_LABELS[upperCode] ?? `${upperCode} 现金`) : upperCode),
         };
     guard(() => this.#workspace.confirmInstrument(draftId, lineNo, instrument, "user"));
     return this.view(draftId);

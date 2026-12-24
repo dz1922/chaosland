@@ -131,6 +131,7 @@ function toPageRow(p: TranscribedPosition): PageRow {
     const c = normalizeCellFor(f, p.fields?.[f]);
     if (c) fields[f] = c;
   }
+  const note = typeof p.note === "string" && p.note.trim().length > 0 ? p.note.trim() : null;
   return {
     market: p.market,
     nameShown: typeof p.nameShown === "string" ? p.nameShown : null,
@@ -138,6 +139,7 @@ function toPageRow(p: TranscribedPosition): PageRow {
     currencyShown: typeof p.currency === "string" ? p.currency : null,
     fields,
     otherCols: normalizeOther(p.fields?.otherCols),
+    ...(note ? { note } : {}),
   };
 }
 
@@ -312,6 +314,7 @@ function rebuildRows(prev: DraftState, pages: readonly DraftPage[]): Rebuilt {
       currencyShown: edits.currencyShown ?? g.base.currencyShown,
       fields,
       otherCols,
+      ...(g.base.note ? { note: g.base.note } : {}),
       instrument,
       // Pages changed: totals, weights and duplicates may have changed, every confirmation is given again.
       review: { status: "pending" },
@@ -397,6 +400,10 @@ export function addPageToDraft(
     const c = normalizeCellFor(f, transcription.summary?.[f]);
     if (c) summary[f] = c;
   }
+  const summaryText =
+    typeof transcription.summaryText === "string" && transcription.summaryText.trim().length > 0
+      ? transcription.summaryText.trim()
+      : null;
   const page: DraftPage = {
     pageNo,
     source: {
@@ -414,6 +421,7 @@ export function addPageToDraft(
     },
     summary,
     summaryOther: normalizeOther(transcription.summaryOther),
+    ...(summaryText ? { summaryText } : {}),
     unreadable,
     positions: transcription.positions.map(toPageRow),
     blobPath: options.blobPath,

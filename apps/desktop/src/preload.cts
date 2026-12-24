@@ -131,6 +131,7 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     view: host("screenshot.view"),
     addSample: host("screenshot.sample"),
     addFile: host("screenshot.file"),
+    reanalyzeImage: host("screenshot.reanalyze"),
     addManual: host("screenshot.manual"),
     imagePreview: host("screenshot.imagePreview"),
     finishImage: host("screenshot.finishImage"),

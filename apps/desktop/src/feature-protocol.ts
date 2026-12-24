@@ -39,6 +39,7 @@ export const FEATURE_WRITER_COMMANDS = [
   "screenshot.view",
   "screenshot.sample",
   "screenshot.file",
+  "screenshot.reanalyze",
   "screenshot.manual",
   "screenshot.imagePreview",
   "screenshot.finishImage",
@@ -102,7 +103,8 @@ export function hostTimeout(cmd: string): number {
   if (cmd === "chat.updateAction") return hostTimeout("notes.suggest") + 5000;
   if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
-  if (cmd === "screenshot.file") return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "screenshot.file" || cmd === "screenshot.reanalyze")
+    return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.text") return ASSISTANT_TURN_BUDGET_MS.transcribeText + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "sources.futuAuthComplete") return 310_000;
   if (cmd.startsWith("sources.") || cmd === "advisor.tasks.run") return 60_000;

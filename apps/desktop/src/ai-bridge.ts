@@ -29,8 +29,9 @@ import {
   type Cell,
   lookupSymbolCandidates,
   type PositionField,
-  SCREEN_MARKETS,
+  parseScreenNumber,
   type ScreenMarket,
+  type SummaryField,
   type TranscribedPosition,
 } from "@chaosland/screenshot";
 import { ASSISTANT_QA_LABEL, citedFactIds, collectFactDetails, type QaAnswer, segmentize } from "./advisor-engine.js";
@@ -381,11 +382,18 @@ type PromptBlock =
 export const ASSISTANT_TRANSCRIBE_MODEL = "本机 AI 助手（已锁定只读）";
 
 const TRANSCRIBE_PROMPT = [
-  "你是用户本机的截图抄写助手。请只抄写这张券商持仓截图上看得到的内容，不要计算、不要补全、不要猜测，也不要调用任何工具。",
+  "你是用户本机的持仓截图分析助手。请仔细阅读这张券商或交易所账户截图上的文字与数字，完整分析画面内容，不要编造、不要推算、不要估算图中未显示的数字，也不要调用任何工具。",
   "只输出一个 JSON 对象，不要输出其他文字，格式如下：",
-  '{"broker":"截图上的券商名或null","account":"截图上的账户名或null","positions":[{"market":"US|HK|CN|CRYPTO|OTHER","name":"名称原文","currency":"币种原文或null","qty":"数量原文","price":"现价原文或null","marketValue":"市值原文或null","legible":true}]}',
-  "每个数字都按截图上的字符原样抄写（保留逗号、小数位和单位字样）。画面上本来就没有的字段写 null；",
-  "只要这一行有任何字段看不清，就把该行 legible 写成 false（看不清的字段写 null）。每一行都必须写 legible（true 或 false）。",
+  '{"summaryText":"用简明中文概括你在这张图里看到了什么（如识别出哪个券商/账户、总资产/证券市值/现金是多少、提取了多少条持仓；如果这张图只是资产总览或未展开持仓列表，请明确告诉用户看到了哪些汇总数字、为什么没有个股明细，并建议补充上传持仓列表截图）","broker":"截图上的券商名或null","account":"截图上的账户名或null","accountCurrency":"账户汇总币种或null","totalAssets":"总资产原文或null","marketValue":"证券总市值原文或null","cash":"现金原文或null","availableCash":"可用现金/购买力原文或null","unrealizedPnl":"浮动盈亏原文或null","todayPnl":"今日盈亏原文或null","positions":[{"code":"代码原文或null","name":"名称原文","market":"US|HK|CN|CRYPTO|OTHER","currency":"币种原文或null","qty":"数量原文或null","price":"现价原文或null","marketValue":"市值原文或null","note":"对该行的简短说明或不确定提示，无则null","legible":true}]}',
+  "每个数字都按截图上的字符原样抄写（保留逗号、小数位、正负号和币种/单位字样）。画面上没有出现的字段写 null。",
+  "positions 包含图中所有明示持仓与现金行（股票、ETF、基金、现金等）；只要某一行有关键字段看不清、被遮挡或拿不准，就把该行 legible 设为 false 并在 note 里说明原因。",
+  "如果这张截图只是资产总览、没有展示具体持仓明细，positions 写 []，把看到的汇总数字填到上方汇总字段，并在 summaryText 里如实向用户说明。",
+].join("\n");
+
+const TRANSCRIBE_FORMAT_RETRY_PROMPT = [
+  "你刚才的回复不是约定的单个 JSON 对象。请仅根据同一张截图内容，重新只输出一个合法 JSON 对象，不要附加任何其他文字，也不要调用任何工具：",
+  '{"summaryText":"...","broker":null,"account":null,"accountCurrency":null,"totalAssets":null,"marketValue":null,"cash":null,"availableCash":null,"unrealizedPnl":null,"todayPnl":null,"positions":[{"code":null,"name":"","market":"US","currency":null,"qty":null,"price":null,"marketValue":null,"note":null,"legible":true}]}',
+  "严禁编造或推算图中未显示的数字；看不清或拿不准的行把 legible 设为 false，没有持仓明细时 positions 写 [] 并在 summaryText 说明。",
 ].join("\n");
 
 const TRANSCRIBE_TEXT_PROMPT = [
@@ -397,20 +405,178 @@ const TRANSCRIBE_TEXT_PROMPT = [
   "分不清一个数字是现价还是市值、或者数量说得不确定（例如「两百多股」）时，把该行 legible 写成 false。每一行都必须写 legible（true 或 false）。",
 ].join("\n");
 
-const RAW_CELL_RE = /^[0-9０-９.,，．+\-−万亿千百KkMmBb%％$¥￥HKDUSDCNY ]{1,40}$/u;
-/** Typed text also names its currency in words next to a figure（「120000 港元」）. */
-const RAW_TEXT_CELL_RE = /^(?:[0-9０-９.,，．+\-−万亿千百KkMmBb%％$¥￥HKDUSDTCNYRMB ]|美元|美金|港元|港币|人民币|元){1,40}$/u;
 const MAX_REPLY_ROWS = 200;
+const QTY_UNIT_SUFFIX_RE = /\s*(?:股|份|枚|shares?|units?)$/iu;
+const MULTIPLIER_SPACE_RE = /(\d)\s+(万亿|亿|万)/gu;
+const UNCERTAIN_TEXT_RE = /[?？]|模糊|看不清|不清|未知|待确认/u;
+
+const MARKET_ALIASES: Readonly<Record<string, ScreenMarket>> = {
+  US: "US",
+  USA: "US",
+  "US STOCK": "US",
+  "US EQUITY": "US",
+  NASDAQ: "US",
+  NYSE: "US",
+  AMEX: "US",
+  ARCA: "US",
+  XNAS: "US",
+  XNYS: "US",
+  美股: "US",
+  美国: "US",
+  美国市场: "US",
+  美股市场: "US",
+  纳斯达克: "US",
+  纽交所: "US",
+  HK: "HK",
+  HKG: "HK",
+  HKEX: "HK",
+  SEHK: "HK",
+  XHKG: "HK",
+  "HK STOCK": "HK",
+  港股: "HK",
+  香港: "HK",
+  香港市场: "HK",
+  港股市场: "HK",
+  港交所: "HK",
+  CN: "CN",
+  CHN: "CN",
+  CHINA: "CN",
+  "A-SHARE": "CN",
+  ASHARE: "CN",
+  SH: "CN",
+  SZ: "CN",
+  SS: "CN",
+  SSE: "CN",
+  SZSE: "CN",
+  XSHG: "CN",
+  XSHE: "CN",
+  BJ: "CN",
+  A股: "CN",
+  沪深: "CN",
+  沪股: "CN",
+  深股: "CN",
+  沪A: "CN",
+  深A: "CN",
+  中国A股: "CN",
+  科创板: "CN",
+  创业板: "CN",
+  北交所: "CN",
+  CRYPTO: "CRYPTO",
+  CRYPTOCURRENCY: "CRYPTO",
+  WEB3: "CRYPTO",
+  加密货币: "CRYPTO",
+  数字货币: "CRYPTO",
+  数字资产: "CRYPTO",
+  虚拟货币: "CRYPTO",
+  币圈: "CRYPTO",
+  OTHER: "OTHER",
+  CASH: "OTHER",
+  FUND: "OTHER",
+  BOND: "OTHER",
+  FX: "OTHER",
+  其他: "OTHER",
+  其它: "OTHER",
+  现金: "OTHER",
+  基金: "OTHER",
+  债券: "OTHER",
+};
 
 /** Thrown inside the reply check: the whole page is unusable (never silently dropped row by row). */
 class UnusableReply extends Error {}
 
 /**
- * One figure of a row. `null` with a readable row means "the screen does not show this column"; anything that is not
- * plainly a number on screen, or any figure of a row marked unreadable, becomes an unreadable cell (a block that can
- * never be waived). Any other value type makes the whole reply unusable.
+ * Thrown by `transcribe` when the assistant still replied with readable prose instead of structured JSON after retry.
+ * Preserves the readable text so the UI can show it to the user rather than swallowing it silently.
  */
-function rawCell(value: unknown, rowLegible: boolean, pattern: RegExp = RAW_CELL_RE): Cell | undefined {
+export class AssistantTranscribeUnstructuredError extends Error {
+  readonly analysisText: string;
+  readonly userMessage: string;
+  constructor(analysisText: string) {
+    super("assistant reply is not a transcription");
+    this.name = "AssistantTranscribeUnstructuredError";
+    this.analysisText = analysisText;
+    this.userMessage = "本机 AI 助手给出了文字说明，但未能整理成持仓清单，请查看下方分析卡片或重试。";
+  }
+}
+
+function normalizeScreenMarket(raw: unknown, kind: "screenshot" | "text"): ScreenMarket {
+  if (raw === undefined || raw === null) {
+    if (kind === "text") throw new UnusableReply("market value");
+    return "OTHER";
+  }
+  if (typeof raw !== "string") throw new UnusableReply("market value");
+  const compact = raw.normalize("NFKC").replace(/\s+/g, " ").trim().toUpperCase();
+  if (!compact) {
+    if (kind === "text") throw new UnusableReply("market value");
+    return "OTHER";
+  }
+  const direct = MARKET_ALIASES[compact] ?? MARKET_ALIASES[compact.replace(/\s+/g, "")];
+  if (direct) return direct;
+  if (kind === "text") throw new UnusableReply("market value");
+  return "OTHER";
+}
+
+const CURRENCY_ALIASES: Readonly<Record<string, string>> = {
+  HKD: "HKD",
+  HK$: "HKD",
+  港元: "HKD",
+  港币: "HKD",
+  港幣: "HKD",
+  USD: "USD",
+  US$: "USD",
+  $: "USD",
+  美元: "USD",
+  美金: "USD",
+  美刀: "USD",
+  CNY: "CNY",
+  RMB: "CNY",
+  CNH: "CNY",
+  "¥": "CNY",
+  人民币: "CNY",
+  人民幣: "CNY",
+  元: "CNY",
+  EUR: "EUR",
+  "€": "EUR",
+  欧元: "EUR",
+  歐元: "EUR",
+  JPY: "JPY",
+  日元: "JPY",
+  日圆: "JPY",
+  GBP: "GBP",
+  "£": "GBP",
+  英镑: "GBP",
+  SGD: "SGD",
+  新币: "SGD",
+  新加坡元: "SGD",
+  CAD: "CAD",
+  加元: "CAD",
+  AUD: "AUD",
+  澳元: "AUD",
+  USDT: "USDT",
+  USDC: "USDC",
+};
+
+function normalizeScreenCurrency(value: unknown, kind: "screenshot" | "text"): string | null {
+  const raw = optionalText(value);
+  if (!raw) return null;
+  if (kind === "text") return raw;
+  const compact = raw.normalize("NFKC").replace(/\s+/g, "");
+  return CURRENCY_ALIASES[compact] ?? CURRENCY_ALIASES[compact.toUpperCase()] ?? raw;
+}
+
+function cleanRawCell(raw: string, role: "qty" | "amount"): string {
+  let s = raw.normalize("NFKC").replace(/\s+/g, " ").trim();
+  s = s.replace(MULTIPLIER_SPACE_RE, "$1$2");
+  if (role === "qty") s = s.replace(QTY_UNIT_SUFFIX_RE, "").trim();
+  return s;
+}
+
+/**
+ * One figure of a row. `null` with a readable row means "the screen does not show this column"; anything that is not
+ * plainly a parseable number on screen, or any figure of a row marked unreadable, becomes an unreadable cell (a block
+ * that can never be waived). Any other value type makes the whole reply unusable.
+ */
+function rawCell(value: unknown, rowLegible: boolean, role: "qty" | "amount"): Cell | undefined {
   if (value === undefined || value === null) {
     // Unreadable row: the missing figure is unreadable (blocks), not "not shown".
     return rowLegible ? undefined : { raw: null, parsed: null, decimals: null, source: "screen", legible: false };
@@ -421,36 +587,79 @@ function rawCell(value: unknown, rowLegible: boolean, pattern: RegExp = RAW_CELL
   if (raw.length === 0) {
     return rowLegible ? undefined : { raw: null, parsed: null, decimals: null, source: "screen", legible: false };
   }
-  const ok = pattern.test(raw);
-  return { raw: raw.slice(0, 40), parsed: null, decimals: null, source: "screen", legible: rowLegible && ok };
+  const cleaned = cleanRawCell(raw, role);
+  const outcome = parseScreenNumber(cleaned);
+  if (outcome.kind === "empty") {
+    return rowLegible ? undefined : { raw: raw.slice(0, 40), parsed: null, decimals: null, source: "screen", legible: false };
+  }
+  const ok = outcome.kind === "value" && !outcome.percent && !(role === "qty" && outcome.currencyMarker !== null);
+  return {
+    raw: (ok ? cleaned : raw).slice(0, 40),
+    parsed: null,
+    decimals: null,
+    source: "screen",
+    legible: rowLegible && ok,
+  };
 }
 
-function optionalText(v: unknown): string | null {
+function summaryCell(value: unknown): Cell | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string" && typeof value !== "number") throw new UnusableReply("summary cell type");
+  if (typeof value === "number" && !Number.isFinite(value)) throw new UnusableReply("summary cell number");
+  const raw = String(value).trim();
+  if (raw.length === 0) return undefined;
+  const cleaned = cleanRawCell(raw, "amount");
+  const outcome = parseScreenNumber(cleaned);
+  if (outcome.kind === "empty") return undefined;
+  const ok = outcome.kind === "value" && !outcome.percent;
+  return {
+    raw: (ok ? cleaned : raw).slice(0, 40),
+    parsed: null,
+    decimals: null,
+    source: "screen",
+    legible: ok,
+  };
+}
+
+function optionalText(v: unknown, maxLen = 60): string | null {
   if (v === undefined || v === null) return null;
   if (typeof v !== "string") throw new UnusableReply("text type");
   const t = v.trim();
-  return t.length > 0 ? t.slice(0, 60) : null;
+  return t.length > 0 ? t.slice(0, maxLen) : null;
+}
+
+function extractReadableAssistantNote(reply: string): string | null {
+  const cleaned = reply
+    .replace(/```[\s\S]*?```/g, (block) => block.replace(/^```[^\n]*\n?/, "").replace(/```$/, ""))
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 6) return null;
+  if (!/[\p{Script=Han}]/u.test(cleaned)) return null;
+  // Ignore raw broken JSON fragments that aren't natural prose.
+  if (cleaned.startsWith("{") && !/[\p{Script=Han}]{4,}/u.test(cleaned.replace(/"[^"]+"\s*:/g, ""))) return null;
+  return cleaned.slice(0, 400);
 }
 
 /**
- * Turns the assistant's reply into a page transcription, or null when the reply is unusable. The check is strict:
- * - the reply must be one JSON object with a `positions` list;
- * - every row must be an object with an explicit boolean `legible` (missing or not a boolean → the whole page is
- *   refused; it is never assumed readable);
- * - a field of the wrong type (not text / number / null) refuses the whole page (rows are never silently skipped);
- * - an unreadable row produces unreadable cells and an unreadable name, so it can only be committed after the user
- *   types the figures in; a readable row with `null` simply means the column is not shown on screen (the draft checks
- *   still require the name and quantity).
+ * Turns the assistant's reply into a page transcription, or null when the reply is unusable.
+ * - For screenshots, normalizes common market aliases (`港股`/`HKEX` → `HK`, `美股`/`NASDAQ` → `US`, `A股`/`沪深` → `CN`,
+ *   `加密货币` → `CRYPTO`, unknown string → `OTHER`), strips unambiguous quantity units (`100 股` → `100`), parses
+ *   account summary fields + `summaryText`, and preserves overview-only screenshots (`positions: []`) instead of
+ *   failing the whole page.
+ * - When `legible` is omitted on a screenshot row, the row is judged legible ONLY when every critical field (`name`,
+ *   `qty`, at least one of `price`/`marketValue`, and every present numeric cell) is clearly valid; otherwise it is
+ *   marked illegible (pending confirmation) rather than discarding the entire page.
+ * - Non-boolean `legible`, invalid field types (e.g. object `qty`, numeric `market`), or >200 rows still refuse the
+ *   whole page. Numbers are never trusted from the assistant (`parsed` stays null and is recomputed deterministically).
  *
- * `kind: "text"` is the same check for holdings the user typed or pasted; a reply without any row is then unusable
- * (there is no picture that could be uploaded again).
+ * `kind: "text"` keeps the stricter check for holdings the user typed or pasted (requiring explicit `legible` and at
+ * least one row).
  */
 export function transcriptionFromReply(
   text: string,
   input: { readonly sha256: string; readonly at: Instant; readonly kind?: "screenshot" | "text" },
 ): B2PageTranscription | null {
   const kind = input.kind ?? "screenshot";
-  const pattern = kind === "text" ? RAW_TEXT_CELL_RE : RAW_CELL_RE;
   const start = text.indexOf("{");
   const end = text.lastIndexOf("}");
   if (start < 0 || end <= start) return null;
@@ -462,53 +671,113 @@ export function transcriptionFromReply(
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
-  if (!Array.isArray(obj.positions) || obj.positions.length > MAX_REPLY_ROWS) return null;
-  if (kind === "text" && obj.positions.length === 0) return null;
   try {
+    const summaryText =
+      kind === "screenshot" ? optionalText(obj.summaryText ?? (typeof obj.summary === "string" ? obj.summary : null), 600) : null;
+    const summary: Partial<Record<SummaryField, Cell>> = {};
+    if (kind === "screenshot") {
+      const addSummary = (field: SummaryField, value: unknown) => {
+        const cell = summaryCell(value);
+        if (cell) summary[field] = cell;
+      };
+      addSummary("totalAssets", obj.totalAssets);
+      addSummary("totalMarketValue", obj.marketValue ?? obj.totalMarketValue);
+      addSummary("cash", obj.cash);
+      addSummary("withdrawableCash", obj.availableCash ?? obj.withdrawableCash);
+      addSummary("buyingPower", obj.buyingPower);
+      addSummary("unrealizedPnl", obj.unrealizedPnl);
+      addSummary("todayPnl", obj.todayPnl);
+    }
+    const hasOverviewSignal = summaryText !== null || Object.keys(summary).length > 0;
+    const rawPositions =
+      obj.positions === undefined || obj.positions === null
+        ? kind === "screenshot" && hasOverviewSignal
+          ? []
+          : null
+        : obj.positions;
+    if (!Array.isArray(rawPositions) || rawPositions.length > MAX_REPLY_ROWS) return null;
+    if (kind === "text" && rawPositions.length === 0) return null;
+
     const positions: TranscribedPosition[] = [];
-    for (const item of obj.positions) {
+    for (const item of rawPositions) {
       if (typeof item !== "object" || item === null || Array.isArray(item)) throw new UnusableReply("row type");
       const row = item as Record<string, unknown>;
-      if (typeof row.legible !== "boolean") throw new UnusableReply("row legible");
-      const legible = row.legible;
-      if (typeof row.market !== "string" || !(SCREEN_MARKETS as readonly string[]).includes(row.market)) {
-        throw new UnusableReply("market value");
+      let explicitLegible: boolean | null = null;
+      if (typeof row.legible === "boolean") {
+        explicitLegible = row.legible;
+      } else if (row.legible !== undefined && row.legible !== null) {
+        throw new UnusableReply("row legible");
+      } else if (kind === "text") {
+        throw new UnusableReply("row legible");
       }
-      const market = row.market as ScreenMarket;
+      const market = normalizeScreenMarket(row.market, kind);
+      const name = optionalText(row.name);
+      const code = optionalText(row.code);
+      const currency = normalizeScreenCurrency(row.currency, kind);
+      const note = kind === "screenshot" ? optionalText(row.note, 200) : null;
+
+      let legible: boolean;
+      let qty: Cell | undefined;
+      let price: Cell | undefined;
+      let mv: Cell | undefined;
+      if (explicitLegible !== null) {
+        legible = explicitLegible;
+        qty = rawCell(row.qty, legible, "qty");
+        price = rawCell(row.price, legible, "amount");
+        mv = rawCell(row.marketValue, legible, "amount");
+      } else {
+        const pQty = rawCell(row.qty, true, "qty");
+        const pPrice = rawCell(row.price, true, "amount");
+        const pMv = rawCell(row.marketValue, true, "amount");
+        const nameClean = name !== null && !UNCERTAIN_TEXT_RE.test(name);
+        const qtyClean = pQty?.legible === true;
+        const hasValuation = pPrice?.legible === true || pMv?.legible === true;
+        const allPresentClean = [pQty, pPrice, pMv].every((c) => c === undefined || c.legible);
+        legible = nameClean && qtyClean && hasValuation && allPresentClean;
+        if (legible) {
+          qty = pQty;
+          price = pPrice;
+          mv = pMv;
+        } else {
+          qty = rawCell(row.qty, false, "qty");
+          price = rawCell(row.price, false, "amount");
+          mv = rawCell(row.marketValue, false, "amount");
+        }
+      }
+
       const fields: Partial<Record<PositionField, Cell>> = {};
-      const qty = rawCell(row.qty, legible, pattern);
-      const price = rawCell(row.price, legible, pattern);
-      const mv = rawCell(row.marketValue, legible, pattern);
       if (qty) fields.qty = qty;
       if (price) fields.price = price;
       if (mv) fields.marketValue = mv;
-      const name = optionalText(row.name);
-      const code = kind === "text" ? optionalText(row.code) : null;
       positions.push({
         market,
         nameShown: name,
-        nameLegible: legible && name !== null,
-        currency: optionalText(row.currency),
+        nameLegible: legible && name !== null && !UNCERTAIN_TEXT_RE.test(name),
+        currency,
         fields: code ? { ...fields, otherCols: [codeColumn(code)] } : fields,
+        ...(note ? { note } : {}),
       });
     }
+    const anySummaryLegible = Object.values(summary).some((c) => c?.legible === true);
+    const pageUnreadable = positions.length === 0 && !anySummaryLegible && summaryText === null;
     return {
       source: {
         kind,
         fileSha256: input.sha256,
         extractedAt: input.at,
         model: ASSISTANT_TRANSCRIBE_MODEL,
-        promptVersion: kind === "text" ? "assistant-text-1" : "assistant-transcribe-2",
+        promptVersion: kind === "text" ? "assistant-text-1" : "assistant-transcribe-3",
       },
       account: {
         brokerShown: optionalText(obj.broker),
         accountShown: optionalText(obj.account),
         accountTypeShown: null,
-        currencyShown: null,
+        currencyShown: kind === "screenshot" ? normalizeScreenCurrency(obj.accountCurrency, kind) : null,
       },
-      summary: {},
+      summary,
       positions,
-      ...(positions.length === 0 ? { pageUnreadable: true } : {}),
+      ...(summaryText ? { summaryText } : {}),
+      ...(pageUnreadable ? { pageUnreadable: true } : {}),
     };
   } catch (error) {
     if (error instanceof UnusableReply) return null;
@@ -1543,14 +1812,24 @@ export class AssistantBridge {
     return this.#serial("transcribe", input.signal, async (turn) => {
       const runtime = await this.#ensureRuntime();
       const result = await this.#withAssistant(turn, (provider, t) =>
-        this.#turn(runtime, provider, t, () => [
-          { type: "image", mimeType: input.mediaType, data: Buffer.from(input.bytes).toString("base64") },
-          { type: "text", text: TRANSCRIBE_PROMPT },
-        ]),
+        this.#turn(
+          runtime,
+          provider,
+          t,
+          () => [
+            { type: "image", mimeType: input.mediaType, data: Buffer.from(input.bytes).toString("base64") },
+            { type: "text", text: TRANSCRIBE_PROMPT },
+          ],
+          (first) =>
+            transcriptionFromReply(first.text, { sha256: input.sha256, at: input.at }) ? null : TRANSCRIBE_FORMAT_RETRY_PROMPT,
+        ),
       );
+      if (result.toolCalls > 0) throw new Error("assistant used a tool while reading a screenshot");
       const transcription = transcriptionFromReply(result.text, { sha256: input.sha256, at: input.at });
-      if (!transcription) throw new Error("assistant reply is not a transcription");
-      return transcription;
+      if (transcription) return transcription;
+      const note = extractReadableAssistantNote(result.text);
+      if (note) throw new AssistantTranscribeUnstructuredError(note);
+      throw new Error("assistant reply is not a transcription");
     });
   }
 

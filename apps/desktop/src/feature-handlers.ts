@@ -635,6 +635,14 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
         s.screenshot.addImage(draftId(p), bytes, name ?? "截图", await pictureReader(s, signal)),
       );
     },
+    "screenshot.reanalyze": async (params, context) => {
+      const p = paramsObject(params, ["draftId", "imageId"]);
+      const s = await svc(p);
+      const id = opaqueId(p, "imageId", "截图编号");
+      return withAssistantCancel("screenshot.reanalyze", context, options, async (signal) =>
+        s.screenshot.reanalyzeImage(draftId(p), id, await pictureReader(s, signal)),
+      );
+    },
     "screenshot.imagePreview": async (params) => {
       const p = paramsObject(params, ["draftId", "imageId"]);
       return (await svc(p)).screenshot.imagePreview(draftId(p), opaqueId(p, "imageId", "截图编号"));
@@ -662,7 +670,7 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
           qty: decimalText(p, "qty", "数量", false) as string,
           price: decimalText(p, "price", "现价", true),
           marketValue: decimalText(p, "marketValue", "市值", false) as string,
-          currency: oneOf(p, "currency", ["USD", "HKD", "CNY", "EUR", "JPY", "USDT"], "币种"),
+          currency: oneOf(p, "currency", ["USD", "HKD", "CNY", "EUR", "JPY", "GBP", "SGD", "CAD", "AUD", "USDT", "USDC"], "币种"),
         },
         imageId,
       );

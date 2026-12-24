@@ -1722,6 +1722,192 @@ body.is-mode-switching .app-shell {
   margin-top: 10px;
 }
 
+.shot-busy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(59, 130, 246, 0.1));
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.shot-busy[hidden] {
+  display: none;
+}
+
+.shot-busy-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: shot-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes shot-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.shot-section-head,
+.shot-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.shot-table-title {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.shot-table-head .sub-heading,
+.shot-section-head .sub-heading {
+  margin: 0;
+}
+
+.shot-analysis-list {
+  display: grid;
+  gap: 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shot-analysis-item {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-subtle);
+}
+
+.shot-analysis-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.shot-analysis-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shot-ai-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.shot-ai-pill.is-ok {
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--positive, #059669);
+}
+
+.shot-ai-pill.is-info {
+  background: rgba(59, 130, 246, 0.14);
+  color: var(--accent, #2563eb);
+}
+
+.shot-ai-pill.is-warn {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--warning, #b45309);
+}
+
+.shot-analysis-summary {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.shot-analysis-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.shot-metric-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.shot-metric-chip.is-meta {
+  color: var(--text-secondary);
+}
+
+.shot-metric-chip.is-review {
+  border-color: var(--warning, #d97706);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.shot-metric-label {
+  color: var(--text-secondary);
+}
+
+.shot-metric-value {
+  color: var(--text-primary);
+}
+
+.shot-analysis-guide {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(59, 130, 246, 0.08);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.shot-analysis-error {
+  margin: 0;
+  color: var(--warning, #b45309);
+  font-size: 13px;
+}
+
+.shot-analysis-actions {
+  margin-top: 2px;
+}
+
+.shot-row.needs-attention {
+  background: rgba(245, 158, 11, 0.05);
+}
+
+.finding-note {
+  color: var(--accent, #2563eb);
+  font-size: 12px;
+}
+
 .shot-pages {
   display: flex;
   flex-wrap: wrap;

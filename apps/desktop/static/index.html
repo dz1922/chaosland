@@ -264,18 +264,32 @@
 
           <section id="shot-workspace" class="section-block" hidden>
             <div id="shot-dropzone" class="card shot-dropzone">
-              <p class="shot-drop-title">拖入截图，可多张</p>
+              <p class="shot-drop-title">拖入或选择持仓截图，支持多张</p>
               <div class="shot-drop-actions">
-                <button type="button" id="shot-pick-btn" class="secondary-btn">选择图片</button>
+                <button type="button" id="shot-pick-btn" class="primary-btn">选择图片</button>
                 <button type="button" id="shot-sample-btn" class="secondary-btn" hidden>载入示例截图</button>
+              </div>
+              <div id="shot-busy" class="shot-busy" role="status" aria-live="polite" hidden>
+                <span class="shot-busy-dot" aria-hidden="true"></span>
+                <span id="shot-busy-text">正在用 AI 分析截图…</span>
               </div>
               <p id="shot-account-label" class="hint-text"></p>
               <ul id="shot-pages" class="shot-pages"></ul>
             </div>
 
+            <section id="shot-analysis" class="card shot-analysis" hidden>
+              <div class="shot-section-head">
+                <h3 class="sub-heading">AI 读图分析结果</h3>
+                <span id="shot-analysis-subtitle" class="hint-text"></span>
+              </div>
+              <ul id="shot-analysis-list" class="shot-analysis-list"></ul>
+            </section>
+
             <section id="shot-pending" class="card shot-pending" hidden>
-              <h3 class="section-subtitle">对照截图录入</h3>
-              <p class="hint-text">原图已存本机。用「补录一行」逐行录入，录完点「完成这张」。</p>
+              <div class="shot-section-head">
+                <h3 class="sub-heading">待确认截图</h3>
+                <span class="hint-text">原图已保存在本机，可重新用 AI 分析，或按需展开手工补录</span>
+              </div>
               <ul id="shot-pending-list" class="shot-pending-list"></ul>
             </section>
 
@@ -284,6 +298,13 @@
             <div id="shot-draft-findings" class="finding-list"></div>
 
             <div class="card table-card">
+              <div class="shot-table-head">
+                <div class="shot-table-title">
+                  <h3 class="sub-heading">提取结果核对清单</h3>
+                  <span id="shot-rows-summary" class="hint-text"></span>
+                </div>
+                <button type="button" id="shot-confirm-clear-btn" class="secondary-btn small-btn" hidden>一键确认全部清晰行</button>
+              </div>
               <table class="shot-table">
                 <thead>
                   <tr>
@@ -300,11 +321,11 @@
                 </thead>
                 <tbody id="shot-rows"></tbody>
               </table>
-              <p id="shot-empty" class="hint-text">暂无内容</p>
+              <p id="shot-empty" class="hint-text">上传持仓截图后，AI 分析提取的记录会显示在这里供您核对</p>
             </div>
 
-            <details class="card shot-manual">
-              <summary>补录一行</summary>
+            <details id="shot-manual-details" class="card shot-manual">
+              <summary>需要手工补录？展开补录一行</summary>
               <form id="shot-manual-form" class="feature-form-grid">
                 <label class="control-field" id="shot-manual-image-field" hidden><span class="control-label">对应截图</span>
                   <select name="imageId" id="shot-manual-image" class="form-control"></select>
@@ -359,7 +380,7 @@
               </div>
               <div class="form-actions">
                 <button type="button" id="shot-discard-btn" class="secondary-btn">放弃导入</button>
-                <button type="button" id="shot-commit-btn" class="primary-btn" disabled>写入账本</button>
+                <button type="button" id="shot-commit-btn" class="primary-btn" disabled>确认写入账本</button>
               </div>
             </section>
           </section>

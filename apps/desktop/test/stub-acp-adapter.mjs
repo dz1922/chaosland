@@ -13,6 +13,9 @@ const arg = (name) => {
 const scenario = arg("--scenario") ?? "ok";
 const logFile = arg("--log");
 const reply = arg("--reply") ?? "";
+const repliesRaw = arg("--replies");
+const replies = repliesRaw ? JSON.parse(repliesRaw) : null;
+let promptCount = 0;
 
 const log = (event) => {
   if (logFile) appendFileSync(logFile, `${JSON.stringify(event)}\n`);
@@ -62,11 +65,13 @@ rl.on("line", (line) => {
   if (msg.method === "session/prompt") {
     if (scenario === "hang" || scenario === "stubborn") return; // never answers
     const updateSession = scenario === "foreign-session" ? "someone-else" : SESSION;
+    const text = Array.isArray(replies) ? String(replies[Math.min(promptCount, replies.length - 1)] ?? "") : reply;
+    promptCount += 1;
     send({
       method: "session/update",
       params: {
         sessionId: updateSession,
-        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } },
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
       },
     });
     send({ id: msg.id, result: { stopReason: scenario === "refusal" ? "refusal" : "end_turn" } });

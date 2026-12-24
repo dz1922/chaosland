@@ -50,14 +50,39 @@ async function loadShotAccounts() {
   shot.formGuard = captureFormGuard();
 }
 
+function setShotBusy(busy, text) {
+  const banner = el("shot-busy");
+  const label = el("shot-busy-text");
+  if (label && text) label.textContent = text;
+  if (banner) banner.hidden = !busy;
+  const pick = el("shot-pick-btn");
+  if (pick) pick.disabled = busy;
+}
+
+function marketForCurrency(currency) {
+  if (currency === "HKD") return "HK";
+  if (currency === "USD") return "US";
+  if (currency === "CNY") return "CN";
+  return "OTHER";
+}
+
+function hasCashRowInDraft(view, suggestion) {
+  if (!suggestion || !view?.rows) return false;
+  return view.rows.some(
+    (r) => (r.confirmedSymbol === suggestion.currency || r.name === suggestion.label) && r.currency === suggestion.currency,
+  );
+}
+
 function resetShotWorkspace() {
   shot.draftId = null;
   shot.view = null;
   shot.previewId = null;
   shot.guard = null;
   shot.previews.clear();
+  setShotBusy(false);
   for (const id of [
     "shot-pages",
+    "shot-analysis-list",
     "shot-rows",
     "shot-pending-list",
     "shot-blockers",
@@ -66,11 +91,19 @@ function resetShotWorkspace() {
   ]) {
     clear(el(id));
   }
+  const summary = el("shot-rows-summary");
+  if (summary) summary.textContent = "";
+  const subtitle = el("shot-analysis-subtitle");
+  if (subtitle) subtitle.textContent = "";
   clear(el("shot-manual-image"));
   setHidden("shot-manual-image-field", true);
+  setHidden("shot-analysis", true);
   setHidden("shot-pending", true);
+  setHidden("shot-confirm-clear-btn", true);
   setHidden("shot-workspace", true);
   setHidden("shot-correction-preview", true);
+  const manualDetails = el("shot-manual-details");
+  if (manualDetails) manualDetails.open = false;
 }
 
 /** Ledger switch: the open draft, every typed row / correction / account name and the start form are wiped. */
@@ -117,6 +150,166 @@ function previewNode(imageId) {
   return box;
 }
 
+async function reanalyzeShotImage(imageId, triggerBtn) {
+  const ctx = shotContext();
+  if (!shotStillOwns(ctx) || !api.screenshot.reanalyzeImage) return;
+  setShotBusy(true, "正在重新用 AI 分析截图，请稍候…");
+  try {
+    const next = await runAction(
+      triggerBtn,
+      () => api.screenshot.reanalyzeImage({ ...ctx.guard, draftId: ctx.draftId, imageId }),
+      "正在分析…",
+    );
+    if (next && shotStillOwns(ctx)) renderShotView(next);
+  } finally {
+    setShotBusy(false);
+  }
+}
+
+async function quickAddRecognizedCash(suggestion, triggerBtn) {
+  const ctx = shotContext();
+  if (!shotStillOwns(ctx) || !suggestion) return;
+  const next = await runAction(
+    triggerBtn,
+    () =>
+      api.screenshot.addManual({
+        ...ctx.guard,
+        draftId: ctx.draftId,
+        name: suggestion.label,
+        code: suggestion.currency,
+        market: marketForCurrency(suggestion.currency),
+        qty: suggestion.amount,
+        price: "1",
+        marketValue: suggestion.amount,
+        currency: suggestion.currency,
+      }),
+    "正在加入…",
+  );
+  if (next && shotStillOwns(ctx)) {
+    renderShotView(next);
+    showToast(`已将「${suggestion.label}」加入核对清单，请核对后确认`);
+  }
+}
+
+function buildAnalysisCardBody(analysis, view, options) {
+  const body = create("div", "shot-analysis-body");
+  if (!analysis) return body;
+
+  const head = create("div", "shot-analysis-card-head");
+  head.appendChild(create("strong", "", options.title));
+  const pillClass =
+    analysis.status === "extracted"
+      ? "shot-ai-pill is-ok"
+      : analysis.status === "overview_only" || analysis.status === "text_only"
+        ? "shot-ai-pill is-info"
+        : "shot-ai-pill is-warn";
+  head.appendChild(create("span", pillClass, analysis.statusLabel));
+  body.appendChild(head);
+
+  if (options.subtitle) {
+    body.appendChild(create("p", "hint-text", options.subtitle));
+  }
+
+  if (analysis.summaryText) {
+    body.appendChild(create("p", "shot-analysis-summary", analysis.summaryText));
+  }
+
+  const metaParts = [];
+  if (analysis.broker) metaParts.push(`券商：${analysis.broker}`);
+  if (analysis.account) metaParts.push(`账户：${analysis.account}`);
+  if (analysis.accountCurrency) metaParts.push(`汇总币种：${analysis.accountCurrency}`);
+  if (analysis.attentionCount > 0) metaParts.push(`${analysis.attentionCount} 条需重点核对`);
+
+  if (metaParts.length > 0 || (analysis.summaryItems && analysis.summaryItems.length > 0)) {
+    const metrics = create("div", "shot-analysis-metrics");
+    for (const text of metaParts) {
+      metrics.appendChild(create("span", "shot-metric-chip is-meta", text));
+    }
+    for (const item of analysis.summaryItems || []) {
+      const chip = create("span", `shot-metric-chip${item.legible ? "" : " is-review"}`);
+      chip.appendChild(create("span", "shot-metric-label", item.label));
+      chip.appendChild(create("strong", "shot-metric-value tabular", item.raw));
+      metrics.appendChild(chip);
+    }
+    body.appendChild(metrics);
+  }
+
+  if (analysis.errorReason) {
+    body.appendChild(create("p", "shot-analysis-error", analysis.errorReason));
+  }
+
+  if (analysis.overviewOnly) {
+    body.appendChild(
+      create(
+        "p",
+        "shot-analysis-guide",
+        "这张截图未包含个股持仓明细。您可以继续上传持仓列表截图，或先将识别到的现金加入下方核对清单。",
+      ),
+    );
+  }
+
+  const actions = create("div", "form-actions shot-analysis-actions");
+  if (analysis.cashSuggestion && view.status === "editing") {
+    const alreadyAdded = hasCashRowInDraft(view, analysis.cashSuggestion);
+    const cashBtn = create(
+      "button",
+      "secondary-btn small-btn",
+      alreadyAdded ? `已加入${analysis.cashSuggestion.label}` : `将识别到的现金加入草稿（${analysis.cashSuggestion.raw}）`,
+    );
+    cashBtn.type = "button";
+    cashBtn.disabled = alreadyAdded;
+    cashBtn.addEventListener("click", () => void quickAddRecognizedCash(analysis.cashSuggestion, cashBtn));
+    actions.appendChild(cashBtn);
+  }
+
+  if (analysis.overviewOnly && view.status === "editing") {
+    const moreBtn = create("button", "primary-btn small-btn", "继续上传持仓列表图");
+    moreBtn.type = "button";
+    moreBtn.addEventListener("click", () => el("shot-pick-btn")?.click());
+    actions.appendChild(moreBtn);
+  }
+
+  if (options.imageId && analysis.canRetry && view.status === "editing" && api.screenshot.reanalyzeImage) {
+    const retryBtn = create("button", "secondary-btn small-btn shot-reanalyze-btn", "重新用 AI 分析");
+    retryBtn.type = "button";
+    retryBtn.addEventListener("click", () => void reanalyzeShotImage(options.imageId, retryBtn));
+    actions.appendChild(retryBtn);
+  }
+
+  if (options.extraActions) {
+    for (const btn of options.extraActions) actions.appendChild(btn);
+  }
+
+  if (actions.children.length > 0) body.appendChild(actions);
+  return body;
+}
+
+function renderAnalysisCards(view) {
+  const list = el("shot-analysis-list");
+  if (!list) return;
+  clear(list);
+  const analyzedPages = (view.pages || []).filter((p) => p.kind === "screenshot" && p.analysis);
+  const subtitle = el("shot-analysis-subtitle");
+  if (subtitle) {
+    const totalRows = analyzedPages.reduce((sum, p) => sum + (p.rowCount || 0), 0);
+    subtitle.textContent =
+      analyzedPages.length > 0 ? `已分析 ${analyzedPages.length} 张截图 · 提取 ${totalRows} 条持仓记录，请逐项核对确认` : "";
+  }
+  for (const page of analyzedPages) {
+    const li = create("li", `shot-analysis-item status-${page.analysis.status}`);
+    if (page.imageId) li.appendChild(previewNode(page.imageId));
+    li.appendChild(
+      buildAnalysisCardBody(page.analysis, view, {
+        title: page.label,
+        subtitle: null,
+        imageId: page.imageId,
+      }),
+    );
+    list.appendChild(li);
+  }
+  setHidden("shot-analysis", analyzedPages.length === 0);
+}
+
 function renderPendingImages(view) {
   const list = el("shot-pending-list");
   clear(list);
@@ -130,23 +323,30 @@ function renderPendingImages(view) {
     const li = create("li", "shot-pending-item");
     li.dataset.imageId = img.imageId;
     li.appendChild(previewNode(img.imageId));
-    const info = create("div", "shot-pending-info");
-    info.appendChild(create("strong", "", img.label));
-    info.appendChild(create("p", "hint-text", img.fingerprintLabel));
-    const rows = create("ul", "shot-pending-rows");
-    if (img.rows.length === 0) rows.appendChild(create("li", "hint-text", "还没录入"));
-    for (const r of img.rows) rows.appendChild(create("li", "", `${r.name} · ${r.detail}`));
-    info.appendChild(rows);
-    const actions = create("div", "form-actions");
-    const finish = create("button", "primary-btn small-btn", "完成这张");
-    finish.type = "button";
-    finish.disabled = !img.canFinish;
-    finish.title = img.canFinish ? "" : "先录入至少一行";
-    finish.addEventListener("click", async () => {
-      const ctx = shotContext();
-      const next = await runAction(finish, () => api.screenshot.finishImage(shotParams({ imageId: img.imageId })));
-      if (next && shotStillOwns(ctx)) renderShotView(next);
+
+    const extraActions = [];
+    const expandManual = create("button", "secondary-btn small-btn", "展开补录此图");
+    expandManual.type = "button";
+    expandManual.addEventListener("click", () => {
+      const details = el("shot-manual-details");
+      if (details) details.open = true;
+      if (select) select.value = img.imageId;
+      const nameInput = el("shot-manual-form")?.querySelector('input[name="name"]');
+      if (nameInput) nameInput.focus();
     });
+    extraActions.push(expandManual);
+
+    if (img.canFinish) {
+      const finish = create("button", "primary-btn small-btn", "完成这张");
+      finish.type = "button";
+      finish.addEventListener("click", async () => {
+        const ctx = shotContext();
+        const next = await runAction(finish, () => api.screenshot.finishImage(shotParams({ imageId: img.imageId })));
+        if (next && shotStillOwns(ctx)) renderShotView(next);
+      });
+      extraActions.push(finish);
+    }
+
     const remove = create("button", "secondary-btn small-btn danger-text", "移除");
     remove.type = "button";
     remove.addEventListener("click", async () => {
@@ -157,8 +357,34 @@ function renderPendingImages(view) {
         renderShotView(next);
       }
     });
-    actions.append(finish, remove);
-    info.appendChild(actions);
+    extraActions.push(remove);
+
+    const analysis = img.analysis || {
+      status: "unavailable",
+      statusLabel: "待核对",
+      summaryText: null,
+      broker: null,
+      account: null,
+      accountCurrency: null,
+      summaryItems: [],
+      rowCount: 0,
+      attentionCount: 0,
+      overviewOnly: false,
+      cashSuggestion: null,
+      errorReason: null,
+      canRetry: Boolean(view.autoReadAvailable),
+    };
+    const info = buildAnalysisCardBody(analysis, view, {
+      title: img.label,
+      subtitle: img.fingerprintLabel,
+      imageId: img.imageId,
+      extraActions,
+    });
+    if (img.rows.length > 0) {
+      const rows = create("ul", "shot-pending-rows");
+      for (const r of img.rows) rows.appendChild(create("li", "", `${r.name} · ${r.detail}`));
+      info.appendChild(rows);
+    }
     li.appendChild(info);
     list.appendChild(li);
     const opt = create("option", "", img.label);
@@ -169,10 +395,6 @@ function renderPendingImages(view) {
   else if (view.pendingImages.length > 0) select.value = view.pendingImages[0].imageId;
   setHidden("shot-pending", view.pendingImages.length === 0);
   setHidden("shot-manual-image-field", view.pendingImages.length === 0);
-  if (view.pendingImages.length > 0) {
-    const manual = document.querySelector("details.shot-manual");
-    if (manual) manual.open = true;
-  }
 }
 
 function cellNode(row, cell) {
@@ -274,6 +496,7 @@ function renderShotView(view) {
     if (p.imageId) li.prepend(previewNode(p.imageId));
     pages.appendChild(li);
   }
+  renderAnalysisCards(view);
   renderPendingImages(view);
 
   const notice = el("shot-notice");
@@ -290,7 +513,7 @@ function renderShotView(view) {
     const item = create("div", `finding finding-${f.severity}${f.accepted ? " is-accepted" : ""}`);
     item.appendChild(create("span", "", f.message));
     if (f.waivable && !f.accepted) {
-      const btn = create("button", "secondary-btn small-btn", "已核对");
+      const btn = create("button", "secondary-btn small-btn", "我已核对");
       btn.type = "button";
       btn.addEventListener("click", async () => {
         const ctx = shotContext();
@@ -304,15 +527,40 @@ function renderShotView(view) {
     draftFindings.appendChild(item);
   }
 
+  const confirmedCount = view.rows.filter((r) => r.status === "confirmed").length;
+  const attentionCount = view.rows.filter((r) => r.needsAttention).length;
+  const readyClearRows = view.rows.filter((r) => r.readyForQuickConfirm);
+  const clearNeedCode = view.rows.filter(
+    (r) => r.status !== "confirmed" && !r.confirmedSymbol && r.findings.length === 0 && !r.nameReview,
+  ).length;
+  const summary = el("shot-rows-summary");
+  if (summary) {
+    if (view.rows.length === 0) {
+      summary.textContent = "";
+    } else {
+      const parts = [`共 ${view.rows.length} 条`, `已确认 ${confirmedCount} 条`];
+      if (attentionCount > 0) parts.push(`${attentionCount} 条需重点核对`);
+      if (clearNeedCode > 0) parts.push(`${clearNeedCode} 条清晰行待先点选代码`);
+      summary.textContent = parts.join(" · ");
+    }
+  }
+  const confirmAllBtn = el("shot-confirm-clear-btn");
+  if (confirmAllBtn) {
+    confirmAllBtn.hidden = view.status !== "editing" || readyClearRows.length === 0;
+    confirmAllBtn.textContent = `一键确认全部清晰行（${readyClearRows.length}）`;
+  }
+
   const tbody = el("shot-rows");
   clear(tbody);
   for (const row of view.rows) {
-    const tr = create("tr", `shot-row status-${row.status}`);
+    const tr = create("tr", `shot-row status-${row.status}${row.needsAttention ? " needs-attention" : ""}`);
     tr.dataset.lineNo = String(row.lineNo);
     const nameTd = create("td");
     nameTd.appendChild(create("div", "cell-primary", row.name));
     if (row.nameReview) nameTd.appendChild(create("span", "pending-pill", "名称待确认"));
-    nameTd.appendChild(create("div", "cell-sub", `来自${row.sourcesLabel}`));
+    const subParts = [`来自${row.sourcesLabel}`];
+    if (row.codeShown) subParts.push(`代码原文：${row.codeShown}`);
+    nameTd.appendChild(create("div", "cell-sub", subParts.join(" · ")));
     tr.appendChild(nameTd);
     tr.appendChild(codeCell(row));
     tr.appendChild(create("td", "", row.marketLabel));
@@ -339,10 +587,13 @@ function renderShotView(view) {
     }
     tr.appendChild(actionTd);
     tbody.appendChild(tr);
-    if (row.findings.length > 0) {
+    if (row.findings.length > 0 || row.note) {
       const ftr = create("tr", "shot-finding-row");
       const ftd = create("td");
       ftd.colSpan = 9;
+      if (row.note) {
+        ftd.appendChild(create("div", "finding finding-note", `AI 核对提示：${row.note}`));
+      }
       for (const f of row.findings) {
         ftd.appendChild(create("div", `finding finding-${f.severity}${f.accepted ? " is-accepted" : ""}`, f.message));
       }
@@ -394,11 +645,21 @@ async function startShotDraft() {
  * result or message of the previous draft is shown.
  */
 async function addShotFiles(tokens, ctx) {
-  for (const t of tokens) {
-    if (!shotStillOwns(ctx)) return;
-    const view = await runAction(null, () => api.screenshot.addFile({ ...ctx.guard, draftId: ctx.draftId, fileToken: t.token }));
-    if (!shotStillOwns(ctx)) return;
-    if (view) renderShotView(view);
+  if (!tokens || tokens.length === 0) return;
+  setShotBusy(true, tokens.length > 1 ? `正在用 AI 分析截图（共 ${tokens.length} 张）…` : "正在用 AI 分析截图，请稍候…");
+  try {
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (!shotStillOwns(ctx)) return;
+      if (tokens.length > 1) setShotBusy(true, `正在用 AI 分析第 ${i + 1}/${tokens.length} 张截图…`);
+      const t = tokens[i];
+      const view = await runAction(null, () =>
+        api.screenshot.addFile({ ...ctx.guard, draftId: ctx.draftId, fileToken: t.token }),
+      );
+      if (!shotStillOwns(ctx)) return;
+      if (view) renderShotView(view);
+    }
+  } finally {
+    setShotBusy(false);
   }
 }
 
@@ -490,6 +751,31 @@ function bindShotEvents() {
     if (!shotStillOwns(ctx)) return;
     if (picked && picked.files.length > 0) await addShotFiles(picked.files, ctx);
   });
+  const confirmClearBtn = el("shot-confirm-clear-btn");
+  if (confirmClearBtn) {
+    confirmClearBtn.addEventListener("click", async () => {
+      const ctx = shotContext();
+      if (!shotStillOwns(ctx) || !shot.view) return;
+      const targets = shot.view.rows.filter((r) => r.readyForQuickConfirm);
+      if (targets.length === 0) return;
+      let latest = null;
+      await runAction(
+        confirmClearBtn,
+        async () => {
+          for (const row of targets) {
+            if (!shotStillOwns(ctx)) return null;
+            latest = await api.screenshot.confirmRow(shotParams({ lineNo: row.lineNo, acceptChecks: [] }));
+          }
+          return latest;
+        },
+        "确认中…",
+      );
+      if (latest && shotStillOwns(ctx)) {
+        renderShotView(latest);
+        showToast(`已确认 ${targets.length} 条清晰行`);
+      }
+    });
+  }
   const zone = el("shot-dropzone");
   zone.addEventListener("dragover", (event) => {
     event.preventDefault();

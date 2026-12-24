@@ -537,12 +537,17 @@ describe("holdings text in a draft", () => {
     expect(transcriptionFromReply(reply([{ ...aiRow, legible: undefined }]), input)).toBeNull();
     expect(transcriptionFromReply(reply([{ ...aiRow, market: "MARS" }]), input)).toBeNull();
     expect(transcriptionFromReply(reply([{ ...aiRow, qty: { v: 1 } }]), input)).toBeNull();
-    // Words around a figure make it unclear for a picture; typed text may name its currency next to it.
+    // Unambiguous currency words are parsed cleanly; vague or lot-based phrasing stays illegible for manual review.
     const worded = [{ ...aiRow, marketValue: "11,000 美元" }];
+    const vague = [{ ...aiRow, marketValue: "约 11,000 美元", qty: "3手" }];
     expect(transcriptionFromReply(reply(worded), input)?.positions[0]?.fields.marketValue?.legible).toBe(true);
     expect(transcriptionFromReply(reply(worded), { sha256: sha(text), at: AT })?.positions[0]?.fields.marketValue?.legible).toBe(
+      true,
+    );
+    expect(transcriptionFromReply(reply(vague), { sha256: sha(text), at: AT })?.positions[0]?.fields.marketValue?.legible).toBe(
       false,
     );
+    expect(transcriptionFromReply(reply(vague), { sha256: sha(text), at: AT })?.positions[0]?.fields.qty?.legible).toBe(false);
 
     const matches = (row: object) => {
       const t = transcriptionFromReply(reply([{ ...aiRow, ...row }]), input);
