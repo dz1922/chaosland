@@ -19,6 +19,8 @@ import type { ProgressSink } from "./chat-progress.js";
 import { formatLocalTime, localDate } from "./cognition-service.js";
 import { readStructuredFile, writeStructuredFileAtomic } from "./data-layout.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import { evaluateMasterOffline, type MasterEvaluationView } from "./master-evaluator.js";
+import type { NonLynchMasterId } from "./master-personas.js";
 
 // Saved advisor reports and 定时分析任务. Reports and the task list are written only by `chaosland-host`
 // (atomic file replace); `chaosland-reader` lists and opens them read-only.
@@ -44,16 +46,28 @@ export type SavedReport =
       readonly taskId: string | null;
       readonly slot?: { readonly date: string; readonly catchUp: boolean } | null;
       readonly answer: QaAnswer;
+    }
+  | {
+      readonly kind: "master";
+      readonly id: string;
+      readonly title: string;
+      readonly savedAt: string;
+      readonly knownAt: string;
+      readonly taskId: string | null;
+      readonly slot?: { readonly date: string; readonly catchUp: boolean } | null;
+      readonly view: MasterEvaluationView;
     };
 
 export type ReportSummary = {
   readonly id: string;
-  readonly kind: "lynch" | "question";
+  readonly kind: "lynch" | "question" | "master";
   readonly title: string;
   readonly savedTime: string;
   readonly knownTime: string;
   readonly headline: string;
   readonly fromTask: boolean;
+  readonly masterId?: NonLynchMasterId;
+  readonly masterName?: string;
 };
 
 export type ReportListResult = { readonly ledgerMode: LedgerMode; readonly reports: readonly ReportSummary[] };
@@ -210,8 +224,11 @@ function isSavedReport(value: unknown): value is SavedReport {
   return (
     typeof r.id === "string" &&
     typeof r.title === "string" &&
-    ((r.kind === "lynch" && typeof (r as { view?: unknown }).view === "object") ||
-      (r.kind === "question" && typeof (r as { answer?: unknown }).answer === "object"))
+    ((r.kind === "lynch" && typeof (r as { view?: unknown }).view === "object" && (r as { view?: unknown }).view !== null) ||
+      (r.kind === "question" &&
+        typeof (r as { answer?: unknown }).answer === "object" &&
+        (r as { answer?: unknown }).answer !== null) ||
+      (r.kind === "master" && typeof (r as { view?: unknown }).view === "object" && (r as { view?: unknown }).view !== null))
   );
 }
 
@@ -499,12 +516,35 @@ export function migrateQaAnswer(raw: QaAnswer): QaAnswer {
   return { ...raw, factDetails: details };
 }
 
+/** Saved master evaluations: migrate every source drawer to current plain-Chinese wording. */
+export function migrateMasterView(raw: MasterEvaluationView): MasterEvaluationView {
+  const { details } = migrateFactDetails(raw.factDetails);
+  return { ...raw, factDetails: details };
+}
+
 /** Every saved report is shown in the current presentation, in the list and in the detail alike. */
 export function migrateSavedReport(r: SavedReport): SavedReport {
-  return r.kind === "lynch" ? { ...r, view: migrateLynchView(r.view) } : { ...r, answer: migrateQaAnswer(r.answer) };
+  if (r.kind === "lynch") return { ...r, view: migrateLynchView(r.view) };
+  if (r.kind === "master") return { ...r, view: migrateMasterView(r.view) };
+  return { ...r, answer: migrateQaAnswer(r.answer) };
 }
 
 function summarize(r: SavedReport, timeZone: string): ReportSummary {
+  if (r.kind === "master") {
+    return {
+      id: r.id,
+      kind: "master",
+      title: r.title,
+      savedTime: formatLocalTime(r.savedAt, timeZone),
+      knownTime: formatLocalTime(r.knownAt, timeZone),
+      headline: r.view.blocked
+        ? `${r.view.masterName} · 出处核对未通过`
+        : `${r.view.masterName} · ${r.view.verdictLabel} · ${r.view.engine === "assistant" ? "本机 AI" : "本地框架"}`,
+      fromTask: r.taskId !== null,
+      masterId: r.view.masterId,
+      masterName: r.view.masterName,
+    };
+  }
   return {
     id: r.id,
     kind: r.kind,
@@ -603,6 +643,7 @@ export class AdvisorHostService {
   #readOnly: DatabaseSync | null = null;
   #running = new Set<string>();
   #dueRunning: Promise<number> | null = null;
+  readonly #verifiedMasters = new Map<string, MasterEvaluationView>();
 
   constructor(options: AdvisorHostOptions) {
     this.#o = options;
@@ -630,6 +671,17 @@ export class AdvisorHostService {
     return requested as Instant;
   }
 
+  /** Recomputes a read-only Lynch evaluation at the current instant (used by unified master entry). */
+  evaluateLynch(instrumentId: number, category: LynchCategory | null): LynchView {
+    return evaluateLynchView(this.#o.db, {
+      mode: this.#o.mode,
+      instrumentId,
+      knownAt: this.#nowInstant(),
+      category,
+      timeZone: this.#o.timeZone,
+    });
+  }
+
   /** Recomputes the evaluation deterministically at the requested cut-off; renderer-supplied report text is never trusted. */
   saveLynchReport(
     input: { instrumentId: number; category: LynchCategory | null; knownAt: string | null },
@@ -653,6 +705,79 @@ export class AdvisorHostService {
       knownAt,
       taskId,
       slot: slot ? { date: slot.date, catchUp: slot.catchUp } : null,
+      view,
+    });
+  }
+
+  /** Deterministic, read-only local master evaluation (used in demo mode or when local AI is unavailable). */
+  evaluateMasterOffline(input: {
+    readonly masterId: NonLynchMasterId;
+    readonly instrumentId: number;
+    readonly knownAt?: string | null;
+    readonly fallbackNotice?: string | null;
+    readonly usage?: string;
+  }): MasterEvaluationView {
+    const knownAt = this.#knownAt(input.knownAt ?? null);
+    const view = evaluateMasterOffline(this.#ro(), {
+      mode: this.#o.mode,
+      masterId: input.masterId,
+      instrumentId: input.instrumentId,
+      knownAt,
+      timeZone: this.#o.timeZone,
+      displayCurrency: this.#o.displayCurrency(),
+      ...(input.fallbackNotice !== undefined ? { fallbackNotice: input.fallbackNotice } : {}),
+      ...(input.usage !== undefined ? { usage: input.usage } : {}),
+    });
+    this.rememberVerifiedMaster(view);
+    return view;
+  }
+
+  /** Caches a server-verified master evaluation so saving never trusts renderer-supplied report text. */
+  rememberVerifiedMaster(view: MasterEvaluationView): void {
+    if (!view.verified || view.blocked || !view.evaluationId || view.ledgerMode !== this.#o.mode) return;
+    if (this.#verifiedMasters.has(view.evaluationId)) this.#verifiedMasters.delete(view.evaluationId);
+    this.#verifiedMasters.set(view.evaluationId, view);
+    while (this.#verifiedMasters.size > 40) {
+      const oldest = this.#verifiedMasters.keys().next().value;
+      if (oldest === undefined) break;
+      this.#verifiedMasters.delete(oldest);
+    }
+  }
+
+  /**
+   * Saves a verified master evaluation report. Always reads from the host-side verified cache or recomputes locally;
+   * renderer-supplied text or numbers are never trusted.
+   */
+  saveMasterReport(input: {
+    readonly evaluationId: string | null;
+    readonly masterId: NonLynchMasterId;
+    readonly instrumentId: number;
+    readonly knownAt: string | null;
+  }): ReportSummary {
+    const cached = input.evaluationId ? (this.#verifiedMasters.get(input.evaluationId) ?? null) : null;
+    let view: MasterEvaluationView;
+    if (cached && cached.masterId === input.masterId && cached.instrumentId === input.instrumentId) {
+      view = cached;
+    } else {
+      const knownAt = this.#knownAt(input.knownAt);
+      view = evaluateMasterOffline(this.#ro(), {
+        mode: this.#o.mode,
+        masterId: input.masterId,
+        instrumentId: input.instrumentId,
+        knownAt,
+        timeZone: this.#o.timeZone,
+        displayCurrency: this.#o.displayCurrency(),
+      });
+    }
+    if (!view.verified || view.blocked) throw new HostCommandError("notice", "出处核对未通过，不能保存");
+    return this.#write({
+      kind: "master",
+      id: `m${Date.now().toString(36)}${randomUUID().slice(0, 8)}`,
+      title: `${view.masterName}评估：${view.displayName}`,
+      savedAt: this.#nowInstant(),
+      knownAt: view.knownAt,
+      taskId: null,
+      slot: null,
       view,
     });
   }

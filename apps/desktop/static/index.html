@@ -495,8 +495,8 @@
         <!-- 页面：投资顾问 -->
         <section id="page-advisor" class="page-panel" data-page="advisor" role="tabpanel" aria-labelledby="tab-advisor" hidden>
           <section class="card">
-            <h2 class="section-title">彼得·林奇评估</h2>
-            <p class="section-desc">按林奇的方法打分，每个数字都有出处</p>
+            <h2 class="section-title">投资大师单股评估</h2>
+            <p class="section-desc">选择一位投资大师的思维框架审视个股，每个数字都有出处</p>
             <div id="advisor-empty-callout" class="advisor-empty-callout" hidden>
               <p class="advisor-empty-text">当前账本还没有可评估的持仓标的。先连接账户同步、导入持仓截图，或体验演示账本。</p>
               <div class="form-actions">
@@ -505,9 +505,14 @@
                 <button type="button" id="advisor-enter-demo" class="primary-btn small-btn">试试演示账本</button>
               </div>
             </div>
+            <div id="master-selector" class="master-selector" role="radiogroup" aria-label="选择投资大师"></div>
+            <div id="master-brief" class="master-brief" hidden>
+              <p id="master-brief-philosophy" class="master-brief-philosophy"></p>
+              <div id="master-brief-focus" class="master-brief-focus"></div>
+            </div>
             <div class="feature-form-row">
               <label class="control-field"><span class="control-label">标的</span><select id="lynch-instrument" class="form-control" disabled><option value="" disabled selected>暂无可选标的</option></select></label>
-              <label class="control-field"><span class="control-label">企业分类</span><select id="lynch-category" class="form-control" disabled><option value="">自动判断</option></select></label>
+              <label id="lynch-category-field" class="control-field"><span class="control-label">企业分类</span><select id="lynch-category" class="form-control" disabled><option value="">自动判断</option></select></label>
               <button type="button" id="lynch-run-btn" class="primary-btn" disabled>开始评估</button>
               <button type="button" id="lynch-save-btn" class="secondary-btn" disabled>保存报告</button>
             </div>
@@ -534,6 +539,36 @@
               </div>
               <div id="lynch-sections" class="report-sections"></div>
               <p id="lynch-footer" class="hint-text"></p>
+            </div>
+            <div id="master-result" class="master-result" hidden>
+              <div class="master-header-row">
+                <div class="master-verdict-box">
+                  <span id="master-verdict-badge" class="master-verdict-badge"></span>
+                  <span id="master-engine-tag" class="hint-text"></span>
+                </div>
+                <div class="master-summary-box">
+                  <div id="master-result-title" class="lynch-verdict"></div>
+                  <p id="master-stance-summary" class="master-stance-summary"></p>
+                </div>
+                <div id="master-verified" class="match-pill"></div>
+              </div>
+              <p id="master-fallback-notice" class="master-fallback-notice" hidden></p>
+              <div id="master-snapshot-facts" class="master-snapshot-facts"></div>
+              <div id="master-dimensions" class="master-dimensions"></div>
+              <div id="master-checklist-section" class="section-block">
+                <h3 id="master-checklist-title" class="sub-heading">否决项与反论追问</h3>
+                <ul id="master-checklist" class="master-checklist"></ul>
+              </div>
+              <div id="master-thesis-section" class="section-block">
+                <h3 class="sub-heading">持仓逻辑核对</h3>
+                <p id="master-thesis-summary" class="report-section-body"></p>
+                <ul id="master-thesis-falsifiers" class="falsifier-check-list"></ul>
+              </div>
+              <div id="master-missing-section" class="section-block" hidden>
+                <h3 class="sub-heading">待补齐数据（未编造）</h3>
+                <ul id="master-missing-list" class="master-missing-list"></ul>
+              </div>
+              <p id="master-footer" class="hint-text"></p>
             </div>
           </section>
 

@@ -14,6 +14,7 @@ export const FEATURE_READER_COMMANDS = [
   "notes.diff",
   "screenshot.accounts",
   "advisor.candidates",
+  "advisor.masters",
   "advisor.lynch",
   "advisor.reports",
   "advisor.report",
@@ -58,7 +59,9 @@ export const FEATURE_WRITER_COMMANDS = [
   "screenshot.commit",
   "advisor.providers",
   "advisor.ask",
+  "advisor.evaluateMaster",
   "advisor.saveLynch",
+  "advisor.saveMaster",
   "advisor.tasks.add",
   "advisor.tasks.toggle",
   "advisor.tasks.delete",
@@ -96,6 +99,7 @@ export const MAX_HOST_REQUEST_BYTES = 30 * 1024 * 1024;
  */
 export const ASSISTANT_TURN_BUDGET_MS = Object.freeze({
   ask: 120_000,
+  evaluateMaster: 120_000,
   suggest: 120_000,
   converseThesis: 120_000,
   transcribe: 90_000,
@@ -107,6 +111,7 @@ export const ASSISTANT_OUTER_MARGIN_MS = 15_000;
 export function hostTimeout(cmd: string): number {
   if (cmd === "chat.updateAction") return hostTimeout("notes.suggest") + 5000;
   if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "advisor.evaluateMaster") return ASSISTANT_TURN_BUDGET_MS.evaluateMaster + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.converse") return ASSISTANT_TURN_BUDGET_MS.converseThesis + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.file" || cmd === "screenshot.reanalyze")

@@ -51,6 +51,17 @@ import { formatLocalTime } from "./cognition-service.js";
 import type { LedgerMode } from "./desktop-protocol.js";
 import { ASSISTANT_OUTER_MARGIN_MS, ASSISTANT_TURN_BUDGET_MS } from "./feature-protocol.js";
 import { codeColumn } from "./holdings-text-parser.js";
+import {
+  blockedMasterView,
+  buildMasterAiPrompt,
+  collectMasterStockContext,
+  MASTER_AI_REVISE_PROMPT,
+  MASTER_ASSISTANT_ENGINE_LABEL,
+  type MasterEvaluationView,
+  type MasterStockContext,
+  parseAndVerifyMasterAiReply,
+} from "./master-evaluator.js";
+import { getMasterPersona, type NonLynchMasterId } from "./master-personas.js";
 
 export { ASSISTANT_OUTER_MARGIN_MS, ASSISTANT_TURN_BUDGET_MS };
 
@@ -1653,7 +1664,18 @@ export class AssistantBridge {
     runtime: ReadOnlyMcpRuntime,
     provider: BridgedProvider,
     opts: TurnOptions,
-    prompt: (footer: string) => string | readonly PromptBlock[],
+    prompt: (
+      footer: string,
+      meta: {
+        readonly sessionId: string;
+        readonly turn: {
+          readonly turnId: string;
+          readonly turnIndex: number;
+          readonly turnSeq: number;
+          readonly knownAt: Instant;
+        };
+      },
+    ) => string | readonly PromptBlock[],
     review?: (result: AssistantTurnResult) => string | null,
   ): Promise<AssistantTurnResult> {
     const location = this.#locate(provider);
@@ -1710,7 +1732,7 @@ export class AssistantBridge {
       const reported = advertisedModels(created);
       if (reported.length > 0) this.#models.set(provider, reported);
       const notApplied = await this.#applyChoice(acp, provider, created, acpSessionId, opts.choice, step, remaining);
-      const body = prompt(formatLocalTime(handle.knownAt, this.#o.timeZone));
+      const body = prompt(formatLocalTime(handle.knownAt, this.#o.timeZone), { sessionId, turn });
       let result = await this.#promptOnce(acp, provider, acpSessionId, body, step, remaining);
       const answer = (): AssistantTurnResult => ({
         ...result,
@@ -2006,6 +2028,78 @@ export class AssistantBridge {
       if (!transcriptionMatchesText(transcription, input.text)) throw new Error("assistant reply does not match the text");
       return transcription;
     });
+  }
+
+  /**
+   * Runs one locked read-only master-character single-stock evaluation (Warren Buffett, Duan Yongping, or Charlie
+   * Munger). The stock's real holdings, available fundamentals, and user thesis are registered into the session fact
+   * registry at the turn's single `knownAt`; the reply must pass strict structure, numeric provenance, and plain
+   * Chinese checks (with one automatic revision pass before blocking).
+   */
+  evaluateMaster(input: {
+    readonly masterId: NonLynchMasterId;
+    readonly instrumentId: number;
+    readonly signal?: AbortSignal;
+    readonly choice?: AssistantChoice;
+  }): Promise<MasterEvaluationView> {
+    const persona = getMasterPersona(input.masterId);
+    return this.#serial(
+      "evaluateMaster",
+      input.signal,
+      async (serialTurn) => {
+        const runtime = await this.#ensureRuntime();
+        const ids = knownIdentifiersOf(runtime);
+        const contexts = new Map<string, MasterStockContext>();
+        const usageFor = (r: AssistantTurnResult) => {
+          const queried = r.toolCalls > 0 ? `，额外查询账本 ${r.toolCalls} 次` : "";
+          const ignored = r.notApplied.length > 0 ? `，所选${r.notApplied.join("和")}未生效` : "";
+          return `${ASSISTANT_NAMES[r.provider]}（只读）${queried}${ignored}`;
+        };
+        const check = (r: AssistantTurnResult) => {
+          const ctx = contexts.get(r.sessionId);
+          if (!ctx) return { ok: false as const, issues: ["缺少账本上下文"] };
+          return parseAndVerifyMasterAiReply(r.text, {
+            mode: this.#o.mode,
+            persona,
+            ctx,
+            db: runtime.db,
+            timeZone: this.#o.timeZone,
+            usage: usageFor(r),
+            knownAccountSuffixes: ids.knownAccountSuffixes,
+          });
+        };
+        const result = await this.#withAssistant(serialTurn, (provider, turn) =>
+          this.#turn(
+            runtime,
+            provider,
+            turn,
+            (_footer, meta) => {
+              const ctx = collectMasterStockContext(runtime.db, {
+                instrumentId: input.instrumentId,
+                knownAt: meta.turn.knownAt,
+                timeZone: this.#o.timeZone,
+                displayCurrency: this.#o.displayCurrency(),
+                sessionId: meta.sessionId,
+                registry: runtime.registry,
+                turn: meta.turn,
+              });
+              contexts.set(meta.sessionId, ctx);
+              return buildMasterAiPrompt(persona, ctx);
+            },
+            (r) => (check(r).ok ? null : MASTER_AI_REVISE_PROMPT),
+          ),
+        );
+        const verified = check(result);
+        if (verified.ok) return verified.view;
+        const ctx = contexts.get(result.sessionId);
+        if (!ctx) {
+          throw new Error("master evaluation context missing");
+        }
+        return blockedMasterView(this.#o.mode, persona, ctx, "assistant", MASTER_ASSISTANT_ENGINE_LABEL, verified.issues);
+      },
+      undefined,
+      input.choice,
+    );
   }
 
   /** Stops every running assistant process right away (used when the app shuts down). */

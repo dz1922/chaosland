@@ -62,6 +62,13 @@ import {
   str,
   strList,
 } from "./feature-validation.js";
+import {
+  listMasterSummaries,
+  MASTER_IDS,
+  type MasterId,
+  NON_LYNCH_MASTER_IDS,
+  type NonLynchMasterId,
+} from "./master-personas.js";
 import { localDateTimeToInstant } from "./portfolio-view.js";
 import {
   EDITABLE_FIELDS,
@@ -157,6 +164,11 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
       const p = paramsObject(params, []);
       const c = ctxFor(p);
       return { ledgerMode: c.mode, candidates: listLynchCandidates(c.db), categories: CATEGORY_OPTIONS };
+    },
+    "advisor.masters": (params) => {
+      const p = paramsObject(params, []);
+      const c = ctxFor(p);
+      return { ledgerMode: c.mode, masters: listMasterSummaries() };
     },
     "advisor.lynch": (params) => {
       const p = paramsObject(params, ["instrumentId", "category"]);
@@ -817,12 +829,87 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
       const p = paramsObject(params, ["draftId"]);
       return (await svc(p)).screenshot.commit(draftId(p));
     },
+    "advisor.evaluateMaster": async (params, context) => {
+      const p = paramsObject(params, ["masterId", "instrumentId", "category", "provider", "model", "effort"]);
+      const s = await svc(p);
+      const masterId = oneOf(p, "masterId", MASTER_IDS as readonly MasterId[], "投资大师");
+      const instrumentId = int(p, "instrumentId", { min: 1, label: "标的" });
+      if (masterId === "lynch") {
+        const category = (optOneOf(p, "category", LYNCH_CATEGORIES, "企业分类") ?? null) as LynchCategory | null;
+        const view = s.advisor.evaluateLynch(instrumentId, category);
+        return { ledgerMode: s.mode, kind: "lynch" as const, view };
+      }
+      const choice = choiceParam(p);
+      const picked = choice?.provider;
+      if (s.assistant && picked !== undefined && picked !== "auto") {
+        if (picked === "codex") throw new HostCommandError("notice", "Codex 暂未开放评估，请换一个 AI 服务。");
+        const currentSettings = aiSettings();
+        if (currentSettings.damaged) {
+          throw new HostCommandError("notice", "AI 服务设置文件已损坏，请先到「设置」中恢复默认设置。");
+        }
+        const { error } = resolveProviderOrder(currentSettings.config, picked);
+        if (error !== null) throw new HostCommandError("notice", error);
+      }
+      const assistant = await readyAssistant(s, choice);
+      if (assistant) {
+        try {
+          const view = await withAssistantCancel("advisor.evaluateMaster", context, options, (signal) =>
+            assistant.evaluateMaster({
+              masterId,
+              instrumentId,
+              signal,
+              ...(choice ? { choice } : {}),
+            }),
+          );
+          if (view.verified && !view.blocked) s.advisor.rememberVerifiedMaster(view);
+          return { ledgerMode: s.mode, kind: "master" as const, view };
+        } catch (err) {
+          if (err instanceof HostCommandError) throw err;
+          if (context?.signal.aborted || (err instanceof Error && err.name === "AbortError")) {
+            throw new HostCommandError("notice", "已取消本次评估");
+          }
+          checks.clear();
+          const msg = err instanceof Error ? err.message : String(err ?? "");
+          const isTimeout = /timeout|timed?\s*out|deadline|超时/i.test(msg);
+          const isAuth = /auth|login|unauthenticated|not\s+logged\s+in|401|登录/i.test(msg);
+          const fallbackNotice = isTimeout
+            ? "本机 AI 响应超时，已改用本地框架评估，请稍后重试。"
+            : isAuth
+              ? "本机 AI 登录状态已失效，已改用本地框架评估。请在官方应用中重新登录后再试。"
+              : "本机 AI 暂未完成响应，已改用本地框架评估。";
+          const view = s.advisor.evaluateMasterOffline({
+            masterId,
+            instrumentId,
+            fallbackNotice,
+            usage: "本地框架评估（本机 AI 未响应时自动降级）",
+          });
+          return { ledgerMode: s.mode, kind: "master" as const, view };
+        }
+      }
+      const view = s.advisor.evaluateMasterOffline({ masterId, instrumentId });
+      return { ledgerMode: s.mode, kind: "master" as const, view };
+    },
     "advisor.saveLynch": async (params) => {
       const p = paramsObject(params, ["instrumentId", "category", "knownAt"]);
       const s = await svc(p);
       const report = s.advisor.saveLynchReport({
         instrumentId: int(p, "instrumentId", { min: 1, label: "标的" }),
         category: (optOneOf(p, "category", LYNCH_CATEGORIES, "企业分类") ?? null) as LynchCategory | null,
+        knownAt: p.knownAt === undefined || p.knownAt === null ? null : instantParam(p, "knownAt"),
+      });
+      return { ledgerMode: s.mode, report, message: "报告已保存到历史列表" };
+    },
+    "advisor.saveMaster": async (params) => {
+      const p = paramsObject(params, ["evaluationId", "masterId", "instrumentId", "knownAt"]);
+      const s = await svc(p);
+      const evaluationId =
+        p.evaluationId === undefined || p.evaluationId === null || p.evaluationId === ""
+          ? null
+          : opaqueId(p, "evaluationId", "评估编号");
+      const report = s.advisor.saveMasterReport({
+        evaluationId,
+        masterId: oneOf(p, "masterId", NON_LYNCH_MASTER_IDS as readonly NonLynchMasterId[], "投资大师"),
+        instrumentId: int(p, "instrumentId", { min: 1, label: "标的" }),
         knownAt: p.knownAt === undefined || p.knownAt === null ? null : instantParam(p, "knownAt"),
       });
       return { ledgerMode: s.mode, report, message: "报告已保存到历史列表" };
