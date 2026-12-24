@@ -11,10 +11,17 @@ import {
   type SafeError,
   sanitizeError,
 } from "@chaosland/kernel";
+import type { InstrumentClass } from "@chaosland/ledger";
 import { OutboundBlockedError, type OutboundNetworkGuard } from "../network-guard.js";
 import { SecretRedactor, type SecretStore } from "../secrets.js";
 import type { Clock, ConnectorKind } from "../types.js";
 import { describeOpenDFailure } from "./futu-opend-errors.js";
+
+export const BROKER_REPORTED_FUND_VENUE = "FUTU_FUNDS";
+
+export function isBrokerReportedSummaryInstrument(instrumentClass: InstrumentClass, venue: string): boolean {
+  return instrumentClass === "fund" && venue === BROKER_REPORTED_FUND_VENUE;
+}
 
 export type ConnectorHttpResult<T> =
   | { readonly ok: true; readonly status: number; readonly data: T }

@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { resolve } from "node:path";
-import type { InstrumentId } from "@chaosland/ledger";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseCurrency, parseInstant } from "@chaosland/kernel";
+import { diffHoldings, holdingsAt, type InstrumentId, openLedgerWriter } from "@chaosland/ledger";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   auditAdapterSourceReadOnly,
@@ -12,6 +14,7 @@ import {
   InMemorySecretStore,
   OutboundBlockedError,
   OutboundNetworkGuard,
+  SyncEngine,
   serializeFutuTokenMeta,
   startFutuOAuthFlow,
   validateFutuAuthorizeUrl,
@@ -28,6 +31,8 @@ type MockFutuState = {
   failPositions: boolean;
   rateLimitAccounts: boolean;
   accountsBodyOverride: string | null;
+  positionsOverride: readonly Record<string, unknown>[] | null;
+  fundsOverride: Record<string, unknown> | null;
   lastAuthHeader: string | null;
   lastSnapshotBody: unknown;
 };
@@ -61,6 +66,8 @@ async function startMockFutuServer(overrides: Partial<MockFutuState> = {}): Prom
     failPositions: false,
     rateLimitAccounts: false,
     accountsBodyOverride: null,
+    positionsOverride: null,
+    fundsOverride: null,
     lastAuthHeader: null,
     lastSnapshotBody: null,
     ...overrides,
@@ -178,6 +185,10 @@ async function startMockFutuServer(overrides: Partial<MockFutuState> = {}): Prom
         json(res, 500, JSON.stringify({ error: { code: "internal_error" } }));
         return;
       }
+      if (state.positionsOverride !== null) {
+        json(res, 200, JSON.stringify({ s: "ok", d: state.positionsOverride }));
+        return;
+      }
       // Real Futu WebAPI positions envelope: `{ "s": "ok", "d": [ ... ] }` with `security_type`
       json(
         res,
@@ -278,7 +289,7 @@ async function startMockFutuServer(overrides: Partial<MockFutuState> = {}): Prom
         200,
         JSON.stringify({
           s: "ok",
-          d: {
+          d: state.fundsOverride ?? {
             currency: "USD",
             total_assets: "50000.25",
             hk_cash: "15625.00",
@@ -684,5 +695,387 @@ describe("futu-openapi OAuth 2.1 + PKCE & read-only connector", () => {
     const legacyHoldings = await fetchHoldings();
     expect(legacyHoldings.accounts).toHaveLength(1);
     expect(legacyHoldings.accounts[0]?.status).toBe("ok");
+  });
+
+  it("imports non-zero /funds.funds_assets as fund holdings, skips zero/empty values, and avoids double-counting itemized FUND positions", async () => {
+    const mock = await startMockFutuServer({
+      positionsOverride: [
+        {
+          position_id: "pos-us-1",
+          position_side: "LONG",
+          code: "US.AAPL",
+          stock_name: "Apple Inc.",
+          security_type: "STOCK",
+          qty: "50",
+          can_sell_qty: "50",
+          currency: "USD",
+          nominal_price: "210",
+          cost_price: "180",
+          cost_price_valid: true,
+          market_val: "10500",
+        },
+      ],
+      fundsOverride: {
+        currency: "USD",
+        total_assets: "22845.67",
+        securities_assets: "10500",
+        funds_assets: "12345.67",
+        market_val: "22845.67",
+        cash: "0",
+        hk_cash: "0",
+        us_cash: "0",
+      },
+    });
+    cleanups.push(mock.close);
+    const guard = new OutboundNetworkGuard({ allowedOrigins: [mock.origin], allowLoopback: true });
+    const store = new InMemorySecretStore();
+    await store.set("futu:clientId", "futu_client_pkce_001");
+    await store.set("futu:access", mock.state.validAccessToken);
+    await store.set("futu:refresh", mock.state.validRefreshToken);
+    await store.set("futu:meta", serializeFutuTokenMeta({ expiresAtMs: Date.now() + 3600_000, scope: mock.state.tokenScope }));
+
+    const connector = createFutuOpenApiConnector({
+      id: 16,
+      baseUrl: mock.origin,
+      secretRefs: {
+        clientIdRef: "futu:clientId",
+        accessTokenRef: "futu:access",
+        refreshTokenRef: "futu:refresh",
+        metaRef: "futu:meta",
+      },
+      secretStore: store,
+      networkGuard: guard,
+    });
+    const fetchHoldings = connector.fetchHoldings;
+    const fetchPrices = connector.fetchPrices;
+    if (!fetchHoldings || !fetchPrices) {
+      throw new Error("futu-openapi connector must expose fetchHoldings and fetchPrices");
+    }
+
+    // 1. Positive funds_assets imported as instrumentClass: "fund" with par price and reportedValue
+    const res1 = await fetchHoldings();
+    const lines1 = res1.accounts[0]?.lines ?? [];
+    const fundLine = lines1.find((l) => l.instrumentClass === "fund");
+    expect(fundLine).toEqual({
+      rawKey: "futu-openapi:FUNDS:USD",
+      rawName: "富途基金 / 现金宝",
+      symbol: "FUTU_FUNDS_USD",
+      instrumentClass: "fund",
+      venue: "FUTU_FUNDS",
+      market: "OTHER",
+      currency: "USD",
+      bucket: "cash",
+      qty: "12345.67",
+      reportedPrice: { amount: "1", currency: "USD" },
+      reportedValue: { amount: "12345.67", currency: "USD" },
+    });
+
+    // fetchPrices skips broker-reported summary fund without sending it to /quote/snapshot
+    const priceRes = await fetchPrices([
+      {
+        instrumentId: 99 as InstrumentId,
+        symbol: "FUTU_FUNDS_USD",
+        market: "OTHER",
+        currency: "USD",
+        instrumentClass: "fund",
+        venue: "FUTU_FUNDS",
+      },
+    ]);
+    expect(priceRes.quotes).toHaveLength(0);
+    expect(mock.state.lastSnapshotBody).toBeNull();
+
+    // 2. Zero / empty funds_assets must be skipped
+    for (const zeroVal of ["0", "0.00", "", null]) {
+      mock.state.fundsOverride = {
+        currency: "USD",
+        total_assets: "10500",
+        securities_assets: "10500",
+        funds_assets: zeroVal,
+        cash: "0",
+      };
+      const zeroRes = await fetchHoldings();
+      expect(zeroRes.accounts[0]?.lines.some((l) => l.instrumentClass === "fund")).toBe(false);
+    }
+
+    // 3a. Deduplication: /positions already contains itemized FUND covering funds_assets -> no duplicate summary line
+    mock.state.positionsOverride = [
+      {
+        position_id: "pos-us-1",
+        position_side: "LONG",
+        code: "US.AAPL",
+        stock_name: "Apple Inc.",
+        security_type: "STOCK",
+        qty: "50",
+        currency: "USD",
+        nominal_price: "210",
+        market_val: "10500",
+      },
+      {
+        position_id: "pos-fund-1",
+        position_side: "LONG",
+        code: "US.MONEYPLUS",
+        stock_name: "Cash Plus USD",
+        security_type: "FUND",
+        qty: "10000",
+        currency: "USD",
+        nominal_price: "1",
+        market_val: "10000",
+      },
+    ];
+    mock.state.fundsOverride = {
+      currency: "USD",
+      total_assets: "20500",
+      securities_assets: "10500",
+      funds_assets: "10000",
+      market_val: "20500",
+      cash: "0",
+    };
+    const dedupExactRes = await fetchHoldings();
+    const dedupExactFunds = (dedupExactRes.accounts[0]?.lines ?? []).filter((l) => l.instrumentClass === "fund");
+    expect(dedupExactFunds).toHaveLength(1);
+    expect(dedupExactFunds[0]?.symbol).toBe("MONEYPLUS");
+
+    // 3b. Partial deduplication: itemized FUND ($4,000) < funds_assets ($10,000) -> imports only residual $6,000
+    mock.state.positionsOverride = [
+      {
+        position_id: "pos-us-1",
+        position_side: "LONG",
+        code: "US.AAPL",
+        stock_name: "Apple Inc.",
+        security_type: "STOCK",
+        qty: "50",
+        currency: "USD",
+        nominal_price: "210",
+        market_val: "10500",
+      },
+      {
+        position_id: "pos-fund-1",
+        position_side: "LONG",
+        code: "US.MONEYPLUS",
+        stock_name: "Cash Plus USD",
+        security_type: "FUND",
+        qty: "4000",
+        currency: "USD",
+        nominal_price: "1",
+        market_val: "4000",
+      },
+    ];
+    const dedupPartialRes = await fetchHoldings();
+    const dedupPartialFunds = (dedupPartialRes.accounts[0]?.lines ?? []).filter((l) => l.instrumentClass === "fund");
+    expect(dedupPartialFunds).toHaveLength(2);
+    expect(dedupPartialFunds.find((l) => l.symbol === "FUTU_FUNDS_USD")?.qty).toBe("6000");
+
+    // 3c. Disjoint listed FUND inside securities_assets: /positions sum == securities_assets ($10,000), funds_assets ($5,000) separate
+    mock.state.positionsOverride = [
+      {
+        position_id: "pos-us-1",
+        position_side: "LONG",
+        code: "US.AAPL",
+        stock_name: "Apple Inc.",
+        security_type: "STOCK",
+        qty: "35",
+        currency: "USD",
+        nominal_price: "200",
+        market_val: "7000",
+      },
+      {
+        position_id: "pos-listed-fund",
+        position_side: "LONG",
+        code: "US.SGOV",
+        stock_name: "Treasury ETF",
+        security_type: "FUND",
+        qty: "30",
+        currency: "USD",
+        nominal_price: "100",
+        market_val: "3000",
+      },
+    ];
+    mock.state.fundsOverride = {
+      currency: "USD",
+      total_assets: "15000",
+      securities_assets: "10000",
+      funds_assets: "5000",
+      market_val: "15000",
+      cash: "0",
+    };
+    const disjointRes = await fetchHoldings();
+    const disjointFunds = (disjointRes.accounts[0]?.lines ?? []).filter((l) => l.instrumentClass === "fund");
+    expect(disjointFunds.find((l) => l.symbol === "FUTU_FUNDS_USD")?.qty).toBe("5000");
+  });
+
+  it("syncs fund assets end-to-end through SyncEngine + ledger without price-fetch-failed, keeps cross-day valuation intact, and satisfies V2 conservation", async () => {
+    const mock = await startMockFutuServer({
+      positionsOverride: [
+        {
+          position_id: "pos-us-1",
+          position_side: "LONG",
+          code: "US.AAPL",
+          stock_name: "Apple Inc.",
+          security_type: "STOCK",
+          qty: "10",
+          can_sell_qty: "10",
+          currency: "USD",
+          nominal_price: "212.5",
+          cost_price: "180",
+          cost_price_valid: true,
+          market_val: "2125",
+        },
+      ],
+      fundsOverride: {
+        currency: "USD",
+        total_assets: "14470.67",
+        securities_assets: "2125",
+        funds_assets: "12345.67",
+        market_val: "14470.67",
+        cash: "0",
+        hk_cash: "0",
+        us_cash: "0",
+      },
+    });
+    cleanups.push(mock.close);
+
+    let currentIso = "2026-04-18T12:00:00.000Z";
+    const clock = {
+      now: () => {
+        const parsed = parseInstant(currentIso);
+        if (!parsed.ok) throw new Error("invalid test instant");
+        return parsed.value;
+      },
+    };
+
+    const guard = new OutboundNetworkGuard({ allowedOrigins: [mock.origin], allowLoopback: true });
+    const store = new InMemorySecretStore();
+    await store.set("futu:clientId", "futu_client_pkce_001");
+    await store.set("futu:access", mock.state.validAccessToken);
+    await store.set("futu:refresh", mock.state.validRefreshToken);
+    await store.set(
+      "futu:meta",
+      serializeFutuTokenMeta({ expiresAtMs: Date.parse("2026-04-20T00:00:00.000Z"), scope: mock.state.tokenScope }),
+    );
+
+    const connector = createFutuOpenApiConnector({
+      id: 17,
+      baseUrl: mock.origin,
+      secretRefs: {
+        clientIdRef: "futu:clientId",
+        accessTokenRef: "futu:access",
+        refreshTokenRef: "futu:refresh",
+        metaRef: "futu:meta",
+      },
+      secretStore: store,
+      networkGuard: guard,
+      clock,
+    });
+
+    const dir = await mkdtemp(join(tmpdir(), "chaosland-futu-funds-"));
+    const ledger = await openLedgerWriter(join(dir, "ledger.db"));
+    cleanups.push(async () => {
+      ledger.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+    const { db, repo } = ledger;
+
+    const engine = new SyncEngine({
+      db,
+      repo,
+      sources: [{ connector, priority: 1 }],
+      clock,
+    });
+
+    // Day 1 sync: must succeed cleanly and never send FUTU_FUNDS_USD to /quote/snapshot
+    const run1 = await engine.runScheduledSlot("daily-snapshot", "2026-04-18").completion;
+    expect(run1.state).toBe("succeeded");
+    expect(mock.state.lastSnapshotBody).toEqual({ code_list: ["US.AAPL"] });
+
+    const usd = parseCurrency("USD");
+    if (!usd.ok) throw new Error("invalid USD");
+    const day1Cutoff = parseInstant("2026-04-18T23:59:59.000Z");
+    if (!day1Cutoff.ok) throw new Error("invalid cutoff");
+
+    const day1View = holdingsAt(db, {
+      cutoff: day1Cutoff.value,
+      knownAt: null,
+      mode: "day",
+      policy: {
+        staleRule: "market-calendar",
+        manualMaxAgeDays: 7,
+        captureMaxAgeHours: 36,
+        hidden: [],
+        display: usd.value,
+        dayTz: "UTC",
+      },
+    });
+    expect(day1View.gaps).toEqual([]);
+    expect(day1View.incomplete).toBe(false);
+    expect(day1View.total.usd).toBe("14470.67");
+    const day1Fund = day1View.holdings.find((h) => h.symbol === "FUTU_FUNDS_USD");
+    expect(day1Fund?.instrumentClass).toBe("fund");
+    expect(day1Fund?.usd).toBe("12345.67");
+
+    // Next-day carry-forward BEFORE Day 2 sync: fund must stay valued at $12,345.67 (not $0 / missing-price)
+    const day2BeforeSyncCutoff = parseInstant("2026-04-19T08:00:00.000Z");
+    if (!day2BeforeSyncCutoff.ok) throw new Error("invalid cutoff");
+    const day2CarriedView = holdingsAt(db, {
+      cutoff: day2BeforeSyncCutoff.value,
+      knownAt: null,
+      mode: "day",
+      policy: {
+        staleRule: "market-calendar",
+        manualMaxAgeDays: 7,
+        captureMaxAgeHours: 48,
+        hidden: [],
+        display: usd.value,
+        dayTz: "UTC",
+      },
+    });
+    expect(
+      day2CarriedView.gaps.filter(
+        (g) => g.kind === "missing-price" || g.kind === "price-fetch-failed" || g.kind === "stale-price",
+      ),
+    ).toEqual([]);
+    expect(day2CarriedView.total.usd).toBe("14470.67");
+    expect(day2CarriedView.holdings.find((h) => h.symbol === "FUTU_FUNDS_USD")?.usd).toBe("12345.67");
+
+    // Day 2 sync after Cash Plus accrues yield (+$4.33): #collectLedgerTrackedInstruments must still skip FUTU_FUNDS_USD
+    currentIso = "2026-04-19T12:00:00.000Z";
+    mock.state.lastSnapshotBody = null;
+    mock.state.fundsOverride = {
+      currency: "USD",
+      total_assets: "14475",
+      securities_assets: "2125",
+      funds_assets: "12350",
+      market_val: "14475",
+      cash: "0",
+      hk_cash: "0",
+      us_cash: "0",
+    };
+    const run2 = await engine.runScheduledSlot("daily-snapshot", "2026-04-19").completion;
+    expect(run2.state).toBe("succeeded");
+    expect(mock.state.lastSnapshotBody).toEqual({ code_list: ["US.AAPL"] });
+
+    const day2AfterCutoff = parseInstant("2026-04-19T23:59:59.000Z");
+    if (!day2AfterCutoff.ok) throw new Error("invalid cutoff");
+    const day2View = holdingsAt(db, {
+      cutoff: day2AfterCutoff.value,
+      knownAt: null,
+      mode: "day",
+      policy: {
+        staleRule: "market-calendar",
+        manualMaxAgeDays: 7,
+        captureMaxAgeHours: 36,
+        hidden: [],
+        display: usd.value,
+        dayTz: "UTC",
+      },
+    });
+    expect(day2View.gaps).toEqual([]);
+    expect(day2View.total.usd).toBe("14475");
+
+    const diff = diffHoldings(day1View, day2View);
+    expect(diff.total.beforeUsd).toBe("14470.67");
+    expect(diff.total.afterUsd).toBe("14475");
+    expect(diff.total.usdDelta).toBe("4.33");
+    const fundDiff = diff.changes.find((c) => "holding" in c && c.holding.symbol === "FUTU_FUNDS_USD");
+    expect(fundDiff?.usdEffect).toBe("4.33");
   });
 });

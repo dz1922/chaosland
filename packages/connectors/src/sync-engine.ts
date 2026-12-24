@@ -3,7 +3,7 @@ import { chmodSync, existsSync, readdirSync, realpathSync, rmSync } from "node:f
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { threadId as CURRENT_THREAD_ID } from "node:worker_threads";
-import { asUntrusted, type Currency, type Instant, instantFromDate, type SafeError } from "@chaosland/kernel";
+import { asUntrusted, type Currency, type Instant, instantFromDate, type Money, type SafeError } from "@chaosland/kernel";
 import {
   type AccountId,
   assertValidTimeZone,
@@ -23,7 +23,12 @@ import {
   resolveHiddenAccountsAt,
   type TerminalRunState,
 } from "@chaosland/ledger";
-import { describeConnectorError, isNonZeroDecimal, redactAndSanitizeError } from "./adapters/shared.js";
+import {
+  describeConnectorError,
+  isBrokerReportedSummaryInstrument,
+  isNonZeroDecimal,
+  redactAndSanitizeError,
+} from "./adapters/shared.js";
 import { type PriceRoutingResult, PriceSourceRouter } from "./price-router.js";
 import { SecretRedactor } from "./secrets.js";
 import { localWallTimeToInstant } from "./snapshot-time.js";
@@ -2170,6 +2175,9 @@ export class SyncEngine {
       if (!trackedQuoteRequests.has(pos.instrumentId)) {
         const instRow = venueStmt.get(pos.instrumentId) as { readonly venue: string } | undefined;
         const venue = instRow?.venue ?? "";
+        if (isBrokerReportedSummaryInstrument(pos.instrumentClass, venue)) {
+          continue;
+        }
         trackedQuoteRequests.set(pos.instrumentId, {
           instrumentId: pos.instrumentId,
           symbol: pos.symbol,
@@ -2375,11 +2383,13 @@ export class SyncEngine {
               }
 
               const lines: NewPositionLine[] = [];
+              const parPricePoints: { readonly instrumentId: InstrumentId; readonly asOf: Instant; readonly price: Money }[] = [];
               for (const line of acc.lines) {
+                const venue = line.venue ?? "";
                 const instrumentId = this.#ensureInstrument({
                   class: line.instrumentClass,
                   symbol: line.symbol,
-                  venue: line.venue ?? "",
+                  venue,
                   market: line.market,
                   currency: line.currency,
                   name: line.rawName ?? line.symbol,
@@ -2389,7 +2399,16 @@ export class SyncEngine {
                   nonUsdCurrencies.add(line.currency);
                 }
 
-                if (line.instrumentClass !== "cash") {
+                const isBrokerSummary = isBrokerReportedSummaryInstrument(line.instrumentClass, venue);
+                if (isBrokerSummary) {
+                  if (line.reportedPrice && line.reportedPrice.currency === line.currency) {
+                    parPricePoints.push({
+                      instrumentId,
+                      asOf: acc.sourceAsOf ?? acc.asOf,
+                      price: line.reportedPrice,
+                    });
+                  }
+                } else if (line.instrumentClass !== "cash") {
                   trackedQuoteRequests.set(instrumentId, {
                     instrumentId,
                     symbol: line.symbol,
@@ -2465,6 +2484,25 @@ export class SyncEngine {
                 });
                 capturedAccountIds.add(accountId);
                 captures.push(cap);
+              }
+
+              // Record par price points for broker-reported summary funds so cross-day carried-forward valuation
+              // never drops to unpriced ($0) before the next capture arrives.
+              for (const par of parPricePoints) {
+                const existing = this.#db
+                  .prepare(
+                    "SELECT 1 FROM price_point WHERE instrument_id = ? AND as_of = ? AND connector_id = ? AND recorded_at = ?",
+                  )
+                  .get(par.instrumentId, par.asOf, connector.id, recordedAt);
+                if (!existing) {
+                  this.#repo.insertPricePoint({
+                    instrumentId: par.instrumentId,
+                    asOf: par.asOf,
+                    connectorId: connector.id,
+                    recordedAt,
+                    price: par.price,
+                  });
+                }
               }
             } catch (accountError) {
               sourceHasFailed = true;

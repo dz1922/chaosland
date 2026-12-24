@@ -1,4 +1,13 @@
-import { type Decimal, parseDecimal, type SafeError } from "@chaosland/kernel";
+import {
+  absDecimal,
+  addDecimal,
+  compareDecimal,
+  type Decimal,
+  mulDecimal,
+  parseDecimal,
+  type SafeError,
+  subDecimal,
+} from "@chaosland/kernel";
 import type { InstrumentClass, InstrumentId, Market, PartialMissingEntry } from "@chaosland/ledger";
 import {
   FUTU_OPENAPI_DEFAULT_ORIGIN,
@@ -23,10 +32,12 @@ import type {
   ReadOnlyConnector,
 } from "../types.js";
 import {
+  BROKER_REPORTED_FUND_VENUE,
   defaultClock,
   describeConnectorError,
   guardedAllowlistedBodyPostJson,
   guardedGetJson,
+  isBrokerReportedSummaryInstrument,
   isNonZeroDecimal,
   isPositiveDecimal,
   parseCurrencyStrict,
@@ -44,6 +55,11 @@ const ACCOUNT_ID_FIELDS = ["account_id", "acc_id", "trd_acc"] as const;
 const SECURITIES_BUCKET = "securities";
 const CASH_BUCKET = "cash";
 const DEFAULT_NAME = "富途 / moomoo 在线只读";
+const UNIT_PAR_PRICE = parseDecimalStrict("1", "futu.funds.unitPrice");
+const ZERO_DECIMAL = parseDecimalStrict("0", "futu.funds.zero");
+const FUND_DEDUP_EPSILON = parseDecimalStrict("0.01", "futu.funds.dedupEpsilon");
+const FUND_IDENTITY_MIN_TOL = parseDecimalStrict("0.05", "futu.funds.identityMinTol");
+const FUND_IDENTITY_REL_TOL = parseDecimalStrict("0.005", "futu.funds.identityRelTol");
 
 export type FutuOpenApiSecretRefs = {
   readonly clientIdRef: string;
@@ -103,6 +119,10 @@ type FutuCashInfoItem = {
 type FutuFundsPayload = {
   readonly currency?: string;
   readonly total_assets?: string | number;
+  readonly securities_assets?: string | number;
+  readonly funds_assets?: string | number;
+  readonly fund_assets?: string | number;
+  readonly pending_asset?: string | number;
   readonly cash?: string | number;
   readonly market_val?: string | number;
   readonly hk_cash?: string | number;
@@ -332,6 +352,10 @@ function toFutuQuoteCode(
     return { code: fx.code, inverseFx: fx.inverse, currency: "USD" };
   }
 
+  if (isBrokerReportedSummaryInstrument(req.instrumentClass, req.venue ?? "")) {
+    return null;
+  }
+
   if (req.instrumentClass !== "equity" && req.instrumentClass !== "etf" && req.instrumentClass !== "fund") {
     return null;
   }
@@ -530,6 +554,98 @@ function extractCashLines(funds: FutuFundsPayload | null | undefined): readonly 
   }
 
   return lines;
+}
+
+function lineValueInCurrency(line: ConnectorPositionLine, currency: string): Decimal | null {
+  if (line.reportedValue && line.reportedValue.currency === currency) {
+    return line.reportedValue.amount;
+  }
+  if (line.reportedPrice && line.reportedPrice.currency === currency) {
+    return mulDecimal(line.qty, line.reportedPrice.amount);
+  }
+  return null;
+}
+
+function extractFundLines(
+  funds: FutuFundsPayload | null | undefined,
+  positionLines: readonly ConnectorPositionLine[],
+): readonly ConnectorPositionLine[] {
+  if (!funds || typeof funds !== "object") return [];
+  const rawFundAssets = funds.funds_assets ?? funds.fund_assets;
+  if (rawFundAssets === undefined || rawFundAssets === null || rawFundAssets === "") return [];
+
+  const fundAssets = parseDecimalStrict(rawFundAssets, "futu.funds.funds_assets");
+  if (!isPositiveDecimal(fundAssets)) return [];
+
+  const currency = parseCurrencyStrict(funds.currency ?? "USD", "futu.funds.currency");
+  const fundPositionLines = positionLines.filter((line) => line.instrumentClass === "fund");
+
+  let remainingFundAssets = fundAssets;
+
+  if (fundPositionLines.length > 0) {
+    const rawSecAssets = funds.securities_assets;
+    const secAssets =
+      rawSecAssets !== undefined && rawSecAssets !== null && rawSecAssets !== ""
+        ? parseDecimalStrict(rawSecAssets, "futu.funds.securities_assets")
+        : null;
+
+    let allPosSameCcySum: Decimal | null = ZERO_DECIMAL;
+    for (const line of positionLines) {
+      const val = lineValueInCurrency(line, currency);
+      if (val === null) {
+        allPosSameCcySum = null;
+        break;
+      }
+      allPosSameCcySum = addDecimal(allPosSameCcySum, val);
+    }
+
+    let provedDisjointViaSecuritiesAssets = false;
+    if (secAssets !== null && allPosSameCcySum !== null) {
+      const refScale = addDecimal(absDecimal(secAssets), fundAssets);
+      const relTol = mulDecimal(refScale, FUND_IDENTITY_REL_TOL);
+      const tol = compareDecimal(relTol, FUND_IDENTITY_MIN_TOL) > 0 ? relTol : FUND_IDENTITY_MIN_TOL;
+      const diffSec = absDecimal(subDecimal(allPosSameCcySum, secAssets));
+      const diffSecPlusFund = absDecimal(subDecimal(allPosSameCcySum, addDecimal(secAssets, fundAssets)));
+      if (compareDecimal(diffSec, tol) <= 0 && compareDecimal(diffSecPlusFund, tol) > 0) {
+        provedDisjointViaSecuritiesAssets = true;
+      }
+    }
+
+    if (!provedDisjointViaSecuritiesAssets) {
+      let sameCcyFundPosSum = ZERO_DECIMAL;
+      for (const line of fundPositionLines) {
+        const val = lineValueInCurrency(line, currency);
+        if (val !== null && isPositiveDecimal(val)) {
+          sameCcyFundPosSum = addDecimal(sameCcyFundPosSum, val);
+        }
+      }
+
+      if (isPositiveDecimal(sameCcyFundPosSum)) {
+        remainingFundAssets = subDecimal(fundAssets, sameCcyFundPosSum);
+        if (compareDecimal(remainingFundAssets, FUND_DEDUP_EPSILON) <= 0) {
+          return [];
+        }
+      } else if (secAssets !== null && !isNonZeroDecimal(secAssets) && fundPositionLines.length === positionLines.length) {
+        return [];
+      }
+    }
+  }
+
+  return [
+    {
+      rawKey: `futu-openapi:FUNDS:${currency}`,
+      rawName: "富途基金 / 现金宝",
+      symbol: `FUTU_FUNDS_${currency}`,
+      instrumentClass: "fund",
+      venue: BROKER_REPORTED_FUND_VENUE,
+      market: "OTHER",
+      currency,
+      bucket: CASH_BUCKET,
+      qty: remainingFundAssets,
+      reportedPrice: { amount: UNIT_PAR_PRICE, currency },
+      reportedValue: { amount: remainingFundAssets, currency },
+    },
+  ];
 }
 
 export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): ReadOnlyConnector {
@@ -955,7 +1071,9 @@ export function createFutuOpenApiConnector(config: FutuOpenApiConnectorConfig): 
 
         let reportedTotal = null;
         if (fundsRes.ok) {
+          const positionLines = [...lines];
           lines.push(...extractCashLines(fundsRes.data));
+          lines.push(...extractFundLines(fundsRes.data, positionLines));
           reportedTotal =
             fundsRes.data && typeof fundsRes.data === "object"
               ? parseOptionalMoney(fundsRes.data.total_assets, fundsRes.data.currency ?? "USD", "futu.funds.total_assets")
