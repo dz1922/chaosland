@@ -204,7 +204,7 @@
 // "版本与更新" card in Settings. New versions come only from this Mac; every call sends no argument at all.
 (() => {
   const update = window.chaosland?.update;
-  const ui = { state: null, busy: false };
+  const ui = { state: null, busy: false, progress: null };
 
   const BADGE = {
     latest: "ok",
@@ -217,8 +217,78 @@
     idle: "pending",
   };
 
+  const STAGE_LABEL = {
+    connecting: "正在连接…",
+    downloading: "正在下载安装包",
+    verifying: "正在校验安装包",
+    unpacking: "正在解压安装",
+    preparing: "正在准备重启",
+    restarting: "即将重启完成升级",
+  };
+
   function feedback(text) {
     el("update-feedback").textContent = text;
+  }
+
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "";
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds <= 0) return "";
+    if (seconds < 60) return ["约", Math.ceil(seconds), "秒"].join(" ");
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.ceil(seconds % 60);
+    if (mins < 60) return secs > 0 ? ["约", mins, "分", secs, "秒"].join(" ") : ["约", mins, "分"].join(" ");
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? ["约", hours, "小时", remMins, "分"].join(" ") : ["约", hours, "小时"].join(" ");
+  }
+
+  function renderProgress() {
+    const box = el("update-progress");
+    const p = ui.progress;
+    if (!box) return;
+    if (!p) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    el("update-progress-stage").textContent = STAGE_LABEL[p.stage] ?? "正在升级";
+    const bar = el("update-progress-bar");
+    const fill = el("update-progress-fill");
+    const indeterminate = p.percent === null || p.stage === "connecting" || p.stage === "unpacking" || p.stage === "preparing";
+    if (indeterminate) {
+      bar.dataset.indeterminate = "true";
+      bar.removeAttribute("aria-valuenow");
+      fill.style.width = "";
+      el("update-progress-percent").textContent = "";
+    } else {
+      const pct = Math.min(100, Math.max(0, Math.round(p.percent)));
+      delete bar.dataset.indeterminate;
+      bar.setAttribute("aria-valuenow", String(pct));
+      fill.style.width = `${pct}%`;
+      el("update-progress-percent").textContent = `${pct}%`;
+    }
+    if (p.stage === "downloading" && p.totalBytes > 0) {
+      el("update-progress-bytes").textContent = `${formatBytes(p.transferredBytes)} / ${formatBytes(p.totalBytes)}`;
+      if (p.bytesPerSecond && p.bytesPerSecond > 0) {
+        const speed = `${formatBytes(p.bytesPerSecond)}/s`;
+        const eta = p.etaSeconds ? formatEta(p.etaSeconds) : "";
+        el("update-progress-eta").textContent = eta ? `${speed} · ${eta}` : speed;
+      } else {
+        el("update-progress-eta").textContent = "正在计算速度…";
+      }
+    } else if (p.stage === "verifying" || p.stage === "unpacking" || p.stage === "preparing") {
+      el("update-progress-bytes").textContent = "请勿关闭应用";
+      el("update-progress-eta").textContent = "";
+    } else {
+      el("update-progress-bytes").textContent = "";
+      el("update-progress-eta").textContent = "";
+    }
   }
 
   function render() {
@@ -237,17 +307,22 @@
     install.disabled = waiting;
     el("update-pick").disabled = waiting || !s.canInstall;
     el("update-check").disabled = waiting;
+    renderProgress();
   }
 
-  async function call(fn, busyText) {
+  async function call(fn, busyText, initialProgress = null) {
     if (!update || ui.busy) return;
     ui.busy = true;
+    ui.progress = initialProgress;
     feedback(busyText);
     render();
     try {
       ui.state = await fn();
+      if (ui.state?.progress) ui.progress = ui.state.progress;
+      else if (ui.state?.status !== "restarting") ui.progress = null;
       feedback("");
     } catch (err) {
+      ui.progress = null;
       feedback(extractFriendlyError(err));
     } finally {
       ui.busy = false;
@@ -255,8 +330,27 @@
     }
   }
 
+  if (update?.onProgress) {
+    update.onProgress((progress) => {
+      ui.progress = progress;
+      if (progress) feedback("");
+      renderProgress();
+    });
+  }
+
   el("update-check").addEventListener("click", () => void call(() => update.check(), "正在检查"));
-  el("update-install").addEventListener("click", () => void call(() => update.installFeed(), "正在下载并准备升级，请稍候…"));
+  el("update-install").addEventListener(
+    "click",
+    () =>
+      void call(() => update.installFeed(), "", {
+        stage: "connecting",
+        transferredBytes: 0,
+        totalBytes: 0,
+        percent: null,
+        bytesPerSecond: null,
+        etaSeconds: null,
+      }),
+  );
   el("update-pick").addEventListener("click", () => void call(() => update.pickAndInstall(), ""));
 
   document.addEventListener("chaosland:tab", (event) => {
@@ -270,6 +364,7 @@
       .getState()
       .then((state) => {
         ui.state = state;
+        if (state?.progress) ui.progress = state.progress;
         render();
       })
       .catch((err) => feedback(extractFriendlyError(err)));

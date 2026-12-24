@@ -531,6 +531,17 @@ export function parseUpdateIpcArgs(channel: unknown, args: unknown): void {
 
 export type UpdateStatus = "idle" | "latest" | "available" | "unsupported" | "busy" | "restarting" | "error" | "done";
 
+export type UpdateProgressStage = "downloading" | "verifying" | "unpacking" | "preparing" | "restarting";
+
+export type UpdateProgress = {
+  readonly stage: UpdateProgressStage;
+  readonly transferredBytes: number;
+  readonly totalBytes: number;
+  readonly percent: number | null;
+  readonly bytesPerSecond: number | null;
+  readonly etaSeconds: number | null;
+};
+
 export type UpdateState = {
   readonly currentVersion: string;
   readonly status: UpdateStatus;
@@ -540,6 +551,8 @@ export type UpdateState = {
   readonly canInstall: boolean;
   /** Why this copy cannot replace itself (empty when it can, or when the label already says it). */
   readonly note: string;
+  /** Live progress while an update is downloading, unpacking, or preparing to restart. */
+  readonly progress?: UpdateProgress;
 };
 
 export type UpdatePlan = {
@@ -568,9 +581,11 @@ export type UpdateHelperHandle = { readonly pid: number | undefined; readonly ex
 /** Outcomes the helper writes into `update-result.json`. */
 export const UPDATE_OUTCOMES = ["updated", "rolled-back", "rollback-failed", "rollback-blocked", "aborted"] as const;
 
+export type DownloadProgressCallback = (progress: { readonly transferredBytes: number; readonly totalBytes: number }) => void;
+
 export type RemoteUpdateFeed = {
   readonly fetchManifest: () => Promise<UpdateManifest | null>;
-  readonly downloadArchive: (manifest: UpdateManifest, destPath: string) => Promise<void>;
+  readonly downloadArchive: (manifest: UpdateManifest, destPath: string, onProgress?: DownloadProgressCallback) => Promise<void>;
 };
 
 export type UpdateServiceDeps = {
@@ -584,6 +599,8 @@ export type UpdateServiceDeps = {
   readonly updateDir: string;
   /** Optional public GitHub Releases feed used when no newer local package is present. */
   readonly remoteFeed?: RemoteUpdateFeed;
+  /** Optional callback receiving live download/unpack/prepare progress (or null when idle). */
+  readonly onProgress?: (progress: UpdateProgress | null) => void;
   readonly pid: number;
   readonly run: ProcessRunner;
   /** Starts the replacing helper (detached) — the new app's own program in helper mode. */
@@ -648,6 +665,7 @@ export class UpdateService {
   #restarting = false;
   #available: string | null = null;
   #lastResult: { outcome: string; version: string } | null = null;
+  #progress: UpdateProgress | null = null;
 
   constructor(deps: UpdateServiceDeps) {
     if (!parseSemver(deps.currentVersion)) throw new Error("bad current version");
@@ -812,6 +830,15 @@ export class UpdateService {
     });
   }
 
+  #emitProgress(progress: UpdateProgress | null): void {
+    this.#progress = progress;
+    try {
+      this.#d.onProgress?.(progress);
+    } catch {
+      // Progress listeners are best-effort UI hooks and must never abort an update.
+    }
+  }
+
   #state(status: UpdateStatus, label: string): UpdateState {
     const blocker = this.#blocker();
     return {
@@ -821,6 +848,7 @@ export class UpdateService {
       availableVersion: this.#available,
       canInstall: blocker === "",
       note: blocker !== "" && blocker !== label ? blocker : "",
+      ...(this.#progress ? { progress: this.#progress } : {}),
     };
   }
 
@@ -914,7 +942,45 @@ export class UpdateService {
         const remoteManifest = await this.#d.remoteFeed.fetchManifest();
         if (!remoteManifest) throw new UpdateRefusedError("bad-package");
         if (!isNewerVersion(remoteManifest.version, this.#d.currentVersion)) throw new UpdateRefusedError("not-newer");
-        await this.#d.remoteFeed.downloadArchive(remoteManifest, join(stageDir, "package.zip"));
+        const now = this.#d.now ?? Date.now;
+        const startedAt = now();
+        let lastEmitAt = 0;
+        const emitDownload = (transferredBytes: number, totalBytes: number, force = false): void => {
+          const ts = now();
+          const done = totalBytes > 0 && transferredBytes >= totalBytes;
+          if (!force && !done && ts - lastEmitAt < 150) return;
+          lastEmitAt = ts;
+          const elapsedSec = (ts - startedAt) / 1000;
+          const bytesPerSecond = elapsedSec >= 0.5 && transferredBytes > 0 ? Math.round(transferredBytes / elapsedSec) : null;
+          const remaining = Math.max(0, totalBytes - transferredBytes);
+          const etaSeconds =
+            bytesPerSecond && bytesPerSecond > 0 && totalBytes > 0 ? Math.ceil(remaining / bytesPerSecond) : null;
+          const percent = totalBytes > 0 ? Math.min(100, Math.max(0, Math.round((transferredBytes / totalBytes) * 100))) : null;
+          this.#emitProgress({
+            stage: "downloading",
+            transferredBytes,
+            totalBytes,
+            percent,
+            bytesPerSecond,
+            etaSeconds,
+          });
+        };
+        emitDownload(0, remoteManifest.size, true);
+        await this.#d.remoteFeed.downloadArchive(
+          remoteManifest,
+          join(stageDir, "package.zip"),
+          ({ transferredBytes, totalBytes }) => {
+            emitDownload(transferredBytes, totalBytes);
+          },
+        );
+        this.#emitProgress({
+          stage: "verifying",
+          transferredBytes: remoteManifest.size,
+          totalBytes: remoteManifest.size,
+          percent: 100,
+          bytesPerSecond: null,
+          etaSeconds: null,
+        });
         return remoteManifest.version;
       }),
     );
@@ -1006,6 +1072,14 @@ export class UpdateService {
       // Unpacked by this app's own controlled unpacker: names, types and link targets checked before anything is
       // written, the real unpacked bytes counted while they are written (a lying package is stopped at once).
       sameFolder();
+      this.#emitProgress({
+        stage: "unpacking",
+        transferredBytes: 0,
+        totalBytes: 0,
+        percent: null,
+        bytesPerSecond: null,
+        etaSeconds: null,
+      });
       try {
         await safeUnzip(archive, stageDir, { top: UPDATE_APP_DIR_NAME });
       } catch {
@@ -1014,6 +1088,14 @@ export class UpdateService {
       unlinkSync(archive);
       const entries = readdirSync(stageDir);
       if (entries.length !== 1 || entries[0] !== UPDATE_APP_DIR_NAME) throw new UpdateRefusedError("bad-package");
+      this.#emitProgress({
+        stage: "preparing",
+        transferredBytes: 0,
+        totalBytes: 0,
+        percent: null,
+        bytesPerSecond: null,
+        etaSeconds: null,
+      });
       assertSafeStagingTree(stageDir);
       const stagedApp = join(stageDir, UPDATE_APP_DIR_NAME);
 
@@ -1063,10 +1145,19 @@ export class UpdateService {
       handedOver = true;
       this.#restarting = true;
       this.#available = info.version;
+      this.#emitProgress({
+        stage: "restarting",
+        transferredBytes: 0,
+        totalBytes: 0,
+        percent: 100,
+        bytesPerSecond: null,
+        etaSeconds: null,
+      });
       this.#d.quit();
       return this.#state("restarting", UPDATE_TEXT.restarting);
     } finally {
       if (!handedOver) {
+        this.#emitProgress(null);
         // A refused or failed update leaves nothing behind (a late helper finds no plan and stops).
         for (const p of [planPath, ackPath]) removeQuietly(p);
         removeQuietly(stageDir);

@@ -748,6 +748,11 @@ async function boot(): Promise<void> {
     ...(app.isPackaged && !process.env.CHAOSLAND_UPDATE_DIR
       ? { remoteFeed: createGitHubReleaseFeed({ fetchImpl: proxy.createFetch() }) }
       : {}),
+    onProgress: (progress) => {
+      if (window && !window.isDestroyed()) {
+        window.webContents.send("chaosland:update-progress", progress);
+      }
+    },
     pid: process.pid,
     run: runSystemTool,
     launchHelper: launchUpdateHelper,

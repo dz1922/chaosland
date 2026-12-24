@@ -635,6 +635,27 @@
                   <span id="update-status" class="health-badge" data-status="pending">检测中</span>
                 </div>
                 <p id="update-note" class="form-help" hidden></p>
+                <div id="update-progress" class="update-progress" hidden>
+                  <div class="update-progress-head">
+                    <span id="update-progress-stage" class="update-progress-stage"></span>
+                    <span id="update-progress-percent" class="update-progress-percent"></span>
+                  </div>
+                  <div
+                    id="update-progress-bar"
+                    class="update-progress-track"
+                    role="progressbar"
+                    aria-label="升级进度"
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-valuenow="0"
+                  >
+                    <div id="update-progress-fill" class="update-progress-fill"></div>
+                  </div>
+                  <div class="update-progress-meta">
+                    <span id="update-progress-bytes"></span>
+                    <span id="update-progress-eta"></span>
+                  </div>
+                </div>
                 <div class="form-actions">
                   <button type="button" id="update-install" class="primary-btn" hidden>立即升级并重启</button>
                   <button type="button" id="update-pick" class="secondary-btn">选择安装包</button>

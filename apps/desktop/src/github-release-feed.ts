@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsConstants, openSync, unlinkSync, writeSync } from "node:fs";
 import {
+  type DownloadProgressCallback,
   isSafeArchiveName,
   MAX_ARCHIVE_BYTES,
   parseSemver,
@@ -150,7 +151,7 @@ export function createGitHubReleaseFeed(options: GitHubReleaseFeedOptions = {}):
       }
     },
 
-    async downloadArchive(manifest: UpdateManifest, destPath: string): Promise<void> {
+    async downloadArchive(manifest: UpdateManifest, destPath: string, onProgress?: DownloadProgressCallback): Promise<void> {
       if (!isSafeArchiveName(manifest.archive) || !parseSemver(manifest.version)) {
         throw new UpdateRefusedError("bad-package");
       }
@@ -173,6 +174,7 @@ export function createGitHubReleaseFeed(options: GitHubReleaseFeedOptions = {}):
         const hash = createHash("sha256");
         let written = 0;
         const reader = res.body.getReader();
+        onProgress?.({ transferredBytes: 0, totalBytes: manifest.size });
         try {
           while (true) {
             const { done, value } = await reader.read();
@@ -186,6 +188,7 @@ export function createGitHubReleaseFeed(options: GitHubReleaseFeedOptions = {}):
             while (offset < value.byteLength) {
               offset += writeSync(fd, value, offset, value.byteLength - offset);
             }
+            onProgress?.({ transferredBytes: written, totalBytes: manifest.size });
           }
           closeSync(fd);
         } catch (error) {

@@ -182,4 +182,87 @@ describe("public GitHub Releases remote update feed", () => {
       label: UPDATE_TEXT.checkNetworkFailed,
     });
   });
+
+  it("reports streaming download bytes via onProgress and clears progress on failure", async () => {
+    const payload = Buffer.alloc(16 * 1024, 0x41);
+    const sha256 = createHash("sha256").update(payload).digest("hex");
+    const archive = `chaosland-0.0.7-arm64-${sha256.slice(0, 8)}.zip`;
+    const manifestJson = JSON.stringify({
+      version: "0.0.7",
+      publishedAt: "2026-04-20T00:00:00.000Z",
+      arch: UPDATE_ARCH,
+      bundleId: UPDATE_BUNDLE_ID,
+      archive,
+      sha256,
+      size: payload.byteLength,
+      signing: "ad-hoc",
+    });
+
+    const origin = await startServer((path) => {
+      if (path.endsWith("/latest-mac.json")) return { status: 200, body: manifestJson };
+      if (path.endsWith(`/${archive}`)) return { status: 200, body: payload };
+      return { status: 404, body: "not found" };
+    });
+
+    const feed = createGitHubReleaseFeed({ baseOrigin: origin, allowHttpForTests: true });
+    const manifest = await feed.fetchManifest();
+    if (!manifest) throw new Error("expected manifest");
+    const dir = makeTempDir();
+    const dest = join(dir, "progress.zip");
+    const samples: Array<{ transferredBytes: number; totalBytes: number }> = [];
+    await feed.downloadArchive(manifest, dest, (sample) => samples.push(sample));
+    expect(samples[0]).toEqual({ transferredBytes: 0, totalBytes: payload.byteLength });
+    expect(samples[samples.length - 1]).toEqual({
+      transferredBytes: payload.byteLength,
+      totalBytes: payload.byteLength,
+    });
+
+    const appDir = join(dir, "Applications", "chaosland.app", "Contents", "MacOS");
+    mkdirSync(appDir, { recursive: true });
+    const events: Array<{
+      stage: string;
+      percent: number | null;
+      bytesPerSecond: number | null;
+      etaSeconds: number | null;
+    } | null> = [];
+    let clock = 1_000_000;
+    const service = new UpdateService({
+      currentVersion: "0.0.6",
+      platform: "darwin",
+      isPackaged: true,
+      execPath: join(appDir, "chaosland"),
+      dataDir: dir,
+      updateDir: join(dir, "releases"),
+      now: () => clock,
+      remoteFeed: {
+        fetchManifest: async () => manifest,
+        downloadArchive: async (_m, _dest, onProgress) => {
+          onProgress?.({ transferredBytes: 0, totalBytes: payload.byteLength });
+          clock += 2_000;
+          onProgress?.({ transferredBytes: payload.byteLength / 2, totalBytes: payload.byteLength });
+          throw new UpdateRefusedError("network");
+        },
+      },
+      onProgress: (p) =>
+        events.push(
+          p ? { stage: p.stage, percent: p.percent, bytesPerSecond: p.bytesPerSecond, etaSeconds: p.etaSeconds } : null,
+        ),
+      pid: process.pid,
+      run: async (bin) =>
+        bin === "/bin/ps"
+          ? { code: 0, stdout: "Mon Apr 20 11:00:00 2026 /Applications/chaosland.app/Contents/MacOS/chaosland\n", stderr: "" }
+          : { code: 0, stdout: "", stderr: "" },
+      launchHelper: () => undefined,
+      quit: () => {},
+      canWrite: () => true,
+    });
+
+    await expect(service.installFromFeed()).rejects.toMatchObject({ code: "network" });
+    expect((await service.getState()).progress).toBeUndefined();
+    expect(events).toEqual([
+      { stage: "downloading", percent: 0, bytesPerSecond: null, etaSeconds: null },
+      { stage: "downloading", percent: 50, bytesPerSecond: 4096, etaSeconds: 2 },
+      null,
+    ]);
+  });
 });

@@ -2813,6 +2813,75 @@ body.is-mode-switching .app-shell {
   font-variant-numeric: tabular-nums;
 }
 
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 4px;
+}
+
+.update-progress[hidden] {
+  display: none;
+}
+
+.update-progress-head,
+.update-progress-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.update-progress-stage {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.update-progress-percent {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.update-progress-meta {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.update-progress-track {
+  position: relative;
+  height: 6px;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--track);
+}
+
+.update-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 160ms ease-out;
+}
+
+.update-progress-track[data-indeterminate="true"] .update-progress-fill {
+  position: absolute;
+  width: 38%;
+  animation: update-progress-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes update-progress-slide {
+  0% {
+    left: -38%;
+  }
+  100% {
+    left: 100%;
+  }
+}
+
 /* AI 服务: one block per service inside the card. */
 .ai-services:focus {
   outline: none;

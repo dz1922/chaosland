@@ -11,6 +11,14 @@ const MODE_SWITCHED_MESSAGE = "账本模式刚刚切换，请刷新后再操作"
 const MAX_DROPPED_IMAGE_BYTES = 20 * 1024 * 1024;
 
 type ChatStatus = { attemptId: string; stage: string; modeEpoch: number; label?: string; draft?: string };
+type UpdateProgressEvent = {
+  stage: string;
+  transferredBytes: number;
+  totalBytes: number;
+  percent: number | null;
+  bytesPerSecond: number | null;
+  etaSeconds: number | null;
+};
 type ModeState = { mode: "live" | "demo"; modeEpoch: number };
 
 let modeState: ModeState | null = null;
@@ -192,6 +200,30 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     check: (...args: unknown[]) => electron.ipcRenderer.invoke("update:check", ...args),
     installFeed: (...args: unknown[]) => electron.ipcRenderer.invoke("update:install-feed", ...args),
     pickAndInstall: (...args: unknown[]) => electron.ipcRenderer.invoke("update:pick-and-install", ...args),
+    onProgress: (callback: (progress: UpdateProgressEvent | null) => void) => {
+      electron.ipcRenderer.on("chaosland:update-progress", (_event, progress: UpdateProgressEvent | null) => {
+        if (progress === null) {
+          callback(null);
+          return;
+        }
+        if (
+          typeof progress !== "object" ||
+          typeof progress.stage !== "string" ||
+          typeof progress.transferredBytes !== "number" ||
+          typeof progress.totalBytes !== "number"
+        ) {
+          return;
+        }
+        callback({
+          stage: progress.stage,
+          transferredBytes: progress.transferredBytes,
+          totalBytes: progress.totalBytes,
+          percent: typeof progress.percent === "number" ? progress.percent : null,
+          bytesPerSecond: typeof progress.bytesPerSecond === "number" ? progress.bytesPerSecond : null,
+          etaSeconds: typeof progress.etaSeconds === "number" ? progress.etaSeconds : null,
+        });
+      });
+    },
   },
   sources: {
     list: reader("sources.list"),
