@@ -16,7 +16,7 @@ import {
   toProviderViews,
 } from "./advisor-engine.js";
 import { type AdvisorHostService, getReport, listReports, listTasks } from "./advisor-service.js";
-import type { AssistantBridge, AssistantHistoryTurn } from "./ai-bridge.js";
+import type { AssistantBridge, AssistantHistoryTurn, ThesisConversationHistoryEntry } from "./ai-bridge.js";
 import {
   AI_PROVIDER_IDS,
   AI_PROVIDER_NAMES,
@@ -34,6 +34,7 @@ import {
   type CognitionHostService,
   getNote,
   getNoteRef,
+  listHoldingChanges,
   listNotes,
   noteDiff,
   noteHistory,
@@ -142,6 +143,10 @@ export function createReaderFeatureHandlers(options: ReaderFeatureOptions): Sock
         fromRevision: int(p, "fromRevision", { min: 1, label: "版本号" }),
         toRevision: int(p, "toRevision", { min: 1, label: "版本号" }),
       });
+    },
+    "notes.changes": (params) => {
+      const p = paramsObject(params, []);
+      return listHoldingChanges(notesCtx(ctxFor(p)));
     },
     "screenshot.accounts": (params) => {
       const p = paramsObject(params, []);
@@ -263,6 +268,21 @@ function choiceParam(p: Obj): AssistantChoice | undefined {
   } catch (error) {
     throw new HostCommandError("notice", error instanceof AiProvidersConfigError ? error.message : "AI 服务选项不正确");
   }
+}
+
+const NOTE_CHAT_ROLES = ["user", "assistant"] as const;
+
+function noteConversationHistoryParam(p: Obj): ThesisConversationHistoryEntry[] {
+  const raw = p.history;
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > 30) throw new HostCommandError("bad-request", "对话记录格式不正确");
+  return raw.map((item: unknown) => {
+    if (item === undefined || item === null) throw new HostCommandError("bad-request", "对话记录格式不正确");
+    const entry = paramsObject(item, ["role", "text"]);
+    const role = oneOf(entry, "role", NOTE_CHAT_ROLES, "发言角色");
+    const text = str(entry, "text", { max: 4000, multiline: true, label: "对话内容" });
+    return { role, text };
+  });
 }
 
 function noteForm(p: Obj) {
@@ -548,6 +568,73 @@ export function createHostFeatureHandlers(options: HostFeatureOptions): SocketHa
     "notes.archive": async (params) => {
       const p = paramsObject(params, ["instrument"]);
       return (await svc(p)).cognition.archive(instrumentCode(p, "instrument"));
+    },
+    "notes.unarchive": async (params) => {
+      const p = paramsObject(params, ["instrument"]);
+      return (await svc(p)).cognition.unarchive(instrumentCode(p, "instrument"));
+    },
+    "notes.converse": async (params, context) => {
+      const p = paramsObject(params, [
+        "instrument",
+        "message",
+        "history",
+        "changeHint",
+        "sourceContext",
+        "provider",
+        "model",
+        "effort",
+      ]);
+      const s = await svc(p);
+      const instrument = instrumentCode(p, "instrument");
+      const message = str(p, "message", { max: MAX_CHAT_QUESTION_LENGTH, multiline: true, label: "对话内容" });
+      const history = noteConversationHistoryParam(p);
+      const changeHint = optStr(p, "changeHint", { max: 300, label: "持仓变动说明" }) ?? null;
+      const sourceContext = optStr(p, "sourceContext", { max: 8000, multiline: true, label: "参考对话" }) ?? null;
+      const choice = choiceParam(p);
+      const assistant = await readyAssistant(s);
+      const fallbackReason = s.mode === "live" && !assistant ? "本机 AI 未就绪，已改用本地提炼（登录本机 AI 后效果更好）" : null;
+      return s.cognition.converse({
+        instrument,
+        message,
+        history,
+        changeHint,
+        sourceContext,
+        fallbackReason,
+        ...(assistant
+          ? {
+              runAssistant: (promptInput) =>
+                withAssistantCancel("notes.converse", context, options, (signal) =>
+                  assistant.converseThesis(promptInput, signal, choice),
+                ),
+            }
+          : {}),
+      });
+    },
+    "notes.applyDraft": async (params) => {
+      const p = paramsObject(params, [
+        "instrument",
+        "status",
+        "reviewBy",
+        "falsifiers",
+        "buyThesis",
+        "assumptions",
+        "sellCriteria",
+        "expectedBaseRevision",
+        "summary",
+      ]);
+      const s = await svc(p);
+      const draft = {
+        instrument: instrumentCode(p, "instrument"),
+        status: oneOf(p, "status", THESIS_STATUS_VALUES, "状态"),
+        reviewBy: optDate(p, "reviewBy"),
+        falsifiers: strList(p, "falsifiers", { maxItems: 20, maxLength: 200, label: "证伪条件" }),
+        buyThesis: optStr(p, "buyThesis", { max: 20_000, multiline: true, label: "为什么买" }) ?? "",
+        assumptions: optStr(p, "assumptions", { max: 20_000, multiline: true, label: "关键假设" }) ?? "",
+        sellCriteria: optStr(p, "sellCriteria", { max: 20_000, multiline: true, label: "什么时候卖" }) ?? "",
+      };
+      const expectedBaseRevision = optInt(p, "expectedBaseRevision", { min: 0, label: "版本号" }) ?? null;
+      const summary = optStr(p, "summary", { max: 120, label: "修改说明" }) ?? null;
+      return s.cognition.applyDraft(draft, { expectedBaseRevision, summary });
     },
     "notes.suggest": async (params, context) => {
       const p = paramsObject(params, ["instrument"]);

@@ -724,6 +724,7 @@ describe("[P7] desktop feature wiring", () => {
       "advisor-engine.ts",
       "advisor-service.ts",
       "cognition-service.ts",
+      "notes-conversation.ts",
       "connector-service.ts",
       "screenshot-service.ts",
       "feature-handlers.ts",

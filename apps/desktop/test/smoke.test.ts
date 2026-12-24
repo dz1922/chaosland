@@ -1356,34 +1356,41 @@ describe("desktop shell", () => {
         .toContain("已写入账本");
       await visibleTextIsPlain();
 
-      // ---- 持仓逻辑：新建、修改、历史、对比 ----
+      // ---- 持仓逻辑：无表单、持仓变化提示、对话新建、对话修改、历史与对比 ----
       await page.locator('.nav-tab[data-tab="notes"]').click();
+      expect(await page.locator("#note-form").count()).toBe(0);
       await expect
         .poll(async () => (await page.locator("#notes-list").textContent()) ?? "", { timeout: 10_000 })
         .toContain("AAPL");
       await expect
         .poll(async () => (await page.locator("#notes-health").textContent()) ?? "", { timeout: 10_000 })
         .toContain("持仓逻辑");
-      await page.locator("#notes-new-btn").click();
-      await page.locator("#note-instrument").fill("MSFT");
-      await page.locator("#note-buy").fill("云业务增长快");
-      await page.locator("#note-falsifiers input").first().fill("PEG > 3");
-      await page.locator("#note-save-btn").click();
       await expect
-        .poll(async () => (await page.locator("#note-revision-label").textContent()) ?? "", { timeout: 10_000 })
+        .poll(async () => (await page.locator("#notes-changes-list").textContent()) ?? "", { timeout: 10_000 })
+        .toContain("MSFT");
+      await page.locator('#notes-changes-list [data-instrument="MSFT"] button.primary-btn').click();
+      await expect.poll(async () => await page.locator("#note-chat").isVisible(), { timeout: 10_000 }).toBe(true);
+      await page.locator("#note-chat-input").fill("我看好它的云业务增长快和客户黏性，半年后复看，如果增速掉到 10% 以下就卖");
+      await page.locator("#note-chat-send").click();
+      await expect.poll(async () => await page.locator("#note-draft-confirm-btn").isVisible(), { timeout: 10_000 }).toBe(true);
+      // Confirm-before-write (V6): note card is not saved until user clicks 「记下来」.
+      expect(await page.locator("#note-reader").isVisible()).toBe(false);
+      await page.locator("#note-draft-confirm-btn").click();
+      await expect
+        .poll(async () => (await page.locator("#note-reader-meta").textContent()) ?? "", { timeout: 10_000 })
         .toContain("第 1 版");
-      await page.locator("#note-buy").fill("云业务增长快，客户黏性强");
-      await page.locator("#note-save-btn").click();
+      await page.locator("#note-chat-input").fill("把证伪条件改为毛利率低于 40%，状态改为观察中");
+      await page.locator("#note-chat-send").click();
+      await expect.poll(async () => await page.locator("#note-draft-confirm-btn").isVisible(), { timeout: 10_000 }).toBe(true);
+      await page.locator("#note-draft-confirm-btn").click();
       await expect
-        .poll(async () => (await page.locator("#note-revision-label").textContent()) ?? "", { timeout: 10_000 })
+        .poll(async () => (await page.locator("#note-reader-meta").textContent()) ?? "", { timeout: 10_000 })
         .toContain("第 2 版");
       await expect.poll(async () => await page.locator("#note-history-list li").count(), { timeout: 10_000 }).toBe(2);
       await page.locator('#note-history-list button[data-revision="1"]').click();
       await expect.poll(async () => await page.locator("#note-version-view").isVisible(), { timeout: 10_000 }).toBe(true);
       await page.locator("#note-version-diff-btn").click();
       await expect.poll(async () => await page.locator("#note-diff .diff-add").count(), { timeout: 10_000 }).toBeGreaterThan(0);
-      await page.locator("#note-suggest-btn").click();
-      await expect.poll(async () => await page.locator("#note-proposals").isVisible(), { timeout: 10_000 }).toBe(true);
       await visibleTextIsPlain();
 
       // ---- 本机 AI 状态（对话面板右上角）----

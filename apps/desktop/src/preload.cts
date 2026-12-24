@@ -110,6 +110,7 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
   },
   notes: {
     list: reader("notes.list"),
+    changes: reader("notes.changes"),
     get: reader("notes.get"),
     ref: reader("notes.ref"),
     history: reader("notes.history"),
@@ -118,7 +119,10 @@ electron.contextBridge.exposeInMainWorld("chaosland", {
     save: host("notes.save"),
     restore: host("notes.restore"),
     archive: host("notes.archive"),
+    unarchive: host("notes.unarchive"),
     suggest: host("notes.suggest"),
+    converse: host("notes.converse"),
+    applyDraft: host("notes.applyDraft"),
     proposals: host("notes.proposals"),
     acceptProposal: host("notes.proposal.accept"),
     rejectProposal: host("notes.proposal.reject"),

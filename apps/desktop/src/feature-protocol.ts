@@ -7,6 +7,7 @@ export const FEATURE_READER_COMMANDS = [
   "chat.list",
   "chat.get",
   "notes.list",
+  "notes.changes",
   "notes.get",
   "notes.ref",
   "notes.history",
@@ -29,7 +30,10 @@ export const FEATURE_WRITER_COMMANDS = [
   "notes.save",
   "notes.restore",
   "notes.archive",
+  "notes.unarchive",
   "notes.suggest",
+  "notes.converse",
+  "notes.applyDraft",
   "notes.proposals",
   "notes.proposal.accept",
   "notes.proposal.reject",
@@ -93,6 +97,7 @@ export const MAX_HOST_REQUEST_BYTES = 30 * 1024 * 1024;
 export const ASSISTANT_TURN_BUDGET_MS = Object.freeze({
   ask: 120_000,
   suggest: 120_000,
+  converseThesis: 120_000,
   transcribe: 90_000,
   transcribeText: 60_000,
 });
@@ -103,6 +108,7 @@ export function hostTimeout(cmd: string): number {
   if (cmd === "chat.updateAction") return hostTimeout("notes.suggest") + 5000;
   if (cmd === "advisor.ask") return ASSISTANT_TURN_BUDGET_MS.ask + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "notes.suggest") return ASSISTANT_TURN_BUDGET_MS.suggest + ASSISTANT_OUTER_MARGIN_MS;
+  if (cmd === "notes.converse") return ASSISTANT_TURN_BUDGET_MS.converseThesis + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.file" || cmd === "screenshot.reanalyze")
     return ASSISTANT_TURN_BUDGET_MS.transcribe + ASSISTANT_OUTER_MARGIN_MS;
   if (cmd === "screenshot.text") return ASSISTANT_TURN_BUDGET_MS.transcribeText + ASSISTANT_OUTER_MARGIN_MS;

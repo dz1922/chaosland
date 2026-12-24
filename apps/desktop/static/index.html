@@ -46,6 +46,7 @@
             <button type="button" role="tab" id="tab-notes" class="nav-tab" data-tab="notes" aria-selected="false" aria-controls="page-notes">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.8 2.5h4.4l3 3v6.7a1.3 1.3 0 0 1-1.3 1.3H4.8a1.3 1.3 0 0 1-1.3-1.3V3.8a1.3 1.3 0 0 1 1.3-1.3ZM6 8h4M6 10.6h2.6" /></svg>
               <span>持仓逻辑</span>
+              <span id="tab-notes-badge" class="nav-badge" hidden></span>
             </button>
             <button type="button" role="tab" id="tab-advisor" class="nav-tab" data-tab="advisor" aria-selected="false" aria-controls="page-advisor">
               <svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2a4 4 0 0 0-2.4 7.2c.5.4.8.9.8 1.5h3.2c0-.6.3-1.1.8-1.5A4 4 0 0 0 8 2.2ZM6.7 13.4h2.6" /></svg>
@@ -391,6 +392,17 @@
         <!-- 页面：持仓逻辑 -->
         <section id="page-notes" class="page-panel" data-page="notes" role="tabpanel" aria-labelledby="tab-notes" hidden>
           <div id="notes-due" class="due-banner" hidden></div>
+
+          <section id="notes-changes" class="card notes-changes" hidden>
+            <div class="notes-changes-head">
+              <div>
+                <h2 class="sub-heading">待聊聊的持仓变化</h2>
+                <p class="hint-text">检测到新持仓或仓位明显变化，点一下就能和助手聊聊并记下来</p>
+              </div>
+            </div>
+            <div id="notes-changes-list" class="notes-changes-list"></div>
+          </section>
+
           <div class="notes-layout">
             <aside class="card notes-sidebar">
               <div class="feature-form-row">
@@ -404,43 +416,54 @@
               </div>
               <label class="check-label"><input type="checkbox" id="notes-include-archived" /> 显示已归档</label>
               <p id="notes-search-note" class="hint-text"></p>
-              <button type="button" id="notes-new-btn" class="primary-btn full-width">新建</button>
+              <button type="button" id="notes-new-btn" class="primary-btn full-width">聊一条新逻辑</button>
               <ul id="notes-list" class="notes-list"></ul>
               <p id="notes-health" class="hint-text notes-health" role="status"></p>
             </aside>
 
             <section class="notes-main">
-              <form id="note-form" class="card note-form" hidden>
-                <div class="note-form-head">
-                  <h2 id="note-form-title" class="section-title">持仓逻辑</h2>
-                  <span id="note-revision-label" class="hint-text"></span>
+              <section id="note-new-picker" class="card note-picker" hidden>
+                <h2 class="section-title">想聊哪只标的？</h2>
+                <p class="hint-text">选一只持仓标的，或输入代码，和助手聊几句就能自动整理成持仓逻辑。</p>
+                <div id="note-picker-holdings" class="note-picker-chips"></div>
+                <div class="feature-form-row">
+                  <input id="note-picker-input" class="form-control grow" maxlength="32" placeholder="输入标的代码，如 AAPL、0700.HK" aria-label="输入标的代码" />
+                  <button type="button" id="note-picker-start-btn" class="primary-btn">开始对话</button>
                 </div>
-                <div class="feature-form-grid">
-                  <label class="control-field"><span class="control-label">标的代码</span><input id="note-instrument" class="form-control" maxlength="32" required placeholder="如 AAPL、0700.HK" /></label>
-                  <label class="control-field"><span class="control-label">状态</span>
-                    <select id="note-status" class="form-control">
-                      <option value="holding">持有中</option>
-                      <option value="watching">观察中</option>
-                      <option value="exited">已结束</option>
-                    </select>
-                  </label>
-                  <label class="control-field"><span class="control-label">复看日期</span><input id="note-review-by" type="date" class="form-control" /></label>
+              </section>
+
+              <article id="note-reader" class="card note-reader" hidden>
+                <header class="note-reader-head">
+                  <div class="note-reader-title-group">
+                    <h2 id="note-reader-title" class="section-title">持仓逻辑</h2>
+                    <span id="note-reader-status" class="status-pill"></span>
+                  </div>
+                  <div class="form-actions">
+                    <button type="button" id="note-archive-btn" class="secondary-btn small-btn danger-text">归档</button>
+                    <button type="button" id="note-unarchive-btn" class="secondary-btn small-btn" hidden>恢复</button>
+                  </div>
+                </header>
+                <p id="note-reader-meta" class="note-reader-meta"></p>
+                <p id="note-feedback" class="save-feedback" role="status" aria-live="polite"></p>
+                <div id="note-reader-body" class="note-reader-body"></div>
+              </article>
+
+              <section id="note-chat" class="card note-chat" hidden>
+                <header class="note-chat-head">
+                  <div>
+                    <h3 id="note-chat-title" class="sub-heading">和助手聊聊</h3>
+                    <p id="note-chat-subtitle" class="hint-text"></p>
+                  </div>
+                  <span id="note-chat-mode-tag" class="status-pill" hidden></span>
+                </header>
+                <div id="note-chat-messages" class="note-chat-messages" role="log" aria-live="polite"></div>
+                <div id="note-draft-card" class="note-draft-card" hidden></div>
+                <div id="note-chat-prompts" class="note-chat-prompts"></div>
+                <div class="note-chat-composer">
+                  <textarea id="note-chat-input" class="form-control note-chat-input" rows="2" maxlength="2000" aria-label="和助手聊持仓逻辑" placeholder="说说你的想法，比如为什么买、什么情况会卖，或者想改哪条…"></textarea>
+                  <button type="button" id="note-chat-send" class="primary-btn">发送</button>
                 </div>
-                <label class="control-field"><span class="control-label">买入逻辑</span><textarea id="note-buy" class="form-control" rows="4" maxlength="3000"></textarea></label>
-                <label class="control-field"><span class="control-label">关键假设</span><textarea id="note-assumptions" class="form-control" rows="3" maxlength="3000"></textarea></label>
-                <label class="control-field"><span class="control-label">什么时候卖</span><textarea id="note-sell" class="form-control" rows="3" maxlength="3000"></textarea></label>
-                <div class="control-field">
-                  <span class="control-label">证伪条件（如「P/E &gt; 35」）</span>
-                  <ul id="note-falsifiers" class="falsifier-edit-list"></ul>
-                  <button type="button" id="note-add-falsifier" class="secondary-btn">添加</button>
-                </div>
-                <div class="form-actions">
-                  <button type="submit" id="note-save-btn" class="primary-btn">保存</button>
-                  <button type="button" id="note-suggest-btn" class="secondary-btn">请 AI 建议</button>
-                  <button type="button" id="note-archive-btn" class="secondary-btn danger-text">归档</button>
-                  <span id="note-feedback" class="save-feedback" role="status" aria-live="polite"></span>
-                </div>
-              </form>
+              </section>
 
               <section id="note-proposals" class="card" hidden>
                 <h3 class="sub-heading">待确认建议</h3>
@@ -449,7 +472,7 @@
               </section>
 
               <section id="note-history" class="card" hidden>
-                <h3 class="sub-heading">历史版本</h3>
+                <h3 class="sub-heading">版本历史与对比</h3>
                 <ul id="note-history-list" class="history-list"></ul>
                 <div id="note-version-view" class="version-view" hidden>
                   <div class="version-view-head">
@@ -464,7 +487,7 @@
                 </div>
               </section>
 
-              <section id="note-empty" class="card empty-state">选择或新建一份</section>
+              <section id="note-empty" class="card empty-state">点左侧一份持仓逻辑阅读，或从上方持仓变化 /「聊一条新逻辑」开始和助手聊聊</section>
             </section>
           </div>
         </section>

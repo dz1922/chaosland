@@ -38,7 +38,27 @@ import {
   readNoteRevisionList,
 } from "@chaosland/ledger";
 import type { McpToolDefinition } from "@chaosland/mcp";
+import type { ThesisConversationHistoryEntry, ThesisConversationInput, ThesisConversationOutput } from "./ai-bridge.js";
 import type { LedgerMode } from "./desktop-protocol.js";
+import {
+  type ActiveNoteSnapshot,
+  buildConverseResult,
+  converseThesisLocally,
+  detectHoldingChanges,
+  type HoldingChangePrompt,
+  type HoldingChangesResult,
+  type NoteConverseResult,
+  summarizeHoldingForInstrument,
+  type ThesisDraftValues,
+} from "./notes-conversation.js";
+
+export type {
+  HoldingChangeKind,
+  HoldingChangePrompt,
+  HoldingChangesResult,
+  NoteConverseResult,
+  ThesisDraftValues,
+} from "./notes-conversation.js";
 
 // 持仓逻辑 (theses). Reads (list / search / history / compare) run in `chaosland-reader` on read-only handles;
 // every write (save / archive / restore / accept a suggestion) runs only in `chaosland-host` through NoteStore.
@@ -91,6 +111,7 @@ export type NotesListResult = {
   readonly ledgerMode: LedgerMode;
   readonly notes: readonly NoteListItem[];
   readonly dueReviews: readonly DueReviewView[];
+  readonly changes: readonly HoldingChangePrompt[];
   readonly query: string;
   readonly searchNote: string | null;
 };
@@ -298,6 +319,31 @@ function liveNotes(ctx: NotesReaderContext) {
   });
 }
 
+function activeNotesIndex(ctx: NotesReaderContext): Map<string, ActiveNoteSnapshot> {
+  const active = new Map<string, ActiveNoteSnapshot>();
+  for (const note of liveNotes(ctx)) {
+    if (isArchivedPath(note.notePath)) continue;
+    const instrument = (instrumentFromPath(note.notePath) ?? "").toUpperCase();
+    if (!instrument) continue;
+    const { form } = thesisToForm(note.revision.content);
+    active.set(instrument, {
+      revision: note.revision.revision,
+      recordedAt: note.revision.recordedAt,
+      status: form?.status ?? null,
+    });
+  }
+  return active;
+}
+
+export function listHoldingChanges(ctx: NotesReaderContext): HoldingChangesResult {
+  return detectHoldingChanges({
+    mode: ctx.mode,
+    db: ctx.db,
+    timeZone: ctx.timeZone,
+    activeNotes: activeNotesIndex(ctx),
+  });
+}
+
 export function listNotes(
   ctx: NotesReaderContext,
   options: { readonly query: string; readonly status: ThesisStatus | null; readonly includeArchived: boolean },
@@ -317,12 +363,25 @@ export function listNotes(
       cognitionNotice(error);
     }
   }
+  const allLive = liveNotes(ctx);
+  const activeIndex = new Map<string, ActiveNoteSnapshot>();
+  for (const note of allLive) {
+    if (isArchivedPath(note.notePath)) continue;
+    const instrument = (instrumentFromPath(note.notePath) ?? "").toUpperCase();
+    if (!instrument) continue;
+    const { form } = thesisToForm(note.revision.content);
+    activeIndex.set(instrument, {
+      revision: note.revision.revision,
+      recordedAt: note.revision.recordedAt,
+      status: form?.status ?? null,
+    });
+  }
   const notes: NoteListItem[] = [];
-  for (const note of liveNotes(ctx)) {
+  for (const note of allLive) {
     const archived = isArchivedPath(note.notePath);
-    if (archived && !options.includeArchived) continue;
-    if (matchLines && !matchLines.has(note.notePath)) continue;
     const instrument = instrumentFromPath(note.notePath) ?? note.notePath;
+    if (archived && (!options.includeArchived || activeIndex.has(instrument.toUpperCase()))) continue;
+    if (matchLines && !matchLines.has(note.notePath)) continue;
     const { form } = thesisToForm(note.revision.content);
     if (options.status && form?.status !== options.status) continue;
     notes.push({
@@ -352,7 +411,13 @@ export function listNotes(
       dueReviews = [];
     }
   }
-  return { ledgerMode: ctx.mode, notes, dueReviews, query, searchNote };
+  const { changes } = detectHoldingChanges({
+    mode: ctx.mode,
+    db: ctx.db,
+    timeZone: ctx.timeZone,
+    activeNotes: activeIndex,
+  });
+  return { ledgerMode: ctx.mode, notes, dueReviews, changes, query, searchNote };
 }
 
 function resolveNotePath(instrument: string, archived: boolean): string {
@@ -736,6 +801,172 @@ export class CognitionHostService {
         revision: result.archived.revision,
         unchanged: false,
         message: "已归档，历史保留。",
+      };
+    } catch (error) {
+      cognitionNotice(error);
+    }
+  }
+
+  unarchive(instrument: string): NoteSaveResult {
+    const archivedPath = resolveNotePath(instrument, true);
+    const archivedRev = this.store.latest(archivedPath);
+    if (!archivedRev || isNoteTombstone(archivedRev)) {
+      throw new HostCommandError("notice", "找不到这份已归档的持仓逻辑");
+    }
+    const activePath = resolveNotePath(instrument, false);
+    const activeLatest = this.store.latest(activePath);
+    if (activeLatest && !isNoteTombstone(activeLatest)) {
+      throw new HostCommandError("notice", "这只标的目前已有生效中的持仓逻辑");
+    }
+    try {
+      const result = this.store.save({
+        notePath: activePath,
+        content: archivedRev.content,
+        source: "user",
+        summary: "从归档恢复",
+        expectedBaseRevision: activeLatest?.revision ?? 0,
+      });
+      return {
+        ledgerMode: this.mode,
+        instrument,
+        revision: result.revision.revision,
+        unchanged: result.unchanged,
+        message: `已从归档恢复为第 ${result.revision.revision} 版。`,
+      };
+    } catch (error) {
+      cognitionNotice(error);
+    }
+  }
+
+  #conversationBase(instrument: string) {
+    const notePath = resolveNotePath(instrument, false);
+    const latest = this.store.latest(notePath);
+    const active = latest && !isNoteTombstone(latest) ? latest : null;
+    const parsed = active ? thesisToForm(active.content) : { form: null, problem: null };
+    const existingForm: ThesisDraftValues | null = parsed.form
+      ? {
+          instrument: parsed.form.instrument,
+          status: parsed.form.status,
+          reviewBy: parsed.form.reviewBy,
+          falsifiers: parsed.form.falsifiers,
+          buyThesis: parsed.form.buyThesis,
+          assumptions: parsed.form.assumptions,
+          sellCriteria: parsed.form.sellCriteria,
+        }
+      : null;
+    const names = instrumentNames(this.#db);
+    return {
+      displayName: displayNameFor(names, instrument),
+      baseRevision: latest?.revision ?? 0,
+      existingContent: active?.content ?? null,
+      existingForm,
+      existingSince: parsed.form?.since ?? null,
+      holdingSummary: summarizeHoldingForInstrument(this.#db, this.#timeZone, instrument),
+    };
+  }
+
+  /**
+   * Converses with either the locked local assistant (if supplied) or the local distillation rules to draft a new
+   * thesis or refine an existing one. Never persists anything until `applyDraft` is confirmed by the user.
+   */
+  async converse(input: {
+    readonly instrument: string;
+    readonly message: string;
+    readonly history: readonly ThesisConversationHistoryEntry[];
+    readonly changeHint: string | null;
+    readonly sourceContext: string | null;
+    readonly runAssistant?: (promptInput: ThesisConversationInput) => Promise<ThesisConversationOutput>;
+    readonly fallbackReason?: string | null;
+  }): Promise<NoteConverseResult> {
+    const base = this.#conversationBase(input.instrument);
+    const today = this.#today();
+    let output: ThesisConversationOutput | null = null;
+    let sourceLabel = this.mode === "demo" ? "演示模式 · 本地提炼" : "本地提炼";
+    let fallbackNote = input.fallbackReason ?? null;
+
+    if (input.runAssistant && this.mode === "live") {
+      try {
+        output = await input.runAssistant({
+          instrument: input.instrument,
+          displayName: base.displayName,
+          today,
+          holdingSummary: base.holdingSummary,
+          existingContent: base.existingContent,
+          changeHint: input.changeHint,
+          sourceContext: input.sourceContext,
+          history: input.history,
+          message: input.message,
+        });
+        sourceLabel = "本机 AI 助手";
+        fallbackNote = null;
+      } catch (error) {
+        if (error instanceof HostCommandError && error.code === "notice") throw error;
+        fallbackNote = "本机 AI 暂未响应，已改用本地提炼";
+      }
+    }
+
+    if (!output) {
+      output = converseThesisLocally({
+        instrument: input.instrument,
+        displayName: base.displayName,
+        today,
+        existingForm: base.existingForm,
+        history: input.history,
+        message: input.message,
+        sourceContext: input.sourceContext,
+      });
+      if (this.mode === "demo") {
+        sourceLabel = "演示模式 · 本地提炼";
+      } else if (fallbackNote) {
+        sourceLabel = fallbackNote;
+      }
+    }
+
+    return buildConverseResult({
+      mode: this.mode,
+      instrument: input.instrument,
+      displayName: base.displayName,
+      today,
+      baseRevision: base.baseRevision,
+      existingForm: base.existingForm,
+      existingContent: base.existingContent,
+      existingSince: base.existingSince,
+      output,
+      sourceLabel,
+      isDemo: this.mode === "demo",
+      serialize: (draft, since) => formToThesis({ ...draft, since }),
+      presentDiff: (lines) => toDiffView(lines),
+    });
+  }
+
+  applyDraft(
+    draft: ThesisDraftValues,
+    options: { readonly expectedBaseRevision: number | null; readonly summary?: string | null },
+  ): NoteSaveResult {
+    const notePath = resolveNotePath(draft.instrument, false);
+    const existing = this.store.latest(notePath);
+    const isUpdate = Boolean(existing && !isNoteTombstone(existing));
+    const since = isUpdate && existing ? (thesisToForm(existing.content).form?.since ?? this.#today()) : this.#today();
+    const content = formToThesis({ ...draft, since });
+    const summaryText = options.summary?.trim() || (isUpdate ? "对话更新" : "对话提炼");
+    try {
+      const result = this.store.save({
+        notePath,
+        content,
+        source: "proposal_accepted",
+        summary: summaryText.slice(0, 120),
+        ...(options.expectedBaseRevision !== null ? { expectedBaseRevision: options.expectedBaseRevision } : {}),
+      });
+      return {
+        ledgerMode: this.mode,
+        instrument: draft.instrument,
+        revision: result.revision.revision,
+        unchanged: result.unchanged,
+        message: result.unchanged
+          ? "内容没变，未生成新版本。"
+          : isUpdate
+            ? `已采纳更新，保存为第 ${result.revision.revision} 版。`
+            : `已记下来，保存为第 ${result.revision.revision} 版。`,
       };
     } catch (error) {
       cognitionNotice(error);

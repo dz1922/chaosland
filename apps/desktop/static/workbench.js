@@ -345,6 +345,141 @@
 
   const log = { node: el("chat-msgs"), epoch: 0, id: null, count: 0, day: "", days: [], undoRows: new Map() };
 
+  function nonCashHoldings() {
+    const out = [];
+    const seen = new Set();
+    for (const group of state.overview?.groups ?? []) {
+      for (const row of group.rows ?? []) {
+        if (!row.symbol || row.assetClassLabel === "现金") continue;
+        const key = row.symbol.toUpperCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ symbol: row.symbol, name: row.name || row.symbol });
+      }
+    }
+    return out;
+  }
+
+  function matchHoldingForTurn(turn, replyText) {
+    const holdingsList = nonCashHoldings();
+    const haystack = `${turn.question || ""}\n${replyText || ""}`;
+    const upper = haystack.toUpperCase();
+    for (const h of holdingsList) {
+      const sym = h.symbol.toUpperCase();
+      if (sym.length >= 2 && new RegExp(`(^|[^A-Z0-9])${sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^A-Z0-9]|$)`).test(upper)) {
+        return h;
+      }
+      if (h.name && h.name.length >= 2 && haystack.includes(h.name)) {
+        return h;
+      }
+    }
+    const focused = scope().holding;
+    if (focused?.symbol && !isCash(focused.symbol)) {
+      return { symbol: focused.symbol, name: focused.name || focused.symbol };
+    }
+    return null;
+  }
+
+  function appendThesisDistillAction(body, turn) {
+    if (turn.reply.kind !== "answer" && turn.reply.kind !== "text") return;
+    if (turn.reply.failed) return;
+    const replyText = replyPlainText(turn.reply);
+    if (!replyText) return;
+    const target = matchHoldingForTurn(turn, replyText);
+    if (!target) return;
+
+    const bar = create("div", "ai-thesis-bar");
+    const slot = create("div", "ai-thesis-slot");
+    slot.hidden = true;
+    const btn = chatButton("ghost-btn small-btn ai-thesis-trigger", `提炼为持仓逻辑（${target.name}）`, async () => {
+      const guard = chat.guard;
+      if (!live(guard) || typeof features.buildThesisDraftCard !== "function") return;
+      btn.disabled = true;
+      const originalLabel = btn.textContent;
+      btn.textContent = "正在提炼…";
+      try {
+        const result = await api.notes.converse({
+          ...guard,
+          instrument: target.symbol,
+          message: "请根据刚才的对话提炼持仓逻辑",
+          history: [],
+          sourceContext: `用户：${turn.question}\n助手：${replyText}`.slice(0, 6000),
+        });
+        if (!live(guard)) return;
+        clear(slot);
+        if (!result.draft || !result.hasChanges) {
+          slot.appendChild(
+            create("p", "hint-text", result.reply || "这段对话里的投资逻辑信息较少，可以先去持仓逻辑页面继续聊聊。"),
+          );
+          const goBtn = chatButton("link-btn small-btn", "去持仓逻辑继续聊", () => {
+            features.openNoteChat?.({
+              instrument: target.symbol,
+              displayName: target.name,
+              sourceContext: `用户：${turn.question}\n助手：${replyText}`.slice(0, 6000),
+            });
+          });
+          slot.appendChild(goBtn);
+          slot.hidden = false;
+          return;
+        }
+        slot.appendChild(
+          features.buildThesisDraftCard(result, {
+            cancelLabel: "取消",
+            onConfirm: async (confirmBtn) => {
+              if (!live(guard)) {
+                showErrorBanner("账本模式刚刚切换，请刷新后再操作");
+                return;
+              }
+              const saved = await runAction(
+                confirmBtn,
+                () =>
+                  api.notes.applyDraft({
+                    ...guard,
+                    ...result.draft,
+                    expectedBaseRevision: result.baseRevision,
+                    summary: result.draftSummary,
+                  }),
+                "保存中…",
+              );
+              if (!saved || !live(guard)) return;
+              showToast(saved.message);
+              clear(slot);
+              slot.appendChild(create("p", "ai-thesis-saved", `✓ ${saved.message}`));
+              slot.hidden = false;
+              features.refreshNotesAfterWrite?.();
+            },
+            onCancel: () => {
+              clear(slot);
+              slot.hidden = true;
+            },
+            extraAction: {
+              label: "去持仓逻辑继续聊",
+              onClick: () => {
+                features.openNoteChat?.({
+                  instrument: target.symbol,
+                  displayName: target.name,
+                  sourceContext: `用户：${turn.question}\n助手：${replyText}`.slice(0, 6000),
+                });
+              },
+            },
+          }),
+        );
+        slot.hidden = false;
+        followEnd(false);
+      } catch (err) {
+        if (live(guard)) failure(err);
+      } finally {
+        if (live(guard)) {
+          btn.disabled = false;
+          btn.textContent = originalLabel;
+        }
+      }
+    });
+    btn.dataset.thesisInstrument = target.symbol;
+    bar.append(btn);
+    body.append(bar, slot);
+  }
+
   function appendTurn(turn, index, fresh) {
     const asked = turn.askedAt ?? turn.at;
     const day = chatDay(asked);
@@ -365,6 +500,7 @@
       body.querySelector(".ai-execution").append(undo);
       log.undoRows.set(index, undo);
     }
+    appendThesisDistillAction(body, turn);
     log.node.append(questionCard(turn.question, asked), card);
   }
 

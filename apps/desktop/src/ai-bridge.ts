@@ -1192,6 +1192,132 @@ export function parseSuggestedPatches(text: string): Record<string, unknown>[] {
     .slice(0, 3);
 }
 
+export type ThesisConversationHistoryEntry = {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+};
+
+export type ThesisConversationInput = {
+  readonly instrument: string;
+  readonly displayName: string;
+  readonly today: string;
+  readonly holdingSummary: string | null;
+  readonly existingContent: string | null;
+  readonly changeHint: string | null;
+  readonly sourceContext: string | null;
+  readonly history: readonly ThesisConversationHistoryEntry[];
+  readonly message: string;
+};
+
+export type ThesisConversationDraftPatch = {
+  readonly status?: "holding" | "watching" | "exited";
+  readonly reviewBy?: string | null;
+  readonly falsifiers?: readonly string[];
+  readonly buyThesis?: string;
+  readonly assumptions?: string;
+  readonly sellCriteria?: string;
+};
+
+export type ThesisConversationOutput = {
+  readonly reply: string;
+  readonly ready: boolean;
+  readonly summary: string | null;
+  readonly draft: ThesisConversationDraftPatch | null;
+};
+
+function thesisConversationPrompt(input: ThesisConversationInput): string {
+  const lines: string[] = [
+    "你是用户本机的持仓逻辑记录助手，只能使用已提供的只读账本工具，绝不保存文件，绝不提供买卖交易操作或投资建议。",
+    "你的任务是通过自然、简洁的大白话中文对话，帮用户把对某只标的的买入理由、关键假设、卖出条件、证伪条件、状态和复看日期提炼成清晰的持仓逻辑草案，供用户确认后再保存。",
+    "回复语气要像靠谱的朋友一起记笔记：简短、自然、不说专业术语。",
+    `今日日期：${input.today}`,
+    `目标标的：${input.displayName}（代码：${input.instrument}）`,
+  ];
+  if (input.holdingSummary) lines.push(`当前持仓概况：${input.holdingSummary}`);
+  if (input.changeHint) lines.push(`检测到的持仓变化：${input.changeHint}`);
+  if (input.existingContent) {
+    lines.push("当前已有的持仓逻辑全文（修改时务必保留用户未要求改动的内容）：", input.existingContent);
+  } else {
+    lines.push("当前还没有记录过这只标的的持仓逻辑（属于新建）。");
+  }
+  if (input.sourceContext) {
+    lines.push("相关投资顾问对话上下文（从中提炼用户对这只标的的看法和逻辑）：", input.sourceContext.slice(0, 3000));
+  }
+  if (input.history.length > 0) {
+    lines.push("此前关于这份持仓逻辑的对话：");
+    for (const h of input.history.slice(-10)) {
+      lines.push(`${h.role === "user" ? "用户" : "助手"}：${h.text.slice(0, 800)}`);
+    }
+  }
+  lines.push(`用户最新消息：${input.message}`);
+  lines.push(
+    "Return ONLY one JSON object with no surrounding prose or code fence:",
+    '{"reply":"给用户看的简短中文回复","ready":true|false,"summary":"一句话概括本次提炼或改动（ready为false时为null）","draft":{"status":"holding"|"watching"|"exited","reviewBy":"YYYY-MM-DD"|null,"falsifiers":["..."],"buyThesis":"...","assumptions":"...","sellCriteria":"..."}}',
+    "Rules:",
+    "- Set ready=false and draft=null ONLY when the user has not shared any concrete reason, opinion, or requested change yet (ask 1-2 short guiding questions in reply).",
+    "- When creating a new thesis and the user gave at least one concrete view/reason, set ready=true and fill draft with concise Chinese notes; leave unmentioned optional fields empty string or empty array.",
+    "- When updating an existing thesis, preserve every unchanged field from the existing thesis verbatim and only update what the user asked to add, change, or remove.",
+    "- falsifiers must be an array of short testable conditions (at most 10 items, each <= 180 chars).",
+    "- reviewBy must be YYYY-MM-DD or null.",
+  );
+  return lines.join("\n");
+}
+
+/** Extracts the structured reply + draft from the assistant's thesis conversation turn. */
+export function parseThesisConversationReply(text: string): ThesisConversationOutput | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start < 0 || end <= start) {
+    // Plain natural-language follow-up question without a draft object.
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) return null;
+    return { reply: trimmed.slice(0, 1500), ready: false, summary: null, draft: null };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const obj = parsed as Record<string, unknown>;
+  const reply = typeof obj.reply === "string" ? obj.reply.trim() : "";
+  if (!reply) return null;
+  const ready = obj.ready === true;
+  const summary = typeof obj.summary === "string" && obj.summary.trim().length > 0 ? obj.summary.trim().slice(0, 120) : null;
+  let draft: ThesisConversationDraftPatch | null = null;
+  if (ready && typeof obj.draft === "object" && obj.draft !== null && !Array.isArray(obj.draft)) {
+    const d = obj.draft as Record<string, unknown>;
+    const status = d.status === "holding" || d.status === "watching" || d.status === "exited" ? d.status : undefined;
+    const reviewBy =
+      d.reviewBy === null
+        ? null
+        : typeof d.reviewBy === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d.reviewBy.trim())
+          ? d.reviewBy.trim()
+          : undefined;
+    const falsifiers = Array.isArray(d.falsifiers)
+      ? d.falsifiers
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim())
+          .filter((item) => item.length > 0 && item.length <= 200)
+          .slice(0, 20)
+      : undefined;
+    const buyThesis = typeof d.buyThesis === "string" ? d.buyThesis.trim().slice(0, 3000) : undefined;
+    const assumptions = typeof d.assumptions === "string" ? d.assumptions.trim().slice(0, 3000) : undefined;
+    const sellCriteria = typeof d.sellCriteria === "string" ? d.sellCriteria.trim().slice(0, 3000) : undefined;
+    draft = {
+      ...(status !== undefined ? { status } : {}),
+      ...(reviewBy !== undefined ? { reviewBy } : {}),
+      ...(falsifiers !== undefined ? { falsifiers } : {}),
+      ...(buyThesis !== undefined ? { buyThesis } : {}),
+      ...(assumptions !== undefined ? { assumptions } : {}),
+      ...(sellCriteria !== undefined ? { sellCriteria } : {}),
+    };
+  }
+  return { reply, ready: Boolean(ready && draft), summary, draft: ready ? draft : null };
+}
+
 type TurnKind = keyof typeof ASSISTANT_TURN_BUDGET_MS;
 
 type TurnOptions = {
@@ -1795,6 +1921,32 @@ export class AssistantBridge {
       }
       return created;
     });
+  }
+
+  /**
+   * Converses with the locked local assistant to distill a new thesis or refine an existing one. Returns the reply and
+   * an unpersisted draft patch; nothing is written until the user confirms.
+   */
+  converseThesis(
+    input: ThesisConversationInput,
+    signal?: AbortSignal,
+    choice?: AssistantChoice,
+  ): Promise<ThesisConversationOutput> {
+    return this.#serial(
+      "converseThesis",
+      signal,
+      async (turn) => {
+        const runtime = await this.#ensureRuntime();
+        const result = await this.#withAssistant(turn, (provider, t) =>
+          this.#turn(runtime, provider, t, () => thesisConversationPrompt(input)),
+        );
+        const parsed = parseThesisConversationReply(result.text);
+        if (!parsed) throw new Error("assistant reply is not a thesis conversation result");
+        return parsed;
+      },
+      undefined,
+      choice,
+    );
   }
 
   /**
