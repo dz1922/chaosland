@@ -29,7 +29,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { deflateRawSync } from "node:zlib";
+import { deflateRawSync, inflateSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   ApplyError,
@@ -2837,9 +2837,27 @@ describe("packaging (package-mac.mjs)", () => {
     // transparent corner, opaque centre
     expect(px[3]).toBe(0);
     expect(px[(16 * 32 + 16) * 4 + 3]).toBe(255);
-    // static/app-icon.png stays byte-identical to mac-icon.mjs and is wired into main.ts dock icon fallback
-    const shippedPng = readFileSync(join(APP_DIR, "static", "app-icon.png"));
-    expect(shippedPng.equals(encodePng(512, 512, renderIcon(512)))).toBe(true);
+    // static/app-icon.png stays pixel-identical to mac-icon.mjs (comparing IHDR + inflated IDAT scanlines so
+    // Node/zlib deflate differences between Node 22 and Node 24 never cause spurious failures) and is wired into main.ts
+    const unpackPng = (buf: Buffer) => {
+      expect(buf.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      let ihdr: Buffer | null = null;
+      const idat: Buffer[] = [];
+      for (let off = 8; off + 12 <= buf.length; ) {
+        const len = buf.readUInt32BE(off);
+        const type = buf.subarray(off + 4, off + 8).toString("ascii");
+        const data = buf.subarray(off + 8, off + 8 + len);
+        if (type === "IHDR") ihdr = data;
+        else if (type === "IDAT") idat.push(data);
+        off += 12 + len;
+      }
+      expect(ihdr).not.toBeNull();
+      return { ihdr: ihdr as Buffer, raw: inflateSync(Buffer.concat(idat)) };
+    };
+    const shipped = unpackPng(readFileSync(join(APP_DIR, "static", "app-icon.png")));
+    const expected = unpackPng(encodePng(512, 512, renderIcon(512)));
+    expect(shipped.ihdr.equals(expected.ihdr)).toBe(true);
+    expect(shipped.raw.equals(expected.raw)).toBe(true);
     expect(src("src", "main.ts")).toContain("app.dock.setIcon");
   });
 
